@@ -17,4 +17,3 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.bronze.SchemaDecision.Part.Sparse  A part of a read whose records each have some of its columns: the records of JSON (ADR-0025 §6). The read of JSON gives such parts with P9.9, which is to take this line out.

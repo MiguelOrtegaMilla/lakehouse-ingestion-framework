@@ -132,6 +132,22 @@ final class SchemaPolicySpec
     assertLedger(asWritten, first)
   }
 
+  test("a field of JSON in another case than its column of the table is written to that column") {
+    // With a table, the spelling of the table is the column's (ADR-0025 §6): a batch whose
+    // records have Email alone writes to email, and adds no column.
+    val people = fileSource(format = "json")
+    drop(people, "a.json", """{"id": "1", "email": "ann@example.com"}""" + "\n")
+    ingested(launch(people))
+
+    drop(people, "b.json", """{"id": "2", "Email": "bea@example.com"}""" + "\n")
+    ingested(launch(people)).batch shouldBe batchId(people, 2)
+    columnsOf(people).filterNot(_.startsWith("_")) shouldBe Seq("id", "email")
+    bronzeOf(people, "id", "email") shouldBe
+      Seq(Seq("1", "ann@example.com"), Seq("2", "bea@example.com"))
+    lastCommitSays(people) should not include "schema"
+    assertLedger(people)
+  }
+
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
     // From add to rescue, and with a rename, as ADR-0025 §9 has it.
     val first = fileSource(format = "json", rejected = Some("0.5"))
@@ -162,7 +178,8 @@ final class SchemaPolicySpec
     // The quarantine is the one that was written, Bronze has the policy of the run that wrote
     // it, and what was read is what was written and what was set apart.
     quarantinedOf(renamed) shouldBe Seq((2L, "b.json", "not a record"))
-    columnsOf(renamed).filterNot(_.startsWith("_")) shouldBe Seq("customer", "id")
+    // In the order in which the records first have the fields (ADR-0025 §6).
+    columnsOf(renamed).filterNot(_.startsWith("_")) shouldBe Seq("id", "customer")
     bronzeOf(renamed, "id", "customer", "_rescued_data") shouldBe
       Seq(Seq("1", "ann", null), Seq("2", "bea", """{"vip":"yes"}"""))
     lastCommitSays(renamed) should include(""""rescued":["vip"]""")

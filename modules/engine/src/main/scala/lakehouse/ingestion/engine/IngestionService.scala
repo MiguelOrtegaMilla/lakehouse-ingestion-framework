@@ -1044,7 +1044,8 @@ final class IngestionService(
                 BronzeBatch(start.id, source.id, batch.id, readAt),
                 read.rows,
                 source.schema,
-                source.columns
+                source.columns,
+                read.parts
               )
           }
         }
@@ -1176,7 +1177,8 @@ final class IngestionService(
                 BronzeBatch(start.id, source.id, batch.id, readAt),
                 read.rows,
                 source.schema,
-                source.columns
+                source.columns,
+                read.parts
               )
           }
           hooks.at(FaultPoint.AfterBronzeCommit, batch)

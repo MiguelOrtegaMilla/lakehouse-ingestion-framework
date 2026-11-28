@@ -63,6 +63,8 @@ final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: Co
    *   the batch (ADR-0025 §9)
    * @param declared what the configuration of the source says of single columns (`columns`):
    *   one that holds personal data, or that Silver masks, is never rescued
+   * @param parts what the rows were read from (`ReadResult.parts`); none, for rows that are one
+   *   part, the read of the batch
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; rows that the policy of the source refuses, or that the table
    *   does not take as they are; a batch that another writer of the same sequence got ahead of
@@ -73,7 +75,8 @@ final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: Co
       batch: BronzeBatch,
       rows: DataFrame,
       policy: SchemaPolicy,
-      declared: Map[String, ColumnSpec]
+      declared: Map[String, ColumnSpec],
+      parts: Vector[Part]
   ): BatchAppend.Result = {
     require(
       context.runId == batch.run.uuid,
@@ -81,10 +84,14 @@ final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: Co
     )
     lake.confine(table)
     val read =
-      Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
+      if (parts.nonEmpty) parts
+      else
+        Vector(
+          Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
+        )
     appends.appendShaped(table, BatchAppend.Written(batch.run, batch.source, batch.id), Map.empty) {
       schema =>
-        SchemaDecision.decide(Seq(read), schema, policy, declared) match {
+        SchemaDecision.decide(read, schema, policy, declared) match {
           case Left(refusal) => throw refused(table, batch, refusal)
           case Right(adjustment) =>
             BatchAppend.Shaped(
