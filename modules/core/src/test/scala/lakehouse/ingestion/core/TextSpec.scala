@@ -41,4 +41,23 @@ final class TextSpec extends AnyFunSuite with Matchers {
   test("a bound below 0 is a mistake of the caller") {
     an[IllegalArgumentException] should be thrownBy Text.upTo("abc", -1)
   }
+
+  test("a text of characters that are written as themselves is shown as it is") {
+    Seq("orders", "a\"b", "it's", "t`ick", "a\\b", "ñandú", "n\u0303andu\u0301", "a b", Pair)
+      .foreach(text => withClue(text)(Text.printable(text) shouldBe text))
+  }
+
+  test("a character that is not written as itself is shown by an escape, and ends no line") {
+    Text.printable("a\tb\nc\rd") shouldBe "a\\tb\\nc\\rd"
+    Text.printable("ERROR\nINFO forged") shouldBe "ERROR\\nINFO forged"
+    // A NUL, an escape of a terminal, DEL, a control of C1, a space of no width, a bidi
+    // override, and the separators of lines and of paragraphs.
+    Text.printable("\u0000\u001b[2J\u007f\u0085\u200b\u202e\u2028\u2029") shouldBe
+      "\\u{0000}\\u{001B}[2J\\u{007F}\\u{0085}\\u{200B}\\u{202E}\\u{2028}\\u{2029}"
+    // Half of a pair of surrogates, and a tag character outside the first plane.
+    Text.printable("a\ud800b" + new String(Character.toChars(0xe0001))) shouldBe
+      "a\\u{D800}b\\u{E0001}"
+    Seq('\t', '\n', '\u0000', '\u200b').foreach(c => Text.isWritten(c.toInt) shouldBe false)
+    Seq('a', 'ñ', '\u0303', ' ').foreach(c => Text.isWritten(c.toInt) shouldBe true)
+  }
 }

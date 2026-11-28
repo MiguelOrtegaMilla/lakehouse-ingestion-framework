@@ -8,6 +8,7 @@ import scala.concurrent.duration._
 import cats.data.{Chain, NonEmptyChain}
 import cats.syntax.all._
 import io.circe.Json
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.Read.{Node, Obj, Problem, Result}
 
 /**
@@ -160,10 +161,12 @@ object Deletes {
 }
 
 /**
- * What is done when the source does not look as it did (discovery §10; the full policy is P9).
+ * What is done when the source does not look as it did (discovery §10; ADR-0025).
  *
- * @param renames columns that changed their name, old to new: a rename cannot be told from a
- *   column that went and another that came, unless somebody says so
+ * @param renames columns of the source under another name in Bronze, from the name as the source
+ *   writes it to the name in Bronze (ADR-0025 §5): a column that the source renamed, one under a
+ *   name of the engine's, or one under a name that a table of Delta cannot have. A rename cannot
+ *   be told from a column that went and another that came, unless somebody says so
  */
 final case class SchemaPolicy(
     onNewColumn: SchemaPolicy.OnNewColumn,
@@ -198,6 +201,12 @@ object SchemaPolicy {
     case object Fail extends OnTypeChange("fail")
     val All: Seq[OnTypeChange] = Seq(Widen, Fail)
   }
+
+  /**
+   * The longest name of a column of the source that a rename takes, in characters: more than any
+   * database gives a column, for a header of a file.
+   */
+  val MaxNameOfTheSource = 255
 
   /** What discovery §13.1 shows: a new column is taken, a missing one is null, a type stays. */
   val Default: SchemaPolicy =
@@ -448,7 +457,36 @@ object Source {
   }
 
   private def rename(old: String, to: Node): Result[(String, SqlIdentifier)] =
-    (named(old, to), to.text(SqlIdentifier.parse)).mapN((old, to) => old.value -> to)
+    (ofTheSource(old, to), to.text(SqlIdentifier.parse)).mapN((old, to) => old -> to)
+
+  /**
+   * The name of a column as its source writes it, as the old name of a rename takes it (ADR-0025,
+   * as built P9.8): any text, as a header of a file or a database may name a column, with a tab,
+   * a line feed or a carriage return, which a table of Delta cannot have and a rename is the way
+   * out of. No other character that is not written: nothing that a person reading it would not
+   * see, nor a NUL, which the snapshot of a configuration cannot keep.
+   */
+  private def ofTheSource(name: String, at: Node): Result[String] = {
+    def taken(codePoint: Int): Boolean =
+      Text.isWritten(codePoint) || codePoint == '\t' || codePoint == '\n' || codePoint == '\r'
+    val characters = name.codePointCount(0, name.length)
+    if (name.isEmpty) at.fail("is under a name that is empty")
+    else
+      Unwritten.firstOutside(name, taken) match {
+        case Some((codePoint, position)) =>
+          at.fail(
+            s"is under a name that has ${Unwritten.describe(codePoint)} at position $position: " +
+              "a name of a column of the source may have a tab, a line feed or a carriage " +
+              "return, and no other character that is not written"
+          )
+        case None if characters > SchemaPolicy.MaxNameOfTheSource =>
+          at.fail(
+            s"is under a name of $characters characters, and a name of a column of the source " +
+              s"is ${SchemaPolicy.MaxNameOfTheSource} at most"
+          )
+        case None => Read.valid(name)
+      }
+  }
 
   private def column(name: String, spec: Node): Result[(String, ColumnSpec)] =
     (
@@ -548,6 +586,7 @@ object Source {
         } ++ repeated("keys", source.keys) ++
         silver.toSeq.flatMap(s => repeated("targets.silver.partition_by", s.partitionBy)) ++
         engineColumns(source) ++
+        renamesOf(source) ++
         source.connector.rules(source.load)
     )
   }
@@ -593,7 +632,48 @@ object Source {
       } ++
       source.columns.keys.flatMap(name => engines(s"columns.$name", name)) ++
       source.schema.renames.toSeq.flatMap { case (old, to) =>
-        engines(s"schema.renames.$old", to.value)
+        engines(Read.pathOf("schema.renames", old), to.value)
       } ++ partitions
+  }
+
+  /**
+   * What a rename may give (ADR-0025, as built P9.8).
+   *
+   *  - '''A name in Bronze that is no old name of a rename''', its own among them. A column is
+   *    renamed once, wherever it is renamed: a connector gives some columns their names in Bronze
+   *    as it reads them, and the decision renames what it is given again, which renames nothing
+   *    twice. A swap of two names is two renames to new ones.
+   *  - '''For a column that `columns` says holds personal data or is masked, a new name that
+   *    `columns` says so of too''': its values go to the new name, where a mask of a column by its
+   *    name would not reach them.
+   */
+  private def renamesOf(source: Source): Seq[Problem] = {
+    val renames = source.schema.renames
+    def personal(name: String): Boolean =
+      source.columns.get(name).exists(spec => spec.pii.nonEmpty || spec.mask.nonEmpty)
+    renames.toSeq.flatMap { case (old, to) =>
+      val at = Read.pathOf("schema.renames", old)
+      val again =
+        if (to.value == old)
+          Some(Problem(at, "gives the column the name that it has"))
+        else
+          Option.when(renames.contains(to.value))(
+            Problem(
+              at,
+              s"gives the name $to, which is the old name of another rename " +
+                s"(${Read.pathOf("schema.renames", to.value)}): a column is renamed once, and " +
+                "a name that a rename gives is not renamed again"
+            )
+          )
+      val unmasked = Option.when(personal(old) && !personal(to.value))(
+        Problem(
+          at,
+          s"gives $to to a column that columns.$old says holds personal data or is masked, " +
+            s"and columns does not say so of $to: its values would be where no mask of a " +
+            s"column reaches them. columns.$to says what columns.$old says"
+        )
+      )
+      again.toSeq ++ unmasked
+    }
   }
 }

@@ -543,10 +543,119 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
 
     policy("schema: { renames: { cust_mail: customer_email } }\n").renames.toMap shouldBe
       Map("cust_mail" -> id("customer_email"))
+    // The old name is the source's, and may hold a space; the new one is a name of Bronze.
     errorsOf(Jdbc + "schema: { renames: { \"cust mail\": \"customer-email\" } }\n") shouldBe Seq(
-      s"$File: schema.renames.cust\\u0020mail is under a name that has U+0020 SPACE at position 5: a name is letters of ASCII, digits and underscores",
       s"$File: schema.renames.cust\\u0020mail has '-' (U+002D) at position 9: a name is letters of ASCII, digits and underscores"
     )
+  }
+
+  /** A source whose renames are these, written as JSON, which YAML 1.2 takes. */
+  private def renamed(renames: (String, String)*): String =
+    Jdbc + s"schema: { renames: ${io.circe.Json
+        .obj(renames.map { case (old, to) =>
+          old -> io.circe.Json.fromString(to)
+        }: _*)
+        .noSpaces} }\n"
+
+  test("the old name of a rename is the column as the source writes it, whatever it holds") {
+    // The names of the tests of injection of P6, the characters that a table of Delta cannot
+    // have, a name of the engine's, one name in two forms of Unicode, and the longest name.
+    val names = Seq(
+      "cust mail",
+      "a\"b",
+      "it's",
+      "t`ick",
+      "a.b",
+      "x--y",
+      "p/*q",
+      "'; DROP TABLE canary; --",
+      "ñandú",
+      "n\u0303andu\u0301",
+      "a|b",
+      "a\\b",
+      "a=b, (c); {d}",
+      "tab\there",
+      "line\nfeed",
+      "carriage\rreturn",
+      "_run_id",
+      "x" * SchemaPolicy.MaxNameOfTheSource
+    )
+    val renames = names.zipWithIndex.map { case (name, i) => name -> s"c$i" }
+    Source.load(File, renamed(renames: _*)).value.value.schema.renames.toMap shouldBe
+      renames.map { case (name, to) => name -> id(to) }.toMap
+  }
+
+  test("the old name of a rename has nothing that is not written, but a tab and line breaks") {
+    def refused(name: String): Seq[String] = errorsOf(renamed(name -> "c"))
+    refused("") shouldBe Seq(s"$File: schema.renames. is under a name that is empty")
+    // A NUL, which the snapshot of a configuration cannot keep, an escape of a terminal, a
+    // space of no width, a bidi override, a separator of lines: in the path, each is shown by
+    // its code, as every character that ASCII does not print.
+    Seq(
+      "a\u0000b" -> "U+0000",
+      "a\u001b[2Jb" -> "U+001B",
+      "a\u200bb" -> "U+200B",
+      "a\u202eb" -> "U+202E",
+      "a\u2028b" -> "U+2028"
+    ).foreach { case (name, code) =>
+      withClue(code) {
+        val said = refused(name)
+        said should have size 1
+        said.head should startWith(s"$File: schema.renames.a\\u${code.drop(2)}")
+        said.head should include(s"is under a name that has $code")
+        said.head should endWith(
+          "at position 2: a name of a column of the source may have a tab, a line feed or a " +
+            "carriage return, and no other character that is not written"
+        )
+      }
+    }
+    val long = "x" * (SchemaPolicy.MaxNameOfTheSource + 1)
+    refused(long) shouldBe Seq(
+      s"$File: schema.renames.$long is under a name of 256 characters, and a name of a column " +
+        "of the source is 255 at most"
+    )
+  }
+
+  test("a column is renamed once: the name that a rename gives is the old name of none") {
+    errorsOf(Jdbc + "schema: { renames: { a: b, b: c } }\n") shouldBe Seq(
+      s"$File: schema.renames.a gives the name b, which is the old name of another rename " +
+        "(schema.renames.b): a column is renamed once, and a name that a rename gives is not " +
+        "renamed again"
+    )
+    errorsOf(Jdbc + "schema: { renames: { a: a } }\n") shouldBe
+      Seq(s"$File: schema.renames.a gives the column the name that it has")
+    // Two old names may be one column of Bronze; a swap is two renames to new names.
+    Source
+      .load(File, Jdbc + "schema: { renames: { a: x, b: x, c: d } }\n")
+      .value
+      .value
+      .schema
+      .renames
+      .toMap shouldBe Map("a" -> id("x"), "b" -> id("x"), "c" -> id("d"))
+  }
+
+  test("a column of personal data renamed keeps a declaration under its name in Bronze") {
+    // columns names a column by its name in Bronze: the values of email go to contact.
+    errorsOf(Jdbc + "columns: { email: { pii: email } }\nschema: { renames: { email: contact } }\n")
+      .shouldBe(
+        Seq(
+          s"$File: schema.renames.email gives contact to a column that columns.email says " +
+            "holds personal data or is masked, and columns does not say so of contact: its " +
+            "values would be where no mask of a column reaches them. columns.contact says what " +
+            "columns.email says"
+        )
+      )
+    Source
+      .load(
+        File,
+        Jdbc + "columns: { email: { pii: email }, contact: { pii: email } }\n" +
+          "schema: { renames: { email: contact } }\n"
+      )
+      .isRight shouldBe true
+    // A column that columns says nothing to hide of follows no rule.
+    Source
+      .load(File, Jdbc + "columns: { nick: {} }\nschema: { renames: { nick: alias } }\n")
+      .isRight shouldBe true
   }
 
   test("a mask needs Silver to be applied in") {
