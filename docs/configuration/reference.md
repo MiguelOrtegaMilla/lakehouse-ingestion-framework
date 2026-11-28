@@ -144,6 +144,8 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 
 What each value of the schema policy does is in [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md): a read is held to its table, and a change is made in the commit of its rows. What each mask does is decided where it is built (discovery §17, P10).
 
+**A change of behaviour from P8, by the default `add`.** Up to P8, a column of a source that its Bronze table did not have stopped the source: the run failed as permanent (4), and the batch waited. From P9.4 the column is added to the table, at its end, after the columns that the engine adds, in the commit of the rows that bring it, and the rows written before have nothing in it. A source that is to stop on a new column says `schema.on_new_column: fail`.
+
 ### The watermark
 
 An incremental load reads, at each batch, the rows whose watermark column is after the watermark of the source and no later than an upper bound, and then moves the watermark to that bound. The bound is what the clock of the database says when the batch is planned, less `safety_margin`, or sooner if `max_batch_range` cuts it. Both bounds are times of the database, and the clock of the machine that runs the engine bounds nothing.
