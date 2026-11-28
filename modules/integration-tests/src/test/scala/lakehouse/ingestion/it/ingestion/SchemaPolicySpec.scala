@@ -165,6 +165,53 @@ final class SchemaPolicySpec
     assertLedger(orders)
   }
 
+  /** A file of Parquet of a source, written by Spark, changed an hour ago. */
+  private def dropParquet(of: Source, name: String, rows: org.apache.spark.sql.DataFrame): Unit = {
+    val written = java.nio.file.Files.createTempDirectory("parquet-")
+    rows.coalesce(1).write.mode("overwrite").parquet(written.toString)
+    val part = java.nio.file.Files
+      .list(written)
+      .filter(_.toString.endsWith(".parquet"))
+      .findFirst()
+      .get
+    val target = directoryOf(of).resolve(name)
+    java.nio.file.Files.copy(part, target)
+    java.nio.file.Files
+      .setLastModifiedTime(target, java.nio.file.attribute.FileTime.from(anHourAgo))
+    ()
+  }
+
+  test("a batch of Parquet of two types names the file of the wider type, under fail") {
+    val orders = fileSource(format = "parquet", schema = Some("on_type_change: fail"))
+    dropParquet(orders, "a.parquet", spark.sql("SELECT CAST(1 AS INT) AS id"))
+    ingested(launch(orders))
+
+    // An int and a long in one batch: the read has the wider, which the table refuses.
+    dropParquet(orders, "b.parquet", spark.sql("SELECT CAST(9000000000 AS BIGINT) AS id"))
+    dropParquet(orders, "c.parquet", spark.sql("SELECT CAST(3 AS INT) AS id"))
+    val refused = launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"the wider type was let through: $other")
+    }
+    refused should include("the column id is INT in the table and BIGINT in the file ")
+    refused should include("b.parquet, a widening that the policy of the source does not make")
+
+    // Under widen, the column is widened, and the files of the int are cast.
+    val widening =
+      fileSource(id = orders.id.value, format = "parquet", schema = Some("on_type_change: widen"))
+    ingested(launch(widening)).batch shouldBe batchId(orders, 2)
+    spark.read.format("delta").load(bronze(orders).uri).schema("id").dataType.sql shouldBe "BIGINT"
+    spark.read
+      .format("delta")
+      .load(bronze(orders).uri)
+      .select("id")
+      .collect()
+      .map(_.getLong(0))
+      .sorted
+      .toSeq shouldBe Seq(1L, 3L, 9000000000L)
+    assertLedger(widening, orders)
+  }
+
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
     // From add to rescue, and with a rename, as ADR-0025 §9 has it.
     val first = fileSource(format = "json", rejected = Some("0.5"))
