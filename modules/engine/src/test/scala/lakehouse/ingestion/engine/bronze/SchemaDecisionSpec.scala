@@ -3,7 +3,7 @@ package lakehouse.ingestion.engine.bronze
 import scala.collection.immutable.SortedMap
 
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
-import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SqlIdentifier}
+import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy, SqlIdentifier}
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Reason._
 import lakehouse.ingestion.engine.bronze.SchemaDecision._
 import lakehouse.ingestion.engine.delta.SchemaChange
@@ -21,7 +21,7 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
 
   Cases.foreach { c =>
     test(c.name) {
-      decide(c.parts, c.table, c.policy) shouldBe c.expected.left.map(Refusal(_))
+      decide(c.parts, c.table, c.policy, c.declared) shouldBe c.expected.left.map(Refusal(_))
     }
   }
 
@@ -53,12 +53,29 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
     val refusal = decide(
       Seq(Part.Whole("the file landing/b.parquet", schema("id" -> IntegerType))),
       Some(table("id" -> ShortType)),
-      SchemaPolicy.Default
+      SchemaPolicy.Default,
+      Map.empty
     ).left.toOption.get
 
     refusal.message shouldBe
       "the column id is SMALLINT in the table and INT in the file landing/b.parquet, a widening " +
       "that the policy of the source does not make (schema.on_type_change: fail)"
+  }
+
+  test("a column of personal data that would be rescued is refused, with the ways on") {
+    val refusal = decide(
+      Seq(Part.Whole(Orders, schema("id" -> IntegerType, "email" -> StringType))),
+      Some(table("id" -> IntegerType)),
+      policy(onNewColumn = OnNewColumn.Rescue),
+      Map("email" -> ColumnSpec(Some("email"), None))
+    ).left.toOption.get
+
+    refusal.message shouldBe
+      "the column email (STRING) of the table public.orders is not in the table, and " +
+      "columns.email says that it holds personal data or is masked: rescued, its values would " +
+      "be in _rescued_data, where no mask of a column reaches them " +
+      "(schema.on_new_column: rescue). It is written once the policy of the source adds it " +
+      "(schema.on_new_column: add), or a rename gives it a column of the table (schema.renames)"
   }
 }
 
@@ -69,7 +86,8 @@ object SchemaDecisionSpec {
       parts: Seq[Part],
       table: Option[StructType],
       policy: SchemaPolicy,
-      expected: Either[Vector[Reason], Adjustment]
+      expected: Either[Vector[Reason], Adjustment],
+      declared: Map[String, ColumnSpec] = Map.empty
   )
 
   private def schema(fields: (String, DataType)*): StructType =
@@ -108,6 +126,16 @@ object SchemaDecisionSpec {
     )
 
   private val Widen = policy(onTypeChange = OnTypeChange.Widen)
+
+  private val Rescue = policy(onNewColumn = OnNewColumn.Rescue)
+
+  /** What a configuration says of its columns: personal data, a mask, both, or nothing. */
+  private val Declared: Map[String, ColumnSpec] = Map(
+    "email" -> ColumnSpec(Some("email"), None),
+    "phone" -> ColumnSpec(None, Some(ColumnSpec.Mask.Redact)),
+    "national_id" -> ColumnSpec(Some("national_id"), Some(ColumnSpec.Mask.Hmac)),
+    "nick" -> ColumnSpec(None, None)
+  )
 
   private def column(name: String, t: DataType, read: String*): Column =
     Column(name, t, read.toVector)
@@ -335,6 +363,59 @@ object SchemaDecisionSpec {
           SchemaChange.Unchanged.copy(rescued = Vector("note"))
         )
       )
+    ),
+    Case(
+      "under rescue, a column that holds personal data or is masked is refused, case aside",
+      Seq(
+        whole(A, "id" -> StringType, "Email" -> StringType, "phone" -> StringType),
+        whole(B, "id" -> StringType, "national_id" -> StringType, "note" -> StringType)
+      ),
+      Some(table("id" -> StringType)),
+      Rescue,
+      Left(
+        Vector(
+          PersonalRescued("Email", StringType, A, "email"),
+          PersonalRescued("phone", StringType, A, "phone"),
+          PersonalRescued("national_id", StringType, B, "national_id")
+        )
+      ),
+      Declared
+    ),
+    Case(
+      "under rescue, a column renamed to one that is masked is refused under its name in Bronze",
+      Seq(whole(Orders, "id" -> IntegerType, "tel" -> StringType, "email_old" -> StringType)),
+      Some(table("id" -> IntegerType)),
+      policy(onNewColumn = OnNewColumn.Rescue, renames = Seq("tel" -> "phone")),
+      Left(Vector(PersonalRescued("phone", StringType, Orders, "phone"))),
+      Declared
+    ),
+    Case(
+      "under rescue, a column declared with nothing to hide is rescued, and one in the table kept",
+      Seq(whole(Orders, "id" -> IntegerType, "email" -> StringType, "nick" -> StringType)),
+      Some(table("id" -> IntegerType, "email" -> StringType)),
+      Rescue,
+      Right(
+        Adjustment(
+          Vector(column("id", IntegerType, "id"), column("email", StringType, "email")),
+          Vector(column("nick", StringType, "nick")),
+          SchemaChange.Unchanged.copy(rescued = Vector("nick"), rescuedData = true)
+        )
+      ),
+      Declared
+    ),
+    Case(
+      "under add, a column that holds personal data is added as any other",
+      Seq(whole(Orders, "id" -> IntegerType, "email" -> StringType)),
+      Some(table("id" -> IntegerType)),
+      policy(),
+      Right(
+        Adjustment(
+          Vector(column("id", IntegerType, "id"), column("email", StringType, "email")),
+          Vector.empty,
+          SchemaChange.Unchanged.copy(added = Vector(StructField("email", StringType)))
+        )
+      ),
+      Declared
     ),
     Case(
       "under fail, a new column is refused, with the part that has it first",

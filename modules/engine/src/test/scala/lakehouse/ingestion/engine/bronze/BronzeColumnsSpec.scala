@@ -24,7 +24,8 @@ final class BronzeColumnsSpec extends AnyFunSuite with Matchers {
       .decide(
         Seq(Part.Whole("a read", StructType(BronzeWriter.ofTheSource(fields(names: _*))))),
         None,
-        SchemaPolicy.Default
+        SchemaPolicy.Default,
+        Map.empty
       )
       .left
       .toOption

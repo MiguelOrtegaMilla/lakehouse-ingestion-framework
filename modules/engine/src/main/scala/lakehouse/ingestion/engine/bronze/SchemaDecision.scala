@@ -5,7 +5,7 @@ import java.util.Locale
 import scala.collection.mutable
 
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
-import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy}
+import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy}
 import lakehouse.ingestion.engine.delta.{DeltaNames, SchemaChange}
 import org.apache.spark.sql.types._
 
@@ -31,7 +31,8 @@ import org.apache.spark.sql.types._
  *     narrower than it, is cast to the type of the table, under any policy; a wider one is
  *     widened under `widen`, and refused under `fail`; any other is refused. A column that the
  *     table does not have is added, rescued or refused; one that the read lacks is null or
- *     refused.
+ *     refused. A column that the configuration says holds personal data or is masked
+ *     (`columns`) is never rescued: its values would be out of reach of a mask of Silver.
  *
  * The columns of the engine are not compared: a read gives those of the source alone, and those
  * of the table are the engine's. Whether the batch has rows is not looked at either. A batch with
@@ -152,6 +153,29 @@ object SchemaDecision {
           "and neither type is a widening of the other"
     }
 
+    /**
+     * A column that the table does not have, under `on_new_column: rescue`, that the
+     * configuration says holds personal data or is masked. Rescued, its values would be in
+     * `_rescued_data`, where a mask of Silver, which is of a column by its name, does not reach
+     * them.
+     *
+     * @param declared the name under which `columns` says it
+     */
+    final case class PersonalRescued(
+        column: String,
+        dataType: DataType,
+        part: String,
+        declared: String
+    ) extends Reason {
+      def message: String =
+        s"the column $column (${dataType.sql}) of $part is not in the table, and " +
+          s"columns.$declared says that it holds personal data or is masked: rescued, its " +
+          "values would be in _rescued_data, where no mask of a column reaches them " +
+          "(schema.on_new_column: rescue). It is written once the policy of the source adds it " +
+          "(schema.on_new_column: add), or a rename gives it a column of the table " +
+          "(schema.renames)"
+    }
+
     /** A column that the table does not have, under `on_new_column: fail`. */
     final case class NewColumn(column: String, dataType: DataType, part: String) extends Reason {
       def message: String =
@@ -190,11 +214,15 @@ object SchemaDecision {
    * @param parts the parts of the read, in the order of its plan: one at least
    * @param table the schema of the table, with the columns of the engine; none, if there is no
    *   table yet
+   * @param declared what the configuration of the source says of single columns, by their name
+   *   in Bronze (`columns`): one that holds personal data, or that Silver masks, is never
+   *   rescued
    */
   def decide(
       parts: Seq[Part],
       table: Option[StructType],
-      policy: SchemaPolicy
+      policy: SchemaPolicy,
+      declared: Map[String, ColumnSpec]
   ): Either[Refusal, Adjustment] = {
     require(parts.nonEmpty, "a read has a part at least")
     val reasons = Vector.newBuilder[Reason]
@@ -206,7 +234,7 @@ object SchemaDecision {
     reasons ++= rowsRefused(usable)
     val (batch, mixed) = unified(usable)
     reasons ++= mixed
-    val adjusted = table.fold(made(batch))(against(batch, _, policy))
+    val adjusted = table.fold(made(batch))(against(batch, _, policy, personal(declared)))
     adjusted.left.foreach(reasons ++= _)
     val all = reasons.result()
     adjusted match {
@@ -240,6 +268,15 @@ object SchemaDecision {
   }
 
   private def keyOf(name: String): String = name.toLowerCase(Locale.ROOT)
+
+  /**
+   * The columns that the configuration says hold personal data or are masked, by their key, each
+   * with the name under which it says it. Case aside, as Delta tells columns apart.
+   */
+  private def personal(declared: Map[String, ColumnSpec]): Map[String, String] =
+    declared.collect {
+      case (name, spec) if spec.pii.nonEmpty || spec.mask.nonEmpty => keyOf(name) -> name
+    }
 
   private def named(parts: Vector[Part], policy: SchemaPolicy): Vector[Read] =
     for {
@@ -335,7 +372,8 @@ object SchemaDecision {
   private def against(
       batch: Vector[Unified],
       table: StructType,
-      policy: SchemaPolicy
+      policy: SchemaPolicy,
+      personal: Map[String, String]
   ): Either[Vector[Reason], Adjustment] = {
     val reasons = Vector.newBuilder[Reason]
     val widened = Vector.newBuilder[SchemaChange.Widening]
@@ -377,7 +415,12 @@ object SchemaDecision {
       val column = Column(read.spelling, read.dataType, read.read)
       policy.onNewColumn match {
         case OnNewColumn.Add => added += column
-        case OnNewColumn.Rescue => rescued += column
+        case OnNewColumn.Rescue =>
+          personal.get(read.key) match {
+            case Some(declared) =>
+              reasons += PersonalRescued(read.spelling, read.dataType, read.firstPart, declared)
+            case None => rescued += column
+          }
         case OnNewColumn.Fail => reasons += NewColumn(read.spelling, read.dataType, read.firstPart)
       }
     }

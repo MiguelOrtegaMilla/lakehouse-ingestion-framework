@@ -12,8 +12,9 @@ import org.scalatest.matchers.should.Matchers
 
 /**
  * The schema policy of a source through `IngestionService`, on real tables (ADR-0025): a batch
- * that its policy stops, and goes on once the policy is changed; and a batch whose records set
- * apart were written before its run died, replayed under another policy (§9).
+ * that its policy stops, and goes on once the policy is changed; a column of personal data that
+ * its policy would rescue; and a batch whose records set apart were written before its run died,
+ * replayed under another policy (§9).
  *
  * Each test ends with the ledger of the source.
  */
@@ -74,22 +75,56 @@ final class SchemaPolicySpec
     assertLedger(adding, failing)
   }
 
+  test("under rescue, a column that holds personal data stops its source, by its name") {
+    val pii = Some("email: { pii: email }")
+    val rescuing = fileSource(schema = Some("on_new_column: rescue"), columns = pii)
+    drop(rescuing, "a.csv", "id,name\n1,ann\n")
+    ingested(launch(rescuing))
+
+    drop(rescuing, "b.csv", "id,name,email\n2,bea,bea@example.com\n")
+    val refused = launch(rescuing) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"the column of personal data was rescued: $other")
+    }
+    refused should include("columns.email says that it holds personal data")
+    refused should include("schema.on_new_column: add")
+    refused should not include "bea@example.com"
+    batchOf(batchId(rescuing, 2)).status shouldBe BatchStatus.Planned
+    tableVersion(rescuing) shouldBe 0L
+
+    // Added, the column is one that a mask of Silver reaches by its name.
+    val adding =
+      fileSource(id = rescuing.id.value, schema = Some("on_new_column: add"), columns = pii)
+    ingested(launch(adding)).batch shouldBe batchId(rescuing, 2)
+    bronzeOf(adding, "id", "email", "_rescued_data") shouldBe
+      Seq(Seq("1", null, null), Seq("2", "bea@example.com", null))
+    assertLedger(adding, rescuing)
+  }
+
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
+    // From add to rescue, and with a rename, as ADR-0025 §9 has it.
     val first = fileSource(format = "json", rejected = Some("0.5"))
     drop(first, "a.json", """{"id": "1", "customer": "ann"}""" + "\n")
     ingested(launch(first))
 
-    // A field renamed by the producer, and a line that is no record. The run dies once the
-    // quarantine of the batch is written, before its rows are.
-    drop(first, "b.json", """{"id": "2", "cust": "bea"}""" + "\nnot a record\n")
+    // A field renamed by the producer, a field that is new, and a line that is no record. The
+    // run, under the default add, dies once the quarantine of the batch is written, before its
+    // rows are.
+    drop(first, "b.json", """{"id": "2", "cust": "bea", "vip": "yes"}""" + "\nnot a record\n")
     intercept[Died](
       launch(first, service(hookAt(FaultPoint.AfterQuarantineWrite)(_ => throw new Died)))
     )
     expire(first)
     quarantinedOf(first) shouldBe Seq((2L, "b.json", "not a record"))
 
-    // Under the new configuration, the field is the column that Bronze has.
-    val renamed = withSchema(first, "renames: { cust: customer }", "json", Some("0.5"))
+    // Under the new configuration, the field renamed is the column that Bronze has, and the new
+    // one is rescued, where the policy of the first run would have added it.
+    val renamed = withSchema(
+      first,
+      "on_new_column: rescue, renames: { cust: customer }",
+      "json",
+      Some("0.5")
+    )
     val done = ingested(launch(renamed))
     done.batch shouldBe batchId(first, 2)
 
@@ -97,7 +132,9 @@ final class SchemaPolicySpec
     // it, and what was read is what was written and what was set apart.
     quarantinedOf(renamed) shouldBe Seq((2L, "b.json", "not a record"))
     columnsOf(renamed).filterNot(_.startsWith("_")) shouldBe Seq("customer", "id")
-    bronzeOf(renamed, "id", "customer") shouldBe Seq(Seq("1", "ann"), Seq("2", "bea"))
+    bronzeOf(renamed, "id", "customer", "_rescued_data") shouldBe
+      Seq(Seq("1", "ann", null), Seq("2", "bea", """{"vip":"yes"}"""))
+    lastCommitSays(renamed) should include(""""rescued":["vip"]""")
     done.counts.rowsRead shouldBe Some(2L)
     done.counts.rowsWritten shouldBe Some(1L)
     done.counts.rowsRejected shouldBe Some(1L)

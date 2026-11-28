@@ -10,9 +10,14 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import com.fasterxml.jackson.core.json.JsonReadFeature
+import com.fasterxml.jackson.core.{JsonProcessingException, StreamReadFeature}
+import com.fasterxml.jackson.databind.json.JsonMapper
+import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode}
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
 import lakehouse.ingestion.core.config.{
+  ColumnSpec,
   PathTableLocator,
   RelativePath,
   RootUri,
@@ -47,7 +52,7 @@ import org.apache.spark.sql.types.{
   TimestampNTZType,
   TimestampType
 }
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{Column => SparkColumn, DataFrame, Row}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{Assertion, EitherValues, OptionValues}
@@ -94,9 +99,10 @@ final class BronzeWriterSpec
       table: TableLocation,
       batch: BronzeBatch,
       rows: DataFrame,
-      policy: SchemaPolicy = SchemaPolicy.Default
+      policy: SchemaPolicy = SchemaPolicy.Default,
+      declared: Map[String, ColumnSpec] = Map.empty
   ): BatchAppend.Result =
-    writerOf(batch).write(table, batch, rows, policy)
+    writerOf(batch).write(table, batch, rows, policy, declared)
 
   /** Rows as a read of text gives them: every column a string. */
   private def rows(values: (String, String)*): DataFrame = {
@@ -160,7 +166,7 @@ final class BronzeWriterSpec
     entry(target.uri, 0).runId shouldBe Some(first.run.uuid)
   }
 
-  test("what a read gives of a row is written as it comes, before what the writer adds") {
+  test("the file of a row is written as the read gives it, and what it has in _rescued_data not") {
     val target = table("bronze/shop/from-a-read")
     val session = spark
     import session.implicits._
@@ -182,6 +188,8 @@ final class BronzeWriterSpec
         "_ingested_at",
         "_source_id"
       )
+    // What is in _rescued_data is the policy's alone (ADR-0025 §2): a read of text gives the
+    // column with nothing in it, and anything else that a read had there is not written.
     this
       .read(target)
       .select("id", "_source_file", "_rescued_data")
@@ -190,7 +198,7 @@ final class BronzeWriterSpec
       .toSeq shouldBe
       Seq(
         Row("1", "landing/returns/a.csv", null),
-        Row("2", "landing/returns/b.csv", """{"extra":"x"}""")
+        Row("2", "landing/returns/b.csv", null)
       )
   }
 
@@ -265,7 +273,8 @@ final class BronzeWriterSpec
         table("bronze/shop/another-run"),
         batch(returns, 1),
         rows("1" -> "10"),
-        SchemaPolicy.Default
+        SchemaPolicy.Default,
+        Map.empty
       )
   }
 
@@ -339,7 +348,13 @@ final class BronzeWriterSpec
       new Lake(linkedRoot, spark.sessionState.newHadoopConf()),
       delta,
       CommitContext.forRun(second.run.uuid)
-    ).write(throughLink, second, rows("2" -> "20"), SchemaPolicy.Default) shouldBe Appended(
+    ).write(
+      throughLink,
+      second,
+      rows("2" -> "20"),
+      SchemaPolicy.Default,
+      Map.empty
+    ) shouldBe Appended(
       1,
       conflicts = 0,
       rows = Some(1)
@@ -570,7 +585,7 @@ final class BronzeWriterSpec
     read(target).schema("v").dataType shouldBe ShortType
   }
 
-  test("what this version does not do yet is refused, so that nothing changes without a word") {
+  test("a widening, which this version does not make yet, is refused, so that nothing changes") {
     val target = table("bronze/shop/not-yet")
     write(target, batch(orders, 1), typed("1", "7", "SMALLINT"))
 
@@ -580,15 +595,214 @@ final class BronzeWriterSpec
     notWidened.getMessage should include("schema.on_type_change: widen")
     notWidened.getMessage should include("This version of the engine does not do so yet")
     read(target).schema("v").dataType shouldBe ShortType
-
-    // A column rescued, which P9.6 writes.
-    val rescue = policy(onNewColumn = OnNewColumn.Rescue)
-    val more = typed("2", "7", "SMALLINT").select(col("id"), col("v"), lit("x").as("note"))
-    val notRescued = refusal(write(target, batch(orders, 2), more, rescue))
-    notRescued.getMessage should include("schema.on_new_column: rescue")
-    notRescued.getMessage should include("This version of the engine does not do so yet")
     versionOf(target.uri) shouldBe 0
     delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Under rescue (ADR-0025 §2)
+  // ---------------------------------------------------------------------------------------------
+
+  private val Rescue = policy(onNewColumn = OnNewColumn.Rescue)
+
+  /** Rows as a read of text gives them: with their file, and `_rescued_data` with nothing in it. */
+  private def asRead(rows: DataFrame): DataFrame =
+    rows.select(
+      col("*"),
+      lit("landing/returns/a.csv").as("_source_file"),
+      lit(null).cast(StringType).as("_rescued_data")
+    )
+
+  /** What a table has in `_rescued_data`, by the `id` of each row. */
+  private def rescuedIn(target: TableLocation): Seq[(String, String)] =
+    read(target)
+      .select(col("id").cast(StringType), col("_rescued_data"))
+      .orderBy("id")
+      .collect()
+      .map(row => row.getString(0) -> row.getString(1))
+      .toSeq
+
+  /**
+   * `_rescued_data` as a strict reader of JSON takes it (RFC 8259): one object, with no name twice,
+   * no number that is no number, and nothing after it.
+   */
+  private def strictly(text: String): JsonNode = {
+    val node = withClue(text)(StrictJson.readTree(text))
+    withClue(text)(node.isObject shouldBe true)
+    node
+  }
+
+  test("the reader of JSON of these tests is strict: it takes no NaN, nor a name twice") {
+    Seq("""{"v":NaN}""", """{"v":Infinity}""", """{"v":1,"v":2}""", """{"v":1} {}""", "{'v':1}")
+      .foreach { text =>
+        withClue(text)(a[JsonProcessingException] should be thrownBy StrictJson.readTree(text))
+      }
+  }
+
+  test("under rescue, a new column of text goes to _rescued_data, and its table is not changed") {
+    val target = table("bronze/shop/rescued-text")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), asRead(rows("1" -> "10")), Rescue)
+
+    val more = asRead(
+      Seq(("2", "20", "late"), ("3", "30", null), ("4", "40", """{"a": [1, "ñ"]}"""))
+        .toDF("id", "amount", "note")
+    )
+    val rescued = SchemaChange.Unchanged.copy(rescued = Vector("note"))
+    write(target, batch(returns, 2), more, Rescue) shouldBe
+      Appended(1, conflicts = 0, rows = Some(3), change = rescued)
+
+    read(target).columns.toSeq shouldBe
+      Seq(
+        "id",
+        "amount",
+        "_source_file",
+        "_rescued_data",
+        "_run_id",
+        "_batch_seq",
+        "_ingested_at",
+        "_source_id"
+      )
+    // A value of text as a text; a value of JSON kept as the text that it was written as, which
+    // is what its column would have had; and nothing for a row with nothing to rescue.
+    rescuedIn(target) shouldBe Seq(
+      "1" -> null,
+      "2" -> """{"note":"late"}""",
+      "3" -> null,
+      "4" -> """{"note":"{\"a\": [1, \"ñ\"]}"}"""
+    )
+    strictly(rescuedIn(target)(3)._2).get("note").asText() shouldBe """{"a": [1, "ñ"]}"""
+    changedTheMetadata(target, 1) shouldBe false
+    says(target, 1) should include(""""rescued":["note"],"missing":[],"rescued_data_added":false""")
+  }
+
+  test("under rescue, a table of types is given _rescued_data, with values that JSON takes") {
+    val target = table("bronze/shop/rescued-types")
+    write(target, batch(orders, 1), spark.sql("SELECT 1 AS id"), Rescue)
+
+    val values = spark.sql(
+      """SELECT 2 AS id,
+        |  CAST(7 AS INT) AS i,
+        |  CAST(9007199254740993 AS BIGINT) AS l,
+        |  CAST('12345678901234567890.123456789012345678' AS DECIMAL(38,18)) AS d,
+        |  CAST(1.5 AS DOUBLE) AS dbl,
+        |  CAST('NaN' AS DOUBLE) AS nan,
+        |  CAST('Infinity' AS DOUBLE) AS inf,
+        |  CAST('-Infinity' AS FLOAT) AS ninf,
+        |  true AS b,
+        |  TIMESTAMP'2026-11-18 10:15:30.123456Z' AS ts,
+        |  TIMESTAMP_NTZ'2026-11-18 10:15:30.123456' AS ntz,
+        |  DATE'2026-11-18' AS dt,
+        |  X'CAFE' AS bin,
+        |  named_struct('a', 1, 'b', CAST(NULL AS STRING)) AS st,
+        |  array(1, NULL, 3) AS arr,
+        |  map('k', 1.25) AS m,
+        |  'ñandú "q"' AS txt""".stripMargin
+    )
+    val names = values.columns.toVector.tail
+    val nothing = (id: Int, but: Map[String, SparkColumn]) =>
+      values.select(
+        lit(id).as("id") +: names.map(n =>
+          but.getOrElse(n, lit(null)).cast(values.schema(n).dataType).as(n)
+        ): _*
+      )
+    val more = values.unionByName(nothing(3, Map.empty)).unionByName(nothing(4, Map("i" -> lit(8))))
+
+    // In another time zone, the session says nothing of how a time is written.
+    val zone = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+    val written =
+      try write(target, batch(orders, 2), more, Rescue)
+      finally spark.conf.set("spark.sql.session.timeZone", zone)
+    val rescued = SchemaChange.Unchanged.copy(rescued = names, rescuedData = true)
+    written shouldBe Appended(1, conflicts = 0, rows = Some(3), change = rescued)
+
+    // Given to the table as the column of the engine that it is, at its end, in the commit of
+    // the rows, which says it.
+    read(target).columns.toSeq shouldBe
+      Seq("id", "_run_id", "_batch_seq", "_ingested_at", "_source_id", "_rescued_data")
+    read(target).schema("_rescued_data").dataType shouldBe StringType
+    changedTheMetadata(target, 1) shouldBe true
+    says(target, 1) should include(""""rescued_data_added":true""")
+
+    // Each value as the JSON of Spark has it, a time to the microsecond and in UTC; a value with
+    // nothing in it left out, inside a struct too; a row with nothing to rescue has nothing.
+    val all = rescuedIn(target).toMap
+    all("2") shouldBe
+      """{"i":7,"l":9007199254740993,"d":12345678901234567890.123456789012345678,"dbl":1.5,""" +
+      """"nan":"NaN","inf":"Infinity","ninf":"-Infinity","b":true,""" +
+      """"ts":"2026-11-18T10:15:30.123456Z","ntz":"2026-11-18T10:15:30.123456",""" +
+      """"dt":"2026-11-18","bin":"yv4=","st":{"a":1},"arr":[1,null,3],"m":{"k":1.25},""" +
+      """"txt":"ñandú \"q\""}"""
+    all("1") shouldBe null
+    all("3") shouldBe null
+    all("4") shouldBe """{"i":8}"""
+
+    // Read strictly: a number that is no number is a text, and a decimal is exact.
+    val node = strictly(all("2"))
+    node.fieldNames().asScala.toSeq shouldBe names
+    Seq("nan" -> "NaN", "inf" -> "Infinity", "ninf" -> "-Infinity").foreach { case (n, text) =>
+      withClue(n)(node.get(n).isTextual shouldBe true)
+      node.get(n).asText() shouldBe text
+    }
+    node.get("d").decimalValue() shouldBe
+      new java.math.BigDecimal("12345678901234567890.123456789012345678")
+    node.get("l").longValue() shouldBe 9007199254740993L
+    strictly(all("4"))
+
+    // A table that has _rescued_data is given nothing more, and its metadata is not changed.
+    write(target, batch(orders, 3), spark.sql("SELECT 5 AS id, 'x' AS txt"), Rescue) shouldBe
+      Appended(
+        2,
+        conflicts = 0,
+        rows = Some(1),
+        change = SchemaChange.Unchanged.copy(rescued = Vector("txt"))
+      )
+    changedTheMetadata(target, 2) shouldBe false
+    rescuedIn(target).toMap.apply("5") shouldBe """{"txt":"x"}"""
+  }
+
+  test(
+    "the name of a column rescued is a field as it is: a dot, a quote, a grave accent, a rename"
+  ) {
+    val target = table("bronze/shop/rescued-names")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), Seq("1").toDF("id"), Rescue)
+
+    val names = Seq("a.b", "it's", "t`ick", "a\"b", "a\\b", "tel")
+    val renamed = policy(onNewColumn = OnNewColumn.Rescue, renames = Map("tel" -> "phone"))
+    val more = Seq(("2", "x", "y", "z", "w", "v", "555")).toDF("id" +: names: _*)
+    write(target, batch(returns, 2), more, renamed) shouldBe a[Appended]
+
+    val text = rescuedIn(target).toMap.apply("2")
+    text shouldBe """{"a.b":"x","it's":"y","t`ick":"z","a\"b":"w","a\\b":"v","phone":"555"}"""
+    strictly(text).fieldNames().asScala.toSeq shouldBe
+      Seq("a.b", "it's", "t`ick", "a\"b", "a\\b", "phone")
+  }
+
+  test("under rescue, a column of personal data is refused, by its name and not its values") {
+    val target = table("bronze/shop/rescued-personal")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), asRead(rows("1" -> "10")), Rescue)
+
+    val declared = Map("email" -> ColumnSpec(Some("email"), Some(ColumnSpec.Mask.Hmac)))
+    val more = asRead(Seq(("2", "20", "ann@example.com")).toDF("id", "amount", "email"))
+    val refused = refusal(write(target, batch(returns, 2), more, Rescue, declared))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("columns.email says that it holds personal data")
+    refused.getMessage should include("schema.on_new_column: add")
+    refused.getMessage should include("schema.renames")
+    refused.getMessage should not include "ann@example.com"
+    versionOf(target.uri) shouldBe 0
+
+    // Added, the column is one that a mask of Silver reaches by its name.
+    write(target, batch(returns, 2), more, policy(), declared) shouldBe a[Appended]
+    read(target).select("email").where(col("id") === "2").head().getString(0) shouldBe
+      "ann@example.com"
+    rescuedIn(target) shouldBe Seq("1" -> null, "2" -> null)
   }
 
   test("a rename gives a column of the source its name in Bronze") {
@@ -827,6 +1041,25 @@ final class BronzeWriterSpec
       Seq(Row("1", null), Row("2", null), Row("r1", "a note"))
   }
 
+  test("a column rescued that another writer adds under a write is written to it") {
+    val target = table("bronze/shop/rescued-under")
+    val session = spark
+    import session.implicits._
+    write(target, batch(orders, 1), rows("1" -> "10"), Rescue)
+
+    val notes = Seq(("2", "20", "rescued at first")).toDF("id", "amount", "note")
+    val held = whileWriting(target, batch(orders, 2), notes, Rescue) {
+      write(target, batch(returns, 1), Seq(("r1", "5", "a note")).toDF("id", "amount", "note"))
+    }
+
+    // Shaped again against the table that the other left: the column is the table's now, and
+    // nothing is rescued, nor is _rescued_data given to the table.
+    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    read(target).columns should not contain "_rescued_data"
+    read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", null), Row("2", "rescued at first"), Row("r1", "a note"))
+  }
+
   test("a column that another writer widens under a write takes the rows cast to its new type") {
     val target = ofInts("bronze/shop/widened-under")
 
@@ -906,6 +1139,28 @@ final class BronzeWriterSpec
 }
 
 object BronzeWriterSpec {
+
+  /**
+   * A reader of JSON that takes only what RFC 8259 has: no `NaN` nor `Infinity`, no quote but the
+   * double one, no name twice, nothing after the value. Numbers with a fraction are read exactly.
+   */
+  val StrictJson: JsonMapper = JsonMapper
+    .builder()
+    .disable(
+      JsonReadFeature.ALLOW_NON_NUMERIC_NUMBERS,
+      JsonReadFeature.ALLOW_SINGLE_QUOTES,
+      JsonReadFeature.ALLOW_UNQUOTED_FIELD_NAMES,
+      JsonReadFeature.ALLOW_JAVA_COMMENTS,
+      JsonReadFeature.ALLOW_LEADING_ZEROS_FOR_NUMBERS,
+      JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS,
+      JsonReadFeature.ALLOW_TRAILING_COMMA
+    )
+    .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+    .enable(
+      DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+      DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS
+    )
+    .build()
 
   /**
    * A point that rows pass as they are computed, where a test holds a write: after Delta has
