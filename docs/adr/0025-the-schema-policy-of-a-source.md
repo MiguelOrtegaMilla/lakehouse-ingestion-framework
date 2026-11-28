@@ -167,3 +167,16 @@ A `ProtocolChangedException` comes only to the engine's own commit that turns ty
 - **A name that is refused**, the engine's or one that a table of Delta cannot have, is said once, and is not compared as a column after it.
 - **The shape of a nested type that `widen` takes:** the fields of a struct under the same names, in the same order; the elements of an array; the values of a map, whose keys keep their type. A key of a map widened is not taken: P9.1 did not pin it.
 - **Not yet called by the write**, which takes it in P9.4. Until then it is in `project/unconnected.txt`, with its reason.
+
+## As built (P9.4, 2026-11-28)
+
+- **The rows are shaped at each attempt of a write** (`BatchAppend.appendShaped`), against the table as `DeltaTableTransactions.schemaOf` reads it just before the attempt. `mergeSchema` is on only where the shape changes the table (`SchemaChange.changesTable`). The rows of a quarantine are fixed (`BatchAppend.append`).
+- **`BronzeWriter.write` takes the policy of the source**, of the configuration of the run. Its read is one whole part: the columns of the source, apart from the two of the engine that a read gives under their exact names. Each column is cast to its type in the table, the names of the read are coalesced where several are one column, and a column that the read lacks has nothing. A name is given to Spark quoted, and never read as an expression.
+- **A refusal is a permanent failure** that names each reason and the ways on: the policy, a rename, and for files the file taken out of the landing zone. Until P9.9 gives a part for each file or group of files, the part is the read of the batch, and the message names the batch, not the file. A sparse part (`Part.Sparse`), which the read of JSON gives from P9.9, is in `project/unconnected.txt` until then.
+- **The commit says the change** (`CommitMetadata.schema`: `added`, `widened`, `rescued`, `missing`, `rescued_data_added`), and the run logs it at INFO, by names and types.
+- **A `DeltaTableFeatureException` from a write is a permanent failure**, and not a 70.
+- **Until P9.6 and P9.7, a column rescued and a type widened are refused** as permanent failures that say that this version of the engine does not do so yet. Nothing is widened, a short to an int among them, and no value is left out, without a word.
+- **A column added goes at the end of the table, after the columns of the engine**, where Delta adds it (P9.1).
+- *Changed in behaviour:* under the default `add`, a new column of a source is added to its table, where up to P8 it failed the run (4).
+- *Found for P9.5:* the snapshot that the shape is made against and the one that the transaction of the write reads may differ, when another writer commits between the two. A column that the other widens in that window makes Delta refuse the rows as an `AnalysisException`, which is permanent today, where it is a change of the table under the write. P9.5 is to take such a refusal, when the table moved since the shape was made, as a change of the table, and shape the rows again.
+- **The test of §9** (`SchemaPolicySpec`): a batch whose quarantine was written, and whose run died before Bronze, is replayed with a rename that the first run did not have. Rescue, which §9 names, is P9.6's: a rename shows the same. With the writer made to ignore the renames of the run, the test fails.

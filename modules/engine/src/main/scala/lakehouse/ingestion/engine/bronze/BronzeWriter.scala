@@ -3,13 +3,15 @@ package lakehouse.ingestion.engine.bronze
 import java.sql.Timestamp
 import java.time.Instant
 
-import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.functions.{col, lit}
+import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
+import org.apache.spark.sql.functions.{coalesce, col, lit}
+import org.apache.spark.sql.types.{StructField, StructType}
 
 /**
  * A batch that is to be written to Bronze.
@@ -27,9 +29,15 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * what of a record did not fit its columns are the read's to give, under their names, and are
  * written as they come.
  *
- * '''The write is an append that Delta makes idempotent''', inside the context of the run, and
- * it changes nothing of the schema of its table (`BatchAppend`): what a source may change in a
- * table is the policy of its schema (P9).
+ * '''The rows are held to their table by the schema policy of their source''' (ADR-0025), at each
+ * attempt of the write and against the table as it is then (`SchemaDecision`): renamed, cast to
+ * the types of the table, with the columns that the policy adds, and nothing in those that the
+ * read lacks. What they change of the table is merged into its schema in the commit of the rows,
+ * and recorded there. Rows that the policy refuses are a permanent failure that names each
+ * reason and the ways on, with nothing written.
+ *
+ * '''The write is an append that Delta makes idempotent''', inside the context of the run
+ * (`BatchAppend`).
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
@@ -44,29 +52,38 @@ final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: Co
    * @param rows what was read for the batch: the columns of the source, and those of the
    *   engine that a read gives (`_source_file`, `_rescued_data`) if it has them. It is computed
    *   by the write, and again if the write is tried again
+   * @param policy the schema policy of the source, of the configuration of the run that writes
+   *   the batch (ADR-0025 §9)
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
-   *   forgets its transactions; rows with a column under a name of the engine's, or that the
-   *   table does not take as they are; a batch that another writer of the same sequence got
-   *   ahead of without writing it. A conflict: a table that others kept changing
+   *   forgets its transactions; rows that the policy of the source refuses, or that the table
+   *   does not take as they are; a batch that another writer of the same sequence got ahead of
+   *   without writing it. A conflict: a table that others kept changing
    */
-  def write(table: TableLocation, batch: BronzeBatch, rows: DataFrame): BatchAppend.Result = {
+  def write(
+      table: TableLocation,
+      batch: BronzeBatch,
+      rows: DataFrame,
+      policy: SchemaPolicy
+  ): BatchAppend.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
     )
     lake.confine(table)
-    refused(rows.columns.toSeq).headOption.foreach { case (name, reserved) =>
-      throw RunFailedException.permanent(
-        s"the rows of ${batch.source} have a column $name, and $reserved is a column that " +
-          "the engine adds to every row. Nothing was written: the column is to have another " +
-          "name before it gets here"
-      )
+    val read =
+      Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
+    appends.appendShaped(table, BatchAppend.Written(batch.run, batch.source, batch.id), Map.empty) {
+      schema =>
+        SchemaDecision.decide(Seq(read), schema, policy) match {
+          case Left(refusal) => throw refused(table, batch, refusal)
+          case Right(adjustment) =>
+            notYetMade(table, batch, adjustment).foreach(throw _)
+            BatchAppend.Shaped(
+              withEngineColumns(adjusted(rows, adjustment), batch),
+              adjustment.change
+            )
+        }
     }
-    appends.append(
-      table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
-      withEngineColumns(rows, batch)
-    )
   }
 }
 
@@ -76,20 +93,73 @@ object BronzeWriter {
   private val OfTheRead = Set(EngineColumns.SourceFile, EngineColumns.RescuedData)
 
   /**
-   * The columns of some rows that may not be written, each with the column of the engine that
-   * it would be taken for.
-   *
-   * A name of the engine's is refused however it is cased, since Spark and Delta resolve
-   * names so. The two that a read gives are let through under their exact names alone: under
-   * any other casing they are a column of the source.
+   * The columns of a read that are the source's: all but those of the engine that a read gives,
+   * under their exact names. Under any other casing a name of the engine's is a column of the
+   * source, which the policy refuses, as it refuses the other names of the engine's: Spark and
+   * Delta resolve names without regard to case.
    */
-  def refused(columns: Seq[String]): Seq[(String, String)] =
-    columns.flatMap { name =>
-      EngineColumns
-        .reserved(name)
-        .filterNot(reserved => OfTheRead(reserved) && reserved == name)
-        .map(name -> _)
+  def ofTheSource(columns: Seq[StructField]): Seq[StructField] =
+    columns.filterNot(field => OfTheRead(field.name))
+
+  /** The rows as the table is to take them, with the columns that the read gives after them. */
+  private def adjusted(rows: DataFrame, adjustment: SchemaDecision.Adjustment): DataFrame = {
+    val columns = adjustment.columns.map { column =>
+      val value = column.read match {
+        case Vector() => lit(null)
+        case Vector(name) => col(quoted(name))
+        case names => coalesce(names.map(name => col(quoted(name))): _*)
+      }
+      value.cast(column.dataType).as(column.name)
     }
+    val fromTheRead = rows.columns.toSeq.filter(OfTheRead).map(name => col(quoted(name)))
+    rows.select(columns ++ fromTheRead: _*)
+  }
+
+  /**
+   * A name as Spark is to take it: the name of a column, and never an expression. A dot would
+   * be read as a field of a struct, and a grave accent as a quote, which is doubled here.
+   */
+  private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
+
+  private def refused(
+      table: TableLocation,
+      batch: BronzeBatch,
+      refusal: SchemaDecision.Refusal
+  ): RunFailedException =
+    RunFailedException.permanent(
+      s"the table at ${table.uri} does not take the rows of ${batch.id} under the schema " +
+        s"policy of ${batch.source}, and nothing was written: ${refusal.message}. The batch " +
+        "stays planned, and is written once the policy of the source takes it (schema), a " +
+        "rename gives a column another name (schema.renames), or, for a source of files, the " +
+        "file is taken out of its landing zone, which gives the batch up"
+    )
+
+  /**
+   * What the policy decides and this version of the engine does not do yet: a widening of a type
+   * (P9.7) and a column rescued (P9.6). Refused, as every change was before, so that no type is
+   * widened and no value left out without a word.
+   */
+  private def notYetMade(
+      table: TableLocation,
+      batch: BronzeBatch,
+      adjustment: SchemaDecision.Adjustment
+  ): Option[RunFailedException] = {
+    val change = adjustment.change
+    val pending =
+      change.widened.map(w =>
+        s"the column ${w.column} is ${w.from.sql} in the table and ${w.to.sql} in the read, " +
+          "which the policy of the source widens (schema.on_type_change: widen)"
+      ) ++ change.rescued.map(name =>
+        s"the column $name is not in the table, and the policy of the source rescues it " +
+          "(schema.on_new_column: rescue)"
+      )
+    Option.when(pending.nonEmpty)(
+      RunFailedException.permanent(
+        s"the table at ${table.uri} does not take the rows of ${batch.id}, and nothing was " +
+          s"written: ${pending.mkString("; ")}. This version of the engine does not do so yet"
+      )
+    )
+  }
 
   private def withEngineColumns(rows: DataFrame, batch: BronzeBatch): DataFrame =
     rows.select(

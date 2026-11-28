@@ -7,6 +7,7 @@ import lakehouse.ingestion.core.control.{BatchId, TableTransactions, TxnAppId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
 
@@ -115,6 +116,15 @@ final class DeltaTableTransactions(
         }
         search(snapshot.version, firstPage.toLong)
       }
+
+  /**
+   * The schema of a table as it is now, with the columns of the engine and its metadata; none,
+   * if there is no table there. What the rows of a write are shaped against (ADR-0025 §1).
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def schemaOf(table: TableLocation): Option[StructType] =
+    current(table).map { case (_, snapshot) => snapshot.schema }
 
   /**
    * The log of a table and the table as it is now; none, if there is no table there.

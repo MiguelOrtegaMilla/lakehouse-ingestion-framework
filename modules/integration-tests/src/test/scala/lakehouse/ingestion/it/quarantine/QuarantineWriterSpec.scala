@@ -10,7 +10,13 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import io.delta.tables.DeltaTable
-import lakehouse.ingestion.core.config.{PathTableLocator, RelativePath, RootUri, SourceId}
+import lakehouse.ingestion.core.config.{
+  PathTableLocator,
+  RelativePath,
+  RootUri,
+  SchemaPolicy,
+  SourceId
+}
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
@@ -281,7 +287,8 @@ final class QuarantineWriterSpec
     new BronzeWriter(lake, delta, CommitContext.forRun(first.run.uuid)).write(
       data,
       BronzeBatch(first.run, source, first.id, setApartAt),
-      Seq("1").toDF("id")
+      Seq("1").toDF("id"),
+      SchemaPolicy.Default
     ) shouldBe Appended(0, conflicts = 0, rows = Some(1))
     delta.lastVersion(data, first.id.app) shouldBe Some(1)
     read(quarantineOf(source)).count() shouldBe 1L

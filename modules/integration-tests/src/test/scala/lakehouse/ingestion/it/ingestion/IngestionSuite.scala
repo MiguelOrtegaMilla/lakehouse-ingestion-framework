@@ -72,13 +72,15 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
    *
    * @param rejected the share of the records of a batch that it lets be rejected; none, unless
    *   it says so
+   * @param schema the section `schema` of the file, within its braces; the defaults, unless said
    */
   protected def fileSource(
       format: String = "csv",
       options: String = "",
       rejected: Option[String] = None,
       id: String = newSourceId().value,
-      table: Option[String] = None
+      table: Option[String] = None,
+      schema: Option[String] = None
   ): Source = {
     val directory = id.replace('.', '_')
     Files.createDirectories(landingDirectory.resolve(directory))
@@ -90,6 +92,7 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
            |load: { mode: new_files }
            |targets: { bronze: { table: ${table.getOrElse(s"bronze/${id.replace('.', '/')}")} } }
            |${rejected.fold("")(share => s"quality: { max_rejected_ratio: $share }")}
+           |${schema.fold("")(section => s"schema: { $section }")}
            |""".stripMargin
       )
       .value
