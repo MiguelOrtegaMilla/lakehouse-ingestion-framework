@@ -101,6 +101,37 @@ final class SchemaPolicySpec
     assertLedger(adding, rescuing)
   }
 
+  test(
+    "a rename written in another form of Unicode than its column says so, and stops the source"
+  ) {
+    // The header in NFD, as some systems write the names of files; the rename in NFC, as a
+    // keyboard writes it. The two are the same letters, and not the same name.
+    val nfc = "ñandú"
+    val nfd = "ñandú"
+    def renaming(from: String, id: String) = fileSource(
+      id = id,
+      schema =
+        Some(s"renames: ${io.circe.Json.obj(from -> io.circe.Json.fromString("nandu")).noSpaces}")
+    )
+    val first = renaming(nfc, newSourceId().value)
+    drop(first, "a.csv", s"id,$nfd\n1,x\n")
+
+    val refused = launch(first) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"the rename in another form was let through: $other")
+    }
+    refused should include(s"schema.renames has $nfc (in NFC, of 5 characters)")
+    refused should include(s"the column $nfd (in NFD, of 7 characters)")
+    refused should include("names are not normalized")
+    batchOf(batchId(first, 1)).status shouldBe BatchStatus.Planned
+
+    // Written as the source writes the name, the rename takes the column.
+    val asWritten = renaming(nfd, first.id.value)
+    ingested(launch(asWritten)).batch shouldBe batchId(first, 1)
+    bronzeOf(asWritten, "id", "nandu") shouldBe Seq(Seq("1", "x"))
+    assertLedger(asWritten, first)
+  }
+
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
     // From add to rescue, and with a rename, as ADR-0025 §9 has it.
     val first = fileSource(format = "json", rejected = Some("0.5"))

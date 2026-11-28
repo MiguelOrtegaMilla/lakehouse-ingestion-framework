@@ -63,6 +63,44 @@ final class CommitMetadataSpec
       "extra; missing old; _rescued_data added"
   }
 
+  test("the names of the tests of injection are said in a commit as they are, and in no line") {
+    val names = Vector(
+      "a\"b",
+      "it's",
+      "t`ick",
+      "a.b",
+      "x--y",
+      "p/*q",
+      "'; DROP TABLE canary; --",
+      "ñandú",
+      "a|b",
+      "a\\b",
+      "line\nfeed"
+    )
+    val change = SchemaChange.Unchanged.copy(
+      added = names.map(StructField(_, StringType)),
+      rescued = names,
+      missing = names
+    )
+    val text = CommitMetadata(run, source, batch, change).text
+
+    // JSON, read back to the same names: a quote, a backslash and a line feed escaped in it.
+    text should not include "\n"
+    val schema = StoredJson.parse(text).value.hcursor.downField("schema")
+    schema
+      .downField("added")
+      .as[Vector[Json]]
+      .value
+      .map(_.hcursor.get[String]("name").value) shouldBe
+      names
+    schema.get[Vector[String]]("rescued").value shouldBe names
+    schema.get[Vector[String]]("missing").value shouldBe names
+    // The summary that a run logs is one line, the line feed shown by its escape.
+    change.summary should not include "\n"
+    change.summary should include("missing a\"b, it's, t`ick")
+    change.summary should include("line\\nfeed")
+  }
+
   test("a commit that changes nothing says nothing of a schema") {
     CommitMetadata(run, source, batch, SchemaChange.Unchanged).text should not include "schema"
     SchemaChange.Unchanged.isEmpty shouldBe true

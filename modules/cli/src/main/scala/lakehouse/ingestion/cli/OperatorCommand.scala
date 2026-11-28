@@ -3,6 +3,7 @@ package lakehouse.ingestion.cli
 import java.io.PrintStream
 import java.nio.file.Path
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ConnectorKind, SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming}
 import lakehouse.ingestion.engine.operator.OperatorActions
@@ -60,7 +61,7 @@ private[cli] object OperatorCommand {
               s"$lease until $until, unless it is renewed. Nothing was changed; ask again once " +
               "it has ended."
           )
-        case Outcome.Failed(_, _, message) => err.println(s"error: $message")
+        case Outcome.Failed(_, _, message) => err.println(s"error: ${Text.printable(message)}")
       }
       exitOf(outcome)
     }

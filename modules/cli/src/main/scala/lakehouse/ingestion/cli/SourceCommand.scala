@@ -3,6 +3,7 @@ package lakehouse.ingestion.cli
 import java.io.PrintStream
 import java.nio.file.Path
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.engine.control.{ControlDatabase, DatabaseFailure}
 import lakehouse.ingestion.logstore.{StartupGuard, StartupRefusedException}
@@ -108,7 +109,7 @@ private[cli] object SourceCommand {
             } else
               ControlDatabase.open(profile.databases.control, secrets) match {
                 case Left(failure) =>
-                  err.println(s"error: ${failure.message}")
+                  err.println(s"error: ${Text.printable(failure.message)}")
                   err.println(nothing)
                   failure match {
                     case _: DatabaseFailure.Unreachable => Main.Exit.Transient

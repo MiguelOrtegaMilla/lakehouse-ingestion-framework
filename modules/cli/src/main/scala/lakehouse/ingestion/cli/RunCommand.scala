@@ -4,6 +4,7 @@ import java.io.PrintStream
 import java.net.URI
 import java.nio.file.{Files, Path, Paths}
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming}
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
@@ -184,12 +185,13 @@ object RunCommand {
         Stream.Out -> (s"$run was skipped: the run $holder holds the lease of the source, " +
           s"until $until at the latest. Nothing was read or written.")
       case Outcome.GivenUp(_, batch, reason) =>
-        Stream.Err -> (s"error: $run gave up the batch $batch: $reason. The next run plans " +
+        Stream.Err -> (s"error: $run gave up the batch $batch: ${Text.printable(reason)}. The " +
+          "next run plans " +
           "anew.")
       case Outcome.FilesSkipped(_, batch, skipped) =>
         Stream.Err -> skippedLines(run, s"the batch $batch", skipped)
       case Outcome.Failed(_, failure, message) =>
-        Stream.Err -> s"error: $run failed ($failure): $message"
+        Stream.Err -> s"error: $run failed ($failure): ${Text.printable(message)}"
     }
   }
 

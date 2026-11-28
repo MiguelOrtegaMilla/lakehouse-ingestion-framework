@@ -75,8 +75,8 @@ final class SqlInjectionSpec extends AnyFunSuite with Matchers with JdbcIngestio
     }
 
   /** A source of a table of `sales`, read as `sales_owner`. */
-  private def ownersSource(table: String, load: String): Source =
-    jdbcSource(table, load, role = "sales_owner")
+  private def ownersSource(table: String, load: String, schema: Option[String] = None): Source =
+    jdbcSource(table, load, role = "sales_owner", schema = schema)
 
   private val Whole = FullLoad
 
@@ -220,8 +220,8 @@ final class SqlInjectionSpec extends AnyFunSuite with Matchers with JdbcIngestio
     outcome match {
       case Outcome.Failed(_, failure, message) =>
         failure shouldBe FailureClass.Permanent
-        message should include(s"cannot have, ${quoted(Injection)}")
-        message should include("A view of the table can give them other names")
+        message should include(s"the column $Injection of the source has a space")
+        message should include("schema.renames")
       case other => fail(s"the run did not fail: $other")
     }
     batchesOf(unfit) shouldBe empty
@@ -229,6 +229,47 @@ final class SqlInjectionSpec extends AnyFunSuite with Matchers with JdbcIngestio
     // The source was asked for the columns of the table, and the name went nowhere.
     wasNotSent(loggedSince(mark), "canary")
     canaryIsThere shouldBe true
+  }
+
+  test("the names of the tests of injection, renamed, are read by their names, and none is run") {
+    // Every name, a line feed among them, which a table of Delta cannot have and a rename takes.
+    val names = Seq(
+      "a\"b",
+      "it's",
+      "t`ick",
+      "a.b",
+      "x--y",
+      "p/*q",
+      Injection,
+      "ñandú",
+      "a|b",
+      "a\\b",
+      "line\nfeed"
+    )
+    val renamed = names.zipWithIndex.map { case (name, i) => name -> s"c$i" }
+    asOwner(
+      execute(
+        _,
+        s"CREATE TABLE injected (id int, ${names.map(n => s"${quoted(n)} text").mkString(", ")})"
+      )
+    )
+    insert("injected", "id" +: names, 1 +: names.indices.map(i => s"v$i"))
+    val renames = io.circe.Json.obj(renamed.map { case (name, to) =>
+      name -> io.circe.Json.fromString(to)
+    }: _*)
+    val mark = logMark()
+    val source = ownersSource("public.injected", Whole, Some(s"renames: ${renames.noSpaces}"))
+
+    ingested(launch(source, reading()))
+
+    // Each column is in Bronze under its new name, with its value; each was asked of the
+    // source as one identifier, quoted; and the table that one of them names is there.
+    bronzeRows(source, "id" +: renamed.map(_._2)) shouldBe
+      Seq("1" +: names.indices.map(i => s"v$i"))
+    val sent = loggedSince(mark)
+    wasSent(sent, quoted(Injection))
+    canaryIsThere shouldBe true
+    assertLedger(source)
   }
 
   test("the characters that the engine refuses in a name are those that Delta refuses") {

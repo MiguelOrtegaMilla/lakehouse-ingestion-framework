@@ -5,6 +5,7 @@ import java.nio.file.Paths
 
 import scala.util.control.NonFatal
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control.{
   BackfillId,
@@ -297,7 +298,7 @@ object Main {
           "the command ended with a failure that nothing classified, a mistake of the application",
           unclassified
         )
-        err.println(s"error: ${Failures.unclassified(unclassified)}")
+        err.println(s"error: ${Text.printable(Failures.unclassified(unclassified))}")
         Exit.Internal
     }
 
@@ -739,7 +740,7 @@ object Main {
             failed match {
               case None => Exit.Ok
               case Some(failure) =>
-                err.println(s"error: ${failure.message}")
+                err.println(s"error: ${Text.printable(failure.message)}")
                 failure match {
                   case _: DatabaseFailure.Unreachable => Exit.Transient
                   case _: DatabaseFailure.Refused => Exit.Permanent

@@ -331,7 +331,8 @@ sealed trait ReadResult {
    * writer's to add, and a read never has them. A read of text gives `_rescued_data` with
    * nothing in it, so that its table has the column from its first batch: what is in it is the
    * schema policy's alone (ADR-0025, as built P9.6), and the writer does not write what a read
-   * has there.
+   * has there. A column of the source under one of the two names, case aside, is given under its
+   * name in Bronze, by its rename (`ReadNames`, ADR-0025, as built P9.8).
    */
   def rows: DataFrame
 }

@@ -30,6 +30,13 @@ object Runs {
    */
   val MaxMessageLength = 2000
 
+  /**
+   * A message as the control plane keeps it: with nothing in it that ends a line or is not
+   * written (`Text.printable`), for whatever reads it to a person, and cut to so many characters.
+   * A name that a source gives a column may have a line feed in it, and a message names it.
+   */
+  def stored(message: String): String = Text.upTo(Text.printable(message), MaxMessageLength)
+
   private val Columns =
     """run_id, source_id, layer, run_kind, txn_app_id, batch_seq, status, instance_id, app_version,
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
@@ -80,7 +87,7 @@ object Runs {
       statement.setBoolean(11, status.ended)
       // Who asked for an operator's action, and why (ADR-0021 §1); a regular run has neither.
       statement.setString(12, start.request.map(_.requestedBy).orNull)
-      statement.setString(13, start.request.map(_.reason).orNull)
+      statement.setString(13, start.request.map(request => Text.printable(request.reason)).orNull)
       statement.executeUpdate(): Unit
     }
 
@@ -115,7 +122,7 @@ object Runs {
       setInt(statement, 7, end.counts.writeConflicts)
       setInt(statement, 8, end.counts.commitContention)
       statement.setString(9, failure.map(_.failure.name).orNull)
-      statement.setString(10, failure.map(f => Text.upTo(f.message, MaxMessageLength)).orNull)
+      statement.setString(10, failure.map(f => stored(f.message)).orNull)
       statement.setObject(11, run.uuid)
       statement.executeUpdate() == 1
     }

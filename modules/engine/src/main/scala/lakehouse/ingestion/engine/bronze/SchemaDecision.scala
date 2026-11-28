@@ -1,10 +1,12 @@
 package lakehouse.ingestion.engine.bronze
 
+import java.text.Normalizer
 import java.util.Locale
 
 import scala.collection.mutable
 
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy}
 import lakehouse.ingestion.engine.delta.{DeltaNames, SchemaChange}
 import org.apache.spark.sql.types._
@@ -18,8 +20,11 @@ import org.apache.spark.sql.types._
  * on which the write commits (ADR-0025 §1, §10), and gives the same for the same three.
  *
  *   - '''Names.''' A column of the source is given its name in Bronze by `schema.renames`, matched
- *     by its name exactly as the read has it (§5, §6). A name of the engine's, case aside, and one
- *     that a table of Delta cannot have, are refused: a rename is the way on.
+ *     by its name exactly as the read has it (§5, §6), and in its form of Unicode: a rename that
+ *     only a column in another form has is refused, as names are not normalized. A name of the
+ *     engine's, case aside, and one that a table of Delta cannot have, are refused: a rename is
+ *     the way on. The same rule is what a connector asks before it plans (`namesOf`). A name is
+ *     shown in a message with nothing in it that ends a line (`Text.printable`).
  *   - '''One row.''' Names that differ only in their case are one column for Delta. In a part
  *     whose rows have every one of its columns, two such are two columns of one row, and are
  *     refused; and so are two names of one rename.
@@ -105,6 +110,34 @@ object SchemaDecision {
 
   object Reason {
 
+    /** A name, or what a part is, as a line can have it: nothing in it ends the line. */
+    private[bronze] def shown(text: String): String = Text.printable(text)
+
+    /** In which form of Unicode a name is, and how many characters it has. */
+    private def form(name: String): String = {
+      val characters = name.codePointCount(0, name.length)
+      val in =
+        if (Normalizer.isNormalized(name, Normalizer.Form.NFC)) "NFC"
+        else if (Normalizer.isNormalized(name, Normalizer.Form.NFD)) "NFD"
+        else "neither NFC nor NFD"
+      s"in $in, of $characters characters"
+    }
+
+    /**
+     * A rename whose old name no column of the read has as it is written, and a column has in
+     * another form of Unicode (NFC against NFD): the same letters, of other characters. Names are
+     * not normalized, and the column is not renamed: what the rename was written for would be
+     * left undone without a word, the column added under the name that it has.
+     */
+    final case class RenameInAnotherForm(key: String, column: String, part: String) extends Reason {
+      def message: String =
+        s"schema.renames has ${shown(key)} (${form(key)}), which no column of ${shown(part)} " +
+          s"is as it is written, and the column ${shown(column)} (${form(column)}) is that " +
+          "name in another form of Unicode: a rename takes a column by its name exactly as the " +
+          "source writes it, and names are not normalized. The rename is to be written as the " +
+          "source writes the name"
+    }
+
     /** A name of a column of the source that Bronze cannot have as it is. */
     sealed trait NameOfTheSource extends Reason {
       def column: String
@@ -113,14 +146,16 @@ object SchemaDecision {
     /** A column of the source under a name of the engine's, case aside. */
     final case class EngineName(column: String, engine: String) extends NameOfTheSource {
       def message: String =
-        s"the column $column of the source is under a name of the engine's ($engine, case " +
+        s"the column ${shown(column)} of the source is under a name of the engine's " +
+          s"($engine, case " +
           "aside), and needs another in Bronze (schema.renames)"
     }
 
     /** A column whose name a table of Delta cannot have. */
     final case class NameRefused(column: String) extends NameOfTheSource {
       def message: String =
-        s"the column $column of the source has a space, a tab, a line break or one of ,;{}()= " +
+        s"the column ${shown(column)} of the source has a space, a tab, a line break or one " +
+          "of ,;{}()= " +
           "in its name, which a table of Delta does not take, and needs another in Bronze " +
           "(schema.renames)"
     }
@@ -128,7 +163,8 @@ object SchemaDecision {
     /** Two columns of one row whose names differ only in their case. */
     final case class OneNameTwice(columns: Vector[String], part: String) extends Reason {
       def message: String =
-        s"the columns ${columns.mkString(", ")} of one row of $part differ only in their case, " +
+        s"the columns ${columns.map(shown).mkString(", ")} of one row of ${shown(part)} " +
+          "differ only in their case, " +
           "and a table of Delta takes them for one"
     }
 
@@ -136,7 +172,8 @@ object SchemaDecision {
     final case class RenamedTogether(columns: Vector[String], to: String, part: String)
         extends Reason {
       def message: String =
-        s"the columns ${columns.mkString(", ")} of one row of $part are both $to in Bronze " +
+        s"the columns ${columns.map(shown).mkString(", ")} of one row of ${shown(part)} are " +
+          s"both ${shown(to)} in Bronze " +
           "(schema.renames)"
     }
 
@@ -149,7 +186,8 @@ object SchemaDecision {
         secondPart: String
     ) extends Reason {
       def message: String =
-        s"the column $column is ${first.sql} in $firstPart and ${second.sql} in $secondPart, " +
+        s"the column ${shown(column)} is ${first.sql} in ${shown(firstPart)} and " +
+          s"${second.sql} in ${shown(secondPart)}, " +
           "and neither type is a widening of the other"
     }
 
@@ -168,7 +206,8 @@ object SchemaDecision {
         declared: String
     ) extends Reason {
       def message: String =
-        s"the column $column (${dataType.sql}) of $part is not in the table, and " +
+        s"the column ${shown(column)} (${dataType.sql}) of ${shown(part)} is not in the " +
+          "table, and " +
           s"columns.$declared says that it holds personal data or is masked: rescued, its " +
           "values would be in _rescued_data, where no mask of a column reaches them " +
           "(schema.on_new_column: rescue). It is written once the policy of the source adds it " +
@@ -179,14 +218,16 @@ object SchemaDecision {
     /** A column that the table does not have, under `on_new_column: fail`. */
     final case class NewColumn(column: String, dataType: DataType, part: String) extends Reason {
       def message: String =
-        s"the column $column (${dataType.sql}) of $part is not in the table, and the policy " +
+        s"the column ${shown(column)} (${dataType.sql}) of ${shown(part)} is not in the " +
+          "table, and the policy " +
           "of the source takes no new column (schema.on_new_column: fail)"
     }
 
     /** A column of the table that the read lacks, under `on_missing_column: fail`. */
     final case class MissingColumn(column: String) extends Reason {
       def message: String =
-        s"the column $column of the table is not in the read, and the policy of the source " +
+        s"the column ${shown(column)} of the table is not in the read, and the policy of the " +
+          "source " +
           "takes no column missing (schema.on_missing_column: fail)"
     }
 
@@ -194,7 +235,8 @@ object SchemaDecision {
     final case class TypeChanged(column: String, from: DataType, to: DataType, part: String)
         extends Reason {
       def message: String =
-        s"the column $column is ${from.sql} in the table and ${to.sql} in $part, a widening " +
+        s"the column ${shown(column)} is ${from.sql} in the table and ${to.sql} in " +
+          s"${shown(part)}, a widening " +
           "that the policy of the source does not make (schema.on_type_change: fail)"
     }
 
@@ -202,7 +244,8 @@ object SchemaDecision {
     final case class Incompatible(column: String, table: DataType, read: DataType, part: String)
         extends Reason {
       def message: String =
-        s"the column $column is ${table.sql} in the table and ${read.sql} in $part, which is " +
+        s"the column ${shown(column)} is ${table.sql} in the table and ${read.sql} in " +
+          s"${shown(part)}, which is " +
           "no widening that the engine makes: another column of Bronze takes it " +
           "(schema.renames)"
     }
@@ -226,12 +269,8 @@ object SchemaDecision {
   ): Either[Refusal, Adjustment] = {
     require(parts.nonEmpty, "a read has a part at least")
     val reasons = Vector.newBuilder[Reason]
-    val reads = named(parts.toVector, policy)
-    val refusedNames = namesRefused(reads)
-    reasons ++= refusedNames
-    // A column whose name is refused is said once, and not compared again as a column.
-    val usable = reads.filterNot(read => refusedNames.exists(_.column == read.name))
-    reasons ++= rowsRefused(usable)
+    val (ofTheNames, usable) = names(parts, policy)
+    reasons ++= ofTheNames
     val (batch, mixed) = unified(usable)
     reasons ++= mixed
     val adjusted = table.fold(made(batch))(against(batch, _, policy, personal(declared)))
@@ -240,6 +279,41 @@ object SchemaDecision {
     adjusted match {
       case Right(adjustment) if all.isEmpty => Right(adjustment)
       case _ => Left(Refusal(all))
+    }
+  }
+
+  /**
+   * What the names of the columns of a read refuse, before anything is compared: a name that
+   * Bronze cannot have, two columns of one row that are to be one, and a rename written in
+   * another form of Unicode than the name of its column. What a connector asks before it plans a
+   * batch, as the decision asks it at each write: one rule, in one place.
+   */
+  def namesOf(parts: Seq[Part], policy: SchemaPolicy): Vector[Reason] =
+    names(parts, policy)._1
+
+  /** The reasons of `namesOf`, and the columns of the read that are compared after them. */
+  private def names(parts: Seq[Part], policy: SchemaPolicy): (Vector[Reason], Vector[Read]) = {
+    val reads = named(parts.toVector, policy)
+    val refusedNames = namesRefused(reads)
+    // A column whose name is refused is said once, and not compared again as a column.
+    val usable = reads.filterNot(read => refusedNames.exists(_.column == read.name))
+    (refusedNames ++ inAnotherForm(reads, policy) ++ rowsRefused(usable), usable)
+  }
+
+  /**
+   * Each rename whose old name no column of the read has, with each column that has it in
+   * another form of Unicode and is renamed by no rename of its own.
+   */
+  private def inAnotherForm(reads: Vector[Read], policy: SchemaPolicy): Vector[Reason] = {
+    def nfc(name: String): String = Normalizer.normalize(name, Normalizer.Form.NFC)
+    val written = reads.map(_.name).toSet
+    val byForm =
+      reads.filterNot(read => policy.renames.contains(read.name)).groupBy(r => nfc(r.name))
+    policy.renames.keys.toVector.filterNot(written).flatMap { key =>
+      byForm
+        .getOrElse(nfc(key), Vector.empty)
+        .distinctBy(_.name)
+        .map(read => RenameInAnotherForm(key, read.name, read.label))
     }
   }
 

@@ -56,7 +56,8 @@ final class FileSourceConnectorSpec
       format: String,
       batch: Option[Int] = None,
       policy: String = "fail",
-      csv: String = ""
+      csv: String = "",
+      schema: String = ""
   ): Source =
     Source
       .load(
@@ -68,6 +69,7 @@ final class FileSourceConnectorSpec
            |load: { mode: new_files }
            |targets:
            |  bronze: { table: bronze/orders }
+           |${if (schema.isEmpty) "" else s"schema: { $schema }"}
            |""".stripMargin
       )
       .value
@@ -538,15 +540,63 @@ final class FileSourceConnectorSpec
     rows(read(root, orders, planned).rows.select("id")) shouldBe Seq(Row("1"))
   }
 
-  test("a column of the source under a name of the engine's is refused, case aside") {
-    val root = landingZone()
-    drop(root, "a.csv", "id,_RUN_ID\n1,x\n")
+  test("a column under a name that the read gives a row is read under its rename, case aside") {
+    // CSV, JSON and Parquet: each with a column under the name of the file of a row, or of what
+    // is rescued of it, which the writer of Bronze knows by its name.
+    val renamed = "renames: { _Source_File: file_of_the_source, _rescued_data: rescued }"
+    val csv = landingZone()
+    drop(csv, "a.csv", "id,_Source_File\n1,theirs.txt\n")
+    val ofCsv = ingest(csv, source("csv", schema = renamed))
+    ofCsv.rows.columns.toSeq shouldBe
+      Seq("id", "file_of_the_source", "_source_file", "_rescued_data")
+    rows(ofCsv.rows.select("id", "file_of_the_source", "_source_file")) shouldBe
+      Seq(Row("1", "theirs.txt", "shop/orders/a.csv"))
 
-    refused(ingest(root, source("csv"))) should include("'_RUN_ID', which is the engine's _run_id")
+    val json = landingZone()
+    drop(json, "a.json", """{"id": "1", "_rescued_data": "theirs"}""" + "\n")
+    val ofJson = ingest(json, source("json", schema = renamed))
+    rows(ofJson.rows.select("id", "rescued", "_rescued_data")) shouldBe Seq(
+      Row("1", "theirs", null)
+    )
+
+    val parquet = landingZone()
+    val session = spark
+    import session.implicits._
+    dropParquet(parquet, "a.parquet", Seq((1L, "theirs.txt")).toDF("id", "_source_file"))
+    val ofParquet =
+      ingest(parquet, source("parquet", schema = renamed.replace("_Source_File", "_source_file")))
+    rows(ofParquet.rows.select("id", "file_of_the_source", "_source_file")) shouldBe
+      Seq(Row(1L, "theirs.txt", "shop/orders/a.parquet"))
+  }
+
+  test("a column under a name that the read gives a row is refused without a rename") {
+    val root = landingZone()
+    drop(root, "a.csv", "id,_SOURCE_FILE\n1,x\n")
+    val said = refused(ingest(root, source("csv")))
+    said should include("_SOURCE_FILE")
+    said should include("schema.renames")
+
+    // A rename that gives it the name of another column of the files is refused as well.
+    val clash = landingZone()
+    drop(clash, "a.csv", "id,_source_file,Note\n1,x,y\n")
+    refused(ingest(clash, source("csv", schema = "renames: { _source_file: note }"))) should
+      include("_source_file, which schema.renames gives the name note, and Note")
+  }
+
+  test("the other names of the engine's, and names that Delta cannot have, are read as they are") {
+    // The writer adds the other four, after the decision of the write has renamed or refused a
+    // column of the source under one of them (ADR-0025, as built P9.8); and a name that a table of
+    // Delta cannot have is given one by a rename at the write.
+    val root = landingZone()
+    drop(root, "a.csv", "id,_RUN_ID,unit price\n1,x,2.50\n")
+    ingest(root, source("csv")).rows.columns.toSeq shouldBe
+      Seq("id", "_RUN_ID", "unit price", "_source_file", "_rescued_data")
 
     val other = landingZone()
     drop(other, "a.csv", "id,_Lakehouse_Unparsed\n1,x\n")
-    refused(ingest(other, source("csv"))) should include("'_Lakehouse_Unparsed'")
+    val said = refused(ingest(other, source("csv", schema = "renames: { _Lakehouse_Unparsed: u }")))
+    said should include("_Lakehouse_Unparsed")
+    said should include("the files are to give the column another name")
   }
 
   // ---------------------------------------------------------------------------------------------
