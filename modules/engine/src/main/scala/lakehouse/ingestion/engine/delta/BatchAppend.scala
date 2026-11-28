@@ -68,7 +68,8 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; rows that the table does not take as they are, or that their
    *   shape refuses; a batch that another writer of the same sequence got ahead of without
-   *   writing it; a table whose schema or protocol others kept changing
+   *   writing it. A conflict: a table whose schema or protocol others kept changing, into one
+   *   that the shape takes each time
    */
   def appendShaped(table: TableLocation, batch: Written, properties: Map[String, String])(
       shape: Option[StructType] => Shaped
@@ -101,9 +102,11 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
     if (has(table, batch.id)) AlreadyThere(tables.committedAt(table, batch.id))
     else {
       // Shaped against the table as it is now, which another writer may have changed since the
-      // attempt before (ADR-0025 §10).
-      val shaped = shape(tables.schemaOf(table))
-      attempt(table, batch, shaped, properties) match {
+      // attempt before (ADR-0025 §10). A shape that the table as it is now refuses ends the
+      // write here, for good.
+      val against = tables.schemaOf(table)
+      val shaped = shape(against)
+      attempt(table, batch, shaped, against, properties) match {
         case None =>
           // The table is asked for the batch after the write: where it is, and how many rows
           // its commit counted. For rows that are read from their source as they are written,
@@ -130,16 +133,18 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
             )
 
         // The table was made, or its schema or protocol changed, after this write looked at it:
-        // another source of the same table, most often making it at the same moment. The write
-        // is made again on the table as it is now, where Delta checks the rows anew.
+        // another source of the same table, most often making it at the same moment. The rows
+        // are shaped again against the table as it is now, by the policy of their source, and
+        // written again (ADR-0025 §10).
         case Some(_) if conflicts < Retries =>
           attempts(table, batch, shape, properties, conflicts + 1)
 
-        // A conflict that asks for a re-plan is a permanent failure once its one retry is spent
-        // (ADR-0010 §1, ADR-0022 §1): what changed is the table, and a write that the table as it
-        // is now does not take is somebody's to look at. P9 adds the policy of the schema.
+        // A table that keeps changing under the write, each time into one that the policy of the
+        // source takes: a conflict, which the run tries again within its budget, from where it
+        // is durable (ADR-0022 §4, §5), and which ends it in 3 once the budget is spent. A table
+        // that the policy refuses has ended the write above, for good.
         case Some(e) =>
-          throw RunFailedException.permanent(
+          throw RunFailedException.conflict(
             s"the schema or the protocol of the table at ${table.uri} was changed by another " +
               s"writer under ${batch.id}, ${conflicts + 1} times in a row, and nothing of the " +
               s"batch was written: ${firstLine(e.getMessage)}",
@@ -151,12 +156,14 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
   /**
    * One write of the batch.
    *
+   * @param against the schema of the table that the rows were shaped against
    * @return none, if Delta took it; the conflict that it lost to, if the table changed under it
    */
   private def attempt(
       table: TableLocation,
       batch: Written,
       shaped: Shaped,
+      against: Option[StructType],
       properties: Map[String, String]
   ): Option[Throwable] =
     try {
@@ -184,7 +191,13 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
           _: MetadataChangedException) =>
         Some(e)
       // What Delta says of rows before it writes one: columns that the table does not have,
-      // of another type, or under names that it does not take.
+      // of another type, or under names that it does not take. Where the table is not the one
+      // that the rows were shaped against, another writer changed it between the two: its
+      // transaction read the table as the other left it, and found the rows of another shape,
+      // a column that the other widened among them. That is a change of the table under the
+      // write, as a conflict is, and the rows are shaped again (ADR-0025 §10).
+      case e: AnalysisException if tables.schemaOf(table) != against =>
+        Some(e)
       case e: AnalysisException =>
         throw RunFailedException.permanent(
           s"the table at ${table.uri} does not take the rows of ${batch.id} as they are, and " +

@@ -160,17 +160,17 @@ final class FailureClassesSpec
   // The conflicts of Delta
   // ---------------------------------------------------------------------------------------------
 
-  test("a table whose metadata another writer keeps changing under a write fails it for good") {
-    val orders = fileSource()
-    drop(orders, "a.csv", "id\n1\n")
-    ingested(launch(orders))
-    drop(orders, "b.csv", "id\n2\n")
-
-    // Before each of the two commits that the write makes takes its version, another writer
-    // takes it, with a change of a property of the table: Delta finds a change of metadata
-    // between what the write read and the version that it was to take. The other writer is a
-    // LogStore of its own, in a thread of its own, as another process would be: it does not ask
-    // Delta for the table, whose log the write holds a lock of this JVM on while it commits.
+  /**
+   * Before each of the two commits that the write of the batch of `orders` makes takes its
+   * version, another writer takes it, with a change of a property of the table: Delta finds a
+   * change of metadata between what the write read and the version that it was to take. The other
+   * writer is a LogStore of its own, in a thread of its own, as another process would be: it does
+   * not ask Delta for the table, whose log the write holds a lock of this JVM on while it
+   * commits. The changes are of a property, which the policy of the source takes each time.
+   *
+   * @return how many changes were made
+   */
+  private def changedUnderEachCommit(orders: Source)(body: => Outcome): (Outcome, Int) = {
     val metadata = DeltaLog.forTable(spark, bronze(orders).uri).update().metadata
     val changes = new AtomicInteger
     def changeTheTable(version: Path): Unit = Await.result(
@@ -187,18 +187,53 @@ final class FailureClassesSpec
     )
     HookedLogStore.runAt(LogPoint.BeforeInsert, times = 2)(inTheLogOf(orders))(changeTheTable)
     val outcome =
-      try launch(orders)
+      try body
       finally HookedLogStore.disarm()
+    outcome -> changes.get
+  }
 
-    changes.get shouldBe 2
-    val said = failed(outcome, FailureClass.Permanent)
+  test("a table that another writer keeps changing under a write is a conflict, in 3") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    drop(orders, "b.csv", "id\n2\n")
+
+    // The write shapes its rows again against each table that the other left, and the policy
+    // takes each (ADR-0025 §10): the run is to try again, which a budget of nothing does not.
+    val (outcome, changes) = changedUnderEachCommit(orders)(launch(orders))
+
+    changes shouldBe 2
+    val said = failed(outcome, FailureClass.Conflict)
     said should include("the schema or the protocol of the table")
     said should include("2 times in a row")
-    runOf(outcome.run).failure.value.failure shouldBe FailureClass.Permanent
+    runOf(outcome.run).failure.value.failure shouldBe FailureClass.Conflict
     batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
 
     // Once the table is left alone, the next run writes the batch.
     ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    rowsOf(orders).map(_._1).sorted shouldBe Seq("1", "2")
+    assertLedger(orders)
+  }
+
+  test("a run with a budget writes the batch that another writer kept changing the table under") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    drop(orders, "b.csv", "id\n2\n")
+
+    val withABudget =
+      service(tries = Profile.Retries(30.seconds, firstBackoff = 100.millis, maxBackoff = 1.second))
+    val (outcome, changes) = changedUnderEachCommit(orders)(launch(orders, withABudget))
+
+    // Tried again from where it is durable, once the other writer is done: the batch is there,
+    // and the run counts the conflict that it tried again in its conflicts, apart from the
+    // failures that pass (ADR-0022 §5).
+    changes shouldBe 2
+    val done = ingested(outcome)
+    done.batch shouldBe batchId(orders, 2)
+    done.counts.retries shouldBe None
+    done.counts.writeConflicts shouldBe Some(1)
+    runOf(done.run).counts.writeConflicts shouldBe Some(1)
     rowsOf(orders).map(_._1).sorted shouldBe Seq("1", "2")
     assertLedger(orders)
   }

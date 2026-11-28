@@ -118,14 +118,14 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
     classOf(wrapped) shouldBe FailureClass.Permanent
   }
 
-  test("the conflicts of Delta are of the classes of ADR-0010") {
+  test("the conflicts of Delta are of the classes of ADR-0010, a change of schema of ADR-0025") {
     Seq(
       new ConcurrentAppendException("files were added") -> FailureClass.Conflict,
       new ConcurrentDeleteReadException("files read were removed") -> FailureClass.Conflict,
       new ConcurrentDeleteDeleteException("files were removed twice") -> FailureClass.Conflict,
       new ConcurrentWriteException("another write") -> FailureClass.Conflict,
-      new MetadataChangedException("the metadata changed") -> FailureClass.Permanent,
-      new ProtocolChangedException("the protocol changed") -> FailureClass.Permanent,
+      new MetadataChangedException("the metadata changed") -> FailureClass.Conflict,
+      new ProtocolChangedException("the protocol changed") -> FailureClass.Conflict,
       new ConcurrentTransactionException("the same appId") -> FailureClass.Permanent
     ).foreach { case (conflict, expected) =>
       withClue(conflict.getClass.getSimpleName) {

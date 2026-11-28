@@ -140,11 +140,12 @@ object Failures {
             error
           )
         )
-      // The write of a batch tries once more on the table as it is now (`BatchAppend`): one
-      // that comes here was not tried again, and a change of schema is the policy's (P9).
+      // The write of a batch shapes its rows again against the table as it is now, and refuses
+      // for good one that the policy of its source does not take (`BatchAppend`, ADR-0025 §10).
+      // One that comes here may pass once the table is left alone, as the run tries it again.
       case _: MetadataChangedException | _: ProtocolChangedException =>
         Some(
-          RunFailedException.permanent(
+          RunFailedException.conflict(
             "another writer changed the schema or the protocol of a table under a write of " +
               s"the run: ${firstLine(cause.getMessage)}",
             error
