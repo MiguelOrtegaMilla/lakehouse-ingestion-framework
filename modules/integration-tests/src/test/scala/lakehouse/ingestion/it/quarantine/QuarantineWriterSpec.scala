@@ -288,7 +288,8 @@ final class QuarantineWriterSpec
       data,
       BronzeBatch(first.run, source, first.id, setApartAt),
       Seq("1").toDF("id"),
-      SchemaPolicy.Default
+      SchemaPolicy.Default,
+      Map.empty
     ) shouldBe Appended(0, conflicts = 0, rows = Some(1))
     delta.lastVersion(data, first.id.app) shouldBe Some(1)
     read(quarantineOf(source)).count() shouldBe 1L

@@ -248,7 +248,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
         bronze(source),
         BronzeBatch(other, source.id, batch.id, Now),
         spark.range(0, 5).toDF("id"),
-        source.schema
+        source.schema,
+        source.columns
       ) shouldBe BatchAppend.Appended(0, conflicts = 0, rows = Some(5))
       ()
     })
@@ -302,7 +303,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
           bronze(overtaken),
           BronzeBatch(other, overtaken.id, batch.id, Now),
           spark.range(0, 5).toDF("id"),
-          overtaken.schema
+          overtaken.schema,
+          overtaken.columns
         ): Unit
       },
       whole = true
