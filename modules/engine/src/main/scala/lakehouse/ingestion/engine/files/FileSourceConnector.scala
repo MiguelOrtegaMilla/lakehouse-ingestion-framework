@@ -49,7 +49,7 @@ import org.apache.spark.sql.functions.{
   struct,
   udf
 }
-import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, SparkSession}
 import org.slf4j.LoggerFactory
 
@@ -874,64 +874,123 @@ final class FileSourceConnector(
   ): Reading = {
     val locations = paths.map(path => s"file:$path")
     val text = as.format != FileConnectorConfig.Format.Parquet
-
-    // Each group of files: which they are, in the order of the plan, what Spark read of them,
-    // and their columns, each with its name in the read.
-    val groups: Vector[(Vector[Int], DataFrame, Seq[(String, String)])] = as.format match {
-      case FileConnectorConfig.Format.Csv => csvOf(spark, as, locations, renames)
-
-      case FileConnectorConfig.Format.Json =>
-        throw new IllegalArgumentException("JSON is read by its lines (jsonOf)")
-
-      case FileConnectorConfig.Format.Parquet =>
-        val parquet = oneNameEach("a file of Parquet") {
-          oneTypeEach {
-            everyFile(spark.read).option("mergeSchema", "true").parquet(locations: _*)
-          }
-        }
-        val columns = inTheRead(parquet.schema.fieldNames.toSeq, renames)
-        Vector((locations.indices.toVector, parquet, columns))
-    }
-
-    val read = groups.map { case (files, read, columns) =>
-      // The file of a row, asked for by what it is and not by its name: a source may have a
-      // column `_metadata` of its own, which a name would find in place of Spark's.
-      val file = read.metadataColumn(FileMetadata).getField("file_path")
-      // Each column under its name in the read, which is its own but for a column under a name
-      // that the read gives a row of its own (`ReadNames`).
-      val inTheirNames = read.columns.toSeq.map { name =>
-        columns
-          .collectFirst { case (`name`, inTheRead) if inTheRead != name => inTheRead }
-          .fold(col(quoted(name)))(inTheRead => col(quoted(name)).as(inTheRead))
-      }
-      val withFile =
-        read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
-      val ofTheSource = withFile.schema.fields.toSeq.filterNot { field =>
-        Set(SourceFile, Unparsed, NoColumn)(field.name)
-      }
-      val label = files.map(i => sourceFileOf(paths(i).toString)) match {
-        case Vector(one) => s"the file ${Text.printable(one)}"
-        case many if many.size <= Landing.Named =>
-          s"the files ${many.map(Text.printable).mkString(", ")}"
+    // What a group of files is, for the messages: the files, as `_source_file` names them.
+    def labelOf(files: Vector[Int]): String =
+      files.map(i => Text.printable(sourceFileOf(paths(i).toString))) match {
+        case Vector(one) => s"the file $one"
+        case many if many.size <= Landing.Named => s"the files ${many.mkString(", ")}"
         case many =>
-          s"the files ${many.take(Landing.Named).map(Text.printable).mkString(", ")} and " +
+          s"the files ${many.take(Landing.Named).mkString(", ")} and " +
             s"${many.size - Landing.Named} more"
       }
-      withFile -> SchemaDecision.Part.Whole(label, StructType(ofTheSource))
+
+    val groups = as.format match {
+      case FileConnectorConfig.Format.Csv => csvOf(spark, as, locations, renames)
+      case FileConnectorConfig.Format.Json =>
+        throw new IllegalArgumentException("JSON is read by its lines (jsonOf)")
+      case FileConnectorConfig.Format.Parquet => parquetOf(spark, locations, labelOf, renames)
+    }
+
+    val read = groups.map { group =>
+      def nameOf(name: String): String =
+        group.columns.collectFirst { case (`name`, inTheRead) => inTheRead }.getOrElse(name)
+      // The file of a row, asked for by what it is and not by its name: a source may have a
+      // column `_metadata` of its own, which a name would find in place of Spark's.
+      val file = group.read.metadataColumn(FileMetadata).getField("file_path")
+      // Each column under its name in the read, which is its own but for a column under a name
+      // that the read gives a row of its own (`ReadNames`), and of the type of the batch.
+      val inTheirNames = group.read.columns.toSeq.map { name =>
+        val value = group.casts.get(name).fold(col(quoted(name)))(col(quoted(name)).cast(_))
+        if (nameOf(name) == name && !group.casts.contains(name)) value else value.as(nameOf(name))
+      }
+      val withFile =
+        group.read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
+      // The part, with the types that its files have, under the names of the read.
+      val ofTheSource = group.read.schema.fields.toSeq
+        .filterNot(field => Set(Unparsed, NoColumn)(field.name))
+        .map(field => field.copy(name = nameOf(field.name)))
+      withFile -> SchemaDecision.Part.Whole(labelOf(group.files), StructType(ofTheSource))
     }
     // The groups joined by name, case aside: a file without a column has nothing in it. The
     // columns of the source first, in the order in which the groups first have them.
     val joined = read.map(_._1).reduce(_.unionByName(_, allowMissingColumns = true))
     val (ofTheRead, ofTheSource) = joined.columns.toSeq.partition(Set(SourceFile, Unparsed))
     val rows = joined.select((ofTheSource ++ ofTheRead).map(name => col(quoted(name))): _*)
-    val columns = groups.flatMap(_._3)
+    val columns = groups.flatMap(_.columns)
     Reading(
       if (text) rows.withColumn(EngineColumns.RescuedData, lit(null).cast(StringType)) else rows,
       placeholder = Option.when(text && columns.isEmpty)(NoColumn),
-      parts =
-        if (as.format == FileConnectorConfig.Format.Csv || groups.size > 1) read.map(_._2)
-        else Vector.empty
+      parts = read.map(_._2)
     )
+  }
+
+  /**
+   * The files of Parquet of a batch, by groups of one schema (ADR-0025 §7): the footer of each
+   * file, all in one job (`ParquetFooters`); the files of each, in the order of the plan, read by
+   * Spark together. A column whose groups have two types has the wider, where one is a widening
+   * of the other (§3), and the files of the other are cast to it; two types that are not so fail
+   * the batch.
+   *
+   * @return each group, with the type that each of its columns is cast to, where it is
+   * @throws RunFailedException a permanent failure, for a column of two types that neither
+   *   widens to the other
+   */
+  private def parquetOf(
+      spark: SparkSession,
+      locations: Vector[String],
+      labelOf: Vector[Int] => String,
+      renames: Map[String, SqlIdentifier]
+  ): Vector[Group] = {
+    // One file is no group: Spark reads it alone, and says what it cannot read of it.
+    val footers =
+      if (locations.size == 1) Vector("") else ParquetFooters.of(spark, locations)
+    val byFooter = mutable.LinkedHashMap.empty[String, Vector[Int]]
+    footers.zipWithIndex.foreach { case (footer, i) =>
+      byFooter.updateWith(footer)(had => Some(had.getOrElse(Vector.empty) :+ i))
+    }
+    val read = byFooter.values.toVector.map { files =>
+      files -> oneNameEach("a file of Parquet")(
+        everyFile(spark.read).parquet(files.map(locations): _*)
+      )
+    }
+    // The type of each column of the batch, case aside, and the first files that have it.
+    val wider = mutable.LinkedHashMap.empty[String, (String, DataType, String)]
+    read.foreach { case (files, parquet) =>
+      parquet.schema.fields.foreach { field =>
+        val key = field.name.toLowerCase(Locale.ROOT)
+        wider.get(key) match {
+          case None => wider.update(key, (field.name, field.dataType, labelOf(files)))
+          case Some((_, had, _))
+              if SchemaDecision.sameType(had, field.dataType) ||
+                SchemaDecision.widens(field.dataType, had) =>
+            ()
+          case Some((name, had, _)) if SchemaDecision.widens(had, field.dataType) =>
+            wider.update(key, (name, field.dataType, labelOf(files)))
+          case Some((name, had, where)) =>
+            val twoTypes =
+              SchemaDecision.Reason.TwoTypes(name, had, where, field.dataType, labelOf(files))
+            throw RunFailedException.permanent(
+              "the files of Parquet of the batch have a column of two types: " +
+                s"${twoTypes.message}. A column is to have one type in every file of a batch, " +
+                "or a type and a widening of it. Nothing was written. Once the file of the " +
+                "other type is written again, or taken out of the landing zone, the next run " +
+                "gives the batch up, as its files are not those that it planned (ADR-0018), " +
+                "and plans them as they are"
+            )
+        }
+      }
+    }
+    read.map { case (files, parquet) =>
+      val casts = parquet.schema.fields.toSeq.collect {
+        case field
+            if !SchemaDecision.sameType(
+              field.dataType,
+              wider(field.name.toLowerCase(Locale.ROOT))._2
+            ) =>
+          field.name -> wider(field.name.toLowerCase(Locale.ROOT))._2
+      }.toMap
+      Group(files, parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames), casts)
+    }
   }
 
   /**
@@ -950,7 +1009,7 @@ final class FileSourceConnector(
       as: ReadAs,
       locations: Vector[String],
       renames: Map[String, SqlIdentifier]
-  ): Vector[(Vector[Int], DataFrame, Seq[(String, String)])] = {
+  ): Vector[Group] = {
     val dialect = as.csv.getOrElse(CsvDialect.Default)
     val options = Map(
       "header" -> "true",
@@ -961,7 +1020,13 @@ final class FileSourceConnector(
       "encoding" -> dialect.encoding.name,
       "maxCharsPerColumn" -> MaxValueLength.toString
     )
-    val headers = CsvHeaders.of(spark, locations, options)
+    // One file is no group: Spark reads its header, and says what it cannot read of it.
+    val headers =
+      if (locations.size == 1)
+        Vector(
+          Some(everyFile(spark.read).options(options).csv(locations: _*).schema.fieldNames.toVector)
+        )
+      else CsvHeaders.of(spark, locations, options)
     val byHeader = mutable.LinkedHashMap.empty[Vector[String], Vector[Int]]
     headers.zipWithIndex.foreach { case (header, i) =>
       header.foreach(h => byHeader.updateWith(h)(had => Some(had.getOrElse(Vector.empty) :+ i)))
@@ -983,7 +1048,7 @@ final class FileSourceConnector(
         .option("columnNameOfCorruptRecord", Unparsed)
         .schema(asText(columns.map(_._1)))
         .csv(files.map(locations): _*)
-      (files, csv, columns)
+      Group(files, csv, columns)
     }
   }
 
@@ -1061,6 +1126,17 @@ object FileSourceConnector {
       placeholder: Option[String],
       apart: Option[DataFrame] = None,
       parts: Vector[SchemaDecision.Part] = Vector.empty
+  )
+
+  /**
+   * Some files of a batch that Spark reads together, in the order of the plan, with their columns,
+   * each with its name in the read, and the type of the batch of those that it is cast to.
+   */
+  final private case class Group(
+      files: Vector[Int],
+      read: DataFrame,
+      columns: Seq[(String, String)],
+      casts: Map[String, DataType] = Map.empty
   )
 
   /** The `_source_file` of each path that a read reads, by the path as Spark gives it, decoded. */
@@ -1144,40 +1220,8 @@ object FileSourceConnector {
   /** The condition of Spark's error for two columns of one name. */
   private val SameName = "COLUMN_ALREADY_EXISTS"
 
-  /**
-   * What Spark made of the columns of some files of Parquet, unless a column has one type in a
-   * file and another in another. Each such file reads alone (ADR-0023 §3), so it is the batch
-   * that cannot be read, and none of its files is one to skip: the failure is permanent,
-   * whatever the policy of the source, and no file is read alone for it.
-   */
-  private def oneTypeEach[A](columns: => A): A =
-    try columns
-    catch {
-      case e: Exception if hasCondition(e, TwoTypes) =>
-        // Spark says the two schemas, of names and types alone, over several lines: they are
-        // said last, on one, so that what a record of the run cuts of a wide one is of them.
-        throw RunFailedException.permanent(
-          "the files of Parquet of the batch have a column of one type in one file and of " +
-            "another in another, and a column is to have one type in every file of a batch. " +
-            "Nothing was written. Once the file of the other type is written again, or taken " +
-            "out of the landing zone, the next run gives the batch up, as its files are not " +
-            "those that it planned (ADR-0018), and plans them as they are. Spark says: " +
-            oneLine(e.getMessage),
-          e
-        )
-    }
-
-  /**
-   * The condition of Spark's error for files of Parquet whose schemas do not merge: a column of
-   * two types (`SparkUnreadableFileContractSpec`).
-   */
-  private val TwoTypes = "CANNOT_MERGE_SCHEMAS"
-
   private def firstLine(message: String): String =
     Option(message).flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty)).getOrElse("")
-
-  private def oneLine(message: String): String =
-    Option(message).fold("")(_.linesIterator.map(_.trim).filter(_.nonEmpty).mkString(" "))
 
   /** The columns as text, and the one for what cannot be parsed. */
   private def asText(columns: Seq[String]): StructType = {

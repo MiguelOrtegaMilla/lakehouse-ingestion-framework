@@ -404,7 +404,8 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
     launch(of) match {
       case Outcome.Failed(_, failure, message) =>
         failure shouldBe FailureClass.Permanent
-        message should include("a column of one type in one file and of another in another")
+        message should include("have a column of two types")
+        message should include("and neither type is a widening of the other")
       case other => fail(s"the run did not fail: $other")
     }
     batchesOf(of) shouldBe Seq(1L -> "PLANNED")

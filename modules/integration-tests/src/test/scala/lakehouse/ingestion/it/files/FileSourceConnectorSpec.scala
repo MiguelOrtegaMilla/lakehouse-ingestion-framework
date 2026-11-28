@@ -18,10 +18,16 @@ import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, LandedFile}
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector._
-import lakehouse.ingestion.engine.files.{CsvHeaders, FileSourceConnector, Landing, LineLengths}
+import lakehouse.ingestion.engine.files.{
+  CsvHeaders,
+  FileSourceConnector,
+  Landing,
+  LineLengths,
+  ParquetFooters
+}
 import lakehouse.ingestion.it.support.{CapturedLogs, HeardJobs, LocalSparkSuite}
 import org.apache.spark.sql.functions.col
-import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -1360,13 +1366,64 @@ final class FileSourceConnectorSpec
     val planned = plan(root, orders).value
     val (reading, reads) = counting(root)
 
-    // Each file reads alone, and no file of the batch is one to skip: it is the batch that
-    // cannot be read, and running again does not mend it.
+    // Neither type is a widening of the other: it is the batch that cannot be read, no file of
+    // it is one to skip, and running again does not mend it.
     val message = refused(reading.read(orders, configOf(orders), planned, ReadContext(spark)))
-    message should include("a column of one type in one file and of another in another")
-    message should (include("CANNOT_MERGE_SCHEMAS") and include("BIGINT") and include("STRING"))
+    message should include(
+      "the column id is BIGINT in the file shop/orders/a.parquet and STRING in the file " +
+        "shop/orders/b.parquet, and neither type is a widening of the other"
+    )
     message should include("Nothing was written")
+    message should include("taken out of the landing zone")
     reads shouldBe empty
+  }
+
+  test("files of Parquet whose column has a type and a widening of it are read with the wider") {
+    // An int and a long, inside a struct as well, and the name in another case in a third file:
+    // each schema a group, the footers read in one job, and the files of the narrower cast.
+    val root = landingZone()
+    val session = spark
+    import session.implicits._
+    dropParquet(
+      root,
+      "a.parquet",
+      spark.sql("SELECT CAST(1 AS INT) AS id, named_struct('n', 1) AS s")
+    )
+    dropParquet(
+      root,
+      "b.parquet",
+      spark.sql(
+        "SELECT CAST(9000000000 AS BIGINT) AS id, named_struct('n', CAST(2 AS BIGINT)) AS s"
+      )
+    )
+    dropParquet(root, "c.parquet", Seq(3).toDF("ID"))
+
+    val heard = new HeardJobs(spark)
+    val tag = s"footers-${java.util.UUID.randomUUID()}"
+    spark.sparkContext.addJobTag(tag)
+    val footers =
+      try
+        ParquetFooters.of(
+          spark,
+          Vector("a", "b", "c").map(n => s"file:${root.resolve(s"shop/orders/$n.parquet")}")
+        )
+      finally spark.sparkContext.removeJobTag(tag)
+    heard.settle()
+    heard.tagged(tag) should have size 1
+    footers.distinct should have size 3
+
+    val result = ingest(root, source("parquet"))
+    result.rows.schema("id").dataType shouldBe LongType
+    result.rows.schema("s").dataType shouldBe DataType.fromDDL("STRUCT<n: BIGINT>")
+    rows(result.rows.select("id", "s.n")) shouldBe
+      Seq(Row(1L, 1L), Row(3L, null), Row(9000000000L, 2L))
+    // Each part with the types of its files, for the decision to name the file of the wider.
+    result.parts.map(part => part.label -> part.schema.map(f => f.name -> f.dataType.sql)) shouldBe
+      Vector(
+        "the file shop/orders/a.parquet" -> Seq("id" -> "INT", "s" -> "STRUCT<n: INT>"),
+        "the file shop/orders/b.parquet" -> Seq("id" -> "BIGINT", "s" -> "STRUCT<n: BIGINT>"),
+        "the file shop/orders/c.parquet" -> Seq("ID" -> "INT")
+      )
   }
 
   // A value of CSV longer than the bound (P8.11): what a quote that is not closed takes in, the
