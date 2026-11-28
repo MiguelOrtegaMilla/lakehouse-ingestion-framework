@@ -18,8 +18,8 @@ import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, LandedFile}
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector._
-import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing, LineLengths}
-import lakehouse.ingestion.it.support.{CapturedLogs, LocalSparkSuite}
+import lakehouse.ingestion.engine.files.{CsvHeaders, FileSourceConnector, Landing, LineLengths}
+import lakehouse.ingestion.it.support.{CapturedLogs, HeardJobs, LocalSparkSuite}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.{DataFrame, Row}
@@ -484,12 +484,80 @@ final class FileSourceConnectorSpec
     )
   }
 
-  test("files of CSV with different headers fail the batch, and nothing is read") {
+  test("files of CSV with other headers are read by groups of one header, joined by name") {
+    // A column more, the columns in another order, the names in another case, and a file with
+    // no record, which goes with the first group (ADR-0025 §7).
     val root = landingZone()
     drop(root, "a.csv", "id,name\n1,ann\n")
-    drop(root, "b.csv", "id,nombre\n2,bea\n")
+    drop(root, "b.csv", "id,name,note\n2,bea,late\n")
+    drop(root, "c.csv", "name,id\ncy,3\n")
+    drop(root, "d.csv", "ID,Name\n4,dan\n")
+    drop(root, "e.csv", "")
 
-    refused(ingest(root, source("csv"))) should include("do not all have one header")
+    val result = ingest(root, source("csv"))
+
+    result.rows.columns.toSeq shouldBe Seq("id", "name", "note", "_source_file", "_rescued_data")
+    rows(result.rows.select("id", "name", "note", "_source_file")) shouldBe Seq(
+      Row("1", "ann", null, "shop/orders/a.csv"),
+      Row("2", "bea", "late", "shop/orders/b.csv"),
+      Row("3", "cy", null, "shop/orders/c.csv"),
+      Row("4", "dan", null, "shop/orders/d.csv")
+    )
+    def whole(label: String, names: String*): Part =
+      Part.Whole(label, StructType(names.map(StructField(_, StringType))))
+    result.parts shouldBe Vector(
+      whole("the files shop/orders/a.csv, shop/orders/e.csv", "id", "name"),
+      whole("the file shop/orders/b.csv", "id", "name", "note"),
+      whole("the file shop/orders/c.csv", "name", "id"),
+      whole("the file shop/orders/d.csv", "ID", "Name")
+    )
+  }
+
+  test("the header of each file is read in one job, a task for each, as Spark's reader takes it") {
+    // Each dialect and encoding that a source may say, a header over two lines, a mark of the
+    // order of bytes, a file in gzip, a name twice and an empty one, and a file with no record.
+    val root = landingZone()
+    val plain = drop(root, "plain.csv", "id,name\n1,a\n")
+    val quoted = drop(root, "quoted.csv", "\"id\",\"a,b\",\"over\ntwo\"\n1,2,3\n")
+    val marked = dropBytes(root, "marked.csv", bytesOf(0xef, 0xbb, 0xbf, "id,año\n1,x\n"))
+    val doubled = drop(root, "doubled.csv", "id,Name,name,\n1,2,3,4\n")
+    val gzip = dropGzip(root, "zipped.csv.gz", rows = 3)
+    val empty = drop(root, "empty.csv", "")
+    val files = Seq(plain, quoted, marked, doubled, gzip, empty).map(p => s"file:$p")
+    val options = Map(
+      "header" -> "true",
+      "multiLine" -> "true",
+      "sep" -> ",",
+      "quote" -> "\"",
+      "escape" -> "\"",
+      "encoding" -> "UTF-8",
+      "maxCharsPerColumn" -> FileSourceConnector.MaxValueLength.toString
+    )
+    def bySpark(file: String): Seq[String] =
+      spark.read.options(options).csv(file).schema.fieldNames.toSeq
+
+    val heard = new HeardJobs(spark)
+    val tag = s"headers-${java.util.UUID.randomUUID()}"
+    spark.sparkContext.addJobTag(tag)
+    val headers =
+      try CsvHeaders.of(spark, files.toVector, options)
+      finally spark.sparkContext.removeJobTag(tag)
+    heard.settle()
+    heard.tagged(tag) should have size 1
+
+    files.zip(headers).init.foreach { case (file, header) =>
+      withClue(file)(CsvHeaders.names(spark, header.value, options) shouldBe bySpark(file))
+    }
+    headers.last shouldBe None
+
+    // In windows-1252, with another delimiter and quote.
+    val other = dropBytes(root, "other.csv", bytesOf("id;'a;b';", 0xe9, "t", 0xe9, "\n1;2;3\n"))
+    val theirs =
+      options ++ Map("sep" -> ";", "quote" -> "'", "escape" -> "'", "encoding" -> "windows-1252")
+    val found = CsvHeaders.of(spark, Vector(s"file:$other"), theirs).head.value
+    CsvHeaders.names(spark, found, theirs) shouldBe
+      spark.read.options(theirs).csv(s"file:$other").schema.fieldNames.toSeq
+    found shouldBe Vector("id", "a;b", "été")
   }
 
   test("an empty file of CSV has no rows, and no header to differ") {
@@ -1653,7 +1721,7 @@ final class FileSourceConnectorSpec
     files(failing)
     val message = refused(ingest(failing, source("csv")))
     message should include(s"'b.csv' $why")
-    message should not include "do not all have one header"
+    message should not include "does not have the header"
 
     // And it is the source's to say what becomes of it.
     val skipping = landingZone()
@@ -1740,7 +1808,8 @@ final class FileSourceConnectorSpec
     val root = landingZone()
     val orders = source("csv")
     drop(root, "a.csv", "id,name\n1,ann\n")
-    val b = drop(root, "b.csv", "id,nombre\n2,bea\n")
+    // A header with a name twice, which the read of its group refuses.
+    val b = drop(root, "b.csv", "id,id\n2,bea\n")
     unopenable(b)(())
     val planned = plan(root, orders).value
     val permissions = Files.getPosixFilePermissions(b)
@@ -1760,42 +1829,31 @@ final class FileSourceConnectorSpec
           closing.read(orders, configOf(orders), planned, ReadContext(spark))
       finally Files.setPosixFilePermissions(b, permissions): Unit
     failure.failure shouldBe FailureClass.Permanent
-    failure.getMessage should include("do not all have one header")
+    failure.getMessage should include("a name twice")
     // What the look met goes with it, for whoever reads the failure whole.
     failure.getSuppressed.toSeq should have size 1
   }
 
-  // A header refused, beside a file that cannot be read from the start: the look at the bytes,
-  // after the refusal, meets the file as the read did not, and is no reason to try again.
+  // A header that the read of its group refuses, beside a file that cannot be read: the job that
+  // reads the header of each file, or the read of the groups, meets the broken file, and the
+  // batch is read a file at a time, in which the header is refused as its file's alone.
   Seq[(String, Path => Path)](
     "a file in gzip cut short" -> (root => cutShort(dropGzip(root, "c.csv.gz", rows = 2000))),
     "a file that may not be opened" -> (root => drop(root, "c.csv", "id,name\n3,cy\n"))
   ).foreach { case (what, broken) =>
-    test(s"a header that is not the others', beside $what, fails its batch as permanent") {
+    test(s"a header with a name twice, beside $what, leaves its batch to the file") {
       val root = landingZone()
       val orders = source("csv")
-      // Two files with headers that differ, each bigger than the broken one.
-      drop(root, "a.csv", "id,name\n" + (1 to 10000).map(i => s"$i,ann").mkString("\n"))
-      drop(root, "b.csv", "id,nombre\n" + (1 to 20000).map(i => s"$i,bea").mkString("\n"))
+      drop(root, "a.csv", "id,name\n1,ann\n")
+      drop(root, "b.csv", "id,id\n2,bea\n")
       val c = broken(root)
       val planned = plan(root, orders).value
       def reading = connector(root).read(orders, configOf(orders), planned, ReadContext(spark))
 
-      // Spark reads the files in one task, the biggest first, so that it is the header that
-      // stops the read, as it does when its task fails first: on two cores, the broken file is
-      // read beside it, and which of the two Spark says is a race.
-      val OnePartition = "spark.sql.files.minPartitionNum"
-      spark.conf.set(OnePartition, "1")
-      val failure =
-        try
-          if (what.contains("opened")) unopenable(c)(the[RunFailedException] thrownBy reading)
-          else the[RunFailedException] thrownBy reading
-        finally spark.conf.unset(OnePartition)
-      withClue(failure.getMessage) {
-        failure.failure shouldBe FailureClass.Permanent
-        failure.getMessage should include("do not all have one header")
-      }
-      failure.getSuppressed.toSeq should have size 1
+      val message =
+        if (what.contains("opened")) unopenable(c)(refused(reading)) else refused(reading)
+      message should include("the batch of shop/orders has 1 file that cannot be read")
+      message should include(s"'${c.getFileName}' unreadable")
     }
   }
 

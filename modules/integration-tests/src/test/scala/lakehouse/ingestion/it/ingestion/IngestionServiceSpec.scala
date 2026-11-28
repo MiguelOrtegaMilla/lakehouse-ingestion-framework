@@ -1366,14 +1366,15 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
   test("a failure that says its class ends the run with it, and gives the lease up") {
     val orders = fileSource()
     drop(orders, "a.csv", "id,amount\n1,2\n")
-    drop(orders, "b.csv", "amount,id\n3,4\n")
+    // A header with a name twice: Spark reads it under names of its own making.
+    drop(orders, "b.csv", "id,id\n3,4\n")
 
     val outcome = launch(orders)
 
     outcome match {
       case Outcome.Failed(_, failure, message) =>
         failure shouldBe FailureClass.Permanent
-        message should include("do not all have one header")
+        message should include("a name twice")
       case other => fail(s"the run did not fail: $other")
     }
     val ended = runOf(outcome.run)
