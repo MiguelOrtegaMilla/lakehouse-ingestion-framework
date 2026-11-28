@@ -234,7 +234,7 @@ What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-m
 
 ## What it does not do yet
 
-It stops at Bronze. The policies for a schema that changes (P9), Silver (typing, deduplication by key, `MERGE`, deletes, masking of personal data: P10), and lineage and observability (P11) are the phases that follow, in that order. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
+It stops at Bronze. The policies for a schema that changes (P9) are being built: by default a new column of a source is now added to its table, where up to P8 it stopped the source (`schema.on_new_column`, [the reference](docs/configuration/reference.md)). Silver (typing, deduplication by key, `MERGE`, deletes, masking of personal data: P10), and lineage and observability (P11) are the phases that follow, in that order. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
 
 ## License
 
