@@ -50,7 +50,7 @@ import org.apache.spark.sql.types.{
 import org.apache.spark.sql.{DataFrame, Row}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.{EitherValues, OptionValues}
+import org.scalatest.{Assertion, EitherValues, OptionValues}
 
 /**
  * The writer of Bronze on real tables, through the coordinated LogStore (P5.5): what it
@@ -661,14 +661,19 @@ final class BronzeWriterSpec
    * at the table for it, lets `meanwhile` run whole, and then lets the first go on to its
    * commit.
    */
-  private def whileWriting(target: TableLocation, held: BronzeBatch, heldRows: DataFrame)(
+  private def whileWriting(
+      target: TableLocation,
+      held: BronzeBatch,
+      heldRows: DataFrame,
+      policy: SchemaPolicy = SchemaPolicy.Default
+  )(
       meanwhile: => Any
   ): Either[Throwable, BatchAppend.Result] = {
     val gate = Gate.close()
     val thread = Executors.newSingleThreadExecutor()
     try {
       val writing = Future(
-        write(target, held, heldRows.select(Gate.passing(col("id")).as("id"), col("amount")))
+        write(target, held, heldRows.withColumn("id", Gate.passing(col("id"))), policy)
       )(
         ExecutionContext.fromExecutor(thread)
       )
@@ -761,6 +766,142 @@ final class BronzeWriterSpec
     refused.getMessage should include("two writers of one sequence")
     idsOf(target) shouldBe Seq("1", "2")
     delta.lastVersion(target, TxnAppId.of(returns, Layer.Bronze)) shouldBe Some(2)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Another writer that changes the schema of the table under a write (ADR-0025 §10)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * A table of `orders` whose column `v` is an int, with type widening on, as P9.7 turns it on
+   * for a source that widens.
+   */
+  private def ofInts(name: String): TableLocation = {
+    val target = table(name)
+    write(target, batch(orders, 1), typed("1", "7", "INT"))
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${target.uri}` SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')"
+      )
+      .collect(): Unit
+    target
+  }
+
+  /** Another source of the table, which widens its column `v` to a long with a row of its own. */
+  private def widenedByAnother(target: TableLocation): Assertion = {
+    val other = batch(returns, 1)
+    val widened = new BatchAppend(lake, delta, CommitContext.forRun(other.run.uuid)).appendShaped(
+      target,
+      BatchAppend.Written(other.run, returns, other.id),
+      Map.empty
+    )(_ =>
+      BatchAppend.Shaped(
+        typed("r1", "9000000000", "BIGINT"),
+        SchemaChange.Unchanged.copy(widened =
+          Vector(SchemaChange.Widening("v", IntegerType, LongType))
+        )
+      )
+    )
+    widened shouldBe a[Appended]
+  }
+
+  test("a column that another writer adds under a write is in its rows with nothing in it") {
+    val target = table("bronze/shop/added-under")
+    val session = spark
+    import session.implicits._
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val held = whileWriting(target, batch(orders, 2), rows("2" -> "20")) {
+      write(target, batch(returns, 1), Seq(("r1", "5", "a note")).toDF("id", "amount", "note"))
+    }
+
+    // Shaped again against the table that the other left, once: the column is one that the
+    // rows lack, which the policy leaves with nothing in it.
+    held.value shouldBe Appended(
+      2,
+      conflicts = 1,
+      rows = Some(1),
+      change = SchemaChange.Unchanged.copy(missing = Vector("note"))
+    )
+    read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", null), Row("2", null), Row("r1", "a note"))
+  }
+
+  test("a column that another writer widens under a write takes the rows cast to its new type") {
+    val target = ofInts("bronze/shop/widened-under")
+
+    val held = whileWriting(target, batch(orders, 2), typed("2", "8", "INT")) {
+      widenedByAnother(target)
+    }
+
+    // Of a type narrower than its column now: cast, and no change (ADR-0025 §2).
+    held.value shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    read(target).schema("v").dataType shouldBe LongType
+    read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 7L), Row("2", 8L), Row("r1", 9000000000L))
+  }
+
+  test("a change under a write that the policy of its source refuses fails it at once") {
+    val target = table("bronze/shop/refused-under")
+    val session = spark
+    import session.implicits._
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val strict = policy(onMissingColumn = OnMissingColumn.Fail)
+    val held = whileWriting(target, batch(orders, 2), rows("2" -> "20"), strict) {
+      write(target, batch(returns, 1), Seq(("r1", "5", "a note")).toDF("id", "amount", "note"))
+    }
+
+    val refused = held.left.value
+    refused shouldBe a[RunFailedException]
+    refused.asInstanceOf[RunFailedException].failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column note of the table is not in the read")
+    refused.getMessage should include("schema.on_missing_column: fail")
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+  }
+
+  test("a column widened by another writer after the rows were shaped is shaped for again") {
+    // The other writer commits between the shape and the transaction of the write: Delta finds
+    // rows of an int for a column of a long, which it refuses as an analysis and not as a
+    // conflict. The table is not the one that the rows were shaped against: shaped again.
+    val target = ofInts("bronze/shop/widened-between")
+    val ours = batch(orders, 2)
+    val against = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val result = new BatchAppend(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
+      target,
+      BatchAppend.Written(ours.run, orders, ours.id),
+      Map.empty
+    ) { schema =>
+      val column = schema.value("v").dataType
+      against.add(column.sql)
+      if (against.size == 1) widenedByAnother(target) else succeed
+      BatchAppend.Shaped(typed("2", "8", column.sql))
+    }
+
+    result shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    against.toArray.toSeq shouldBe Seq("INT", "BIGINT")
+    read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 7L), Row("2", 8L), Row("r1", 9000000000L))
+  }
+
+  test("rows that Delta refuses of a table that nobody changed are refused for good") {
+    val target = ofInts("bronze/shop/refused-unchanged")
+    val ours = batch(orders, 2)
+    var shapes = 0
+    val refused = refusal(
+      new BatchAppend(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
+        target,
+        BatchAppend.Written(ours.run, orders, ours.id),
+        Map.empty
+      ) { _ =>
+        shapes += 1
+        // A long for a column of an int, with nothing said to change the table.
+        BatchAppend.Shaped(typed("2", "9000000000", "BIGINT"))
+      }
+    )
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("does not take the rows")
+    shapes shouldBe 1
   }
 }
 
