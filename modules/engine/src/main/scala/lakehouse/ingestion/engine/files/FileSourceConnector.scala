@@ -9,6 +9,7 @@ import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import io.circe.Json
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ConnectorKind,
   CsvDialect,
@@ -17,7 +18,8 @@ import lakehouse.ingestion.core.config.{
   FileConnectorConfig,
   Profile,
   RelativePath,
-  Source
+  Source,
+  SqlIdentifier
 }
 import lakehouse.ingestion.core.control.Quarantine
 import lakehouse.ingestion.core.files.FilePlanner.{NothingNew, Planned}
@@ -27,6 +29,7 @@ import lakehouse.ingestion.engine.connector.{
   PlanContext,
   Progress,
   ReadContext,
+  ReadNames,
   ReadResult,
   SourceChangedException,
   SourceConnector,
@@ -249,7 +252,7 @@ final class FileSourceConnector(
       throw unreadable(config, before.refused.map { case (file, why) => file -> why.toString })
     val each = files.files.zip(before.paths)
     val read =
-      try readOf(context.spark, config, as, files.directory, each)
+      try readOf(context.spark, config, as, files.directory, each, source.schema.renames)
       catch {
         // A file with a line too long cannot be read, unless it changed since it was planned.
         case long: LinesTooLong =>
@@ -285,7 +288,8 @@ final class FileSourceConnector(
               "was read",
             refused
           )
-        case NonFatal(failed) => throw alone(config, as, files, before, each, failed, context)
+        case NonFatal(failed) =>
+          throw alone(config, as, files, before, each, failed, context, source.schema.renames)
       }
     afterRead()
     val cannot = notOfItsEncoding(config, as, files, before, each, context)
@@ -407,7 +411,8 @@ final class FileSourceConnector(
       config: FileConnectorConfig,
       as: ReadAs,
       directory: RelativePath,
-      each: Vector[(LandedFile, Path)]
+      each: Vector[(LandedFile, Path)],
+      renames: Map[String, SqlIdentifier]
   ): Reading = {
     val paths = each.map(_._2)
     paths.map(_.toString).find(_.exists(Globbed.contains(_))).foreach { _ =>
@@ -422,8 +427,8 @@ final class FileSourceConnector(
     if (as.format == FileConnectorConfig.Format.Json) {
       val locations = paths.map(path => s"file:$path")
       linesWithin(spark, each, locations)
-      jsonOf(spark, locations, sourceFileOf)
-    } else kept(config, readable(spark, as, paths, sourceFileOf))
+      jsonOf(spark, locations, sourceFileOf, renames)
+    } else kept(config, readable(spark, as, paths, sourceFileOf, renames))
   }
 
   /**
@@ -472,7 +477,8 @@ final class FileSourceConnector(
   private def jsonOf(
       spark: SparkSession,
       locations: Seq[String],
-      sourceFileOf: Map[String, String]
+      sourceFileOf: Map[String, String],
+      renames: Map[String, SqlIdentifier]
   ): Reading = {
     val text = everyFile(spark.read).text(locations: _*)
     val file = text.metadataColumn(FileMetadata).getField("file_path")
@@ -482,13 +488,13 @@ final class FileSourceConnector(
       .filter(col(s"$Look.kind") =!= Kind.Blank)
       .localCheckpoint(eager = true)
 
-    val columns = refused(fieldsOfJson(lines))
+    val columns = inTheRead(fieldsOfJson(lines), renames)
     val kind = col(s"$Look.kind")
     val values = col(s"$Look.values")
     val rows = lines
       .filter(kind === Kind.Record)
       .select(
-        columns.map(name => values.getItem(name).as(name)) ++ Seq(
+        columns.map { case (name, inTheRead) => values.getItem(name).as(inTheRead) } ++ Seq(
           lit(null).cast(StringType).as(Unparsed),
           col(SourceFile),
           lit(null).cast(StringType).as(EngineColumns.RescuedData)
@@ -627,7 +633,8 @@ final class FileSourceConnector(
       before: Landing.Confirmed,
       each: Vector[(LandedFile, Path)],
       failed: Throwable,
-      context: ReadContext
+      context: ReadContext,
+      renames: Map[String, SqlIdentifier]
   ): Throwable = {
     // Spark says that a file which it may not open does not exist: what is gone is known by a
     // look at the files, and not by what Spark raised.
@@ -636,7 +643,7 @@ final class FileSourceConnector(
       s"the batch of ${config.path} could not be read (${said(failed)}): each of its " +
         s"${Landing.files(each.size)} is read alone, to find those that cannot be read"
     )
-    val found = readAlone(config, as, files.directory, each, context)
+    val found = readAlone(config, as, files.directory, each, context, renames)
     confirmed(config, "while its files were read alone")(
       landing.confirmAgain(config, files, before)
     )
@@ -674,7 +681,8 @@ final class FileSourceConnector(
       as: ReadAs,
       directory: RelativePath,
       each: Vector[(LandedFile, Path)],
-      context: ReadContext
+      context: ReadContext,
+      renames: Map[String, SqlIdentifier]
   ): Vector[(LandedFile, Alone)] = {
     // What one read of a file alone found, at the read `n`: none, for a file to be read again.
     def once(file: LandedFile, path: Path, n: Int): Option[Alone] = {
@@ -682,7 +690,7 @@ final class FileSourceConnector(
       context.verify()
       beforeAlone(file.name.value, n)
       try {
-        readOf(context.spark, config, as, directory, Vector(file -> path))
+        readOf(context.spark, config, as, directory, Vector(file -> path), renames)
         Some(if (n == 1) Alone.Read else Alone.Passed(n - 1))
       } catch {
         // A value, or a line, too long is so at every read: the file cannot be read, from its
@@ -766,7 +774,8 @@ final class FileSourceConnector(
       spark: SparkSession,
       as: ReadAs,
       paths: Vector[Path],
-      sourceFileOf: Map[String, String]
+      sourceFileOf: Map[String, String],
+      renames: Map[String, SqlIdentifier]
   ): Reading = {
     val locations = paths.map(path => s"file:$path")
 
@@ -785,12 +794,13 @@ final class FileSourceConnector(
           .option("escape", dialect.escape.toString)
           .option("encoding", dialect.encoding.name)
           .option("maxCharsPerColumn", MaxValueLength.toString)
-        val columns = refused(ofAProducer(header.csv(locations: _*).schema.fieldNames.toSeq))
+        val columns =
+          inTheRead(ofAProducer(header.csv(locations: _*).schema.fieldNames.toSeq), renames)
         val csv = header
           .option("enforceSchema", "false")
           .option("mode", "PERMISSIVE")
           .option("columnNameOfCorruptRecord", Unparsed)
-          .schema(asText(columns))
+          .schema(asText(columns.map(_._1)))
           .csv(locations: _*)
         (csv, columns)
 
@@ -803,13 +813,20 @@ final class FileSourceConnector(
             everyFile(spark.read).option("mergeSchema", "true").parquet(locations: _*)
           }
         }
-        (parquet, refused(parquet.schema.fieldNames.toSeq))
+        (parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames))
     }
 
     // The file of a row, asked for by what it is and not by its name: a source may have a
     // column `_metadata` of its own, which a name would find in place of Spark's.
     val file = read.metadataColumn(FileMetadata).getField("file_path")
-    val withFile = read.select(col("*"), ofItsFile(sourceFileOf)(file).as(SourceFile))
+    // Each column under its name in the read, which is its own but for a column under a name
+    // that the read gives a row of its own (`ReadNames`).
+    val inTheirNames = read.columns.toSeq.map { name =>
+      columns
+        .collectFirst { case (`name`, inTheRead) if inTheRead != name => inTheRead }
+        .fold(col(quoted(name)))(inTheRead => col(quoted(name)).as(inTheRead))
+    }
+    val withFile = read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
     val text = as.format != FileConnectorConfig.Format.Parquet
     Reading(
       if (text) withFile.withColumn(EngineColumns.RescuedData, lit(null).cast(StringType))
@@ -842,7 +859,10 @@ final class FileSourceConnector(
     val alike = fields
       .groupBy(_.toLowerCase(Locale.ROOT))
       .values
-      .collect { case names if names.size > 1 => names.sorted.map(n => s"'$n'").mkString(" and ") }
+      .collect {
+        case names if names.size > 1 =>
+          names.sorted.map(n => s"'${Text.printable(n)}'").mkString(" and ")
+      }
       .toSeq
       .sorted
     if (alike.nonEmpty)
@@ -961,7 +981,8 @@ object FileSourceConnector {
       case e: AnalysisException if Option(e.getCondition).contains(SameName) =>
         throw RunFailedException.permanent(
           s"$what of the batch has a field twice, or two that differ only in their case: " +
-            s"${firstLine(e.getMessage)} Nothing was written: a field is to have one name, and " +
+            s"${Text.printable(firstLine(e.getMessage))} Nothing was written: a field is to " +
+            "have one name, and " +
             "one field that name, before it gets here",
           e
         )
@@ -1012,24 +1033,36 @@ object FileSourceConnector {
   }
 
   /**
-   * The columns of the files, if none of them is one that the read or the writer adds: a column
-   * of the source under such a name would be taken for the engine's, or the engine's for it
-   * (discovery §17, P5). The way out is to rename it (P9).
+   * The columns of the files, each with its name in the read (`ReadNames`): its own, or, for one
+   * under a name of the two columns that a read gives a row, `_source_file` and `_rescued_data`,
+   * its name in Bronze by its rename, without which it is refused. The other columns of the
+   * engine's are the writer's, and the decision of the write renames them or refuses them
+   * (ADR-0025, as built P9.8). A column under the name that the read keeps for a record that
+   * cannot be parsed is refused: Spark's reader of CSV takes that column for its own before any
+   * name is given, and no rename is a way out of it.
    */
-  private def refused(columns: Seq[String]): Seq[String] = {
-    val engine = columns.flatMap { name =>
-      EngineColumns
-        .reserved(name)
-        .orElse(Option.when(name.toLowerCase(Locale.ROOT) == Unparsed)(Unparsed))
-        .map(reserved => s"'$name', which is the engine's $reserved")
-    }
-    if (engine.nonEmpty)
+  private def inTheRead(
+      columns: Seq[String],
+      renames: Map[String, SqlIdentifier]
+  ): Seq[(String, String)] = {
+    val unparsed = columns.filter(_.toLowerCase(Locale.ROOT) == Unparsed)
+    if (unparsed.nonEmpty)
       throw RunFailedException.permanent(
-        s"the files have columns that the engine adds to every row, case aside: " +
-          s"${engine.mkString(", ")}. Nothing was written"
+        s"the files have a column ${unparsed.map(Text.printable).mkString(", ")}, which is, " +
+          s"case aside, $Unparsed: the name that the read of files keeps for a record that " +
+          "cannot be parsed, which Spark takes before a column is given another name. Nothing " +
+          "was written: the files are to give the column another name"
       )
-    columns
+    ReadNames
+      .of(columns, renames)
+      .fold(
+        problem => throw RunFailedException.permanent(s"the files $problem. Nothing was written"),
+        identity
+      )
   }
+
+  /** A name as Spark is to take it: the name of a column, and never an expression. */
+  private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 
   /**
    * The names of a header of CSV, if each is one that a producer may have given (ADR-0024 §6).

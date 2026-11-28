@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.jdbc
 
+import lakehouse.ingestion.core.Text
+
 /**
  * A column of a table of a source, as the source says it: what the metadata of a statement
  * over the table has of it (`SourceDatabase.columns`).
@@ -125,7 +127,7 @@ object WatermarkColumn {
       case None =>
         Left(
           s"has no column $name (load.watermark.column). Its columns are " +
-            columns.map(_.name).mkString(", ")
+            columns.map(column => Text.printable(column.name)).mkString(", ")
         )
       case Some(column) if !Types.contains(column.typeName) =>
         Left(

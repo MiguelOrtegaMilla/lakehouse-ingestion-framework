@@ -8,11 +8,11 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import io.circe.Json
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ConnectorKind,
   DatabaseConnection,
   Durations,
-  EngineColumns,
   JdbcConnector,
   JdbcConnectorConfig,
   Load,
@@ -37,12 +37,14 @@ import lakehouse.ingestion.engine.connector.{
   Progress,
   RangePlanner,
   ReadContext,
+  ReadNames,
   ReadResult,
   SourceConnector
 }
+import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.control.PostgresJdbc
-import lakehouse.ingestion.engine.delta.DeltaNames
 import org.apache.spark.sql.functions.{array, col, element_at, lit, raise_error, when}
+import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.slf4j.LoggerFactory
 
@@ -79,11 +81,13 @@ import org.slf4j.LoggerFactory
  *
  * '''What is asked of the source before a plan, and before a read''': the columns of the
  * table, and their types (`SourceDatabase.columns`). A table that is not there, or that the
- * role may not read, fails the run before a batch is planned. Two columns whose names differ
- * only in their case are refused, since a table of Delta cannot have both; and so is a column
- * whose name a table of Delta cannot have (`DeltaNames`), or that is under a name of the
- * columns that the engine adds to a row (`EngineColumns`). Any other name is taken, whatever
- * it holds: it is written quoted wherever the engine writes it (`JdbcSql`).
+ * role may not read, fails the run before a batch is planned. So does a table whose names
+ * Bronze cannot keep as they are, by the rule that the write holds its rows to, after the
+ * renames of the source (`SchemaDecision.namesOf`): two columns that are to be one, a name that
+ * a table of Delta cannot have, a name of the engine's, a rename in another form of Unicode.
+ * Each is said with the way out, a rename. A column under a name of the two that a read gives
+ * a row is read under its name in Bronze (`ReadNames`). Any other name is taken, whatever it
+ * holds: it is written quoted wherever the engine writes it (`JdbcSql`).
  *
  * '''The types of the source are kept, and no value is changed without a word'''
  * (`BronzeTypes`). A column of a type that Spark reads into one of its own that changes its
@@ -201,6 +205,13 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     }
 
     val columns = columnsOf(source, config)
+    // Each column under its name in the read, as `kept` took it (`ReadNames`).
+    val inTheRead = ReadNames
+      .of(columns.map(_.name), source.schema.renames)
+      .fold(
+        problem => throw new IllegalStateException(s"kept took a table that $problem"),
+        identity
+      )
     // A window that a run left planned is read from a table that may have changed since: by
     // a column that it still has, of a timestamp. Without the column there is nothing to
     // bound the rows by; under another type Spark would compare the values itself, over the
@@ -239,23 +250,30 @@ final class JdbcSourceConnector(secrets: SecretResolver)
       // of the window, wherever it is asked. Spark writes them into the statement of the
       // source, with the other filter behind them (pinned by `JdbcSourceConnectorSpec`).
       val inWindow = window.fold(read)(bounds => read.filter(within(bounds)))
-      if (finite.isEmpty) inWindow
-      else {
-        // What a row of each column is refused with, by the place that the source gives.
-        val refusals = array(finite.map { column =>
-          val watermark = window.exists(_.column.value == column.name)
-          lit(JdbcFailures.Raised + infinite(source, config, column, watermark))
-        }: _*)
-        inWindow
-          .filter(
-            when(
-              col(quotedForSpark(flag)).isNotNull,
-              raise_error(element_at(refusals, col(quotedForSpark(flag))))
+      val checked =
+        if (finite.isEmpty) inWindow
+        else {
+          // What a row of each column is refused with, by the place that the source gives.
+          val refusals = array(finite.map { column =>
+            val watermark = window.exists(_.column.value == column.name)
+            lit(JdbcFailures.Raised + infinite(source, config, column, watermark))
+          }: _*)
+          inWindow
+            .filter(
+              when(
+                col(quotedForSpark(flag)).isNotNull,
+                raise_error(element_at(refusals, col(quotedForSpark(flag))))
+              )
+                .otherwise(lit(true))
             )
-              .otherwise(lit(true))
-          )
-          .drop(flag)
-      }
+            .drop(flag)
+        }
+      // Last, so that every filter is of the names of the source, as its statement is.
+      if (inTheRead.forall { case (name, as) => name == as }) checked
+      else
+        checked.select(inTheRead.map { case (name, as) =>
+          if (name == as) col(quotedForSpark(name)) else col(quotedForSpark(name)).as(as)
+        }: _*)
     }
 
     ReadResult.OnePass(rows(FetchSize), probe = rows(fetch = 1))
@@ -374,43 +392,27 @@ final class JdbcSourceConnector(secrets: SecretResolver)
         s"the table ${config.table} of ${where(source, config)} $problem. Nothing was read"
       )
     if (columns.isEmpty) refused("has no column")
-    val alike = columns
-      .groupBy(_.name.toLowerCase(Locale.ROOT))
-      .values
-      .filter(_.size > 1)
-      .map(_.map(_.name).mkString(" and "))
-      .toSeq
-      .sorted
-    if (alike.nonEmpty)
+    // Before a batch is planned, by the rule that the write holds its rows to (ADR-0025, as
+    // built P9.8): a batch planned of a table that Bronze cannot keep would wait for a rename.
+    val asWritten = StructType(columns.map(column => StructField(column.name, StringType)))
+    val names = SchemaDecision.namesOf(
+      Seq(SchemaDecision.Part.Whole(s"the table ${config.table}", asWritten)),
+      source.schema
+    )
+    if (names.nonEmpty)
       refused(
-        s"has columns whose names differ only in their case, ${alike.mkString("; ")}, and a " +
-          "table of Delta cannot have both"
+        s"has columns that Bronze cannot keep as they are: ${names.map(_.message).mkString("; ")}"
       )
-    val unfit = columns.map(_.name).filterNot(DeltaNames.fits)
-    if (unfit.nonEmpty)
-      refused(
-        s"has columns whose names a table of Delta cannot have, " +
-          s"${unfit.map(JdbcSql.quoted).mkString(", ")}: a name may hold no space, tab or line " +
-          "break, and none of ,;{}()=. A view of the table can give them other names"
-      )
-    // Before a batch is planned, and not when its rows are written: the writer of Bronze
-    // refuses four of the names then, with the batch planned for every run to fail on, and
-    // takes the two that a read of files gives a row as that read's own.
-    val engines = columns.map(_.name).filter(EngineColumns.reserved(_).nonEmpty)
-    if (engines.nonEmpty)
-      refused(
-        s"has columns under names of the columns that the engine adds to every row of " +
-          s"Bronze, ${engines.map(JdbcSql.quoted).mkString(", ")}: " +
-          s"${EngineColumns.All.mkString(", ")}, whatever their case. A column of the " +
-          "source would be taken there for the engine's own. A view of the table can give " +
-          "them other names"
-      )
+    ReadNames
+      .of(columns.map(_.name), source.schema.renames)
+      .left
+      .foreach(problem => refused(problem))
     val unknown = config.textColumns.map(_.value).filterNot(columns.map(_.name).toSet)
     if (unknown.nonEmpty)
       refused(
         s"has no column ${unknown.mkString(", ")}, which connector.text_columns names: a " +
           "column is named as the source writes it, with its case. Its columns are " +
-          columns.map(_.name).mkString(", ")
+          columns.map(column => Text.printable(column.name)).mkString(", ")
       )
     columns
   }

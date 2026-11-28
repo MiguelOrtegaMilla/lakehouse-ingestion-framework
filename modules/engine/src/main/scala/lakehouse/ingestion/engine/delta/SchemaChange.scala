@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.delta
 
 import io.circe.Json
+import lakehouse.ingestion.core.Text
 import org.apache.spark.sql.types.{DataType, StructField}
 
 /**
@@ -29,19 +30,25 @@ final case class SchemaChange(
   /** Whether there is anything to say. */
   def isEmpty: Boolean = !changesTable && rescued.isEmpty && missing.isEmpty
 
-  /** One line for a person: what was added, widened, rescued and missing. */
-  def summary: String =
+  /**
+   * One line for a person: what was added, widened, rescued and missing, each name with nothing
+   * in it that ends the line (`Text.printable`).
+   */
+  def summary: String = {
+    def shown(name: String): String = Text.printable(name)
     Seq(
       Option.when(added.nonEmpty)(
-        "added " + added.map(f => s"${f.name} (${f.dataType.sql})").mkString(", ")
+        "added " + added.map(f => s"${shown(f.name)} (${f.dataType.sql})").mkString(", ")
       ),
       Option.when(widened.nonEmpty)(
-        "widened " + widened.map(w => s"${w.column} (${w.from.sql} to ${w.to.sql})").mkString(", ")
+        "widened " +
+          widened.map(w => s"${shown(w.column)} (${w.from.sql} to ${w.to.sql})").mkString(", ")
       ),
-      Option.when(rescued.nonEmpty)("rescued " + rescued.mkString(", ")),
-      Option.when(missing.nonEmpty)("missing " + missing.mkString(", ")),
+      Option.when(rescued.nonEmpty)("rescued " + rescued.map(shown).mkString(", ")),
+      Option.when(missing.nonEmpty)("missing " + missing.map(shown).mkString(", ")),
       Option.when(rescuedData)("_rescued_data added")
     ).flatten.mkString("; ")
+  }
 
   /** As a commit records it: these names, in this order. */
   def json: Json =

@@ -259,6 +259,38 @@ final class RunCommandLogsSpec
     Files.readAllLines(out, UTF_8).asScala.filter(_.contains(held)) shouldBe empty
   }
 
+  test("as it is deployed, a name with a line feed ends no line of what a run logs or records") {
+    // A field of JSON whose name has a line feed, and after it what a line of the log has.
+    val forged = "ERROR Main: forged"
+    val of = files.fileSource(newSourceId(), format = "json")
+    drop(of, "a.json", "{\"id\": \"1\", \"a\\n" + forged + "\": \"x\"}\n")
+    val (out, err) = (files.newLog(), files.newLog())
+
+    val ended = CommandProcess
+      .start(arguments(of), out, errors = Some(err), classpath = CommandProcess.Deployed)
+      .await()
+
+    // Refused by its name, which a table of Delta cannot have: it is named, by its escape, in
+    // the log and in what the command prints, and no line starts with what followed the feed.
+    val logged = Files.readAllLines(err, UTF_8).asScala.toSeq
+    val printed = Files.readAllLines(out, UTF_8).asScala.toSeq
+    withClue(logged.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Permanent)
+    (logged ++ printed).filter(_.startsWith(forged)) shouldBe empty
+    logged.count(_.contains(s"the column a\\n$forged of the source")) should be >= 2
+    // And the control plane keeps the message of the run on one line, with the escape.
+    val kept = asSuperuser { c =>
+      query(
+        c,
+        "SELECT error_message FROM control.ingestion_run WHERE source_id = ? " +
+          "AND error_message IS NOT NULL",
+        of.id.value
+      ).map(_.head)
+    }
+    kept should have size 1
+    kept.head should include(s"the column a\\n$forged of the source")
+    kept.head should not include "\n"
+  }
+
   /**
    * One run of a source in a process of its own that logs to its error output at `level`, as a
    * deployment that is set so: what its log has, once it ended well with nothing of a value on

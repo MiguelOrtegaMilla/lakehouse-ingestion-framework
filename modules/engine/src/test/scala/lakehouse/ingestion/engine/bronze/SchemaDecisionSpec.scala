@@ -62,6 +62,43 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
       "that the policy of the source does not make (schema.on_type_change: fail)"
   }
 
+  test("the names of a read are refused by one rule, before anything of a table is compared") {
+    val read = Seq(
+      whole(A, "_run_id" -> StringType, "a b" -> StringType, "x" -> StringType, "X" -> StringType)
+    )
+    namesOf(read, SchemaPolicy.Default) shouldBe Vector(
+      EngineName("_run_id", "_run_id"),
+      NameRefused("a b"),
+      OneNameTwice(Vector("x", "X"), A)
+    )
+    namesOf(read, policy(renames = Seq("_run_id" -> "run", "a b" -> "a_b", "X" -> "x2"))) shouldBe
+      empty
+  }
+
+  test("a rename in another form of Unicode says both forms, and no name ends a line") {
+    val refusal = decide(
+      Seq(Part.Whole(A, schema("id" -> StringType, Nfd -> StringType))),
+      Some(table("id" -> StringType)),
+      policy(renames = Seq(Nfc -> "nandu")),
+      Map.empty
+    ).left.toOption.get
+    refusal.message shouldBe
+      s"schema.renames has $Nfc (in NFC, of 5 characters), which no column of $A is as it is " +
+      s"written, and the column $Nfd (in NFD, of 7 characters) is that name in another form of " +
+      "Unicode: a rename takes a column by its name exactly as the source writes it, and names " +
+      "are not normalized. The rename is to be written as the source writes the name"
+
+    // A name of the source with a line feed, and what a part is: shown by their escapes.
+    val forged = decide(
+      Seq(Part.Whole("the file a\nINFO b.csv", schema("a\nERROR forged" -> StringType))),
+      None,
+      SchemaPolicy.Default,
+      Map.empty
+    ).left.toOption.get
+    forged.message should not include "\n"
+    forged.message should include("the column a\\nERROR forged of the source has a space")
+  }
+
   test("a column of personal data that would be rescued is refused, with the ways on") {
     val refusal = decide(
       Seq(Part.Whole(Orders, schema("id" -> IntegerType, "email" -> StringType))),
@@ -128,6 +165,10 @@ object SchemaDecisionSpec {
   private val Widen = policy(onTypeChange = OnTypeChange.Widen)
 
   private val Rescue = policy(onNewColumn = OnNewColumn.Rescue)
+
+  /** One name in the two forms of Unicode: a character for each letter, or a letter and a mark. */
+  private val Nfc = "\u00f1and\u00fa"
+  private val Nfd = "n\u0303andu\u0301"
 
   /** What a configuration says of its columns: personal data, a mask, both, or nothing. */
   private val Declared: Map[String, ColumnSpec] = Map(
@@ -464,6 +505,26 @@ object SchemaDecisionSpec {
         )
       ),
       Declared
+    ),
+    Case(
+      "a rename written in another form of Unicode than its column is refused",
+      Seq(whole(A, "id" -> StringType, Nfd -> StringType)),
+      Some(table("id" -> StringType)),
+      policy(renames = Seq(Nfc -> "nandu")),
+      Left(Vector(RenameInAnotherForm(Nfc, Nfd, A)))
+    ),
+    Case(
+      "a rename in each form takes the column of its form, and the other says nothing",
+      Seq(whole(A, "id" -> StringType, Nfd -> StringType)),
+      Some(table("id" -> StringType)),
+      policy(renames = Seq(Nfc -> "nandu", Nfd -> "nandu_d")),
+      Right(
+        Adjustment(
+          Vector(column("id", StringType, "id"), column("nandu_d", StringType, Nfd)),
+          Vector.empty,
+          SchemaChange.Unchanged.copy(added = Vector(StructField("nandu_d", StringType)))
+        )
+      )
     ),
     Case(
       "under fail, a new column is refused, with the part that has it first",

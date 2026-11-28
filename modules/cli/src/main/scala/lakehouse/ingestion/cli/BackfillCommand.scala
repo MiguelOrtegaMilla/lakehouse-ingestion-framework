@@ -6,6 +6,7 @@ import java.nio.file.Path
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{Durations, Load, SecretResolver, Source, SourceId}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.BackfillRange
@@ -196,7 +197,7 @@ object BackfillCommand {
       case Outcome.FilesSkipped(_, batch, skipped) =>
         Seq(RunCommand.Stream.Err -> RunCommand.skippedLines(run, chunk(batch), skipped))
       case Outcome.Failed(_, failure, message) =>
-        Seq(RunCommand.Stream.Err -> s"error: $run failed ($failure): $message")
+        Seq(RunCommand.Stream.Err -> s"error: $run failed ($failure): ${Text.printable(message)}")
     }
   }
 

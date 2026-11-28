@@ -1177,18 +1177,18 @@ final class JdbcIngestionSpec
     assertLedger(contracts)
   }
 
-  test("a column under a name of the engine's fails its run for good, before a batch is planned") {
+  test("a column under a name of the engine's fails its run before a plan, until it is renamed") {
     asOwner { c =>
-      // The two names that a read of files gives a row, which the writer of Bronze takes as
-      // they come; and one that the writer adds, in another case.
+      // The two names that a read gives a row, which the writer of Bronze knows by their names;
+      // and one that the writer adds, in another case.
       execute(c, "CREATE TABLE of_a_file (id int, name text, _source_file text, _rescued_data int)")
       execute(c, "INSERT INTO of_a_file VALUES (1, 'a', 'the table''s own', 3)")
       execute(c, """CREATE TABLE numbered (id int, name text, "_Batch_Seq" int)""")
       execute(c, "INSERT INTO numbered VALUES (1, 'a', 7)")
     }
     Seq(
-      "of_a_file" -> """"_source_file", "_rescued_data"""",
-      "numbered" -> """"_Batch_Seq""""
+      "of_a_file" -> Seq("_source_file", "_rescued_data"),
+      "numbered" -> Seq("_Batch_Seq")
     ).foreach { case (table, names) =>
       val named = tableSource(s"public.$table")
 
@@ -1197,13 +1197,15 @@ final class JdbcIngestionSpec
       refused.failure shouldBe FailureClass.Permanent
       refused.message should startWith(
         s"the table public.$table of the source ${named.id} (${pg.jdbcUrl("sales")}, as " +
-          "sales_ro) has columns under names of the columns that the engine adds to every " +
-          s"row of Bronze, $names: _run_id, _batch_seq, _ingested_at, _source_file, " +
-          "_source_id, _rescued_data, whatever their case."
+          "sales_ro) has columns that Bronze cannot keep as they are: "
       )
-      refused.message should endWith(
-        "A view of the table can give them other names. Nothing was read"
-      )
+      names.foreach { name =>
+        refused.message should include(
+          s"the column $name of the source is under a name of the engine's"
+        )
+      }
+      refused.message should include("needs another in Bronze (schema.renames)")
+      refused.message should endWith("Nothing was read")
       // No batch waits for a table that every run would be refused for, and nothing of the
       // source is in Bronze under a name of the engine's.
       batchesOf(named) shouldBe empty
@@ -1211,6 +1213,35 @@ final class JdbcIngestionSpec
       holderOf(named) shouldBe None
       assertLedger(named)
     }
+
+    // Renamed, each is a column of Bronze of its own, beside those of the engine: the two that
+    // a read gives a row are read under their new names (ReadNames), and the other is renamed
+    // by the write.
+    def bronzeOf(of: Source, columns: String*): Seq[Seq[Any]] =
+      spark.read
+        .format("delta")
+        .load(bronze(of).uri)
+        .select(columns.head, columns.tail: _*)
+        .collect()
+        .map(_.toSeq)
+        .toSeq
+    val ofAFile = tableSource(
+      "public.of_a_file",
+      schema = Some("renames: { _source_file: table_file, _rescued_data: table_rescued }")
+    )
+    ingested(launch(ofAFile, reading()))
+    bronzeOf(ofAFile, "id", "table_file", "table_rescued") shouldBe
+      Seq(Seq[Any](1, "the table's own", 3))
+    spark.read.format("delta").load(bronze(ofAFile).uri).columns should contain noneOf (
+      "_source_file",
+      "_rescued_data"
+    )
+    val numbered =
+      tableSource("public.numbered", schema = Some("renames: { _Batch_Seq: seq_of_the_table }"))
+    ingested(launch(numbered, reading()))
+    bronzeOf(numbered, "id", "seq_of_the_table", "_batch_seq") shouldBe Seq(Seq[Any](1, 7, 1L))
+    assertLedger(ofAFile)
+    assertLedger(numbered)
   }
 
   test("a table that is not there fails its run for good, before a batch is planned") {

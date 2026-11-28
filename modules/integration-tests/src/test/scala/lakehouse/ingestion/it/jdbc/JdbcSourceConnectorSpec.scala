@@ -112,7 +112,8 @@ final class JdbcSourceConnectorSpec
       tls: String = "{ mode: disable }",
       load: String = "{ mode: full }",
       password: String = "env:SALES_RO_PASSWORD",
-      textColumns: Seq[String] = Nil
+      textColumns: Seq[String] = Nil,
+      schema: String = ""
   ): Source =
     Source
       .load(
@@ -129,6 +130,7 @@ final class JdbcSourceConnectorSpec
            |  text_columns: [${textColumns.mkString(", ")}]
            |load: $load
            |targets: { bronze: { table: bronze/test/read } }
+           |${if (schema.isEmpty) "" else s"schema: { $schema }"}
            |""".stripMargin
       )
       .value
@@ -574,15 +576,22 @@ final class JdbcSourceConnectorSpec
   // What a table must be
   // ---------------------------------------------------------------------------------------------
 
-  test("columns whose names differ only in their case are refused before a batch is planned") {
+  test("columns whose names differ only in their case are refused before a plan, but renamed") {
     val alike = source("public.alike")
 
     val refused = intercept[RunFailedException](plan(alike))
 
+    // By the rule that the write holds its rows to (SchemaDecision.namesOf), with the way out.
     refused.failure shouldBe FailureClass.Permanent
     refused.getMessage shouldBe
-      s"the table public.alike of ${where(alike)} has columns whose names differ only in " +
-      "their case, Total and total, and a table of Delta cannot have both. Nothing was read"
+      s"the table public.alike of ${where(alike)} has columns that Bronze cannot keep as they " +
+      "are: the columns Total, total of one row of the table public.alike differ only in " +
+      "their case, and a table of Delta takes them for one. Nothing was read"
+
+    // Renamed, the two are two columns of Bronze.
+    noException should be thrownBy plan(
+      source("public.alike", schema = "renames: { Total: grand_total }")
+    )
   }
 
   test("a watermark is asked of the source: a column that the table has, of a timestamp") {

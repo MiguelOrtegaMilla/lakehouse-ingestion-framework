@@ -7,6 +7,7 @@ import io.delta.exceptions.{
   MetadataChangedException,
   ProtocolChangedException
 }
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
@@ -213,7 +214,9 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
 
   /** The columns that a change widens, each from its type to the other: names and types only. */
   private def widenings(change: SchemaChange): String =
-    change.widened.map(w => s"${w.column} from ${w.from.sql} to ${w.to.sql}").mkString(", ")
+    change.widened
+      .map(w => s"${Text.printable(w.column)} from ${w.from.sql} to ${w.to.sql}")
+      .mkString(", ")
 
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
@@ -340,5 +343,7 @@ object BatchAppend {
   val Retries = 1
 
   private def firstLine(message: String): String =
-    Option(message).flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty)).getOrElse("no message")
+    Option(message)
+      .flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty))
+      .fold("no message")(Text.printable)
 }
