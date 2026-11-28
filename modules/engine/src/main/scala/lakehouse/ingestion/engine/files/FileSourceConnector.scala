@@ -470,11 +470,11 @@ final class FileSourceConnector(
       catch {
         case e: Exception if otherHeader(e) =>
           throw RunFailedException.permanent(
-            s"a file of CSV of the batch of ${config.path} does not have the header that the " +
-              "batch is read by. Either the files do not all have one header, or a header has " +
-              "a name twice, case aside, or a name that is empty, which Spark reads under a " +
-              "name of its own making. Spark reads a record by the place of its values, and " +
-              "would put them under another column's name. Nothing was written",
+            s"a file of CSV of the batch of ${config.path} does not have the header that it is " +
+              "read by: its header has a name twice, case aside, or a name that is empty, " +
+              "which Spark reads under a name of its own making that no file then has. Spark " +
+              "reads a record by the place of its values, and would put them under another " +
+              "column's name. Nothing was written",
             e
           )
       }
@@ -873,31 +873,12 @@ final class FileSourceConnector(
       renames: Map[String, SqlIdentifier]
   ): Reading = {
     val locations = paths.map(path => s"file:$path")
+    val text = as.format != FileConnectorConfig.Format.Parquet
 
-    val (read, columns) = as.format match {
-      case FileConnectorConfig.Format.Csv =>
-        // The dialect of the plan, each of its fields given to Spark, its defaults included:
-        // Spark's own escape is a backslash, under which a quote doubled, as RFC 4180 writes
-        // one, is no quote (SparkCsvDialectContractSpec). Values over several lines are always
-        // read: without them a quoted value with the end of a line in it is two records.
-        val dialect = as.csv.getOrElse(CsvDialect.Default)
-        val header = everyFile(spark.read)
-          .option("header", "true")
-          .option("multiLine", "true")
-          .option("sep", dialect.delimiter.toString)
-          .option("quote", dialect.quote.toString)
-          .option("escape", dialect.escape.toString)
-          .option("encoding", dialect.encoding.name)
-          .option("maxCharsPerColumn", MaxValueLength.toString)
-        val columns =
-          inTheRead(ofAProducer(header.csv(locations: _*).schema.fieldNames.toSeq), renames)
-        val csv = header
-          .option("enforceSchema", "false")
-          .option("mode", "PERMISSIVE")
-          .option("columnNameOfCorruptRecord", Unparsed)
-          .schema(asText(columns.map(_._1)))
-          .csv(locations: _*)
-        (csv, columns)
+    // Each group of files: which they are, in the order of the plan, what Spark read of them,
+    // and their columns, each with its name in the read.
+    val groups: Vector[(Vector[Int], DataFrame, Seq[(String, String)])] = as.format match {
+      case FileConnectorConfig.Format.Csv => csvOf(spark, as, locations, renames)
 
       case FileConnectorConfig.Format.Json =>
         throw new IllegalArgumentException("JSON is read by its lines (jsonOf)")
@@ -908,26 +889,102 @@ final class FileSourceConnector(
             everyFile(spark.read).option("mergeSchema", "true").parquet(locations: _*)
           }
         }
-        (parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames))
+        val columns = inTheRead(parquet.schema.fieldNames.toSeq, renames)
+        Vector((locations.indices.toVector, parquet, columns))
     }
 
-    // The file of a row, asked for by what it is and not by its name: a source may have a
-    // column `_metadata` of its own, which a name would find in place of Spark's.
-    val file = read.metadataColumn(FileMetadata).getField("file_path")
-    // Each column under its name in the read, which is its own but for a column under a name
-    // that the read gives a row of its own (`ReadNames`).
-    val inTheirNames = read.columns.toSeq.map { name =>
-      columns
-        .collectFirst { case (`name`, inTheRead) if inTheRead != name => inTheRead }
-        .fold(col(quoted(name)))(inTheRead => col(quoted(name)).as(inTheRead))
+    val read = groups.map { case (files, read, columns) =>
+      // The file of a row, asked for by what it is and not by its name: a source may have a
+      // column `_metadata` of its own, which a name would find in place of Spark's.
+      val file = read.metadataColumn(FileMetadata).getField("file_path")
+      // Each column under its name in the read, which is its own but for a column under a name
+      // that the read gives a row of its own (`ReadNames`).
+      val inTheirNames = read.columns.toSeq.map { name =>
+        columns
+          .collectFirst { case (`name`, inTheRead) if inTheRead != name => inTheRead }
+          .fold(col(quoted(name)))(inTheRead => col(quoted(name)).as(inTheRead))
+      }
+      val withFile =
+        read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
+      val ofTheSource = withFile.schema.fields.toSeq.filterNot { field =>
+        Set(SourceFile, Unparsed, NoColumn)(field.name)
+      }
+      val label = files.map(i => sourceFileOf(paths(i).toString)) match {
+        case Vector(one) => s"the file ${Text.printable(one)}"
+        case many if many.size <= Landing.Named =>
+          s"the files ${many.map(Text.printable).mkString(", ")}"
+        case many =>
+          s"the files ${many.take(Landing.Named).map(Text.printable).mkString(", ")} and " +
+            s"${many.size - Landing.Named} more"
+      }
+      withFile -> SchemaDecision.Part.Whole(label, StructType(ofTheSource))
     }
-    val withFile = read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
-    val text = as.format != FileConnectorConfig.Format.Parquet
+    // The groups joined by name, case aside: a file without a column has nothing in it. The
+    // columns of the source first, in the order in which the groups first have them.
+    val joined = read.map(_._1).reduce(_.unionByName(_, allowMissingColumns = true))
+    val (ofTheRead, ofTheSource) = joined.columns.toSeq.partition(Set(SourceFile, Unparsed))
+    val rows = joined.select((ofTheSource ++ ofTheRead).map(name => col(quoted(name))): _*)
+    val columns = groups.flatMap(_._3)
     Reading(
-      if (text) withFile.withColumn(EngineColumns.RescuedData, lit(null).cast(StringType))
-      else withFile,
-      placeholder = Option.when(text && columns.isEmpty)(NoColumn)
+      if (text) rows.withColumn(EngineColumns.RescuedData, lit(null).cast(StringType)) else rows,
+      placeholder = Option.when(text && columns.isEmpty)(NoColumn),
+      parts =
+        if (as.format == FileConnectorConfig.Format.Csv || groups.size > 1) read.map(_._2)
+        else Vector.empty
     )
+  }
+
+  /**
+   * The files of CSV of a batch, by groups of the same header (ADR-0025 §7): the header of each
+   * file, all in one job (`CsvHeaders`); the files of each header, in the order of the plan, read
+   * by Spark with that header, which it checks each of them has (`enforceSchema` off). A file
+   * with no record has nothing to read, and goes with the first group.
+   *
+   * The dialect is the plan's, each of its fields given to Spark, its defaults included: Spark's
+   * own escape is a backslash, under which a quote doubled, as RFC 4180 writes one, is no quote
+   * (`SparkCsvDialectContractSpec`). Values over several lines are always read: without them a
+   * quoted value with the end of a line in it is two records.
+   */
+  private def csvOf(
+      spark: SparkSession,
+      as: ReadAs,
+      locations: Vector[String],
+      renames: Map[String, SqlIdentifier]
+  ): Vector[(Vector[Int], DataFrame, Seq[(String, String)])] = {
+    val dialect = as.csv.getOrElse(CsvDialect.Default)
+    val options = Map(
+      "header" -> "true",
+      "multiLine" -> "true",
+      "sep" -> dialect.delimiter.toString,
+      "quote" -> dialect.quote.toString,
+      "escape" -> dialect.escape.toString,
+      "encoding" -> dialect.encoding.name,
+      "maxCharsPerColumn" -> MaxValueLength.toString
+    )
+    val headers = CsvHeaders.of(spark, locations, options)
+    val byHeader = mutable.LinkedHashMap.empty[Vector[String], Vector[Int]]
+    headers.zipWithIndex.foreach { case (header, i) =>
+      header.foreach(h => byHeader.updateWith(h)(had => Some(had.getOrElse(Vector.empty) :+ i)))
+    }
+    val none = headers.zipWithIndex.collect { case (None, i) => i }
+    val grouped =
+      if (byHeader.isEmpty) Vector(Vector.empty[String] -> none)
+      else {
+        val all = byHeader.toVector
+        (all.head._1 -> (all.head._2 ++ none).sorted) +: all.tail
+      }
+    grouped.map { case (header, files) =>
+      val columns =
+        inTheRead(ofAProducer(CsvHeaders.names(spark, header, options)), renames)
+      val csv = everyFile(spark.read)
+        .options(options)
+        .option("enforceSchema", "false")
+        .option("mode", "PERMISSIVE")
+        .option("columnNameOfCorruptRecord", Unparsed)
+        .schema(asText(columns.map(_._1)))
+        .csv(files.map(locations): _*)
+      (files, csv, columns)
+    }
   }
 
   /**

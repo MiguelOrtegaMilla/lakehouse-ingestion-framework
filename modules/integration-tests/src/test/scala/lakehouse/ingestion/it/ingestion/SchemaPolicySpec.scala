@@ -56,7 +56,9 @@ final class SchemaPolicySpec
       case Outcome.Failed(_, FailureClass.Permanent, message) => message
       case other => fail(s"the new column was let through: $other")
     }
-    refused should include("the column note (STRING) of the read of")
+    // Named by its file (ADR-0025 §8).
+    refused should include("the column note (STRING) of the file ")
+    refused should include("b.csv is not in the table")
     refused should include("schema.on_new_column: fail")
     refused should include("schema.renames")
     refused should include("landing zone")
@@ -146,6 +148,21 @@ final class SchemaPolicySpec
       Seq(Seq("1", "ann@example.com"), Seq("2", "bea@example.com"))
     lastCommitSays(people) should not include "schema"
     assertLedger(people)
+  }
+
+  test("a batch of CSV whose files have other headers is one batch, its columns joined by name") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id,name\n1,ann\n")
+    ingested(launch(orders))
+
+    // In one batch: a column more, the columns in another order, a name in another case.
+    drop(orders, "b.csv", "id,name,note\n2,bea,late\n")
+    drop(orders, "c.csv", "NAME,id\ncy,3\n")
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    columnsOf(orders).filterNot(_.startsWith("_")) shouldBe Seq("id", "name", "note")
+    bronzeOf(orders, "id", "name", "note") shouldBe
+      Seq(Seq("1", "ann", null), Seq("2", "bea", "late"), Seq("3", "cy", null))
+    assertLedger(orders)
   }
 
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
