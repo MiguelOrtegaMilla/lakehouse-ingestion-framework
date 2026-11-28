@@ -11,22 +11,42 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import io.delta.tables.DeltaTable
+import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
 import lakehouse.ingestion.core.config.{
   PathTableLocator,
   RelativePath,
   RootUri,
+  SchemaPolicy,
   SourceId,
+  SqlIdentifier,
   TableLocation
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
-import lakehouse.ingestion.engine.delta.{BatchAppend, CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{
+  BatchAppend,
+  CommitMetadata,
+  DeltaTableTransactions,
+  Lake,
+  SchemaChange
+}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.functions.{col, udf}
-import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
+import org.apache.spark.sql.functions.{col, lit, udf}
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.Metadata
+import org.apache.spark.sql.types.{
+  DateType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  StructField,
+  TimestampNTZType,
+  TimestampType
+}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -73,9 +93,10 @@ final class BronzeWriterSpec
   private def write(
       table: TableLocation,
       batch: BronzeBatch,
-      rows: DataFrame
+      rows: DataFrame,
+      policy: SchemaPolicy = SchemaPolicy.Default
   ): BatchAppend.Result =
-    writerOf(batch).write(table, batch, rows)
+    writerOf(batch).write(table, batch, rows, policy)
 
   /** Rows as a read of text gives them: every column a string. */
   private def rows(values: (String, String)*): DataFrame = {
@@ -240,7 +261,12 @@ final class BronzeWriterSpec
   test("a batch is written by the run whose context the writer has, and by no other") {
     val writer = writerOf(batch(returns, 1))
     an[IllegalArgumentException] should be thrownBy
-      writer.write(table("bronze/shop/another-run"), batch(returns, 1), rows("1" -> "10"))
+      writer.write(
+        table("bronze/shop/another-run"),
+        batch(returns, 1),
+        rows("1" -> "10"),
+        SchemaPolicy.Default
+      )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -265,8 +291,9 @@ final class BronzeWriterSpec
         withClue(name) {
           val refused = refusal(write(target, batch(returns, 1), Seq("1" -> "x").toDF("id", name)))
           refused.failure shouldBe FailureClass.Permanent
-          refused.getMessage should include(s"a column $name,")
-          refused.getMessage should include(name.toLowerCase)
+          refused.getMessage should include(s"the column $name of the source")
+          refused.getMessage should include(s"(${name.toLowerCase}, case aside)")
+          refused.getMessage should include("nothing was written")
         }
       }
     Files.exists(directoryOf(target.uri)) shouldBe false
@@ -312,7 +339,7 @@ final class BronzeWriterSpec
       new Lake(linkedRoot, spark.sessionState.newHadoopConf()),
       delta,
       CommitContext.forRun(second.run.uuid)
-    ).write(throughLink, second, rows("2" -> "20")) shouldBe Appended(
+    ).write(throughLink, second, rows("2" -> "20"), SchemaPolicy.Default) shouldBe Appended(
       1,
       conflicts = 0,
       rows = Some(1)
@@ -350,43 +377,6 @@ final class BronzeWriterSpec
     idsOf(target) shouldBe Seq("1", "2")
   }
 
-  test("the schema of a table is not changed by a write, whatever the session is set to") {
-    val target = table("bronze/shop/schema")
-    val session = spark
-    import session.implicits._
-    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
-      0,
-      conflicts = 0,
-      rows = Some(1)
-    )
-
-    val autoMerge = "spark.databricks.delta.schema.autoMerge.enabled"
-    spark.conf.set(autoMerge, "true")
-    try {
-      val more = Seq(("2", "20", "a note")).toDF("id", "amount", "note")
-      val refused = refusal(write(target, batch(returns, 2), more))
-      refused.failure shouldBe FailureClass.Permanent
-      refused.getMessage should include("does not take the rows")
-
-      val anotherType = Seq(("2", 20L)).toDF("id", "amount")
-      refusal(write(target, batch(returns, 2), anotherType)).failure shouldBe FailureClass.Permanent
-    } finally spark.conf.unset(autoMerge)
-
-    read(target).columns.toSeq shouldBe
-      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
-    versionOf(target.uri) shouldBe 0
-    delta.lastVersion(target, TxnAppId.of(returns, Layer.Bronze)) shouldBe Some(1)
-
-    // Rows that lack a column of the table are taken, with nothing in it.
-    write(target, batch(returns, 2), Seq("2").toDF("id")) shouldBe Appended(
-      1,
-      conflicts = 0,
-      rows = Some(1)
-    )
-    read(target).select("id", "amount").orderBy("id").collect().toSeq shouldBe
-      Seq(Row("1", "10"), Row("2", null))
-  }
-
   test(
     "a column under a name that a table cannot have is a permanent failure, with no table made"
   ) {
@@ -397,7 +387,269 @@ final class BronzeWriterSpec
     val refused = refusal(write(target, batch(returns, 1), Seq("1" -> "x").toDF("id", "order id")))
 
     refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column order id of the source")
     delta.lastVersion(target, TxnAppId.of(returns, Layer.Bronze)) shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The schema policy of the source (ADR-0025)
+  // ---------------------------------------------------------------------------------------------
+
+  /** Rows of an `id` and of a value `v` of a type, as a read of a table of a database gives. */
+  private def typed(id: String, v: String, of: String): DataFrame =
+    spark.sql(s"SELECT '$id' AS id, CAST($v AS $of) AS v")
+
+  private def policy(
+      onNewColumn: OnNewColumn = OnNewColumn.Add,
+      onMissingColumn: OnMissingColumn = OnMissingColumn.Null,
+      onTypeChange: OnTypeChange = OnTypeChange.Fail,
+      renames: Map[String, String] = Map.empty
+  ): SchemaPolicy =
+    SchemaPolicy(
+      onNewColumn,
+      onMissingColumn,
+      onTypeChange,
+      scala.collection.immutable.SortedMap.from(renames.map { case (from, to) =>
+        from -> SqlIdentifier.parse(to).value
+      })
+    )
+
+  /** What the commit of a version says of itself. */
+  private def says(target: TableLocation, version: Long): String =
+    DeltaTable
+      .forPath(spark, target.uri)
+      .history()
+      .where(col("version") === version)
+      .select("userMetadata")
+      .head()
+      .getString(0)
+
+  /** Whether the commit of a version changed the metadata of its table. */
+  private def changedTheMetadata(target: TableLocation, version: Long): Boolean =
+    DeltaLog
+      .forTable(spark, target.uri)
+      .getChanges(version)
+      .take(1)
+      .toSeq
+      .flatMap(_._2)
+      .exists(_.isInstanceOf[Metadata])
+
+  test("the first batch makes its table as it is read, whatever the policy says") {
+    val target = table("bronze/shop/made")
+    val strict = policy(OnNewColumn.Fail, OnMissingColumn.Fail, OnTypeChange.Fail)
+    write(target, batch(returns, 1), rows("1" -> "10"), strict) shouldBe
+      Appended(0, conflicts = 0, rows = Some(1))
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+  }
+
+  test("under add, a new column goes at the end of the table, in the commit of the rows") {
+    val target = table("bronze/shop/added")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    val more = Seq(("2", "20", "a note")).toDF("id", "amount", "note")
+    val added = SchemaChange.Unchanged.copy(added = Vector(StructField("note", StringType)))
+    val second = batch(returns, 2)
+    write(target, second, more) shouldBe
+      Appended(1, conflicts = 0, rows = Some(1), change = added)
+
+    // At the end of the table, after the columns of the engine, as Delta adds one (P9.1).
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id", "note")
+    read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", null), Row("2", "a note"))
+    // The commit of the rows is the commit of the change, and says it, by names and types.
+    changedTheMetadata(target, 1) shouldBe true
+    says(target, 1) shouldBe CommitMetadata(second.run, returns, second.id, added).text
+    says(target, 1) should include(""""schema":{"added":[{"name":"note","type":"STRING"}]""")
+  }
+
+  test("under fail, a new column is refused, with its ways on, and nothing is written") {
+    val target = table("bronze/shop/no-new")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    val more = Seq(("2", "20", "a note")).toDF("id", "amount", "note")
+    val refused =
+      refusal(write(target, batch(returns, 2), more, policy(onNewColumn = OnNewColumn.Fail)))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column note (STRING) of the read of")
+    refused.getMessage should include("schema.on_new_column: fail")
+    refused.getMessage should include("schema.renames")
+    refused.getMessage should include("landing zone")
+    versionOf(target.uri) shouldBe 0
+  }
+
+  test("the session decides nothing of a table: what a write changes is what its policy says") {
+    val target = table("bronze/shop/schema")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    val autoMerge = "spark.databricks.delta.schema.autoMerge.enabled"
+    spark.conf.set(autoMerge, "true")
+    try {
+      val more = Seq(("2", "20", "a note")).toDF("id", "amount", "note")
+      refusal(
+        write(target, batch(returns, 2), more, policy(onNewColumn = OnNewColumn.Fail))
+      ).failure shouldBe FailureClass.Permanent
+
+      // Text in the table, a number in the rows: no widening, under any policy.
+      val anotherType = Seq(("2", 20L)).toDF("id", "amount")
+      val widen = policy(onTypeChange = OnTypeChange.Widen)
+      refusal(write(target, batch(returns, 2), anotherType, widen)).getMessage should include(
+        "which is no widening that the engine makes"
+      )
+    } finally spark.conf.unset(autoMerge)
+
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+    versionOf(target.uri) shouldBe 0
+  }
+
+  test("under null, a column that the rows lack has nothing in them, and the commit says it") {
+    val target = table("bronze/shop/missing")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    val missing = SchemaChange.Unchanged.copy(missing = Vector("amount"))
+    write(target, batch(returns, 2), Seq("2").toDF("id")) shouldBe
+      Appended(1, conflicts = 0, rows = Some(1), change = missing)
+    read(target).select("id", "amount").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", "10"), Row("2", null))
+    changedTheMetadata(target, 1) shouldBe false
+    says(target, 1) should include(""""missing":["amount"]""")
+
+    val refused = refusal(
+      write(
+        target,
+        batch(returns, 3),
+        Seq("3").toDF("id"),
+        policy(onMissingColumn = OnMissingColumn.Fail)
+      )
+    )
+    refused.getMessage should include("schema.on_missing_column: fail")
+    versionOf(target.uri) shouldBe 1
+  }
+
+  test("a type narrower than its column is cast to it, and changes nothing of the table") {
+    val target = table("bronze/shop/narrower")
+    write(target, batch(orders, 1), typed("1", "9000000000", "BIGINT"))
+
+    write(target, batch(orders, 2), typed("2", "7", "INT")) shouldBe
+      Appended(1, conflicts = 0, rows = Some(1))
+    read(target).schema("v").dataType shouldBe LongType
+    read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 9000000000L), Row("2", 7L))
+    changedTheMetadata(target, 1) shouldBe false
+    says(target, 1) should not include "schema"
+  }
+
+  test("under fail, a wider type is refused, and the column keeps its type") {
+    val target = table("bronze/shop/wider")
+    write(target, batch(orders, 1), typed("1", "7", "INT"))
+
+    val refused = refusal(write(target, batch(orders, 2), typed("2", "9000000000", "BIGINT")))
+    refused.getMessage should include("the column v is INT in the table and BIGINT in the read")
+    refused.getMessage should include("schema.on_type_change: fail")
+    read(target).schema("v").dataType shouldBe IntegerType
+  }
+
+  test("a short that Delta would widen to an int by itself is refused under fail") {
+    val target = table("bronze/shop/short")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"))
+
+    refusal(write(target, batch(orders, 2), typed("2", "70000", "INT"))).getMessage should include(
+      "schema.on_type_change: fail"
+    )
+    read(target).schema("v").dataType shouldBe ShortType
+  }
+
+  test("what this version does not do yet is refused, so that nothing changes without a word") {
+    val target = table("bronze/shop/not-yet")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"))
+
+    // A widening, which P9.7 makes, a short to an int among them.
+    val widen = policy(onTypeChange = OnTypeChange.Widen)
+    val notWidened = refusal(write(target, batch(orders, 2), typed("2", "70000", "INT"), widen))
+    notWidened.getMessage should include("schema.on_type_change: widen")
+    notWidened.getMessage should include("This version of the engine does not do so yet")
+    read(target).schema("v").dataType shouldBe ShortType
+
+    // A column rescued, which P9.6 writes.
+    val rescue = policy(onNewColumn = OnNewColumn.Rescue)
+    val more = typed("2", "7", "SMALLINT").select(col("id"), col("v"), lit("x").as("note"))
+    val notRescued = refusal(write(target, batch(orders, 2), more, rescue))
+    notRescued.getMessage should include("schema.on_new_column: rescue")
+    notRescued.getMessage should include("This version of the engine does not do so yet")
+    versionOf(target.uri) shouldBe 0
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+  }
+
+  test("a rename gives a column of the source its name in Bronze") {
+    val target = table("bronze/shop/renamed")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), Seq("1" -> "ann").toDF("id", "customer"))
+
+    val renamed = policy(renames = Map("cust_name" -> "customer"))
+    write(target, batch(returns, 2), Seq("2" -> "bea").toDF("id", "cust_name"), renamed) shouldBe
+      Appended(1, conflicts = 0, rows = Some(1))
+    read(target).select("id", "customer").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", "ann"), Row("2", "bea"))
+  }
+
+  test("a name of a column is never read as an expression: a dot, a quote, a grave accent") {
+    val target = table("bronze/shop/names")
+    val session = spark
+    import session.implicits._
+    val names = Seq("a.b", "it's", "t`ick", "a\"b")
+    val first = Seq(("1", "x", "y", "z", "w")).toDF("id" +: names: _*)
+    write(target, batch(returns, 1), first)
+    val second = Seq(("2", "x2", "y2", "z2", "w2")).toDF("id" +: names: _*)
+    write(target, batch(returns, 2), second) shouldBe Appended(1, conflicts = 0, rows = Some(1))
+
+    read(target).columns.toSeq.take(5) shouldBe "id" +: names
+    read(target).orderBy("id").collect().map(row => (0 to 4).map(row.getString)).toSeq shouldBe
+      Seq(Seq("1", "x", "y", "z", "w"), Seq("2", "x2", "y2", "z2", "w2"))
+  }
+
+  test("a write that Delta refuses for a feature that its table does not have is permanent") {
+    val target = table("bronze/shop/feature")
+    val first = batch(orders, 1)
+    val appends = new BatchAppend(lake, delta, CommitContext.forRun(first.run.uuid))
+    appends.append(
+      target,
+      BatchAppend.Written(first.run, orders, first.id),
+      spark.sql("SELECT DATE'2026-11-28' AS day"),
+      Map("delta.enableTypeWidening" -> "true")
+    )
+
+    // A date to a timestamp without a zone, which the policy never asks for (ADR-0025 §3), and
+    // which Delta refuses where the table does not have the feature of that type (P9.1).
+    val widened = SchemaChange.Unchanged.copy(
+      widened = Vector(SchemaChange.Widening("day", DateType, TimestampNTZType))
+    )
+    val refused = refusal(
+      appends.appendShaped(
+        target,
+        BatchAppend.Written(first.run, orders, batch(orders, 2, first.run).id),
+        Map.empty
+      )(_ =>
+        BatchAppend.Shaped(
+          spark.sql("SELECT TIMESTAMP_NTZ'2026-11-28 10:00:00' AS day"),
+          widened
+        )
+      )
+    )
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("does not have a feature of Delta")
+    versionOf(target.uri) shouldBe 0
   }
 
   // ---------------------------------------------------------------------------------------------

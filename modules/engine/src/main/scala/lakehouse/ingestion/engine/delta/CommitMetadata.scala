@@ -18,18 +18,31 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
  * number and the source, which do not tell a batch from the chunk of a backfill with the same
  * number: a backfill has a sequence of its own on the same table (ADR-0005 §2).
  *
+ * The commit of rows that change their table, or that leave part of a read out of it, says what
+ * (ADR-0025 §11): atomic with the rows, and exact even where the run dies before its state is
+ * committed. Names and types alone, and never a value.
+ *
  * @param run the attempt that wrote the commit, which need not be the run that commits the
  *   batch in the control plane
+ * @param schema what the rows change of the schema of the table; said only where there is
+ *   something to say
  */
-final case class CommitMetadata(run: RunId, source: SourceId, batch: BatchId) {
+final case class CommitMetadata(
+    run: RunId,
+    source: SourceId,
+    batch: BatchId,
+    schema: SchemaChange = SchemaChange.Unchanged
+) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
   def text: String = Json
-    .obj(
-      "run_id" -> Json.fromString(run.toString),
-      "source_id" -> Json.fromString(source.value),
-      "txn_app_id" -> Json.fromString(batch.app.value),
-      "batch_seq" -> Json.fromLong(batch.seq.value)
+    .fromFields(
+      Seq(
+        "run_id" -> Json.fromString(run.toString),
+        "source_id" -> Json.fromString(source.value),
+        "txn_app_id" -> Json.fromString(batch.app.value),
+        "batch_seq" -> Json.fromLong(batch.seq.value)
+      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json)
     )
     .noSpaces
 }

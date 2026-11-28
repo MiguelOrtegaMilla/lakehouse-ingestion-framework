@@ -6,7 +6,7 @@ import scala.collection.mutable
 
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
 import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy}
-import lakehouse.ingestion.engine.delta.DeltaNames
+import lakehouse.ingestion.engine.delta.{DeltaNames, SchemaChange}
 import org.apache.spark.sql.types._
 
 /**
@@ -73,37 +73,6 @@ object SchemaDecision {
    */
   final case class Column(name: String, dataType: DataType, read: Vector[String])
 
-  /** A column whose type is widened, from the type of the table to that of the read. */
-  final case class Widening(column: String, from: DataType, to: DataType)
-
-  /**
-   * What a batch changes of its table, and what of its read goes elsewhere: what its commit
-   * records (ADR-0025 §11), by names and types alone.
-   *
-   * @param added the columns added to the table, in the order of the read
-   * @param widened the columns whose type is widened
-   * @param rescued the columns of the read whose values go to `_rescued_data`
-   * @param missing the columns of the table that the read lacks
-   * @param rescuedData whether `_rescued_data` is added to the table, which a table of types has
-   *   only once something has been rescued into it
-   */
-  final case class Change(
-      added: Vector[StructField],
-      widened: Vector[Widening],
-      rescued: Vector[String],
-      missing: Vector[String],
-      rescuedData: Boolean
-  ) {
-
-    /** Whether the table is changed: its write is the one that is to merge into its schema. */
-    def changesTable: Boolean = added.nonEmpty || widened.nonEmpty || rescuedData
-  }
-
-  object Change {
-    val Unchanged: Change =
-      Change(Vector.empty, Vector.empty, Vector.empty, Vector.empty, rescuedData = false)
-  }
-
   /**
    * The rows of a batch, as the table is to take them.
    *
@@ -111,7 +80,11 @@ object SchemaDecision {
    * @param rescued the columns of the read that go to `_rescued_data`, under the name and with
    *   the type that the read gives them
    */
-  final case class Adjustment(columns: Vector[Column], rescued: Vector[Column], change: Change) {
+  final case class Adjustment(
+      columns: Vector[Column],
+      rescued: Vector[Column],
+      change: SchemaChange
+  ) {
 
     /** The schema of the rows as written, without the columns of the engine. */
     def schema: StructType = StructType(columns.map(c => StructField(c.name, c.dataType)))
@@ -354,7 +327,7 @@ object SchemaDecision {
       Adjustment(
         batch.map(c => Column(c.spelling, c.dataType, c.read)),
         Vector.empty,
-        Change.Unchanged
+        SchemaChange.Unchanged
       )
     )
 
@@ -365,7 +338,7 @@ object SchemaDecision {
       policy: SchemaPolicy
   ): Either[Vector[Reason], Adjustment] = {
     val reasons = Vector.newBuilder[Reason]
-    val widened = Vector.newBuilder[Widening]
+    val widened = Vector.newBuilder[SchemaChange.Widening]
     val missing = Vector.newBuilder[String]
     val ofTheTable = table.fields.toVector.filter(f => EngineColumns.reserved(f.name).isEmpty)
     val byKey = batch.map(c => c.key -> c).toMap
@@ -380,7 +353,7 @@ object SchemaDecision {
         case Some(read) if widens(field.dataType, read.dataType) =>
           policy.onTypeChange match {
             case OnTypeChange.Widen =>
-              widened += Widening(field.name, field.dataType, read.dataType)
+              widened += SchemaChange.Widening(field.name, field.dataType, read.dataType)
             case OnTypeChange.Fail =>
               reasons += TypeChanged(field.name, field.dataType, read.dataType, read.typePart)
           }
@@ -419,7 +392,7 @@ object SchemaDecision {
         Adjustment(
           kept ++ adds,
           rescues,
-          Change(
+          SchemaChange(
             adds.map(c => StructField(c.name, c.dataType)),
             widened.result(),
             rescues.map(_.name),

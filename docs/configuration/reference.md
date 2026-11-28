@@ -130,10 +130,10 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 | `keys` | The columns that tell one row from another: what Silver merges by. A list of [names](#a-name), each once | none |
 | `deletes.strategy` | How rows that the source deleted are found, when the load does not find them: `key_reconciliation` or `deleted_flag` | deletes are those the load sees: a full load sees them all |
 | `deletes.column` | The column in which the source marks a deleted row. Required for `deleted_flag`, and an error otherwise | — |
-| `schema.on_new_column` | `add`, `rescue` or `fail` | `add` |
-| `schema.on_missing_column` | `"null"`, in quotes, or `fail` | `"null"` |
-| `schema.on_type_change` | `widen` or `fail` | `fail` |
-| `schema.renames` | Columns that changed their name, old to new. A rename cannot be told from a column that went and another that came, unless somebody says so | none |
+| `schema.on_new_column` | What is done with a column that the table does not have. `add`: it is added, at the end of the table, in the commit of the rows. `rescue`: its values go to `_rescued_data` (built in P9.6, and refused until then). `fail`: the run fails as permanent (4), and the batch waits for the policy or a rename | `add` |
+| `schema.on_missing_column` | What is done with a column of the table that the read lacks. `"null"`, in quotes: the rows have nothing in it. `fail`: the run fails as permanent (4) | `"null"` |
+| `schema.on_type_change` | What is done with a column whose type is wider than the table's. `widen`: the column is widened (built in P9.7, and refused until then). `fail`: the run fails as permanent (4). Under either, a narrower type is cast to the table's, and a change that is no widening fails | `fail` |
+| `schema.renames` | Columns of the source under another name in Bronze: from the name in the source to the name in Bronze. A column that the source renamed keeps writing to its column of Bronze; one under a name of the engine's, or one that a table of Delta cannot have, is given one. A rename cannot be told from a column that went and another that came, unless somebody says so | none |
 | `columns.<name>.pii` | What kind of personal data the column holds: a word of the team's own, as `email` or `national_id` | none |
 | `columns.<name>.silver.mask` | How Silver hides the column: `hmac` or `redact` | not masked |
 | `quality.max_rejected_ratio` | The share of the records of a batch that may be [rejected](#records-that-are-rejected) before the batch is not committed. `0` to `1`; the share itself is allowed | `0` |
@@ -142,7 +142,7 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 | `targets.silver.partition_by` | The columns the Silver table is partitioned by, in their order | not partitioned |
 | `freshness_sla` | How old the data of the source may get before it is late. A [duration](#a-duration), `1s` at least | none |
 
-What each value of the schema policy and of the masks does is decided where it is built (discovery §17, P9 and P10).
+What each value of the schema policy does is in [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md): a read is held to its table, and a change is made in the commit of its rows. What each mask does is decided where it is built (discovery §17, P10).
 
 ### The watermark
 

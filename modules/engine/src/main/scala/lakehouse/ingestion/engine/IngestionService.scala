@@ -1039,7 +1039,12 @@ final class IngestionService(
         val written = this.written(table, batch, counted = None) {
           overItsRows {
             new BronzeWriter(confinement, tables, commits)
-              .write(table, BronzeBatch(start.id, source.id, batch.id, readAt), read.rows)
+              .write(
+                table,
+                BronzeBatch(start.id, source.id, batch.id, readAt),
+                read.rows,
+                source.schema
+              )
           }
         }
         hooks.at(FaultPoint.AfterBronzeCommit, batch)
@@ -1165,7 +1170,12 @@ final class IngestionService(
           leased.verify()
           val written = this.written(table, batch, counted = Some(rows)) {
             new BronzeWriter(confinement, tables, commits)
-              .write(table, BronzeBatch(start.id, source.id, batch.id, readAt), read.rows)
+              .write(
+                table,
+                BronzeBatch(start.id, source.id, batch.id, readAt),
+                read.rows,
+                source.schema
+              )
           }
           hooks.at(FaultPoint.AfterBronzeCommit, batch)
           written
@@ -1193,7 +1203,13 @@ final class IngestionService(
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
         write: => BatchAppend.Result
     ): Written = write match {
-      case BatchAppend.Appended(version, conflicts, rows) =>
+      case BatchAppend.Appended(version, conflicts, rows, change) =>
+        // What the rows changed of the table, as their commit records it (ADR-0025 §11).
+        if (!change.isEmpty)
+          log.info(
+            s"the commit of ${batch.id} at version $version of ${to.uri} has what its source " +
+              s"changed of the table: ${change.summary}"
+          )
         rows match {
           case None =>
             log.warn(

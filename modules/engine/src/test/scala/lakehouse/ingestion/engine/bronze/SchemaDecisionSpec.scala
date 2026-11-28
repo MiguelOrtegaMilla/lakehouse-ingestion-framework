@@ -6,6 +6,7 @@ import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColum
 import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SqlIdentifier}
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Reason._
 import lakehouse.ingestion.engine.bronze.SchemaDecision._
+import lakehouse.ingestion.engine.delta.SchemaChange
 import org.apache.spark.sql.types._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -112,7 +113,7 @@ object SchemaDecisionSpec {
     Column(name, t, read.toVector)
 
   private def unchanged(columns: Column*): Either[Vector[Reason], Adjustment] =
-    Right(Adjustment(columns.toVector, Vector.empty, Change.Unchanged))
+    Right(Adjustment(columns.toVector, Vector.empty, SchemaChange.Unchanged))
 
   private def ddl(text: String): DataType = DataType.fromDDL(text)
 
@@ -199,7 +200,9 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("v", LongType, "v")),
           Vector.empty,
-          Change.Unchanged.copy(widened = Vector(Widening("v", IntegerType, LongType)))
+          SchemaChange.Unchanged.copy(widened =
+            Vector(SchemaChange.Widening("v", IntegerType, LongType))
+          )
         )
       )
     ),
@@ -212,8 +215,8 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("id", IntegerType, "id"), column("total", DecimalType(14, 4), "total")),
           Vector.empty,
-          Change.Unchanged.copy(
-            widened = Vector(Widening("total", DecimalType(10, 2), DecimalType(14, 4)))
+          SchemaChange.Unchanged.copy(
+            widened = Vector(SchemaChange.Widening("total", DecimalType(10, 2), DecimalType(14, 4)))
           )
         )
       )
@@ -262,9 +265,13 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("s", ddl("STRUCT<a: BIGINT, b: STRING>"), "s")),
           Vector.empty,
-          Change.Unchanged.copy(
+          SchemaChange.Unchanged.copy(
             widened = Vector(
-              Widening("s", ddl("STRUCT<a: INT, b: STRING>"), ddl("STRUCT<a: BIGINT, b: STRING>"))
+              SchemaChange.Widening(
+                "s",
+                ddl("STRUCT<a: INT, b: STRING>"),
+                ddl("STRUCT<a: BIGINT, b: STRING>")
+              )
             )
           )
         )
@@ -291,7 +298,7 @@ object SchemaDecisionSpec {
             column("c", StringType, "c")
           ),
           Vector.empty,
-          Change.Unchanged.copy(added =
+          SchemaChange.Unchanged.copy(added =
             Vector(StructField("b", StringType), StructField("c", StringType))
           )
         )
@@ -306,7 +313,7 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("id", IntegerType, "id")),
           Vector(column("note", StringType, "note")),
-          Change.Unchanged.copy(rescued = Vector("note"), rescuedData = true)
+          SchemaChange.Unchanged.copy(rescued = Vector("note"), rescuedData = true)
         )
       )
     ),
@@ -325,7 +332,7 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("id", StringType, "id")),
           Vector(column("note", StringType, "note")),
-          Change.Unchanged.copy(rescued = Vector("note"))
+          SchemaChange.Unchanged.copy(rescued = Vector("note"))
         )
       )
     ),
@@ -346,7 +353,7 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("id", IntegerType, "id"), column("total", DecimalType(10, 2))),
           Vector.empty,
-          Change.Unchanged.copy(missing = Vector("total"))
+          SchemaChange.Unchanged.copy(missing = Vector("total"))
         )
       )
     ),
@@ -370,7 +377,7 @@ object SchemaDecisionSpec {
             column("CUST_NAME", StringType, "CUST_NAME")
           ),
           Vector.empty,
-          Change.Unchanged.copy(added = Vector(StructField("CUST_NAME", StringType)))
+          SchemaChange.Unchanged.copy(added = Vector(StructField("CUST_NAME", StringType)))
         )
       )
     ),

@@ -11,6 +11,8 @@ import lakehouse.ingestion.core.config.{SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
+import org.apache.spark.sql.delta.DeltaTableFeatureException
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 
 /**
@@ -28,9 +30,10 @@ import org.apache.spark.sql.{AnalysisException, DataFrame}
  * (`CommitContext`), so that the LogStore records the run in the entry of each commit and
  * counts the versions that the write lost to other writers.
  *
- * '''The schema of a table is not changed by a write.''' Delta checks the rows against the
- * table, and the write says that nothing is to be merged into its schema, whatever the session
- * is set to.
+ * '''The schema of a table is changed by a write only as its rows say''' (ADR-0025 §11). The rows of
+ * each attempt are shaped against the table as it is when the attempt starts, and a write merges
+ * into the schema of its table only where its shape changes the table, whatever the session is
+ * set to. Delta checks the rows against the table, and refuses what does not fit.
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
@@ -40,20 +43,35 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
   import BatchAppend._
 
   /**
+   * Appends rows that are the same whatever the table is, and change nothing of it: those of a
+   * quarantine, whose table is the engine's.
+   *
    * @param rows the rows as they are to be in the table. They are computed by the write, and
    *   again if the write is tried again
    * @param properties the properties of Delta (`delta.`) that the table is made with, if this
    *   write makes it: a table that is there keeps its own
-   * @throws RunFailedException a permanent failure: a table outside the lake, or one that
-   *   forgets its transactions; rows that the table does not take as they are; a batch that
-   *   another writer of the same sequence got ahead of without writing it; a table whose
-   *   schema or protocol others kept changing
+   * @throws RunFailedException as `appendShaped`
    */
   def append(
       table: TableLocation,
       batch: Written,
       rows: DataFrame,
       properties: Map[String, String] = Map.empty
+  ): Result = appendShaped(table, batch, properties)(_ => Shaped(rows))
+
+  /**
+   * @param properties the properties of Delta (`delta.`) that the table is made with, if this
+   *   write makes it: a table that is there keeps its own
+   * @param shape the rows of an attempt, given the schema of the table when the attempt starts
+   *   (none, where there is no table yet), and what they change of it. It is asked at every
+   *   attempt, and may refuse the table as it is then, with a `RunFailedException`
+   * @throws RunFailedException a permanent failure: a table outside the lake, or one that
+   *   forgets its transactions; rows that the table does not take as they are, or that their
+   *   shape refuses; a batch that another writer of the same sequence got ahead of without
+   *   writing it; a table whose schema or protocol others kept changing
+   */
+  def appendShaped(table: TableLocation, batch: Written, properties: Map[String, String])(
+      shape: Option[StructType] => Shaped
   ): Result = {
     require(
       context.runId == batch.run.uuid,
@@ -64,7 +82,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       s"a property of a table of Delta starts with $TableProperty"
     )
     lake.confine(table)
-    attempts(table, batch, rows, properties, conflicts = 0)
+    attempts(table, batch, shape, properties, conflicts = 0)
   }
 
   private def has(table: TableLocation, batch: BatchId): Boolean =
@@ -74,15 +92,18 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
   private def attempts(
       table: TableLocation,
       batch: Written,
-      rows: DataFrame,
+      shape: Option[StructType] => Shaped,
       properties: Map[String, String],
       conflicts: Int
   ): Result =
     // Asked before every attempt: Delta skips a write that the table has without a word, and
     // what this write did is told by what the table said before it.
     if (has(table, batch.id)) AlreadyThere(tables.committedAt(table, batch.id))
-    else
-      attempt(table, batch, rows, properties) match {
+    else {
+      // Shaped against the table as it is now, which another writer may have changed since the
+      // attempt before (ADR-0025 §10).
+      val shaped = shape(tables.schemaOf(table))
+      attempt(table, batch, shaped, properties) match {
         case None =>
           // The table is asked for the batch after the write: where it is, and how many rows
           // its commit counted. For rows that are read from their source as they are written,
@@ -92,7 +113,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
               s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
             )
           }
-          Appended(commit.version, conflicts, commit.rows)
+          Appended(commit.version, conflicts, commit.rows, shaped.change)
 
         // Another writer committed under the name of this sequence while the batch was written:
         // a run that lost its lease and went on, or this one, if it is the one that lost it. It
@@ -112,7 +133,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
         // another source of the same table, most often making it at the same moment. The write
         // is made again on the table as it is now, where Delta checks the rows anew.
         case Some(_) if conflicts < Retries =>
-          attempts(table, batch, rows, properties, conflicts + 1)
+          attempts(table, batch, shape, properties, conflicts + 1)
 
         // A conflict that asks for a re-plan is a permanent failure once its one retry is spent
         // (ADR-0010 §1, ADR-0022 §1): what changed is the table, and a write that the table as it
@@ -125,6 +146,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
             e
           )
       }
+    }
 
   /**
    * One write of the batch.
@@ -134,21 +156,23 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
   private def attempt(
       table: TableLocation,
       batch: Written,
-      rows: DataFrame,
+      shaped: Shaped,
       properties: Map[String, String]
   ): Option[Throwable] =
     try {
       context.attribute {
-        rows.write
+        shaped.rows.write
           .format("delta")
           .mode("append")
           .option("txnAppId", batch.id.app.value)
           .option("txnVersion", batch.id.seq.value)
           .option(
             CommitMetadata.WriteOption,
-            CommitMetadata(batch.run, batch.source, batch.id).text
+            CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
           )
-          .option("mergeSchema", "false")
+          // On only where the shape changes the table: Delta merges nothing that it did not
+          // decide, a byte or a short that it would widen to an int by itself among them.
+          .option("mergeSchema", shaped.change.changesTable.toString)
           // Delta takes an option that is a property of a table for one of the table that the
           // write makes, and for nothing of a table that is there.
           .options(properties)
@@ -165,6 +189,16 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
         throw RunFailedException.permanent(
           s"the table at ${table.uri} does not take the rows of ${batch.id} as they are, and " +
             s"nothing was written: ${firstLine(e.getMessage)}",
+          e
+        )
+      // What Delta says of rows that need a feature that the table does not have, which is no
+      // analysis: a date widened to a timestamp without a zone, where the table does not have
+      // that type (P9.1). The shape of the rows makes no such change; were one to come, it is
+      // somebody's to look at, and not a mistake of the application (70).
+      case e: DeltaTableFeatureException =>
+        throw RunFailedException.permanent(
+          s"the table at ${table.uri} does not have a feature of Delta that the rows of " +
+            s"${batch.id} need, and nothing was written: ${firstLine(e.getMessage)}",
           e
         )
     }
@@ -192,8 +226,23 @@ object BatchAppend {
    * @param conflicts how many times the write was made again because the table had changed
    * @param rows how many rows the commit says that the write put in the table; none, if the
    *   commit does not say (`DeltaTableTransactions.commit`)
+   * @param change what the rows of the attempt that committed changed of the table
    */
-  final case class Appended(version: Long, conflicts: Int, rows: Option[Long]) extends Result
+  final case class Appended(
+      version: Long,
+      conflicts: Int,
+      rows: Option[Long],
+      change: SchemaChange = SchemaChange.Unchanged
+  ) extends Result
+
+  /**
+   * The rows of an attempt of a write, as they are to be in the table.
+   *
+   * @param rows computed by the write
+   * @param change what they change of the table, which the commit records: the write merges into
+   *   the schema of the table only where it changes it
+   */
+  final case class Shaped(rows: DataFrame, change: SchemaChange = SchemaChange.Unchanged)
 
   /**
    * The table was at this batch of its sequence already, or beyond it, and nothing was written.

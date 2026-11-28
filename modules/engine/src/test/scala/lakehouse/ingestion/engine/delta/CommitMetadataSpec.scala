@@ -4,6 +4,7 @@ import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.control.StoredJson
+import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType, StructField}
 import org.scalatest.{EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -40,5 +41,30 @@ final class CommitMetadataSpec
       "txn_app_id" -> Json.fromString(app.value),
       "batch_seq" -> Json.fromLong(Long.MaxValue)
     )
+  }
+
+  test("a commit that changes its table says what, by names and types and never a value") {
+    val change = SchemaChange(
+      added = Vector(StructField("note", StringType), StructField("total", DecimalType(12, 2))),
+      widened = Vector(SchemaChange.Widening("qty", IntegerType, LongType)),
+      rescued = Vector("extra"),
+      missing = Vector("old"),
+      rescuedData = true
+    )
+
+    CommitMetadata(run, source, batch, change).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,"schema":{"added":[{"name":""" +
+      """"note","type":"STRING"},{"name":"total","type":"DECIMAL(12,2)"}],"widened":[""" +
+      """{"name":"qty","from":"INT","to":"BIGINT"}],"rescued":["extra"],"missing":["old"],""" +
+      """"rescued_data_added":true}}"""
+    change.summary shouldBe
+      "added note (STRING), total (DECIMAL(12,2)); widened qty (INT to BIGINT); rescued " +
+      "extra; missing old; _rescued_data added"
+  }
+
+  test("a commit that changes nothing says nothing of a schema") {
+    CommitMetadata(run, source, batch, SchemaChange.Unchanged).text should not include "schema"
+    SchemaChange.Unchanged.isEmpty shouldBe true
   }
 }
