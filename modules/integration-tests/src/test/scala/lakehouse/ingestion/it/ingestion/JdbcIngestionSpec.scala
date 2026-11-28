@@ -9,6 +9,7 @@ import scala.util.Using
 
 import eu.rekawek.toxiproxy.model.ToxicDirection
 import io.circe.Json
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{Profile, QualifiedName, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.jdbc.FullLoadPlan
@@ -16,6 +17,7 @@ import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -89,7 +91,8 @@ final class JdbcIngestionSpec
       statement: Option[String] = None,
       url: String = pg.jdbcUrl("sales"),
       password: String = "env:SALES_RO_PASSWORD",
-      textColumns: Seq[String] = Nil
+      textColumns: Seq[String] = Nil,
+      schema: Option[String] = None
   ): Source =
     jdbcSource(
       table,
@@ -97,7 +100,8 @@ final class JdbcIngestionSpec
       url = url,
       password = Some(password),
       statement = statement,
-      textColumns = textColumns
+      textColumns = textColumns,
+      schema = schema
     )
 
   /**
@@ -876,6 +880,133 @@ final class JdbcIngestionSpec
     ingested(launch(altered, reading())).batch shouldBe batchId(altered, 1)
     snapshots(altered) shouldBe Seq((1, "a", 1L))
     assertLedger(altered)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A type that the table of a source changes (ADR-0025 §3, §4)
+  // ---------------------------------------------------------------------------------------------
+
+  /** What the table of Bronze of a source says of type widening: none, if it says nothing. */
+  private def typeWideningOf(of: Source): Option[String] =
+    DeltaLog
+      .forTable(spark, bronze(of).uri)
+      .update()
+      .metadata
+      .configuration
+      .get(
+        "delta.enableTypeWidening"
+      )
+
+  /** The columns of the table of Bronze of a source that are its source's, with their types. */
+  private def typesOf(of: Source): Seq[(String, String)] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .schema
+      .fields
+      .toSeq
+      .filterNot(_.name.startsWith("_"))
+      .map(field => field.name -> field.dataType.sql)
+
+  /** What the last commit of the table of Bronze of a source says of itself. */
+  private def lastCommitSays(of: Source): String =
+    DeltaTable.forPath(spark, bronze(of).uri).history(1).select("userMetadata").head().getString(0)
+
+  test(
+    "under widen, a type that the table of the source widens widens Bronze, and keeps its rows"
+  ) {
+    asOwner { c =>
+      execute(
+        c,
+        "CREATE TABLE widened (id int NOT NULL, small smallint, mid integer, price numeric(10,2))"
+      )
+      execute(c, "INSERT INTO widened VALUES (1, 7, 70000, 12345678.12)")
+    }
+    val widened = tableSource("public.widened", schema = Some("on_type_change: widen"))
+    ingested(launch(widened, reading()))
+    typesOf(widened) shouldBe
+      Seq("id" -> "INT", "small" -> "SMALLINT", "mid" -> "INT", "price" -> "DECIMAL(10,2)")
+    typeWideningOf(widened) shouldBe None
+
+    // Each to a type that keeps every value, with a row that only the new types hold.
+    asOwner { c =>
+      execute(
+        c,
+        "ALTER TABLE widened ALTER COLUMN small TYPE integer, ALTER COLUMN mid TYPE bigint, " +
+          "ALTER COLUMN price TYPE numeric(12,2)"
+      )
+      execute(c, "INSERT INTO widened VALUES (2, 70000, 9000000000, 1234567890.12)")
+    }
+    val second = ingested(launch(widened, reading()))
+
+    // Type widening turned on in a commit of its own, and the rows after it.
+    second.batch shouldBe batchId(widened, 2)
+    second.outputs shouldBe Seq(BatchOutput(widened.targets.bronze.table, 2))
+    typeWideningOf(widened) shouldBe Some("true")
+    typesOf(widened) shouldBe
+      Seq("id" -> "INT", "small" -> "INT", "mid" -> "BIGINT", "price" -> "DECIMAL(12,2)")
+    lastCommitSays(widened) should include(
+      """"widened":[{"name":"small","from":"SMALLINT","to":"INT"},""" +
+        """{"name":"mid","from":"INT","to":"BIGINT"},""" +
+        """{"name":"price","from":"DECIMAL(10,2)","to":"DECIMAL(12,2)"}]"""
+    )
+    spark.read
+      .format("delta")
+      .load(bronze(widened).uri)
+      .selectExpr("_batch_seq", "id", "small", "mid", "CAST(price AS STRING)")
+      .orderBy("_batch_seq", "id")
+      .collect()
+      .map(row => (row.getLong(0), row.getInt(1), row.getInt(2), row.getLong(3), row.getString(4)))
+      .toSeq shouldBe Seq(
+      (1L, 1, 7, 70000L, "12345678.12"),
+      (2L, 1, 7, 70000L, "12345678.12"),
+      (2L, 2, 70000, 9000000000L, "1234567890.12")
+    )
+    assertLedger(widened)
+  }
+
+  test(
+    "a change of a type that is no widening fails its run for good, and a rename is the way on"
+  ) {
+    asOwner { c =>
+      execute(c, "CREATE TABLE retyped (id int NOT NULL, qty integer)")
+      execute(c, "INSERT INTO retyped VALUES (1, 5)")
+    }
+    val retyped = tableSource("public.retyped", schema = Some("on_type_change: widen"))
+    ingested(launch(retyped, reading()))
+
+    asOwner { c =>
+      execute(c, "ALTER TABLE retyped ALTER COLUMN qty TYPE text")
+      execute(c, "INSERT INTO retyped VALUES (2, 'five')")
+    }
+    val refused = failed(launch(retyped, reading()))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include("the column qty is INT in the table and STRING in the read of")
+    refused.message should include("no widening that the engine makes")
+    refused.message should include("schema.renames")
+    batchesOf(retyped) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+    // Refused before anything is committed: type widening is not turned on for it either.
+    tableVersion(retyped) shouldBe 0L
+    typeWideningOf(retyped) shouldBe None
+
+    // The column of the source goes to a new column of Bronze, and the old one has nothing.
+    val renamed = tableSource(
+      "public.retyped",
+      id = retyped.id.value,
+      schema = Some("on_type_change: widen, renames: { qty: qty_text }")
+    )
+    ingested(launch(renamed, reading())).batch shouldBe batchId(retyped, 2)
+    typesOf(renamed) shouldBe Seq("id" -> "INT", "qty" -> "INT", "qty_text" -> "STRING")
+    spark.read
+      .format("delta")
+      .load(bronze(renamed).uri)
+      .where("_batch_seq = 2")
+      .select("id", "qty", "qty_text")
+      .orderBy("id")
+      .collect()
+      .map(row => (row.getInt(0), Option(row.get(1)), row.getString(2)))
+      .toSeq shouldBe Seq((1, None, "5"), (2, None, "five"))
+    assertLedger(renamed, retyped)
   }
 
   // ---------------------------------------------------------------------------------------------

@@ -75,7 +75,8 @@ trait JdbcIngestionSuite extends IngestionSuite {
       url: String = pg.jdbcUrl("sales"),
       password: Option[String] = None,
       statement: Option[String] = None,
-      textColumns: Seq[String] = Nil
+      textColumns: Seq[String] = Nil,
+      schema: Option[String] = None
   ): Source =
     Source
       .load(
@@ -93,6 +94,7 @@ trait JdbcIngestionSuite extends IngestionSuite {
            |  text_columns: [${textColumns.mkString(", ")}]
            |$load
            |targets: { bronze: { table: bronze/${id.replace('.', '/')} } }
+           |${schema.fold("")(section => s"schema: { $section }")}
            |""".stripMargin
       )
       .value

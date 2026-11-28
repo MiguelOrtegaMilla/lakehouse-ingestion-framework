@@ -14,6 +14,7 @@ import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.slf4j.LoggerFactory
 
 /**
  * Appends the rows of a batch to a table of the lake, once (ADR-0005 §3, steps 5 and 6): what
@@ -34,6 +35,11 @@ import org.apache.spark.sql.{AnalysisException, DataFrame}
  * each attempt are shaped against the table as it is when the attempt starts, and a write merges
  * into the schema of its table only where its shape changes the table, whatever the session is
  * set to. Delta checks the rows against the table, and refuses what does not fit.
+ *
+ * '''Type widening is turned on by the first write that widens a column''' (ADR-0025 §4), where
+ * the table does not say it, in a commit of its own, just before the commit of the rows: after
+ * every check of the run that may keep the rows from being written, and after their shape, which
+ * may refuse them. It is never set again where it is on, nor where it is set off.
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
@@ -104,9 +110,14 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       // Shaped against the table as it is now, which another writer may have changed since the
       // attempt before (ADR-0025 §10). A shape that the table as it is now refuses ends the
       // write here, for good.
-      val against = tables.schemaOf(table)
+      val now = tables.shapeOf(table)
+      val against = now.map(_.schema)
       val shaped = shape(against)
-      attempt(table, batch, shaped, against, properties) match {
+      // Type widening is turned on only for rows that widen a column, which needs a table.
+      val turnedOn = now.filter(_ => shaped.change.widened.nonEmpty).flatMap {
+        typeWideningFor(table, batch, shaped, _)
+      }
+      turnedOn.orElse(attempt(table, batch, shaped, against, properties)) match {
         case None =>
           // The table is asked for the batch after the write: where it is, and how many rows
           // its commit counted. For rows that are read from their source as they are written,
@@ -133,9 +144,9 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
             )
 
         // The table was made, or its schema or protocol changed, after this write looked at it:
-        // another source of the same table, most often making it at the same moment. The rows
-        // are shaped again against the table as it is now, by the policy of their source, and
-        // written again (ADR-0025 §10).
+        // another source of the same table, most often making it at the same moment, or turning
+        // type widening on as this one was. The rows are shaped again against the table as it
+        // is now, by the policy of their source, and written again (ADR-0025 §10).
         case Some(_) if conflicts < Retries =>
           attempts(table, batch, shape, properties, conflicts + 1)
 
@@ -152,6 +163,60 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
           )
       }
     }
+
+  /**
+   * Turns type widening on for rows that widen a column of the table, if the table does not have
+   * it: by the property of the table, in a commit of its own, inside the context of the run, so
+   * that the LogStore records the run in its entry and holds it to the epoch of the run. Set
+   * where it is set already, it would commit the metadata again, and fail every write in course
+   * on the table (P9.1).
+   *
+   * @return none, if the table has it on now; the conflict that turning it on lost to, if the
+   *   table changed under it
+   * @throws RunFailedException a permanent failure, for a table where it is set off
+   */
+  private def typeWideningFor(
+      table: TableLocation,
+      batch: Written,
+      shaped: Shaped,
+      shape: TableShape
+  ): Option[Throwable] = shape.typeWidening match {
+    case TableShape.TypeWidening.On => None
+    case TableShape.TypeWidening.Off =>
+      throw RunFailedException.permanent(
+        s"the rows of ${batch.id} widen ${widenings(shaped.change)}, and the table at " +
+          s"${table.uri} has type widening set off (${TableShape.TypeWideningProperty} is not " +
+          "true), as an operator sets it. The engine does not set it on again, and nothing " +
+          "was written. The batch stays " +
+          "planned, and is written once the table has it on, or a rename gives the column of " +
+          "the source a new column of Bronze (schema.renames)"
+      )
+    case TableShape.TypeWidening.Unset =>
+      try {
+        context.attribute {
+          shaped.rows.sparkSession
+            .sql(
+              s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
+                s"('${TableShape.TypeWideningProperty}' = 'true')"
+            )
+            .collect(): Unit
+        }
+        log.info(
+          s"type widening was turned on for the table at ${table.uri} by the run ${batch.run}, " +
+            s"for ${batch.id}, which widens ${widenings(shaped.change)}"
+        )
+        None
+      } catch {
+        case e @ (_: ProtocolChangedException | _: MetadataChangedException) => Some(e)
+      }
+  }
+
+  /** The columns that a change widens, each from its type to the other: names and types only. */
+  private def widenings(change: SchemaChange): String =
+    change.widened.map(w => s"${w.column} from ${w.from.sql} to ${w.to.sql}").mkString(", ")
+
+  /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
+  private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
 
   /**
    * One write of the batch.
@@ -218,6 +283,8 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
 }
 
 object BatchAppend {
+
+  private val log = LoggerFactory.getLogger(classOf[BatchAppend])
 
   /** What the name of a property of a table of Delta starts with. */
   val TableProperty = "delta."
