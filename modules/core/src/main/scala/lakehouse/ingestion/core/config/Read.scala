@@ -190,6 +190,12 @@ object Read {
     }
   }
 
+  /**
+   * The path of a key of a mapping, for a rule that is about the mapping and not one field of
+   * it: as the path of a field, with what ASCII does not print shown by its code.
+   */
+  def pathOf(field: String, key: String): String = child(field, key)
+
   /** The path of a field. A name is the writer's: what ASCII does not print is shown by its code. */
   private def child(field: String, name: String): String = {
     val shown = name.flatMap(c => if (c > 0x20 && c < 0x7f) c.toString else f"\\u${c.toInt}%04X")

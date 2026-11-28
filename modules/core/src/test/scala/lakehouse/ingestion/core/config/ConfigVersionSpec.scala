@@ -294,6 +294,36 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     part("source") should include(""""start":"2026-01-01T00:00:00.123456Z"""")
   }
 
+  test("the old names of renames are kept as the source writes them, and read back as they were") {
+    val names = Seq(
+      "a\"b",
+      "it's",
+      "t`ick",
+      "a.b",
+      "x--y",
+      "p/*q",
+      "'; DROP TABLE canary; --",
+      "ñandú",
+      "n\u0303andu\u0301",
+      "a|b",
+      "a\\b",
+      "tab\there",
+      "line\nfeed"
+    )
+    val renames = Json.obj(names.zipWithIndex.map { case (name, i) =>
+      name -> Json.fromString(s"c$i")
+    }: _*)
+    val v = version(SourceText + s"schema: { renames: ${renames.noSpaces} }\n")
+    val written =
+      v.content.hcursor.downField("source").focus.map(_.noSpaces).getOrElse(fail("source"))
+    val read = source(written)
+    read.schema.renames.keySet shouldBe names.toSet
+    ConfigVersion.of(profile(ProfileText), read).hash shouldBe v.hash
+    // As JSON, which escapes what a line cannot have: the content has no line break of a name.
+    written should not include "\n"
+    written should include("\"line\\nfeed\":\"c12\"")
+  }
+
   test("every configuration of the repository and of the corpus reads back as itself") {
     val repository = Iterator
       .iterate(Paths.get("").toAbsolutePath)(_.getParent)
