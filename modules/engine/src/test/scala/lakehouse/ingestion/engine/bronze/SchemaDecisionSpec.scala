@@ -306,6 +306,54 @@ object SchemaDecisionSpec {
       )
     ),
     Case(
+      "under widen, the nulls that the table takes inside a column are kept, and those of the read",
+      Seq(
+        whole(
+          A,
+          "s" -> ddl("STRUCT<a: BIGINT NOT NULL, b: STRING>"),
+          "l" -> ArrayType(LongType, containsNull = false),
+          "m" -> MapType(StringType, LongType, valueContainsNull = true)
+        )
+      ),
+      Some(
+        table(
+          "s" -> ddl("STRUCT<a: INT, b: STRING NOT NULL>"),
+          "l" -> ArrayType(IntegerType, containsNull = true),
+          "m" -> MapType(StringType, IntegerType, valueContainsNull = false)
+        )
+      ),
+      Widen,
+      Right(
+        Adjustment(
+          Vector(
+            column("s", ddl("STRUCT<a: BIGINT, b: STRING>"), "s"),
+            column("l", ArrayType(LongType, containsNull = true), "l"),
+            column("m", MapType(StringType, LongType, valueContainsNull = true), "m")
+          ),
+          Vector.empty,
+          SchemaChange.Unchanged.copy(
+            widened = Vector(
+              SchemaChange.Widening(
+                "s",
+                ddl("STRUCT<a: INT, b: STRING NOT NULL>"),
+                ddl("STRUCT<a: BIGINT, b: STRING>")
+              ),
+              SchemaChange.Widening(
+                "l",
+                ArrayType(IntegerType, containsNull = true),
+                ArrayType(LongType, containsNull = true)
+              ),
+              SchemaChange.Widening(
+                "m",
+                MapType(StringType, IntegerType, valueContainsNull = false),
+                MapType(StringType, LongType, valueContainsNull = true)
+              )
+            )
+          )
+        )
+      )
+    ),
+    Case(
       "a field added inside a struct is a change of its type that is no widening",
       Seq(whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>"))),
       Some(table("s" -> ddl("STRUCT<a: INT>"))),

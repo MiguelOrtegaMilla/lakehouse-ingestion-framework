@@ -389,13 +389,14 @@ object SchemaDecision {
           // Narrower than its column: cast, and no change (ADR-0025 §2).
           Column(field.name, field.dataType, read.read)
         case Some(read) if widens(field.dataType, read.dataType) =>
+          val wider = withNullsOf(field.dataType, read.dataType)
           policy.onTypeChange match {
             case OnTypeChange.Widen =>
-              widened += SchemaChange.Widening(field.name, field.dataType, read.dataType)
+              widened += SchemaChange.Widening(field.name, field.dataType, wider)
             case OnTypeChange.Fail =>
               reasons += TypeChanged(field.name, field.dataType, read.dataType, read.typePart)
           }
-          Column(field.name, read.dataType, read.read)
+          Column(field.name, wider, read.read)
         case Some(read) =>
           reasons += Incompatible(field.name, field.dataType, read.dataType, read.typePart)
           Column(field.name, field.dataType, read.read)
@@ -475,6 +476,25 @@ object SchemaDecision {
   }
 
   /** Whether two types are one, whatever they say of nulls and whatever metadata they carry. */
+  /**
+   * The wider type of a read, with a null where the table takes one or the read has one: a
+   * widening changes types, and never what the table says of the nulls of a field of a struct,
+   * an element of an array or a value of a map. Given a widening, whose shape is that of the
+   * table (`widens`).
+   */
+  private def withNullsOf(table: DataType, read: DataType): DataType = (table, read) match {
+    case (t: StructType, r: StructType) =>
+      StructType(t.fields.zip(r.fields).map { case (tf, rf) =>
+        rf.copy(
+          dataType = withNullsOf(tf.dataType, rf.dataType),
+          nullable = tf.nullable || rf.nullable
+        )
+      })
+    case (ArrayType(te, tn), ArrayType(re, rn)) => ArrayType(withNullsOf(te, re), tn || rn)
+    case (MapType(_, tv, tn), MapType(rk, rv, rn)) => MapType(rk, withNullsOf(tv, rv), tn || rn)
+    case _ => read
+  }
+
   def sameType(a: DataType, b: DataType): Boolean = (a, b) match {
     case (ArrayType(x, _), ArrayType(y, _)) => sameType(x, y)
     case (MapType(k1, v1, _), MapType(k2, v2, _)) => sameType(k1, k2) && sameType(v1, v2)

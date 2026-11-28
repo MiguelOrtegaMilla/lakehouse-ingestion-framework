@@ -3,6 +3,7 @@ package lakehouse.ingestion.it.bronze
 import java.nio.file.{Files, Path => LocalPath}
 import java.sql.Timestamp
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 import scala.concurrent.duration._
@@ -38,11 +39,13 @@ import lakehouse.ingestion.engine.delta.{
   SchemaChange
 }
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
-import lakehouse.ingestion.logstore.CommitContext
+import lakehouse.ingestion.logstore.coordination.WriterEpoch
+import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.Metadata
+import org.apache.spark.sql.delta.actions.{Metadata, SetTransaction}
 import org.apache.spark.sql.types.{
+  DataType,
   DateType,
   IntegerType,
   LongType,
@@ -585,18 +588,183 @@ final class BronzeWriterSpec
     read(target).schema("v").dataType shouldBe ShortType
   }
 
-  test("a widening, which this version does not make yet, is refused, so that nothing changes") {
-    val target = table("bronze/shop/not-yet")
-    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"))
+  // ---------------------------------------------------------------------------------------------
+  // Under widen (ADR-0025 §3, §4)
+  // ---------------------------------------------------------------------------------------------
 
-    // A widening, which P9.7 makes, a short to an int among them.
-    val widen = policy(onTypeChange = OnTypeChange.Widen)
-    val notWidened = refusal(write(target, batch(orders, 2), typed("2", "70000", "INT"), widen))
-    notWidened.getMessage should include("schema.on_type_change: widen")
-    notWidened.getMessage should include("This version of the engine does not do so yet")
+  private val Widen = policy(onTypeChange = OnTypeChange.Widen)
+
+  /** What a table says of type widening, as the property is set: none, if it is not. */
+  private def typeWideningOf(target: TableLocation): Option[String] =
+    DeltaLog
+      .forTable(spark, target.uri)
+      .update()
+      .metadata
+      .configuration
+      .get(
+        "delta.enableTypeWidening"
+      )
+
+  /** The transactions that the commit of a version names. */
+  private def transactionsIn(target: TableLocation, version: Long): Seq[SetTransaction] =
+    DeltaLog
+      .forTable(spark, target.uri)
+      .getChanges(version)
+      .take(1)
+      .toSeq
+      .flatMap(_._2)
+      .collect { case txn: SetTransaction => txn }
+
+  /** What Delta records on a column of its schema of the changes of its type, from and to. */
+  private def typeChangesOf(target: TableLocation, column: String): Seq[(String, String)] = {
+    val schema = DataType
+      .fromJson(DeltaLog.forTable(spark, target.uri).update().metadata.schemaString)
+      .asInstanceOf[org.apache.spark.sql.types.StructType]
+    val field = schema(column).metadata
+    if (!field.contains("delta.typeChanges")) Nil
+    else
+      field
+        .getMetadataArray("delta.typeChanges")
+        .toSeq
+        .map(change => change.getString("fromType") -> change.getString("toType"))
+  }
+
+  private def featuresOf(target: TableLocation): Set[String] = {
+    val protocol = DeltaLog.forTable(spark, target.uri).update().protocol
+    protocol.readerFeatureNames ++ protocol.writerFeatureNames
+  }
+
+  private def widening(column: String, from: String, to: String): SchemaChange =
+    SchemaChange.Unchanged.copy(widened =
+      Vector(SchemaChange.Widening(column, DataType.fromDDL(from), DataType.fromDDL(to)))
+    )
+
+  test("the first widening turns type widening on, in a commit of its own, before its rows") {
+    val target = table("bronze/shop/widened")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
+    typeWideningOf(target) shouldBe None
+
+    // A short to an int, which Delta would widen by itself without the feature, turns it on.
+    val second = batch(orders, 2)
+    val widened = widening("v", "SMALLINT", "INT")
+    write(target, second, typed("2", "70000", "INT"), Widen) shouldBe
+      Appended(2, conflicts = 0, rows = Some(1), change = widened)
+
+    // Version 1: the property and the protocol that it needs, with no batch in it, by the run.
+    typeWideningOf(target) shouldBe Some("true")
+    val protocol = DeltaLog.forTable(spark, target.uri).update().protocol
+    (protocol.minReaderVersion, protocol.minWriterVersion) shouldBe ((3, 7))
+    protocol.readerFeatureNames should contain("typeWidening")
+    changedTheMetadata(target, 1) shouldBe true
+    transactionsIn(target, 1) shouldBe empty
+    entry(target.uri, 1).runId shouldBe Some(second.run.uuid)
+
+    // Version 2: the rows, which widen the column, and say so. Delta records it on the column.
+    transactionsIn(target, 2).map(_.version) shouldBe Seq(2L)
+    says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, widened).text
+    read(target).schema("v").dataType shouldBe IntegerType
+    typeChangesOf(target, "v") shouldBe Seq("short" -> "integer")
+    read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 7), Row("2", 70000))
+  }
+
+  test("a table that has type widening on widens with no other commit, inside a struct too") {
+    val target = table("bronze/shop/widened-again")
+    def rows(id: String, v: String, of: String): DataFrame =
+      spark.sql(
+        s"SELECT '$id' AS id, CAST($v AS $of) AS v, named_struct('a', CAST($v AS $of)) AS s"
+      )
+    write(target, batch(orders, 1), rows("1", "7", "SMALLINT"), Widen)
+    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
+    versionOf(target.uri) shouldBe 2
+
+    val inStruct = widening("s", "STRUCT<a: SMALLINT>", "STRUCT<a: INT>")
+    write(target, batch(orders, 3), rows("3", "70001", "INT"), Widen) shouldBe
+      Appended(3, conflicts = 0, rows = Some(1), change = inStruct)
+    transactionsIn(target, 3).map(_.version) shouldBe Seq(3L)
+    read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: INT>")
+    read(target).select("id", "s.a").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 7), Row("2", null), Row("3", 70001))
+  }
+
+  test("type widening set off by an operator is not set on again: the widening is refused") {
+    val target = table("bronze/shop/widening-off")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${target.uri}` " +
+          "SET TBLPROPERTIES ('delta.enableTypeWidening' = 'false')"
+      )
+      .collect(): Unit
+
+    val refused = refusal(write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("widen v from SMALLINT to INT")
+    refused.getMessage should include("has type widening set off")
+    refused.getMessage should include("schema.renames")
+    versionOf(target.uri) shouldBe 1
+    typeWideningOf(target) shouldBe Some("false")
     read(target).schema("v").dataType shouldBe ShortType
+  }
+
+  test("a table that the feature was taken off is as one that never widened, unless set off") {
+    val target = table("bronze/shop/widening-dropped")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
+    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
+    def alter(change: String): Unit =
+      spark.sql(s"ALTER TABLE delta.`${target.uri}` $change").collect(): Unit
+
+    // Taken off by an operator, the feature goes with its property (P9.1).
+    alter("DROP FEATURE typeWidening")
+    typeWideningOf(target) shouldBe None
+    featuresOf(target) should not contain "typeWidening"
+
+    // Set off as well, the table keeps it off: a widening is refused, and nothing is committed.
+    alter("SET TBLPROPERTIES ('delta.enableTypeWidening' = 'false')")
+    featuresOf(target) should not contain "typeWidening"
+    val off = versionOf(target.uri)
+    val refused =
+      refusal(write(target, batch(orders, 3), typed("3", "9000000000", "BIGINT"), Widen))
+    refused.getMessage should include("has type widening set off")
+    versionOf(target.uri) shouldBe off
+    read(target).schema("v").dataType shouldBe IntegerType
+
+    // Without the property, the next widening turns the feature on again, as for a table that
+    // never widened: taking the feature off is not enough to keep a source that widens from it.
+    alter("UNSET TBLPROPERTIES ('delta.enableTypeWidening')")
+    write(target, batch(orders, 3), typed("3", "9000000000", "BIGINT"), Widen) shouldBe a[Appended]
+    typeWideningOf(target) shouldBe Some("true")
+    featuresOf(target) should contain("typeWidening")
+    read(target).schema("v").dataType shouldBe LongType
+  }
+
+  test("a run whose epoch another replaced turns no type widening on, and writes nothing") {
+    val target = table("bronze/shop/widened-out-of-turn")
+    val conf = spark.sessionState.newHadoopConf()
+    val key = s"widened-out-of-turn.${UUID.randomUUID()}/bronze"
+    val lost = WriterEpoch(key, 1L)
+    WriterEpochs.announce(conf, lost) shouldBe 1L
+    val first = batch(orders, 1)
+    val zombie = new BronzeWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
+    zombie.write(target, first, typed("1", "7", "SMALLINT"), Widen, Map.empty) shouldBe a[Appended]
+
+    // Another run takes the work over. The run that lost its turn does not know it yet, and its
+    // next batch would widen: the commit that would turn the feature on is refused.
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    val failure = intercept[Throwable](
+      zombie.write(
+        target,
+        batch(orders, 2, first.run),
+        typed("2", "70000", "INT"),
+        Widen,
+        Map.empty
+      )
+    )
+    causesOf(failure).collectFirst { case e: EpochNotInForceException => e.epoch } shouldBe
+      Some(lost)
+    typeWideningOf(target) shouldBe None
     versionOf(target.uri) shouldBe 0
-    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+    read(target).schema("v").dataType shouldBe ShortType
   }
 
   // ---------------------------------------------------------------------------------------------

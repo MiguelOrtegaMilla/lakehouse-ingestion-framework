@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.ingestion
 
 import java.nio.file.{Files, Paths}
+import java.time.{Clock, ZoneOffset}
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -9,19 +10,27 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import io.circe.Json
 import io.delta.storage.HDFSLogStore
+import io.delta.tables.DeltaTable
+import lakehouse.ingestion.core.config.Read.{Obj, Result}
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.connector._
+import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.control.{ControlDatabase, Runs}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite.EmptyCommit
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{BootstrappedPostgres, ProxiedPostgres}
+import lakehouse.ingestion.it.support.{BootstrappedPostgres, Died, ProxiedPostgres}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, PostgresLogStore}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.Protocol
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -239,6 +248,164 @@ final class FailureClassesSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Type widening, turned on by the first widening (ADR-0025 §4)
+  // ---------------------------------------------------------------------------------------------
+
+  import FailureClassesSpec._
+
+  private val widenings = new WideningConnector
+
+  /**
+   * A source of numbers whose column `v` is a short in its first batch and an int after it, under
+   * `widen`: a kind of its own (RNF-04), since no source of the framework has both types and
+   * records set apart.
+   *
+   * @param rejected how many records each batch after the first sets apart
+   */
+  private def wideningSource(
+      rejected: Int,
+      share: String = "0.5",
+      id: String = newSourceId().value
+  ) =
+    Source
+      .load(
+        s"$id.yaml",
+        s"""id: $id
+           |connector: { type: widening, rejected: $rejected }
+           |load: { mode: full }
+           |targets: { bronze: { table: bronze/${id.replace('.', '/')} } }
+           |quality: { max_rejected_ratio: $share }
+           |schema: { on_type_change: widen }
+           |""".stripMargin,
+        ConnectorRegistry(widenings).kinds
+      )
+      .value
+      .value
+
+  private def wideningService(): IngestionService =
+    new IngestionService(
+      database,
+      ConnectorRegistry(widenings),
+      spark,
+      lakeRoot,
+      timing,
+      retries,
+      Clock.fixed(Now, ZoneOffset.UTC)
+    )
+
+  private def typeWideningOf(of: Source): Option[String] =
+    DeltaLog
+      .forTable(spark, bronze(of).uri)
+      .update()
+      .metadata
+      .configuration
+      .get(
+        "delta.enableTypeWidening"
+      )
+
+  private def typeOf(of: Source): String =
+    spark.read.format("delta").load(bronze(of).uri).schema("v").dataType.sql
+
+  /** The operations of the commits of the table of Bronze of a source, by version. */
+  private def operationsOf(of: Source): Seq[(Long, String)] =
+    DeltaTable
+      .forPath(spark, bronze(of).uri)
+      .history()
+      .select("version", "operation")
+      .collect()
+      .map(row => row.getLong(0) -> row.getString(1))
+      .sortBy(_._1)
+      .toSeq
+
+  test("a batch that would widen and sets apart too many records leaves its table as it was") {
+    val source = wideningSource(rejected = 3)
+    ingested(launch(source, wideningService()))
+
+    // The threshold is looked at before the batch is written, and type widening is turned on
+    // only by the write: nothing of the table changes for a batch that is not written.
+    val said = failed(launch(source, wideningService()), FailureClass.Data)
+    said should include("quality.max_rejected_ratio")
+    batchesOf(source) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+    quarantinedOf(source).map(_._1) shouldBe Seq(2L, 2L, 2L)
+    tableVersion(source) shouldBe 0L
+    typeWideningOf(source) shouldBe None
+    typeOf(source) shouldBe "SMALLINT"
+
+    // Let through by its owner, the same batch is written, and widens its column.
+    val letThrough = wideningSource(rejected = 3, share = "0.9", id = source.id.value)
+    ingested(launch(letThrough, wideningService())).batch shouldBe batchId(source, 2)
+    typeWideningOf(source) shouldBe Some("true")
+    typeOf(source) shouldBe "INT"
+    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "SET TBLPROPERTIES", "WRITE")
+  }
+
+  test("type widening that another writer turns on as a run turns it on is looked at again") {
+    val source = wideningSource(rejected = 0)
+    ingested(launch(source, wideningService()))
+    val before = DeltaLog.forTable(spark, bronze(source).uri).update()
+
+    // Before the commit that turns it on takes its version, another writer takes it, with the
+    // feature and the property: a LogStore of its own, in a thread of its own.
+    def turnedOnByAnother(version: Path): Unit = Await.result(
+      Future {
+        // As Delta turns it on for a table of the legacy protocol (DeltaSchemaContractSpec).
+        before.protocol shouldBe Protocol(1, 2)
+        val protocol = Protocol(
+          3,
+          7,
+          Some(Set("typeWidening")),
+          Some(Set("appendOnly", "invariants", "typeWidening"))
+        )
+        val metadata = before.metadata.copy(configuration =
+          before.metadata.configuration.updated("delta.enableTypeWidening", "true")
+        )
+        val hadoopConf = spark.sessionState.newHadoopConf()
+        new PostgresLogStore(hadoopConf).write(
+          version,
+          Iterator(EmptyCommit, protocol.json, metadata.json).asJava,
+          false,
+          hadoopConf
+        )
+      },
+      1.minute
+    )
+    HookedLogStore.runAt(LogPoint.BeforeInsert, times = 1)(inTheLogOf(source))(turnedOnByAnother)
+    val done =
+      try ingested(launch(source, wideningService()))
+      finally HookedLogStore.disarm()
+
+    // The run looked at the table again, found the feature on, and turned nothing on itself: the
+    // commit after the other's is that of its rows.
+    done.batch shouldBe batchId(source, 2)
+    done.counts.writeConflicts shouldBe Some(1)
+    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "Manual Update", "WRITE")
+    typeOf(source) shouldBe "INT"
+  }
+
+  test("a run that dies after it turned type widening on leaves the next to widen, with no other") {
+    val source = wideningSource(rejected = 0)
+    ingested(launch(source, wideningService()))
+
+    // The commit that turns it on is made; the run dies as the commit of its rows is to be.
+    val commits = new AtomicInteger
+    HookedLogStore.runAt(LogPoint.BeforeInsert, times = 2)(inTheLogOf(source)) { _ =>
+      if (commits.incrementAndGet() == 2) throw new Died
+    }
+    try intercept[Died](launch(source, wideningService()))
+    finally HookedLogStore.disarm()
+    expire(source)
+    typeWideningOf(source) shouldBe Some("true")
+    typeOf(source) shouldBe "SMALLINT"
+    batchesOf(source) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+
+    // The feature on with nothing widened changes no value. The next run finds it on, and widens.
+    val done = ingested(launch(source, wideningService()))
+    done.batch shouldBe batchId(source, 2)
+    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "SET TBLPROPERTIES", "WRITE")
+    typeOf(source) shouldBe "INT"
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // The control plane
   // ---------------------------------------------------------------------------------------------
 
@@ -325,5 +492,71 @@ final class FailureClassesSpec
 
     ingested(launch(orders))
     assertLedger(orders)
+  }
+}
+
+object FailureClassesSpec {
+
+  final case class Widening(rejected: Int) extends ConnectorConfig {
+    override def kind: String = WideningKind.name
+    override def canonical: Json = Json.obj("rejected" -> Json.fromInt(rejected))
+    override def origin: Seq[String] = Nil
+  }
+
+  object WideningKind extends ConnectorKind {
+    override val name = "widening"
+    override val loads: Set[Load.Mode] = Set(Load.Mode.Full)
+    override def read(section: Obj): Result[ConnectorConfig] =
+      section.orElse("rejected", 0)(_.integer(0, 1000)).map(Widening(_))
+  }
+
+  /**
+   * A plan is the number of a batch, after that of the last. Its rows are one column `v`: a
+   * short in the first batch, an int after it; with `rejected` records set apart in each batch
+   * after the first, as a read of files sets apart those that it cannot parse.
+   */
+  final class WideningConnector extends SourceConnector[Widening] {
+
+    override val kind: ConnectorKind = WideningKind
+
+    override def plan(source: Source, config: Widening, context: PlanContext): Option[Json] = {
+      val last = context.watermark.flatMap(_.asNumber).flatMap(_.toLong).getOrElse(0L)
+      Some(Json.obj("version" -> Json.fromInt(1), "batch" -> Json.fromLong(last + 1)))
+    }
+
+    override def read(
+        source: Source,
+        config: Widening,
+        plan: Json,
+        context: ReadContext
+    ): ReadResult = {
+      val batch = batchOf(source, plan)
+      val rows =
+        if (batch == 1) context.spark.sql("SELECT CAST(7 AS SMALLINT) AS v")
+        else context.spark.sql(s"SELECT CAST(${70000 + batch} AS INT) AS v")
+      val apart = Option.when(batch > 1 && config.rejected > 0)(
+        records(context.spark, batch, config.rejected)
+      )
+      ReadResult.Kept(rows, apart)
+    }
+
+    override def progress(source: Source, config: Widening, plan: Json): Progress =
+      Progress(watermark = Some(Json.fromLong(batchOf(source, plan))), files = None)
+
+    private def records(spark: SparkSession, batch: Long, count: Int): DataFrame =
+      spark.sql(
+        (1 to count)
+          .map(i =>
+            s"SELECT 'widening/$batch' AS ${EngineColumns.SourceFile}, 'not a row $i' AS " +
+              ReadResult.Record
+          )
+          .mkString(" UNION ALL ")
+      )
+
+    private def batchOf(source: Source, plan: Json): Long =
+      plan.hcursor
+        .get[Long]("batch")
+        .toOption
+        .getOrElse(throw RunFailedException.permanent(s"the plan of ${source.id} has no batch"))
   }
 }

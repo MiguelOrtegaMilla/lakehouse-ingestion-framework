@@ -36,11 +36,12 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  *
  * '''The rows are held to their table by the schema policy of their source''' (ADR-0025), at each
  * attempt of the write and against the table as it is then (`SchemaDecision`): renamed, cast to
- * the types of the table, with the columns that the policy adds, and nothing in those that the
- * read lacks. The values of the columns that the policy rescues are in `_rescued_data`, which
- * the policy alone fills. What they change of the table is merged into its schema in the commit
- * of the rows, and recorded there. Rows that the policy refuses are a permanent failure that
- * names each reason and the ways on, with nothing written.
+ * the types of the table or to the wider types that the policy widens them to, with the columns
+ * that the policy adds, and nothing in those that the read lacks. The values of the columns
+ * that the policy rescues are in `_rescued_data`, which the policy alone fills. What they change
+ * of the table is merged into its schema in the commit of the rows, and recorded there. Rows that
+ * the policy refuses are a permanent failure that names each reason and the ways on, with nothing
+ * written.
  *
  * '''The write is an append that Delta makes idempotent''', inside the context of the run
  * (`BatchAppend`).
@@ -86,7 +87,6 @@ final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: Co
         SchemaDecision.decide(Seq(read), schema, policy, declared) match {
           case Left(refusal) => throw refused(table, batch, refusal)
           case Right(adjustment) =>
-            notYetMade(table, batch, adjustment).foreach(throw _)
             BatchAppend.Shaped(
               withEngineColumns(adjusted(rows, adjustment), batch),
               adjustment.change
@@ -189,29 +189,6 @@ object BronzeWriter {
         "rename gives a column another name (schema.renames), or, for a source of files, the " +
         "file is taken out of its landing zone, which gives the batch up"
     )
-
-  /**
-   * What the policy decides and this version of the engine does not do yet: a widening of a type
-   * (P9.7). Refused, as every change was before, so that no type is widened without a word.
-   */
-  private def notYetMade(
-      table: TableLocation,
-      batch: BronzeBatch,
-      adjustment: SchemaDecision.Adjustment
-  ): Option[RunFailedException] = {
-    val change = adjustment.change
-    val pending =
-      change.widened.map(w =>
-        s"the column ${w.column} is ${w.from.sql} in the table and ${w.to.sql} in the read, " +
-          "which the policy of the source widens (schema.on_type_change: widen)"
-      )
-    Option.when(pending.nonEmpty)(
-      RunFailedException.permanent(
-        s"the table at ${table.uri} does not take the rows of ${batch.id}, and nothing was " +
-          s"written: ${pending.mkString("; ")}. This version of the engine does not do so yet"
-      )
-    )
-  }
 
   private def withEngineColumns(rows: DataFrame, batch: BronzeBatch): DataFrame =
     rows.select(
