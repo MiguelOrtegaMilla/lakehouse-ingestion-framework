@@ -276,7 +276,12 @@ final class JdbcSourceConnector(secrets: SecretResolver)
         }: _*)
     }
 
-    ReadResult.OnePass(rows(FetchSize), probe = rows(fetch = 1))
+    val all = rows(FetchSize)
+    ReadResult.OnePass(
+      all,
+      probe = rows(fetch = 1),
+      parts = Vector(SchemaDecision.Part.Whole(s"the table ${config.table}", all.schema))
+    )
   }
 
   /**

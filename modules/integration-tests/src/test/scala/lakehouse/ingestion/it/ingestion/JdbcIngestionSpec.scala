@@ -981,7 +981,9 @@ final class JdbcIngestionSpec
     }
     val refused = failed(launch(retyped, reading()))
     refused.failure shouldBe FailureClass.Permanent
-    refused.message should include("the column qty is INT in the table and STRING in the read of")
+    refused.message should include(
+      "the column qty is INT in the table and STRING in the table public.retyped"
+    )
     refused.message should include("no widening that the engine makes")
     refused.message should include("schema.renames")
     batchesOf(retyped) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))

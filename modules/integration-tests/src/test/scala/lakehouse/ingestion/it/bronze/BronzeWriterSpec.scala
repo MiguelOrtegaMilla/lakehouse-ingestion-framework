@@ -29,6 +29,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
 import lakehouse.ingestion.engine.delta.{
@@ -52,6 +53,7 @@ import org.apache.spark.sql.types.{
   ShortType,
   StringType,
   StructField,
+  StructType,
   TimestampNTZType,
   TimestampType
 }
@@ -103,9 +105,10 @@ final class BronzeWriterSpec
       batch: BronzeBatch,
       rows: DataFrame,
       policy: SchemaPolicy = SchemaPolicy.Default,
-      declared: Map[String, ColumnSpec] = Map.empty
+      declared: Map[String, ColumnSpec] = Map.empty,
+      parts: Vector[Part] = Vector.empty
   ): BatchAppend.Result =
-    writerOf(batch).write(table, batch, rows, policy, declared)
+    writerOf(batch).write(table, batch, rows, policy, declared, parts)
 
   /** Rows as a read of text gives them: every column a string. */
   private def rows(values: (String, String)*): DataFrame = {
@@ -277,7 +280,8 @@ final class BronzeWriterSpec
         batch(returns, 1),
         rows("1" -> "10"),
         SchemaPolicy.Default,
-        Map.empty
+        Map.empty,
+        Vector.empty
       )
   }
 
@@ -356,7 +360,8 @@ final class BronzeWriterSpec
       second,
       rows("2" -> "20"),
       SchemaPolicy.Default,
-      Map.empty
+      Map.empty,
+      Vector.empty
     ) shouldBe Appended(
       1,
       conflicts = 0,
@@ -746,7 +751,15 @@ final class BronzeWriterSpec
     WriterEpochs.announce(conf, lost) shouldBe 1L
     val first = batch(orders, 1)
     val zombie = new BronzeWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
-    zombie.write(target, first, typed("1", "7", "SMALLINT"), Widen, Map.empty) shouldBe a[Appended]
+    zombie.write(
+      target,
+      first,
+      typed("1", "7", "SMALLINT"),
+      Widen,
+      Map.empty,
+      Vector.empty
+    ) shouldBe
+      a[Appended]
 
     // Another run takes the work over. The run that lost its turn does not know it yet, and its
     // next batch would widen: the commit that would turn the feature on is refused.
@@ -757,7 +770,8 @@ final class BronzeWriterSpec
         batch(orders, 2, first.run),
         typed("2", "70000", "INT"),
         Widen,
-        Map.empty
+        Map.empty,
+        Vector.empty
       )
     )
     causesOf(failure).collectFirst { case e: EpochNotInForceException => e.epoch } shouldBe
@@ -971,6 +985,33 @@ final class BronzeWriterSpec
     read(target).select("email").where(col("id") === "2").head().getString(0) shouldBe
       "ann@example.com"
     rescuedIn(target) shouldBe Seq("1" -> null, "2" -> null)
+  }
+
+  test("the parts of a read are what the decision compares, and a refusal names the file") {
+    val target = table("bronze/shop/by-parts")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    // Two files of JSON: one with the column of the table under another case, and one with a
+    // column that the table does not have. The read gives the column once, under its first
+    // spelling; the table keeps its own, and the new one is refused under fail, by its file.
+    def sparse(file: String, names: String*): Part =
+      Part.Sparse(s"the file $file", StructType(names.map(StructField(_, StringType))))
+    val rowsRead =
+      Seq(("2", "20", null: String), ("3", null: String, "late")).toDF("id", "AMOUNT", "note")
+    val parts = Vector(sparse("a.json", "id", "AMOUNT"), sparse("b.json", "id", "note"))
+    val refused =
+      refusal(write(target, batch(returns, 2), rowsRead, policy(OnNewColumn.Fail), parts = parts))
+    refused.getMessage should include(
+      "the column note (STRING) of the file b.json is not in the table"
+    )
+
+    // Under add, the column of the table is written under the spelling of the table.
+    write(target, batch(returns, 2), rowsRead, parts = parts) shouldBe a[Appended]
+    read(target).columns.toSeq.filterNot(_.startsWith("_")) shouldBe Seq("id", "amount", "note")
+    read(target).select("id", "amount", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", "10", null), Row("2", "20", null), Row("3", null, "late"))
   }
 
   test("a rename gives a column of the source its name in Bronze") {

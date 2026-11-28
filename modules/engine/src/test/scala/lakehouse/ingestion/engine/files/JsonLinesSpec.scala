@@ -64,30 +64,50 @@ final class JsonLinesSpec extends AnyFunSuite with Matchers with OptionValues {
   }
 
   test("a field twice at the first level is set apart, by its name and no value") {
-    JsonLines.of("""{"id":"1","id":"2"}""") shouldBe Line.DuplicateField("id")
+    JsonLines.of("""{"id":"1","id":"2"}""") shouldBe Line.DuplicateField("id", "id")
     // The first name written twice, and the field twice before the text after it.
-    JsonLines.of("""{"a":1,"b":2,"b":3,"a":4} x""") shouldBe Line.DuplicateField("b")
-    JsonLines.detail(Line.DuplicateField("id")) shouldBe
+    JsonLines.of("""{"a":1,"b":2,"b":3,"a":4} x""") shouldBe Line.DuplicateField("b", "b")
+    JsonLines.detail(Line.DuplicateField("id", "id")) shouldBe
       Some("the field 'id' twice, at the first level of the record")
     // A long name is cut in the detail; the record keeps it whole.
-    JsonLines.detail(Line.DuplicateField("n" * 300)).getOrElse("").length should be < 300
+    JsonLines.detail(Line.DuplicateField("n" * 300, "n" * 300)).getOrElse("").length should be < 300
   }
 
   test("a long name is cut by its characters in the detail, and never inside one") {
     // 201 characters, the 200th of them outside the first plane: a pair of surrogates.
     val pair = new String(Character.toChars(0x1f600))
-    val detail = JsonLines.detail(Line.DuplicateField("a" * 199 + pair + "b")).value
+    val detail =
+      JsonLines.detail(Line.DuplicateField("a" * 199 + pair + "b", "a" * 199 + pair + "b")).value
     detail shouldBe s"the field '${"a" * 199}$pair…' twice, at the first level of the record"
     detail.codePoints().toArray.exists(Character.getType(_) == Character.SURROGATE) shouldBe false
     // A name of 200 characters is kept whole.
-    JsonLines.detail(Line.DuplicateField("a" * 199 + pair)).value should include(s"$pair'")
+    JsonLines.detail(Line.DuplicateField("a" * 199 + pair, "a" * 199 + pair)).value should include(
+      s"$pair'"
+    )
+  }
+
+  test("two fields whose names differ only in their case are set apart, by both names") {
+    // Spark and Delta take them for one column, whose value would be one of the two.
+    JsonLines.of("""{"id":"1","Email":"a","email":"b"}""") shouldBe
+      Line.DuplicateField("Email", "email")
+    JsonLines
+      .of("""{"ID":"1","x":"2","Id":"3","id":"4"}""") shouldBe Line.DuplicateField("ID", "Id")
+    JsonLines.detail(Line.DuplicateField("Email", "email")) shouldBe Some(
+      "the fields 'Email' and 'email', which differ only in their case, at the first level of " +
+        "the record"
+    )
+    // A name with a line feed in it is said by its escape.
+    JsonLines.detail(Line.DuplicateField("a\nb", "A\nB")).value should not include "\n"
   }
 
   test("a field twice inside an object of the record is kept: Bronze keeps the object as text") {
     fields("""{"id":"1","customer":{"name":"a","name":"b"}}""") shouldBe
       Vector("id" -> "1", "customer" -> """{"name":"a","name":"b"}""")
-    // Fields that differ only in their case are two names here: the read refuses them (P9).
-    fields("""{"id":"1","ID":"2"}""").map(_._1) shouldBe Vector("id", "ID")
+    // Inside an object, fields that differ only in their case are the object's, as its text.
+    fields("""{"id":"1","o":{"x":1,"X":2}}""") shouldBe Vector(
+      "id" -> "1",
+      "o" -> """{"x":1,"X":2}"""
+    )
   }
 
   test("a line that is no whole object is no record, and is set apart as one") {

@@ -15,6 +15,7 @@ import io.circe.Json
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, LandedFile}
+import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing, LineLengths}
@@ -616,11 +617,12 @@ final class FileSourceConnectorSpec
 
     val result = ingest(root, source("json"))
 
+    // In the order in which the records first have the fields (ADR-0025 §6).
     result.rows.columns.toSeq shouldBe
-      Seq("amount", "customer", "id", "tags", "vip", "_source_file", "_rescued_data")
+      Seq("id", "amount", "tags", "customer", "vip", "_source_file", "_rescued_data")
     rows(result.rows.drop("_source_file", "_rescued_data")) shouldBe Seq(
-      Row("10.50", null, "1", """["x","y"]""", null),
-      Row(null, """{"name":"Bea"}""", "2", null, "true")
+      Row("1", "10.50", """["x","y"]""", null, null),
+      Row("2", null, null, """{"name":"Bea"}""", "true")
     )
     rows(result.unparsed.value) shouldBe Seq(
       Row("shop/orders/a.json", "not json", "unparsed", null)
@@ -699,29 +701,63 @@ final class FileSourceConnectorSpec
       Seq(Row(1L, "x", "shop/orders/a.parquet"))
   }
 
-  test("fields of JSON that differ only in their case fail the batch: no value is lost") {
-    // In two files, or in two records of one: Spark would read them as one column, and leave
-    // the values under one of the two names out, without a word.
+  test("fields of JSON that differ only in their case are one column, under the first spelling") {
+    // In two files: under the spelling of the first file of the plan that has the field, with
+    // the value of each record under whichever it has; each file a part, as it spells it.
     val files = landingZone()
     drop(files, "a.json", """{"id":"1"}""" + "\n")
     drop(files, "b.json", """{"ID":"2"}""" + "\n")
-    val said = refused(ingest(files, source("json")))
-    said should (include("'ID' and 'id'") and include("only in their case"))
-    said should include("Nothing was written")
+    val two = ingest(files, source("json"))
+    two.rows.columns.toSeq shouldBe Seq("id", "_source_file", "_rescued_data")
+    rows(two.rows.select("id")) shouldBe Seq(Row("1"), Row("2"))
+    two.parts shouldBe Vector(
+      Part.Sparse("the file shop/orders/a.json", StructType(Seq(StructField("id", StringType)))),
+      Part.Sparse("the file shop/orders/b.json", StructType(Seq(StructField("ID", StringType))))
+    )
 
+    // In two records of one file: under the spelling of its first record, in the order in which
+    // the records first have the fields.
     val records = landingZone()
     drop(
       records,
       "a.json",
-      """{"id":"1","amount":"5"}""" + "\n" + """{"Id":"2","AMOUNT":"7"}""" + "\n"
+      """{"id":"1","amount":"5"}""" + "\n" + """{"AMOUNT":"7","Id":"2","note":"n"}""" + "\n"
     )
-    refused(ingest(records, source("json"))) should
-      (include("'AMOUNT' and 'amount'") and include("'Id' and 'id'"))
+    val one = ingest(records, source("json"))
+    one.rows.columns.toSeq shouldBe Seq("id", "amount", "note", "_source_file", "_rescued_data")
+    rows(one.rows.select("id", "amount", "note")) shouldBe
+      Seq(Row("1", "5", null), Row("2", "7", "n"))
 
-    // In one record: Spark refuses such columns itself, with an error that says no class.
+    // In one record: Spark and Delta take the two for one column, and the record is set apart.
     val record = landingZone()
-    drop(record, "a.json", """{"id":"1","Id":"2"}""" + "\n")
-    refused(ingest(record, source("json"))) should include("'Id' and 'id'")
+    drop(record, "a.json", """{"id":"1","Id":"2"}""" + "\n" + """{"id":"3"}""" + "\n")
+    val apart = ingest(record, source("json"))
+    rows(apart.rows.select("id")) shouldBe Seq(Row("3"))
+    rows(apart.unparsed.value) shouldBe Seq(
+      Row(
+        "shop/orders/a.json",
+        """{"id":"1","Id":"2"}""",
+        "duplicate_field",
+        "the fields 'id' and 'Id', which differ only in their case, at the first level of the " +
+          "record"
+      )
+    )
+  }
+
+  test("a record of JSON with two names that a rename makes one column fails its batch") {
+    // Its two values would be one column, and the renames are the configuration's: the record
+    // is not set apart, which a replay under other renames would not do (ADR-0025 §9).
+    val root = landingZone()
+    drop(
+      root,
+      "a.json",
+      """{"id":"1","cust":"ann"}""" + "\n" + """{"id":"2","cust":"bea","Customer":"b"}""" + "\n"
+    )
+    val said = refused(ingest(root, source("json", schema = "renames: { cust: customer }")))
+    said should include("a record of the file shop/orders/a.json has the fields cust and Customer")
+    said should include("which schema.renames makes one column of Bronze")
+    // Without the rename, the two are two columns.
+    ingest(root, source("json")).rows.columns.toSeq.take(3) shouldBe Seq("id", "cust", "Customer")
   }
 
   test("a record of JSON with a field twice at its first level is set apart, by its name") {

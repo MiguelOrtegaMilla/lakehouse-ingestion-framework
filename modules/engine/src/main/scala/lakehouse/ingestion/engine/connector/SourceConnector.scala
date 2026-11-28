@@ -9,6 +9,7 @@ import io.circe.Json
 import lakehouse.ingestion.core.config.{ConnectorConfig, ConnectorKind, RelativePath, Source}
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.core.watermark.BackfillRange
+import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
@@ -335,6 +336,14 @@ sealed trait ReadResult {
    * name in Bronze, by its rename (`ReadNames`, ADR-0025, as built P9.8).
    */
   def rows: DataFrame
+
+  /**
+   * What the rows were read from, part by part, as the schema policy of the source holds them
+   * to their table (`SchemaDecision.Part`, ADR-0025 §7): each with what it is, for the messages
+   * ("the file shop/orders/a.json"), and the columns of the source that it has, under their names
+   * in `rows`. None, for rows that are one part: the writer takes them as the read of their batch.
+   */
+  def parts: Vector[SchemaDecision.Part]
 }
 
 object ReadResult {
@@ -353,7 +362,11 @@ object ReadResult {
    *   `_error_detail`, both text. Without them a record is one that could not be parsed. None for
    *   a source whose records are never text to parse, as a file of Parquet
    */
-  final case class Kept(rows: DataFrame, unparsed: Option[DataFrame]) extends ReadResult
+  final case class Kept(
+      rows: DataFrame,
+      unparsed: Option[DataFrame],
+      parts: Vector[SchemaDecision.Part] = Vector.empty
+  ) extends ReadResult
 
   /**
    * Rows that are read from the source each time they are gone over: a table of a database,
@@ -373,7 +386,11 @@ object ReadResult {
    *   cost to the source: the engine takes one row of it (`head(1)`), and no more. It is
    *   `rows`, for a connector that has no cheaper way
    */
-  final case class OnePass(rows: DataFrame, probe: DataFrame) extends ReadResult
+  final case class OnePass(
+      rows: DataFrame,
+      probe: DataFrame,
+      parts: Vector[SchemaDecision.Part] = Vector.empty
+  ) extends ReadResult
 
   /** The column of an unparsed record that has its text, as it was in the source. */
   val Record = "_record"

@@ -5,6 +5,7 @@ import java.nio.file.{Path, Paths}
 import java.util.Locale
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
@@ -24,6 +25,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control.Quarantine
 import lakehouse.ingestion.core.files.FilePlanner.{NothingNew, Planned}
 import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, FilePlanner, LandedFile, ReadAs}
+import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
   PlanContext,
@@ -37,7 +39,16 @@ import lakehouse.ingestion.engine.connector.{
 }
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.expressions.UserDefinedFunction
-import org.apache.spark.sql.functions.{col, explode, lit, udf}
+import org.apache.spark.sql.functions.{
+  coalesce,
+  col,
+  lit,
+  min,
+  monotonically_increasing_id,
+  posexplode,
+  struct,
+  udf
+}
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, SparkSession}
 import org.slf4j.LoggerFactory
@@ -296,13 +307,14 @@ final class FileSourceConnector(
     if (cannot.nonEmpty) throw unreadableAs(config, as, cannot)
 
     if (as.format == FileConnectorConfig.Format.Parquet)
-      ReadResult.Kept(read.rows, unparsed = None)
+      ReadResult.Kept(read.rows, unparsed = None, parts = read.parts)
     else
       ReadResult.Kept(
         // The column that stood for the columns of a batch that has none goes with it. A
         // column of the source is kept, whatever it is named.
         rows = read.rows.filter(col(Unparsed).isNull).drop(Unparsed +: read.placeholder.toSeq: _*),
-        unparsed = Some(unparsedOf(read))
+        unparsed = Some(unparsedOf(read)),
+        parts = read.parts
       )
   }
 
@@ -427,7 +439,8 @@ final class FileSourceConnector(
     if (as.format == FileConnectorConfig.Format.Json) {
       val locations = paths.map(path => s"file:$path")
       linesWithin(spark, each, locations)
-      jsonOf(spark, locations, sourceFileOf, renames)
+      val inOrder = each.map { case (file, _) => s"${directory.value}/${file.name.value}" }
+      jsonOf(spark, locations, sourceFileOf, inOrder, renames)
     } else kept(config, readable(spark, as, paths, sourceFileOf, renames))
   }
 
@@ -472,29 +485,64 @@ final class FileSourceConnector(
    * The lines of the files of a batch of JSON, read as text once and kept, each read as a record
    * by Jackson, as Spark's reader of files would read it (`JsonLines`): a blank line is passed
    * over, as Spark passes over it; a record is a row; and every other line is set apart, with
-   * why. The columns are the names of the first level of the records, each as it was written.
+   * why, a record with two fields that differ only in their case among them.
+   *
+   * '''The columns''' are the names of the first level of the records (ADR-0025 §6, §7): each
+   * once, case aside, under the first spelling that the plan has (the first file of the plan that
+   * has it, and in it the first record), in the order in which the records first have them. Its
+   * value is that of whichever spelling a record has. Each file is a part of the read whose
+   * records each have some of its columns (`SchemaDecision.Part.Sparse`), with the names as the
+   * file has them, for the decision of the write, which takes the spelling of the table where
+   * there is one.
+   *
+   * @param inOrder the files of the plan, as `_source_file` names each, in its order
+   * @throws RunFailedException a permanent failure, for a record with two names that
+   *   `schema.renames` makes one column: one of its values would be left out
    */
   private def jsonOf(
       spark: SparkSession,
       locations: Seq[String],
       sourceFileOf: Map[String, String],
+      inOrder: Vector[String],
       renames: Map[String, SqlIdentifier]
   ): Reading = {
     val text = everyFile(spark.read).text(locations: _*)
-    val file = text.metadataColumn(FileMetadata).getField("file_path")
+    val metadata = text.metadataColumn(FileMetadata)
     val lines = text
-      .select(col("value").as(Line), ofItsFile(sourceFileOf)(file).as(SourceFile))
+      .select(
+        col("value").as(Line),
+        ofItsFile(sourceFileOf)(metadata.getField("file_path")).as(SourceFile),
+        // Where a line is in its file: the split that has it, and its place among the rows of
+        // the task that reads the split, which has them in the order of the file.
+        metadata.getField("file_block_start").as(Block),
+        monotonically_increasing_id().as(Order)
+      )
       .withColumn(Look, lookedAt(col(Line)))
       .filter(col(s"$Look.kind") =!= Kind.Blank)
       .localCheckpoint(eager = true)
 
-    val columns = inTheRead(fieldsOfJson(lines), renames)
+    val ofEachFile = fieldsOfJson(lines, inOrder)
+    val spellings = ofEachFile.flatMap(_._2).distinct
+    val inTheirNames = inTheRead(spellings, renames).toMap
+    oneOfARename(lines, renames)
+    // Each name of the read once, case aside, under the first, with each spelling that is it.
+    val folded = mutable.LinkedHashMap.empty[String, (String, Vector[String])]
+    spellings.foreach { spelling =>
+      val name = inTheirNames(spelling)
+      folded.updateWith(name.toLowerCase(Locale.ROOT)) {
+        case Some((first, all)) => Some(first -> (all :+ spelling))
+        case None => Some(name -> Vector(spelling))
+      }
+    }
     val kind = col(s"$Look.kind")
     val values = col(s"$Look.values")
     val rows = lines
       .filter(kind === Kind.Record)
       .select(
-        columns.map { case (name, inTheRead) => values.getItem(name).as(inTheRead) } ++ Seq(
+        folded.values.toSeq.map {
+          case (name, Vector(spelling)) => values.getItem(spelling).as(name)
+          case (name, all) => coalesce(all.map(values.getItem): _*).as(name)
+        } ++ Seq(
           lit(null).cast(StringType).as(Unparsed),
           col(SourceFile),
           lit(null).cast(StringType).as(EngineColumns.RescuedData)
@@ -508,8 +556,55 @@ final class FileSourceConnector(
         kind.as(ReadResult.ErrorType),
         col(s"$Look.detail").as(ReadResult.ErrorDetail)
       )
-    Reading(rows, placeholder = None, apart = Some(apart))
+    val parts = ofEachFile.map { case (file, names) =>
+      SchemaDecision.Part.Sparse(
+        s"the file $file",
+        StructType(names.map(inTheirNames).distinct.map(StructField(_, StringType)))
+      )
+    }
+    Reading(rows, placeholder = None, apart = Some(apart), parts = parts)
   }
+
+  /**
+   * Whether a record has two names that `schema.renames` makes one column of Bronze: a name and
+   * its rename's new name, or two old names of one new name, case aside. One of the two values
+   * would be left out, so the batch fails, and the record is not set apart: what is set apart is
+   * the read's, and the renames are the configuration's, which a replay may change (ADR-0025 §9).
+   *
+   * @throws RunFailedException a permanent failure, for the first such record found
+   */
+  private def oneOfARename(lines: DataFrame, renames: Map[String, SqlIdentifier]): Unit =
+    if (renames.nonEmpty) {
+      val toBronze = renames.map { case (old, to) => old -> to.value }
+      val together = udf { (names: Seq[String]) =>
+        names
+          .map(name => (name, toBronze.getOrElse(name, name).toLowerCase(Locale.ROOT)))
+          .groupBy(_._2)
+          .values
+          .collectFirst {
+            case same if same.size > 1 && same.exists(n => toBronze.contains(n._1)) =>
+              same.map(_._1)
+          }
+          .orNull
+      }
+      lines
+        .filter(col(s"$Look.kind") === Kind.Record)
+        .select(col(SourceFile), together(col(s"$Look.names")).as(Name))
+        .filter(col(Name).isNotNull)
+        .limit(1)
+        .collect()
+        .headOption
+        .foreach { row =>
+          val names = row.getSeq[String](1).map(Text.printable)
+          throw RunFailedException.permanent(
+            s"a record of the file ${Text.printable(row.getString(0))} has the fields " +
+              s"${names.mkString(" and ")}, which schema.renames makes one column of Bronze: " +
+              "one of their values would be left out. Nothing was written: the batch stays " +
+              "planned, and is written once the renames do not make them one, or the records " +
+              "have one of them"
+          )
+        }
+    }
 
   /**
    * The files of a plan whose bytes are not of the encoding that they were read by, each with
@@ -836,43 +931,36 @@ final class FileSourceConnector(
   }
 
   /**
-   * The fields of the records of a batch of JSON, each as it was written: the names of the
-   * first level of each record, as the look at its line found them, and in the order of their
-   * names, as Spark's inference orders them.
+   * The fields of the records of each file of a batch of JSON, each as it was written: the names
+   * of the first level of its records, in the order in which they first have them, by the place
+   * of a line in its file and of the name in its record. A file that has no record has none.
    *
-   * Spark and Delta tell the names of columns apart without their case, and Spark's reader
-   * finds a field of a line by its name, with its case: two fields that differ only in it would
-   * be one column, under one of the two names, and the values under the other would be left out
-   * of the row, of what is set apart, and of every count. So the two are found here, and refused.
-   *
-   * @throws RunFailedException a permanent failure, for fields that differ only in their case
+   * @param inOrder the files of the plan, in its order
    */
-  private def fieldsOfJson(lines: DataFrame): Seq[String] = {
-    val fields = lines
+  private def fieldsOfJson(
+      lines: DataFrame,
+      inOrder: Vector[String]
+  ): Vector[(String, Vector[String])] = {
+    val first = lines
       .filter(col(s"$Look.kind") === Kind.Record)
-      .select(explode(col(s"$Look.names")).as(Name))
-      .distinct()
-      .collect()
-      .map(_.getString(0))
-      .toSeq
-      .sorted
-    val alike = fields
-      .groupBy(_.toLowerCase(Locale.ROOT))
-      .values
-      .collect {
-        case names if names.size > 1 =>
-          names.sorted.map(n => s"'${Text.printable(n)}'").mkString(" and ")
-      }
-      .toSeq
-      .sorted
-    if (alike.nonEmpty)
-      throw RunFailedException.permanent(
-        "the records of JSON of the batch have fields that differ only in their case: " +
-          s"${Landing.some(alike)}. Spark and Delta take such names for one column, and the " +
-          "values under one of them would be left out without a word. Nothing was written: " +
-          "the fields are to have one name before they get here"
+      .select(
+        col(SourceFile),
+        col(Block),
+        col(Order),
+        posexplode(col(s"$Look.names")).as(Seq(Place, Name))
       )
-    fields
+      .groupBy(col(SourceFile), col(Name))
+      .agg(min(struct(col(Block), col(Order), col(Place))).as(First))
+      .collect()
+    val byFile = first.toVector.groupBy(_.getString(0)).map { case (file, found) =>
+      file -> found
+        .sortBy { row =>
+          val at = row.getStruct(2)
+          (at.getLong(0), at.getLong(1), at.getInt(2))
+        }
+        .map(_.getString(1))
+    }
+    inOrder.flatMap(file => byFile.get(file).map(file -> _))
   }
 }
 
@@ -909,11 +997,13 @@ object FileSourceConnector {
    *   dropped once the files are read; none, if the files have columns, whatever they are named
    * @param apart the records set apart before Spark read them, each with why, as
    *   `ReadResult.unparsed` has them; none, for a format whose records are not looked at first
+   * @param parts what the rows were read from, as `ReadResult.parts` has them
    */
   final private case class Reading(
       rows: DataFrame,
       placeholder: Option[String],
-      apart: Option[DataFrame] = None
+      apart: Option[DataFrame] = None,
+      parts: Vector[SchemaDecision.Part] = Vector.empty
   )
 
   /** The `_source_file` of each path that a read reads, by the path as Spark gives it, decoded. */
@@ -961,6 +1051,12 @@ object FileSourceConnector {
   private val Line = "_lakehouse_line"
   private val Look = "_lakehouse_look"
   private val Name = "_lakehouse_name"
+
+  /** Where a line of JSON is in its file, and a name in its record, while they are read. */
+  private val Block = "_lakehouse_block"
+  private val Order = "_lakehouse_order"
+  private val Place = "_lakehouse_place"
+  private val First = "_lakehouse_first"
 
   /**
    * A reader that passes over no file, whatever its session is set to: one that is corrupt, or

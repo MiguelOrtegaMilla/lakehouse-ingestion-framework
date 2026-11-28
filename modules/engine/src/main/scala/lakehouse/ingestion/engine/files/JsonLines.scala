@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.files
 
 import java.io.IOException
+import java.util.Locale
 
 import scala.collection.mutable
 import scala.util.Using
@@ -23,8 +24,9 @@ import org.apache.spark.sql.catalyst.json.JSONOptions
  *    files gives it, as text: a string as what it says, null as none, and anything else, a
  *    number, `true`, an object, a list, as the text that it was written as;
  *  - an object whole and '''text after it''': set apart, with the column where the text starts;
- *  - an object whole with '''a field twice''' at its first level: set apart, with the name of the
- *    field. An object inside a record is kept as its text, field twice and all;
+ *  - an object whole with '''a field twice''' at its first level, or two whose names differ only
+ *    in their case, which Spark and Delta take for one column (ADR-0025 §6): set apart, with the
+ *    names. An object inside a record is kept as its text, field twice and all;
  *  - '''anything else''': a line that is no whole object, as a number, a string, a list, a line
  *    of a record written over several lines, or a broken object, is set apart as one that
  *    cannot be parsed. Text after the first value is a record's only when that value is an
@@ -64,8 +66,11 @@ private[files] object JsonLines {
     /** An object, whole, and text after it, from `column` (1 for the first character). */
     final case class TrailingText(column: Int) extends Line
 
-    /** An object, whole, with `name` written twice at its first level: the first such name. */
-    final case class DuplicateField(name: String) extends Line
+    /**
+     * An object, whole, with a name written twice at its first level, as it is or in another
+     * case: the first such name, and the one after it that is that name again.
+     */
+    final case class DuplicateField(name: String, again: String) extends Line
 
     /** No whole object: a line that cannot be parsed as a record. */
     case object NotARecord extends Line
@@ -96,17 +101,22 @@ private[files] object JsonLines {
   /** The rest of an object whose start was read, and what follows it. */
   private def record(parser: JsonParser, line: String): Line = {
     val fields = Vector.newBuilder[(String, String)]
-    val names = mutable.HashSet.empty[String]
-    var twice = Option.empty[String]
+    // Each name by itself case aside, with the first spelling of it.
+    val names = mutable.HashMap.empty[String, String]
+    var twice = Option.empty[Line.DuplicateField]
     var token = parser.nextToken()
     while (token == JsonToken.FIELD_NAME) {
       val name = parser.currentName()
-      if (!names.add(name) && twice.isEmpty) twice = Some(name)
+      val key = name.toLowerCase(Locale.ROOT)
+      names.get(key) match {
+        case Some(first) => if (twice.isEmpty) twice = Some(Line.DuplicateField(first, name))
+        case None => names.update(key, name)
+      }
       fields += name -> value(parser, line)
       token = parser.nextToken()
     }
     // What closes the object is the parser's to check: it fails on anything else.
-    twice.fold(following(parser, line, fields.result()))(Line.DuplicateField(_))
+    twice.getOrElse(following(parser, line, fields.result()))
   }
 
   /**
@@ -149,10 +159,19 @@ private[files] object JsonLines {
   /** What the detail of a record set apart says, as the quarantine keeps it. */
   def detail(line: Line): Option[String] = line match {
     case Line.TrailingText(column) => Some(s"text after the object, from column $column")
-    case Line.DuplicateField(name) =>
-      val cut = Text.upTo(name, NameKept)
-      val kept = if (cut.length == name.length) name else s"$cut…"
-      Some(s"the field '$kept' twice, at the first level of the record")
+    case Line.DuplicateField(name, again) if name == again =>
+      Some(s"the field '${kept(name)}' twice, at the first level of the record")
+    case Line.DuplicateField(name, again) =>
+      Some(
+        s"the fields '${kept(name)}' and '${kept(again)}', which differ only in their case, at " +
+          "the first level of the record"
+      )
     case _ => None
+  }
+
+  /** A name as the detail keeps it: cut, and with nothing in it that ends a line. */
+  private def kept(name: String): String = {
+    val cut = Text.upTo(name, NameKept)
+    Text.printable(if (cut.length == name.length) name else s"$cut…")
   }
 }
