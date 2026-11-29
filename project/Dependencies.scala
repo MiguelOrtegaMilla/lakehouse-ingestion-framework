@@ -22,6 +22,11 @@ object Dependencies {
     // The Jackson line bundled with Spark 4.1.4 (spark-parent `fasterxml.jackson.version`), on
     // which its reader of JSON is built (SparkJsonLinesContractSpec pins it).
     val jackson = "2.21.2"
+    // The univocity line bundled with Spark 4.1.4 (spark-parent's dependencyManagement), the
+    // parser that Spark's reader of CSV is built on (SparkCsvValueBoundContractSpec pins it).
+    val univocity = "2.9.1"
+    // The Parquet line bundled with Spark 4.1.4 (spark-parent `parquet.version`).
+    val parquet = "1.16.0"
 
     // Built with Scala 2.13.16. The releases from 0.14.16 on are built with 2.13.18, which is
     // newer than the build's Scala, and that one is Spark's.
@@ -47,6 +52,15 @@ object Dependencies {
   // file of JSON with before Spark reads them (P8.8b). `provided`, at Spark's own version: the
   // Spark runtime supplies it, and it adds nothing to what runs.
   val jacksonCore = "com.fasterxml.jackson.core" % "jackson-core" % Versions.jackson % Provided
+
+  // The parser of CSV that Spark's reader is built on, which the engine reads the header of each
+  // file of a batch of CSV with, as Spark's reader does (`CsvHeaders`, P9.9); and the reader of
+  // the footers of Parquet, which the engine reads the schema of each file of a batch of
+  // Parquet with (`ParquetFooters`, P9.9). `provided`, at Spark's own versions, as Jackson is:
+  // the Spark runtime supplies them, and they add nothing to what runs.
+  val univocityParsers =
+    "com.univocity" % "univocity-parsers" % Versions.univocity % Provided
+  val parquetHadoop = "org.apache.parquet" % "parquet-hadoop" % Versions.parquet % Provided
 
   // The LogStore API only; `delta-pg-logstore` must not see Spark or delta-spark (ADR-0012).
   // `provided`, like the Hadoop API: the Delta runtime that loads the LogStore supplies it. Its
