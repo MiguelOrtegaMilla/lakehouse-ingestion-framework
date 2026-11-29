@@ -68,6 +68,10 @@ object Dependencies {
   // them, and they bring a logging backend (ADR-0016).
   val deltaStorage = ("io.delta" % "delta-storage" % Versions.delta % Provided)
     .excludeAll(ExclusionRule(organization = "io.unitycatalog"))
+
+  // The Hadoop API: the LogStore is written against it, and the engine and `cli` use its paths,
+  // configuration and codecs to reach the files of the lake and of the landing zone. `provided`,
+  // at Spark's own version: the Spark runtime supplies it, and it adds nothing to what runs.
   val hadoopClientApi = "org.apache.hadoop" % "hadoop-client-api" % Versions.hadoop % Provided
 
   // The classes behind the Hadoop API, for the LogStore module's own tests on Hadoop's local
