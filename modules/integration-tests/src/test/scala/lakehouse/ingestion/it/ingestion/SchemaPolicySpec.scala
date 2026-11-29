@@ -150,6 +150,21 @@ final class SchemaPolicySpec
     assertLedger(people)
   }
 
+  test("a field of JSON in two cases, one the old name of a rename, goes to its new name once") {
+    // Email in one file and email in the other are one column of the read (ADR-0025 §6). Up to
+    // P9.11c the rename took email alone: a column Email had the values of both spellings, and
+    // so had mail.
+    val people = fileSource(format = "json", schema = Some("renames: { email: mail }"))
+    drop(people, "a.json", """{"id": "1", "Email": "ann@example.com"}""" + "\n")
+    drop(people, "b.json", """{"id": "2", "email": "bea@example.com"}""" + "\n")
+    ingested(launch(people))
+
+    columnsOf(people).filterNot(_.startsWith("_")) shouldBe Seq("id", "mail")
+    bronzeOf(people, "id", "mail") shouldBe
+      Seq(Seq("1", "ann@example.com"), Seq("2", "bea@example.com"))
+    assertLedger(people)
+  }
+
   test("a batch of CSV whose files have other headers is one batch, its columns joined by name") {
     val orders = fileSource()
     drop(orders, "a.csv", "id,name\n1,ann\n")
