@@ -4,6 +4,7 @@
 |---|---|
 | **Status** | Accepted (P9.2, 2026-11-28) |
 | **Supersedes in part** | [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md) §1, the row of a conflict that asks for a re-plan: tried once on the table as it is now, and then permanent. A conflict whose new table the policy of the source takes is retried within the budget of the run, and one whose table it refuses is permanent at once (§10). With it, the reaction of [ADR-0010](0010-concurrent-write-conflict-handling.md) §1 to `ProtocolChangedException`, "retry once", is the same. |
+| **Superseded in part** | [ADR-0027](0027-a-field-within-a-struct-follows-the-policy-as-a-column-does.md) (P9.11f, 2026-11-29) replaces in §3 the sentence that has a field added or removed inside a struct incompatible: a field within a struct follows the policy as a column does, and the key of a map is widened as a leaf is. The section keeps its original text and points to it. |
 | **Amends** | [ADR-0008](0008-layer-responsibilities.md): Bronze renames nothing, but a source may give a column of its own another name in Bronze, by its configuration (§5). It is an alias of a name, and changes no value. |
 | **Related** | [ADR-0005](0005-batch-wal-and-idempotent-writes.md), [ADR-0013](0013-application-security-baseline.md), [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), [ADR-0023](0023-a-file-that-cannot-be-read.md), [ADR-0024](0024-the-dialect-and-the-encoding-of-a-source-of-csv.md) |
 
@@ -60,6 +61,8 @@ The widenings that P9.1 shows Delta 4.4.1 to make with every value kept, and wit
 - a decimal to one with no fewer digits before its point, nor after it.
 
 A change inside a struct, an array or a map is a change of the type of its column. `widen` takes it when the shape is the same (the same fields under the same names, of a struct) and each change inside it is one of the above. A field added or removed inside a struct is incompatible: evolution inside a nested column is not in P9.
+
+> **Superseded in part by [ADR-0027](0027-a-field-within-a-struct-follows-the-policy-as-a-column-does.md)** (P9.11f, 2026-11-29): a field within a struct, the elements of an array and the values of a map follow the policy as a column does (added, null or refused, widened by leaf, rescued by path), and the key of a map is widened as a leaf is. A change of the key that is not a widening, and two fields that differ only in their case, are refused always.
 
 Every other change is incompatible, under either value: a long to a double and an integer to a float, which lose digits; a date to a timestamp, with a zone or without, the second of which needs another feature of the protocol, for a source that did not ask for it; any narrowing; any change of kind. It fails as permanent, and names the column and both types. The way on is a rename of the column of the source to a new column of Bronze (§5): the old column has nothing from then on, under `on_missing_column: null`.
 
