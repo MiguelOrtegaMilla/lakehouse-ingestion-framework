@@ -197,6 +197,62 @@ final class FileGeneratorSpec extends AnyFunSuite with Matchers {
     deliver(1, Format.Csv, Mix(files = 0, empty = 2)).files should have size 2
   }
 
+  test("the columns more of a delivery are those it says, in its order, each with its values") {
+    val adds = Seq("channel", "store")
+    for (format <- formats; seed <- 1L to 20L) withClue(s"$format, seed $seed: ") {
+      val delivery = deliver(seed, format, Everything, adds = adds)
+      delivery.of(_ == Kind.WithAdded) should have size 2
+      delivery.of(_ == Kind.WithAdded).foreach { file =>
+        file.columns shouldBe Columns ++ adds
+        file.records.foreach(_("store") should startWith("store "))
+      }
+      delivery.of(_ == Kind.Plain).foreach(_.columns shouldBe Columns)
+      delivery.columns.toSet shouldBe (Columns ++ adds).toSet
+    }
+    // A delivery that adds the channel alone is the one that says nothing of it, byte for byte.
+    deliver(1, Format.Csv, Everything, adds = Seq(Added)) shouldBe deliver(
+      1,
+      Format.Csv,
+      Everything
+    )
+  }
+
+  test("a file of JSON whose amount is of another type has it as a text, with its digits") {
+    for (seed <- 1L to 20L) withClue(s"seed $seed: ") {
+      val delivery = deliver(seed, Format.Json, Everything.copy(retyped = 2))
+      delivery.of(_ == Kind.AmountAsText) should have size 2
+      delivery.files.filter(_.kind != Kind.Empty).foreach { file =>
+        // A file sent twice is of the kind of the file that it is again.
+        val kind = file.kind match {
+          case Kind.Again(of) => delivery.files.find(_.name == of).get.kind
+          case other => other
+        }
+        val parsed = file.text.linesIterator.flatMap(json).toVector
+        parsed should have size file.records.size.toLong
+        parsed.zip(file.records).foreach { case (node, record) =>
+          val amount = node.get("amount")
+          if (kind == Kind.AmountAsText) amount.isTextual shouldBe true
+          else amount.isNumber shouldBe true
+          // The same digits, either way: a reader of text has the same value from both.
+          amount.asText() shouldBe record("amount")
+        }
+      }
+    }
+  }
+
+  test("an amount of another type in CSV, or a column more that the delivery has, is refused") {
+    an[IllegalArgumentException] should be thrownBy deliver(
+      1,
+      Format.Csv,
+      Mix(files = 1, retyped = 1)
+    )
+    an[IllegalArgumentException] should be thrownBy deliver(1, Format.Json, Everything, adds = Nil)
+    an[IllegalArgumentException] should be thrownBy
+      deliver(1, Format.Json, Everything, adds = Seq("note"))
+    an[IllegalArgumentException] should be thrownBy
+      deliver(1, Format.Json, Everything, adds = Seq("store", "store"))
+  }
+
   private val mapper = JsonMapper
     .builder()
     .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)

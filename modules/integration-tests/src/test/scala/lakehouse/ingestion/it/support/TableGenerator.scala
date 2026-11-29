@@ -1,10 +1,11 @@
 package lakehouse.ingestion.it.support
 
-import java.sql.{Connection, Types}
+import java.sql.{Connection, SQLException, Types}
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
 
 import scala.collection.immutable.SortedMap
+import scala.concurrent.duration._
 import scala.util.Using
 
 /**
@@ -42,6 +43,11 @@ import scala.util.Using
  * With the changes comes what the table is (`Table`): what a reader sees when a batch is read,
  * and so what each batch is to have. A test compares Bronze with that, and not with what it
  * reads back from the source.
+ *
+ * Between two rounds, the owner of the table may alter it (`Alteration`), as an application that
+ * changes what it keeps does: a column added, one dropped, a type widened, or one changed to a
+ * type that is no widening (ADR-0025 §3). The rounds after it make their rows for the table as
+ * it is then (`Shape`).
  */
 object TableGenerator {
 
@@ -59,14 +65,108 @@ object TableGenerator {
       ): Unit
     }
 
-  /** A row of the table, with every value as the database keeps it. */
+  /**
+   * A row of the table, with every value as the database keeps it. A column that the table does
+   * not have has nothing in it: `channel` until it is added, and `customerEmail` once it is
+   * dropped. The amount is a decimal whatever its type is, and as text it is its digits.
+   */
   final case class Row(
       orderId: Long,
       customerEmail: Option[String],
       amount: BigDecimal,
       status: String,
-      updatedAt: Instant
-  )
+      updatedAt: Instant,
+      channel: Option[String] = None
+  ) {
+
+    /**
+     * What a seed means is said by the rows of its rounds (`Round.describe`). A row with no
+     * channel is said as rows were before a table could have one, so that a seed of a table that
+     * is never altered means what it meant.
+     */
+    override def toString: String = {
+      val values = Seq[String](
+        orderId.toString,
+        customerEmail.toString,
+        amount.toString,
+        status,
+        updatedAt.toString
+      ) ++ channel.map(Some(_).toString)
+      values.mkString("Row(", ",", ")")
+    }
+  }
+
+  /**
+   * The columns of the table, in their order, each with its type as PostgreSQL names it
+   * (`format_type`).
+   */
+  final case class Shape(columns: Vector[(String, String)]) {
+    def has(column: String): Boolean = columns.exists(_._1 == column)
+    def typeOf(column: String): Option[String] = columns.collectFirst { case (`column`, t) => t }
+
+    private[TableGenerator] def retyped(column: String, to: String): Shape =
+      Shape(columns.map { case (name, kind) => name -> (if (name == column) to else kind) })
+  }
+
+  object Shape {
+
+    /** The table as `create` makes it. */
+    val Created: Shape = Shape(
+      Vector(
+        "order_id" -> "bigint",
+        "customer_email" -> "text",
+        "amount" -> "numeric(12,2)",
+        "status" -> "text",
+        "updated_at" -> "timestamp with time zone"
+      )
+    )
+  }
+
+  /** A change that the owner of the table makes to it, between two rounds. */
+  sealed abstract class Alteration(val sql: String) {
+
+    /** The table after it; one that cannot take it is refused. */
+    def of(shape: Shape): Shape
+  }
+
+  object Alteration {
+
+    /** The channel of an order, at the end of the table: the rows there have nothing in it. */
+    case object AddChannel extends Alteration("ADD COLUMN channel text") {
+      def of(shape: Shape): Shape = {
+        require(!shape.has("channel"), "the table has a channel already")
+        Shape(shape.columns :+ ("channel" -> "text"))
+      }
+    }
+
+    /** The email of a customer is no longer kept. */
+    case object DropEmail extends Alteration("DROP COLUMN customer_email") {
+      def of(shape: Shape): Shape = {
+        require(shape.has("customer_email"), "the table has no email")
+        Shape(shape.columns.filterNot(_._1 == "customer_email"))
+      }
+    }
+
+    /**
+     * The amount to `numeric(16,2)`: a widening, with every value kept. Half the amounts after
+     * it, by the seed, are of more digits than `numeric(12,2)` holds.
+     */
+    case object WidenAmount extends Alteration("ALTER COLUMN amount TYPE numeric(16,2)") {
+      def of(shape: Shape): Shape = {
+        require(shape.typeOf("amount").contains("numeric(12,2)"), "the amount is not numeric(12,2)")
+        shape.retyped("amount", "numeric(16,2)")
+      }
+    }
+
+    /** The amount to text, which is no widening: each value is its digits, as numeric has them. */
+    case object AmountAsText
+        extends Alteration("ALTER COLUMN amount TYPE text USING amount::text") {
+      def of(shape: Shape): Shape = {
+        require(shape.typeOf("amount").exists(_.startsWith("numeric")), "the amount is no number")
+        shape.retyped("amount", "text")
+      }
+    }
+  }
 
   sealed trait Change { def orderId: Long }
   object Change {
@@ -106,11 +206,30 @@ object TableGenerator {
   }
 
   /**
-   * The table as a reader sees it: the rows that are committed. The rows of the kinds that are
-   * never changed again are `spared`, and a round chooses the rows that it updates or deletes
-   * among the others.
+   * The table as a reader sees it: the rows that are committed, and its columns. The rows of the
+   * kinds that are never changed again are `spared`, and a round chooses the rows that it
+   * updates or deletes among the others.
    */
-  final case class Table(rows: SortedMap[Long, Row], lastKey: Long, spared: Set[Long]) {
+  final case class Table(
+      rows: SortedMap[Long, Row],
+      lastKey: Long,
+      spared: Set[Long],
+      shape: Shape = Shape.Created
+  ) {
+
+    /** The table once it is altered: a column that it drops has nothing in its rows from then. */
+    def altered(by: Alteration): Table = {
+      val after = by.of(shape)
+      copy(
+        rows =
+          if (after.has("customer_email")) rows
+          else
+            rows.map { case (key, row) =>
+              key -> row.copy(customerEmail = None)
+            },
+        shape = after
+      )
+    }
 
     def after(changes: Seq[Change]): Table =
       changes.foldLeft(this) {
@@ -151,6 +270,7 @@ object TableGenerator {
   final case class Round(
       number: Int,
       window: Window,
+      shape: Shape,
       committed: Vector[Change],
       held: Vector[Change],
       ties: Vector[(Instant, Vector[Long])],
@@ -201,8 +321,16 @@ object TableGenerator {
         1L + random.nextInt(seconds.toInt) * 1000000L + random.nextInt(1000000),
         ChronoUnit.MICROS
       )
-    def row(key: Long, at: Instant): Row =
-      Row(key, email(random), amount(random), status(random), at)
+    // A value for each column of the table as it is, in the order of the columns of a row: a
+    // table that was never altered takes from the seed what it always took.
+    val shape = before.shape
+    def row(key: Long, at: Instant): Row = {
+      val emailOf = if (shape.has("customer_email")) email(random) else None
+      val amountOf = amount(random, shape)
+      val statusOf = status(random)
+      val channelOf = if (shape.has("channel")) channel(random) else None
+      Row(key, emailOf, amountOf, statusOf, at, channelOf)
+    }
     def inserted(at: => Instant): Row = row(keys.next(), at)
 
     // The rows that are there and may be changed, in an order that the seed decides.
@@ -236,6 +364,7 @@ object TableGenerator {
     Round(
       number,
       window,
+      shape,
       committed = deleted.map(r => Change.Delete(r.orderId)) ++
         updated.map(Change.Update) ++
         (inserts ++ tied.flatMap(_._2) ++ replaced.map(_._1) ++ moved.map(_._1))
@@ -256,6 +385,7 @@ object TableGenerator {
     Round(
       number,
       window,
+      before.shape,
       committed = before.rows.keys.toVector.map(Change.Delete),
       held = Vector.empty,
       ties = Vector.empty,
@@ -285,10 +415,10 @@ object TableGenerator {
    * @param connect a connection of the owner of the table, each time it is called
    */
   def write(round: Round, table: String, connect: () => Connection): Held = {
-    Using.resource(connect())(c => inOneTransaction(c, table, round.committed)(_.commit()))
+    Using.resource(connect())(c => inOneTransaction(c, table, round)(round.committed)(_.commit()))
     val held = connect()
     try {
-      inOneTransaction(held, table, round.held)(_ => ())
+      inOneTransaction(held, table, round)(round.held)(_ => ())
       new Held(held)
     } catch {
       case failure: Throwable =>
@@ -297,44 +427,82 @@ object TableGenerator {
     }
   }
 
-  /** The rows of `table`, as a reader sees them, by their key. */
+  /**
+   * Alters `table`, in a transaction of its own. An `ALTER TABLE` waits for every transaction
+   * that touched the table to end, so it waits for its lock no longer than `lockTimeout`: one
+   * that a test left held fails it, and does not hang the test.
+   *
+   * @param connect a connection of the owner of the table
+   */
+  def alter(
+      alteration: Alteration,
+      table: String,
+      connect: () => Connection,
+      lockTimeout: FiniteDuration = 5.seconds
+  ): Unit =
+    Using.resource(connect()) { c =>
+      c.setAutoCommit(false)
+      Using.resource(c.createStatement()) { statement =>
+        statement.execute(s"SET LOCAL lock_timeout = '${lockTimeout.toMillis}ms'")
+        try statement.execute(s"ALTER TABLE $table ${alteration.sql}"): Unit
+        catch {
+          case held: SQLException if held.getSQLState == "55P03" =>
+            throw new IllegalStateException(
+              s"$table is held by a transaction that is open: commit or close it before an " +
+                "alteration",
+              held
+            )
+        }
+      }
+      c.commit()
+    }
+
+  /** The rows of `table`, as a reader sees them, by their key, by the columns that it has. */
   def readBack(c: Connection, table: String): Vector[Row] =
     Using.resource(c.createStatement()) { statement =>
-      val rows = statement.executeQuery(
-        s"SELECT order_id, customer_email, amount, status, updated_at FROM $table ORDER BY 1"
-      )
+      val rows = statement.executeQuery(s"SELECT * FROM $table ORDER BY order_id")
+      val meta = rows.getMetaData
+      val columns = (1 to meta.getColumnCount).map(meta.getColumnName).toSet
+      def optional(column: String): Option[String] =
+        if (columns(column)) Option(rows.getString(column)) else None
       Iterator
         .continually(rows.next())
         .takeWhile(identity)
         .map { _ =>
           Row(
-            rows.getLong(1),
-            Option(rows.getString(2)),
-            BigDecimal(rows.getBigDecimal(3)),
-            rows.getString(4),
-            rows.getObject(5, classOf[OffsetDateTime]).toInstant
+            rows.getLong("order_id"),
+            optional("customer_email"),
+            // Its digits, whether it is a number or a text.
+            BigDecimal(rows.getString("amount")),
+            rows.getString("status"),
+            rows.getObject("updated_at", classOf[OffsetDateTime]).toInstant,
+            optional("channel")
           )
         }
         .toVector
     }
 
-  private def inOneTransaction(c: Connection, table: String, changes: Seq[Change])(
-      end: Connection => Unit
-  ): Unit = {
+  private def inOneTransaction(c: Connection, table: String, round: Round)(
+      changes: Seq[Change]
+  )(end: Connection => Unit): Unit = {
     c.setAutoCommit(false)
+    // The key last, after the other columns of the table as the round has it.
+    val columns = round.shape.columns.filterNot(_._1 == "order_id")
+    val names = columns.map(_._1)
     changes.foreach {
       case Change.Insert(row) =>
         statement(
           c,
-          s"INSERT INTO $table (customer_email, amount, status, updated_at, order_id) " +
-            "VALUES (?, ?, ?, ?, ?)",
+          s"INSERT INTO $table (${(names :+ "order_id").mkString(", ")}) " +
+            s"VALUES (${Vector.fill(names.size + 1)("?").mkString(", ")})",
+          columns,
           row
         )
       case Change.Update(row) =>
         statement(
           c,
-          s"UPDATE $table SET customer_email = ?, amount = ?, status = ?, updated_at = ? " +
-            "WHERE order_id = ?",
+          s"UPDATE $table SET ${names.map(_ + " = ?").mkString(", ")} WHERE order_id = ?",
+          columns,
           row
         )
       case Change.Delete(key) =>
@@ -346,17 +514,33 @@ object TableGenerator {
     end(c)
   }
 
-  /** A statement whose parameters are the values of a row, its key last. */
-  private def statement(c: Connection, sql: String, row: Row): Unit =
+  /** A statement whose parameters are the values of a row for `columns`, its key last. */
+  private def statement(
+      c: Connection,
+      sql: String,
+      columns: Vector[(String, String)],
+      row: Row
+  ): Unit =
     Using.resource(c.prepareStatement(sql)) { statement =>
-      row.customerEmail match {
-        case Some(email) => statement.setString(1, email)
-        case None => statement.setNull(1, Types.VARCHAR)
+      def text(at: Int, value: Option[String]): Unit = value match {
+        case Some(value) => statement.setString(at, value)
+        case None => statement.setNull(at, Types.VARCHAR)
       }
-      statement.setBigDecimal(2, row.amount.bigDecimal)
-      statement.setString(3, row.status)
-      statement.setObject(4, OffsetDateTime.ofInstant(row.updatedAt, ZoneOffset.UTC))
-      statement.setLong(5, row.orderId)
+      columns.zipWithIndex.foreach { case ((column, kind), i) =>
+        val at = i + 1
+        column match {
+          case "customer_email" => text(at, row.customerEmail)
+          case "amount" if kind == "text" =>
+            statement.setString(at, row.amount.bigDecimal.toPlainString)
+          case "amount" => statement.setBigDecimal(at, row.amount.bigDecimal)
+          case "status" => statement.setString(at, row.status)
+          case "updated_at" =>
+            statement.setObject(at, OffsetDateTime.ofInstant(row.updatedAt, ZoneOffset.UTC))
+          case "channel" => text(at, row.channel)
+          case other => throw new IllegalArgumentException(s"no column $other")
+        }
+      }
+      statement.setLong(columns.size + 1, row.orderId)
       require(statement.executeUpdate() == 1, s"${row.orderId} was not written")
     }
 
@@ -374,13 +558,26 @@ object TableGenerator {
   )
   private val Statuses =
     Vector("placed", "paid", "shipped", "cancelled", "en reparto, \"urgente\"", "a\\b")
+  private val Channels = Vector(Some("web"), Some("tienda, \"centro\""), Some("teléfono"), None)
 
   private def email(random: java.util.Random): Option[String] = Emails(random.nextInt(Emails.size))
   private def status(random: java.util.Random): String = Statuses(random.nextInt(Statuses.size))
+  private def channel(random: java.util.Random): Option[String] =
+    Channels(random.nextInt(Channels.size))
 
-  /** Up to 99 999.99, always with its two places, as `numeric(12,2)` keeps it. */
-  private def amount(random: java.util.Random): BigDecimal =
-    BigDecimal(BigInt(random.nextInt(10000000)), 2)
+  /**
+   * Up to 99 999.99, always with its two places, as `numeric(12,2)` keeps it. Once the amount is
+   * wider, half the amounts, by the seed, are from 10 000 000 000.00 up to 99 999 999 999 999.99:
+   * more digits than `numeric(12,2)` holds, and as many as `numeric(16,2)` does.
+   */
+  private def amount(random: java.util.Random, shape: Shape): BigDecimal =
+    if (shape.typeOf("amount").contains("numeric(12,2)") || !random.nextBoolean())
+      BigDecimal(BigInt(random.nextInt(10000000)), 2)
+    else
+      BigDecimal(BigInt(Wide + Math.floorMod(random.nextLong(), 10000L * Wide - Wide)), 2)
+
+  /** The least amount, in cents, that `numeric(12,2)` does not hold: 10 000 000 000.00. */
+  private val Wide = 1000000000000L
 
   /** Fisher and Yates, here and not the library's, so that a seed means one order for good. */
   private def shuffled[A](random: java.util.Random, items: Vector[A]): Vector[A] = {

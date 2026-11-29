@@ -11,9 +11,10 @@ import org.scalatest.matchers.should.Matchers
 
 /**
  * The generator of a table, by itself: that a seed means one series of changes, that a round
- * has what its mix says, each row with a moment of the window it is said to be in, and that
- * what it says the table is follows from its changes. What it writes to a database is held to
- * what it says by `GeneratedTableSpec`, which has one.
+ * has what its mix says, each row with a moment of the window it is said to be in, that what it
+ * says the table is follows from its changes, and that a round after an alteration makes its
+ * rows for the table as it is then. What it writes to a database is held to what it says by
+ * `GeneratedTableSpec`, which has one.
  */
 final class TableGeneratorSpec extends AnyFunSuite with Matchers {
 
@@ -141,5 +142,100 @@ final class TableGeneratorSpec extends AnyFunSuite with Matchers {
     emptied.whenRead(table).rows shouldBe empty
     emptied.deleted shouldBe table.rows.values.toVector
     emptied.held shouldBe empty
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // A table that its owner alters
+  // -----------------------------------------------------------------------------------------------
+
+  /** The rows that a round writes, in their images. */
+  private def rowsOf(round: Round): Vector[Row] =
+    (round.committed ++ round.held).collect {
+      case Change.Insert(row) => row
+      case Change.Update(row) => row
+    }
+
+  /** The rounds of a seed with an alteration before each round after the first, in turn. */
+  private def altered(seed: Long, alterations: Seq[Alteration]): Vector[(Table, Round)] =
+    alterations.foldLeft {
+      val first = round(seed, 1, day(1), Table.Empty, Everything.copy(updates = 0, deletes = 0))
+      (first.afterwards(Table.Empty), Vector(Table.Empty -> first))
+    } { case ((table, done), alteration) =>
+      val before = table.altered(alteration)
+      val made = round(seed, done.size + 1, day(done.size + 1), before, Everything)
+      (made.afterwards(before), done :+ (before -> made))
+    }._2
+
+  private val EveryAlteration = Seq(
+    Alteration.AddChannel,
+    Alteration.DropEmail,
+    Alteration.WidenAmount,
+    Alteration.AmountAsText
+  )
+
+  test("a round after an alteration makes its rows for the table as it is then") {
+    for (seed <- 1L to 30L) withClue(s"seed $seed: ") {
+      val Vector(first, channel, noEmail, widened, asText) =
+        altered(seed, EveryAlteration): @unchecked
+
+      first._2.shape shouldBe Shape.Created
+      rowsOf(first._2).foreach(_.channel shouldBe None)
+      rowsOf(first._2).flatMap(_.customerEmail) should not be empty
+
+      // A column added: the rows that were there have nothing in it, and new images have values.
+      channel._1.shape.columns.map(_._1) shouldBe
+        Seq("order_id", "customer_email", "amount", "status", "updated_at", "channel")
+      channel._1.rows.values.foreach(_.channel shouldBe None)
+      rowsOf(channel._2).flatMap(_.channel).distinct.size should be > 1
+
+      // A column dropped: no row has anything in it from then, those that were there neither.
+      noEmail._1.shape.has("customer_email") shouldBe false
+      noEmail._1.rows.values.foreach(_.customerEmail shouldBe None)
+      rowsOf(noEmail._2).foreach(_.customerEmail shouldBe None)
+      rowsOf(noEmail._2).flatMap(_.channel) should not be empty
+
+      // Before the amount is widened, numeric(12,2) holds every amount; after it, not all.
+      val narrow = BigDecimal("10000000000")
+      (rowsOf(first._2) ++ rowsOf(channel._2) ++ rowsOf(noEmail._2))
+        .foreach(_.amount should be < narrow)
+      widened._1.shape.typeOf("amount") shouldBe Some("numeric(16,2)")
+      Seq(widened, asText).foreach { case (_, made) =>
+        rowsOf(made).map(_.amount).exists(_ >= narrow) shouldBe true
+        rowsOf(made).map(_.amount).exists(_ < narrow) shouldBe true
+        rowsOf(made).foreach { row =>
+          row.amount should be < BigDecimal("100000000000000")
+          row.amount.scale shouldBe 2
+        }
+      }
+      asText._1.shape.typeOf("amount") shouldBe Some("text")
+    }
+  }
+
+  test("an alteration changes no seed of a table that it does not alter") {
+    // The rounds before an alteration are those of a table that is never altered.
+    altered(1, EveryAlteration).take(1).map(_._2) shouldBe rounds(1, 1).map(_._2)
+    // A row with no channel is said as rows were before there were channels.
+    Row(1, None, BigDecimal("1.50"), "paid", Start).toString shouldBe
+      "Row(1,None,1.50,paid,2026-01-01T00:00:00Z)"
+    Row(1, None, BigDecimal("1.50"), "paid", Start, Some("web")).toString shouldBe
+      "Row(1,None,1.50,paid,2026-01-01T00:00:00Z,Some(web))"
+  }
+
+  test("an alteration that the table cannot take is refused") {
+    val created = Table.Empty
+    val added = created.altered(Alteration.AddChannel)
+    an[IllegalArgumentException] should be thrownBy added.altered(Alteration.AddChannel)
+    val dropped = added.altered(Alteration.DropEmail)
+    an[IllegalArgumentException] should be thrownBy dropped.altered(Alteration.DropEmail)
+    val text = created.altered(Alteration.AmountAsText)
+    an[IllegalArgumentException] should be thrownBy text.altered(Alteration.WidenAmount)
+    an[IllegalArgumentException] should be thrownBy text.altered(Alteration.AmountAsText)
+    created
+      .altered(Alteration.WidenAmount)
+      .altered(Alteration.AmountAsText)
+      .shape
+      .typeOf(
+        "amount"
+      ) shouldBe Some("text")
   }
 }
