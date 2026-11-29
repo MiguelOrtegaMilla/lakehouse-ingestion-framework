@@ -1,17 +1,19 @@
 package lakehouse.ingestion.it.ingestion
 
 import java.nio.file.Path
+import java.util.Locale
 
 import scala.annotation.tailrec
 
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.cli.Main
-import lakehouse.ingestion.core.config.{RootUri, Source}
+import lakehouse.ingestion.core.config.{EngineColumns, RootUri, Source}
 import lakehouse.ingestion.core.control.{BatchRecord, BatchStatus, RunRecord, RunStatus}
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{CommitMetadata, SchemaChange}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.FileGenerator._
 import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles}
+import org.apache.spark.sql.types.StructField
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -36,8 +38,12 @@ import org.scalatest.matchers.should.Matchers
  * else: its rows are in the table, once.
  *
  * The files are `FileGenerator`'s, and so is what the table is to have. One source is of CSV and
- * the other of JSON, with the same columns: a column that a table does not have yet is the
- * policy of a schema (P9).
+ * the other of JSON, with the same columns; in a round of the second test each adds columns at
+ * once, one that both add and one of its own, under the default policy (`add`, and `null` for
+ * what a batch lacks; ADR-0025). What each commit says it changed of the table is held to the log
+ * itself: exact against the version before it, whichever of the two wrote that one, so that a
+ * write shaped against a table that the other changed under it says what it changed of the table
+ * that it committed on (ADR-0026), and not of the one that it first read.
  */
 final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries {
 
@@ -61,22 +67,28 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
    * One round: a delivery is left for each source, and a run of each is started, both before
    * either is awaited. Both are to end in 0, having committed their batch.
    *
+   * @param adds what the files with columns more of each source add in the round, if they are to
+   *   have any; none, unless said
    * @return the two sources with what they have by now, and whether the two runs were running
    *   at one time
    */
-  private def round(before: FanIn): (FanIn, Boolean) = {
+  private def round(before: FanIn, adds: Option[Adds]): (FanIn, Boolean) = {
     val number = before.rounds + 1
     // The first delivery of each has files with every column: either may be the one that
     // makes the table.
     val ofShop =
       if (number == 1) Mix(files = 3, corrupt = 2, empty = 1, repeated = 1)
+      else if (adds.isDefined) Mix(files = 1, added = 2, corrupt = 1)
       else Mix(files = 2, corrupt = 1)
     val ofWeb =
       if (number == 1) Mix(files = 3, missing = 1, corrupt = 2, empty = 1)
+      else if (adds.isDefined) Mix(files = 1, added = 2, corrupt = 1, repeated = 1)
       else Mix(files = 2, corrupt = 1, repeated = 1)
     val after = before.copy(
-      ofShop = before.ofShop :+ deliver(41, Format.Csv, ofShop, number),
-      ofWeb = before.ofWeb :+ deliver(42, Format.Json, ofWeb, number)
+      ofShop = before.ofShop :+
+        deliver(41, Format.Csv, ofShop, number, adds = adds.fold(Seq(Added))(_.shop)),
+      ofWeb = before.ofWeb :+
+        deliver(42, Format.Json, ofWeb, number, adds = adds.fold(Seq(Added))(_.web))
     )
     leave(after.shop, after.ofShop.last)
     leave(after.web, after.ofWeb.last)
@@ -108,19 +120,22 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
    */
   @tailrec
   private def made(tries: Int = Tries): FanIn = {
-    val (fanIn, together) = round(newFanIn())
+    val (fanIn, together) = round(newFanIn(), adds = None)
     asWritten(fanIn)
     if (together) fanIn
     else if (tries > 1) made(tries - 1)
     else fail(s"in none of $Tries rounds were the two runs that make a table running at one time")
   }
 
-  /** A round more of two sources whose table is there, with the two runs at one time. */
+  /**
+   * A round more of two sources whose table is there, with the two runs at one time. A round
+   * whose runs were not is made again with the same columns more, which the table has by then.
+   */
   @tailrec
-  private def appended(before: FanIn, tries: Int = Tries): FanIn = {
-    val (after, together) = round(before)
+  private def appended(before: FanIn, adds: Option[Adds] = None, tries: Int = Tries): FanIn = {
+    val (after, together) = round(before, adds)
     if (together) after
-    else if (tries > 1) appended(after, tries - 1)
+    else if (tries > 1) appended(after, adds, tries - 1)
     else
       fail(s"in none of $Tries rounds were the two runs that append to a table running at one time")
   }
@@ -142,13 +157,48 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
     ).map(_.head)
   }
 
+  /** The columns of the table of a source that are its sources', at a version of its log. */
+  private def columnsAt(of: Source, version: Long): Vector[StructField] =
+    spark.read
+      .format("delta")
+      .option("versionAsOf", version)
+      .load(bronze(of).uri)
+      .schema
+      .fields
+      .toVector
+      .filterNot(field => EngineColumns.All.contains(field.name))
+
+  private def keyOf(name: String): String = name.toLowerCase(Locale.ROOT)
+
+  /**
+   * What the commit at `version` is to say that it changed of the table, by the log and the
+   * generator alone: the columns that the table has at it and did not have at the version before,
+   * in the order of the table; and the columns of the table at the version before that the
+   * delivery of the batch has in none of its files, in that order. The commit that made the table
+   * says nothing.
+   */
+  private def changeAt(of: Source, version: Long, delivery: Delivery): SchemaChange =
+    if (version == 0) SchemaChange.Unchanged
+    else {
+      val before = columnsAt(of, version - 1)
+      val had = before.map(field => keyOf(field.name)).toSet
+      val read = delivery.columns.map(keyOf).toSet
+      SchemaChange.Unchanged.copy(
+        added = columnsAt(of, version).filterNot(field => had(keyOf(field.name))),
+        missing = before.map(_.name).filterNot(name => read(keyOf(name)))
+      )
+    }
+
   /** What holds of two sources of one table after their rounds, however their runs interleaved. */
   private def asWritten(fanIn: FanIn): Unit = {
     import fanIn._
 
-    // Every row of each source, once, as its files have it; and no other row.
-    written(shop, Columns) shouldBe expected(Columns, ofShop: _*)
-    written(web, Columns) shouldBe expected(Columns, ofWeb: _*)
+    // Every row of each source, once, as its files have it, under every column that a file of
+    // either has; and no other row.
+    val columns = (ofShop ++ ofWeb).flatMap(_.columns).distinct
+    columnsAt(shop, tableVersion(shop)).map(_.name).toSet shouldBe columns.toSet
+    written(shop, columns) shouldBe expected(columns, ofShop: _*)
+    written(web, columns) shouldBe expected(columns, ofWeb: _*)
     spark.read.format("delta").load(bronze(shop).uri).count() shouldBe
       (ofShop ++ ofWeb).map(_.parsed).sum
 
@@ -166,9 +216,18 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
       .toMap
     history.keySet shouldBe (0L until 2L * rounds).toSet
     batches.map { case (of, batch) => versionIn(of, batch) }.toSet shouldBe history.keySet
+    // Each commit says what it changed of the table as the commit before it left it.
     batches.foreach { case (of, batch) =>
-      history(versionIn(of, batch)) shouldBe
-        CommitMetadata(batch.committedBy.value, of.id, batch.id).text
+      val version = versionIn(of, batch)
+      val delivery = (if (of == shop) ofShop else ofWeb) (batch.id.seq.value.toInt - 1)
+      withClue(s"version $version, ${of.id} batch ${batch.id.seq.value}: ") {
+        history(version) shouldBe CommitMetadata(
+          batch.committedBy.value,
+          of.id,
+          batch.id,
+          changeAt(of, version, delivery)
+        ).text
+      }
     }
 
     // The records that cannot be parsed are in the quarantine of their own source.
@@ -193,6 +252,21 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
     both.rounds should be >= 2
     asWritten(both)
   }
+
+  test(
+    "two sources, in two processes at once, add columns to one table: each commit says its own"
+  ) {
+    // In the second round each adds a column that the other adds as well, and one of its own; in
+    // the third neither has any of them, and each batch lacks the three.
+    val drifted =
+      appended(made(), Some(Adds(shop = Seq(Added, "store"), web = Seq(Added, "device"))))
+    val both = appended(drifted)
+
+    both.rounds should be >= 3
+    asWritten(both)
+    columnsAt(both.shop, tableVersion(both.shop)).map(_.name).toSet shouldBe
+      (Columns ++ Seq(Added, "store", "device")).toSet
+  }
 }
 
 object FanInSpec {
@@ -202,6 +276,9 @@ object FanInSpec {
 
   /** How many times a round is made before the test says that two runs were never at one time. */
   private val Tries = 3
+
+  /** The columns that the files with columns more of each source have, after the others. */
+  final private case class Adds(shop: Seq[String], web: Seq[String])
 
   /**
    * Two sources of one table of Bronze, and the deliveries that each was left, one for each
