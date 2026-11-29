@@ -376,6 +376,16 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "engine: Delta logs the checksum of a table with each snapshot of it, and with this " +
         "on the checksum has the files of the table, each with values of its rows"
     )
+    // Off in every session of the engine, as by default; and under another case, as every key.
+    Seq("spark.sql.caseSensitive", "spark.sql.CaseSensitive").foreach { key =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine: every session of a run tells " +
+            "names apart case aside, as Delta tells the columns of a table apart and as the " +
+            "policy of a schema matches them (ADR-0025)"
+        )
+      )
+    }
     settings("spark.sql.session.timeZone") shouldBe Seq(
       s"$File: spark.settings.spark.sql.session.timeZone is set by the engine: every session " +
         "of a run is in UTC, as its JVM is, so that a time means the same to the engine, to " +
