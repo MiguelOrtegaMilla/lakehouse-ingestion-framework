@@ -18,7 +18,7 @@ import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader}
+import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, Row}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -421,6 +421,176 @@ final class DeltaSchemaContractSpec
     commit.metadata.map(_.schema.simpleString) shouldBe Seq("struct<id:int,v:bigint,extra:string>")
     commit.files shouldBe 1
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // A field within a struct, the elements of an array and the values of a map (P9.11)
+  // ---------------------------------------------------------------------------------------------
+
+  /** A table of its own, made of the rows of a query as the engine makes one of Bronze. */
+  private def madeOf(name: String, query: String, properties: (String, String)*): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    properties
+      .foldLeft(spark.sql(query).write.format("delta")) { case (w, (k, v)) => w.option(k, v) }
+      .save(path)
+    path
+  }
+
+  private def schemaOf(path: String): String =
+    spark.read.format("delta").load(path).schema.simpleString
+
+  private def rowsOf(path: String): Seq[Row] =
+    spark.read.format("delta").load(path).orderBy("id").drop("id").collect().toSeq
+
+  test("mergeSchema adds a field within a struct at its end, in an array and a map too") {
+    val shapes = Seq(
+      ("struct", "named_struct('a', 1)", "named_struct('a', 2, 'b', 'x')"),
+      ("array", "array(named_struct('a', 1))", "array(named_struct('a', 2, 'b', 'x'))"),
+      ("map", "map('k', named_struct('a', 1))", "map('k', named_struct('a', 2, 'b', 'x'))")
+    )
+    shapes.foreach { case (kind, before, after) =>
+      withClue(s"$kind: ") {
+        val path = madeOf(s"nested-$kind", s"SELECT 1 AS id, $before AS c")
+        append(path, spark.sql(s"SELECT 2 AS id, $after AS c"), mergeSchema = true)
+        schemaOf(path) shouldBe (kind match {
+          case "struct" => "struct<id:int,c:struct<a:int,b:string>>"
+          case "array" => "struct<id:int,c:array<struct<a:int,b:string>>>"
+          case _ => "struct<id:int,c:map<string,struct<a:int,b:string>>>"
+        })
+        lastCommit(path).metadata should have size 1
+
+        // Without it, the rows are refused, and nothing is written.
+        val strict = madeOf(s"nested-$kind-strict", s"SELECT 1 AS id, $before AS c")
+        conditionOf(refusedBy(strict) {
+          append(strict, spark.sql(s"SELECT 2 AS id, $after AS c"), mergeSchema = false)
+        }) shouldBe Some("DELTA_METADATA_MISMATCH")
+      }
+    }
+  }
+
+  test("rows whose struct lacks a field of the table are taken, with nothing in it") {
+    Seq(true, false).foreach { mergeSchema =>
+      withClue(s"mergeSchema $mergeSchema: ") {
+        val path = madeOf("lacking", "SELECT 1 AS id, named_struct('a', 1, 'b', 'x') AS s")
+        append(path, spark.sql("SELECT 2 AS id, named_struct('a', 2) AS s"), mergeSchema)
+        schemaOf(path) shouldBe "struct<id:int,s:struct<a:int,b:string>>"
+        rowsOf(path) shouldBe Seq(Row(Row(1, "x")), Row(Row(2, null)))
+        lastCommit(path).metadata shouldBe empty
+
+        val inArray =
+          madeOf("lacking-array", "SELECT 1 AS id, array(named_struct('a', 1, 'b', 'x')) AS s")
+        append(inArray, spark.sql("SELECT 2 AS id, array(named_struct('a', 2)) AS s"), mergeSchema)
+        rowsOf(inArray) shouldBe Seq(Row(Seq(Row(1, "x"))), Row(Seq(Row(2, null))))
+      }
+    }
+  }
+
+  test(
+    "the fields of a struct of the rows are those of the table of their names, in any order or case"
+  ) {
+    Seq(true, false).foreach { mergeSchema =>
+      withClue(s"mergeSchema $mergeSchema: ") {
+        val path = madeOf("reordered", "SELECT 1 AS id, named_struct('a', 1, 'b', 'x') AS s")
+        append(path, spark.sql("SELECT 2 AS id, named_struct('b', 'y', 'a', 2) AS s"), mergeSchema)
+        schemaOf(path) shouldBe "struct<id:int,s:struct<a:int,b:string>>"
+        rowsOf(path) shouldBe Seq(Row(Row(1, "x")), Row(Row(2, "y")))
+
+        val recased = madeOf("recased", "SELECT 1 AS id, named_struct('a', 1) AS s")
+        append(recased, spark.sql("SELECT 2 AS id, named_struct('A', 2) AS s"), mergeSchema)
+        schemaOf(recased) shouldBe "struct<id:int,s:struct<a:int>>"
+        lastCommit(recased).metadata shouldBe empty
+        rowsOf(recased) shouldBe Seq(Row(Row(1)), Row(Row(2)))
+      }
+    }
+  }
+
+  test("a field added and a field widened within a struct are one change of the metadata") {
+    val path =
+      madeOf(
+        "widened-added",
+        "SELECT 1 AS id, named_struct('a', CAST(1 AS INT)) AS s",
+        TypeWidening -> "true"
+      )
+    append(
+      path,
+      spark.sql("SELECT 2 AS id, named_struct('a', CAST(5000000000 AS BIGINT), 'b', 'x') AS s"),
+      mergeSchema = true
+    )
+
+    schemaOf(path) shouldBe "struct<id:int,s:struct<a:bigint,b:string>>"
+    lastCommit(path).metadata should have size 1
+    rowsOf(path) shouldBe Seq(Row(Row(1L, null)), Row(Row(5000000000L, "x")))
+  }
+
+  test("the key of a map is widened by mergeSchema under type widening, as a value is") {
+    val path =
+      madeOf("key-widened", "SELECT 1 AS id, map(CAST(1 AS INT), 'x') AS m", TypeWidening -> "true")
+    append(
+      path,
+      spark.sql("SELECT 2 AS id, map(CAST(5000000000 AS BIGINT), 'y') AS m"),
+      mergeSchema = true
+    )
+
+    schemaOf(path) shouldBe "struct<id:int,m:map<bigint,string>>"
+    rowsOf(path) shouldBe Seq(Row(Map(1L -> "x")), Row(Map(5000000000L -> "y")))
+
+    // Without mergeSchema, refused.
+    val strict =
+      madeOf("key-strict", "SELECT 1 AS id, map(CAST(1 AS INT), 'x') AS m", TypeWidening -> "true")
+    conditionOf(refusedBy(strict) {
+      append(
+        strict,
+        spark.sql("SELECT 2 AS id, map(CAST(5000000000 AS BIGINT), 'y') AS m"),
+        mergeSchema = false
+      )
+    }) shouldBe Some("DELTA_METADATA_MISMATCH")
+  }
+
+  test("rows with two fields of a struct whose names differ only in their case are refused") {
+    Seq(true, false).foreach { mergeSchema =>
+      val path = madeOf("fields-twice", "SELECT 1 AS id, named_struct('a', 1) AS s")
+      val refusal = refusedBy(path) {
+        append(path, spark.sql("SELECT 2 AS id, named_struct('a', 2, 'A', 3) AS s"), mergeSchema)
+      }
+      conditionOf(refusal) shouldBe Some("DELTA_DUPLICATE_COLUMNS_FOUND.DATA")
+    }
+  }
+
+  test("a name within a struct is refused for what a name of a column is, braces among them") {
+    // What the record of a commit marks a step of a path with, {element} and {value}, cannot be
+    // the name of a field of a table.
+    Seq("a b", "a{b", "{element}", "{value}", "a,b", "a;b", "a(b", "a=b", "a\tb", "a\nb").foreach {
+      name =>
+        withClue(s"${name.replace("\n", "\\n").replace("\t", "\\t")}: ") {
+          val refused = intercept[AnalysisException] {
+            madeOf("named", s"SELECT 1 AS id, named_struct(${literal(name)}, 1) AS s")
+          }
+          conditionOf(refused) shouldBe Some("DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES")
+        }
+    }
+    Seq("element", "value", "a.b", "a[b]", "a`b").foreach { name =>
+      withClue(s"$name: ") {
+        val path = madeOf("named", s"SELECT 1 AS id, named_struct(${literal(name)}, 1) AS s")
+        spark.read
+          .format("delta")
+          .load(path)
+          .schema("s")
+          .dataType
+          .asInstanceOf[StructType]
+          .fieldNames
+          .toSeq shouldBe
+          Seq(name)
+      }
+    }
+  }
+
+  /** A text of SQL that is `text`, whatever it holds. */
+  private def literal(text: String): String =
+    "'" + text
+      .replace("\\", "\\\\")
+      .replace("'", "\\'")
+      .replace("\n", "\\n")
+      .replace("\t", "\\t") + "'"
 
   // ---------------------------------------------------------------------------------------------
   // A change of the table under a write
