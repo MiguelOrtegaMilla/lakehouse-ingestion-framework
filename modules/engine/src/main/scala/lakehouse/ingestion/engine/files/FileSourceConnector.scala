@@ -26,7 +26,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control.Quarantine
 import lakehouse.ingestion.core.files.FilePlanner.{NothingNew, Planned}
 import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, FilePlanner, LandedFile, ReadAs}
-import lakehouse.ingestion.engine.bronze.SchemaDecision
+import lakehouse.ingestion.engine.bronze.{SchemaDecision, Shapes}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
   PlanContext,
@@ -921,8 +921,11 @@ final class FileSourceConnector(
       // Each column under its name in the read, which is its own but for a column under a name
       // that the read gives a row of its own (`ReadNames`), and of the type of the batch.
       val inTheirNames = group.read.columns.toSeq.map { name =>
-        val value = group.casts.get(name).fold(col(quoted(name)))(col(quoted(name)).cast(_))
-        if (nameOf(name) == name && !group.casts.contains(name)) value else value.as(nameOf(name))
+        val value = group.shapes.get(name).fold(col(quoted(name))) { case (of, to) =>
+          Shapes.byName(col(quoted(name)), of, to)
+        }
+        if (nameOf(name) == name && !group.shapes.contains(name)) value
+        else value.as(nameOf(name))
       }
       val withFile =
         group.read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
@@ -948,11 +951,13 @@ final class FileSourceConnector(
   /**
    * The files of Parquet of a batch, by groups of one schema (ADR-0025 §7): the footer of each
    * file, all in one job (`ParquetFooters`); the files of each, in the order of the plan, read by
-   * Spark together. A column whose groups have two types has the wider, where one is a widening
-   * of the other (§3), and the files of the other are cast to it; two types that are not so fail
-   * the batch.
+   * Spark together. A column whose groups have two types has their union by the rule of the
+   * decision of the write (ADR-0027 §4): the wider, where one is a widening of the other, and
+   * within a struct, an array or a map the fields of all of them. The values of each group are
+   * given the type of the batch by the names of their fields (`Shapes`), since Spark joins no
+   * values of a map of two shapes; two types that are not so fail the batch.
    *
-   * @return each group, with the type that each of its columns is cast to, where it is
+   * @return each group, with the type of its columns and that of the batch, where they differ
    * @throws RunFailedException a permanent failure, for a column of two types that neither
    *   widens to the other
    */
@@ -974,43 +979,42 @@ final class FileSourceConnector(
         everyFile(spark.read).parquet(files.map(locations): _*)
       )
     }
-    // The type of each column of the batch, case aside, and the first files that have it.
-    val wider = mutable.LinkedHashMap.empty[String, (String, DataType, String)]
+    // The groups that have each column of the batch, case aside, under its first spelling.
+    val ofEachColumn = mutable.LinkedHashMap.empty[String, (String, Vector[(String, DataType)])]
     read.foreach { case (files, parquet) =>
       parquet.schema.fields.foreach { field =>
-        val key = field.name.toLowerCase(Locale.ROOT)
-        wider.get(key) match {
-          case None => wider.update(key, (field.name, field.dataType, labelOf(files)))
-          case Some((_, had, _))
-              if SchemaDecision.sameType(had, field.dataType) ||
-                SchemaDecision.widens(field.dataType, had) =>
-            ()
-          case Some((name, had, _)) if SchemaDecision.widens(had, field.dataType) =>
-            wider.update(key, (name, field.dataType, labelOf(files)))
-          case Some((name, had, where)) =>
-            val twoTypes =
-              SchemaDecision.Reason.TwoTypes(name, had, where, field.dataType, labelOf(files))
-            throw RunFailedException.permanent(
-              "the files of Parquet of the batch have a column of two types: " +
-                s"${twoTypes.message}. A column is to have one type in every file of a batch, " +
-                "or a type and a widening of it. Nothing was written. Once the file of the " +
-                "other type is written again, or taken out of the landing zone, the next run " +
-                "gives the batch up, as its files are not those that it planned (ADR-0018), " +
-                "and plans them as they are"
-            )
+        ofEachColumn.updateWith(field.name.toLowerCase(Locale.ROOT)) {
+          case Some((name, groups)) => Some(name -> (groups :+ (labelOf(files) -> field.dataType)))
+          case None => Some(field.name -> Vector(labelOf(files) -> field.dataType))
         }
       }
     }
+    // The type of each column over the groups, by the rule of the decision of the write, which
+    // compares it with the table (ADR-0027 §4).
+    val ofTheBatch = ofEachColumn.map { case (key, (name, groups)) =>
+      key -> SchemaDecision
+        .unionOf(name, groups)
+        .fold(
+          twoTypes =>
+            throw RunFailedException.permanent(
+              "the files of Parquet of the batch have a column of two types: " +
+                s"${twoTypes.message}. A column is to have one type in every file of a batch, or " +
+                "a type and a widening of it, and the fields within it the same. Nothing was " +
+                "written. Once the file of the other type is written again, or taken out of the " +
+                "landing zone, the next run gives the batch up, as its files are not those that " +
+                "it planned (ADR-0018), and plans them as they are"
+            ),
+          identity
+        )
+    }
     read.map { case (files, parquet) =>
-      val casts = parquet.schema.fields.toSeq.collect {
-        case field
-            if !SchemaDecision.sameType(
-              field.dataType,
-              wider(field.name.toLowerCase(Locale.ROOT))._2
-            ) =>
-          field.name -> wider(field.name.toLowerCase(Locale.ROOT))._2
+      val shapes = parquet.schema.fields.toSeq.flatMap { field =>
+        val batch = ofTheBatch(field.name.toLowerCase(Locale.ROOT))
+        Option.when(!SchemaDecision.sameType(field.dataType, batch))(
+          field.name -> (field.dataType -> batch)
+        )
       }.toMap
-      Group(files, parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames), casts)
+      Group(files, parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames), shapes)
     }
   }
 
@@ -1151,13 +1155,13 @@ object FileSourceConnector {
 
   /**
    * Some files of a batch that Spark reads together, in the order of the plan, with their columns,
-   * each with its name in the read, and the type of the batch of those that it is cast to.
+   * each with its name in the read; and of those of another type than the batch's, both types.
    */
   final private case class Group(
       files: Vector[Int],
       read: DataFrame,
       columns: Seq[(String, String)],
-      casts: Map[String, DataType] = Map.empty
+      shapes: Map[String, (DataType, DataType)] = Map.empty
   )
 
   /** The `_source_file` of each path that a read reads, by the path as Spark gives it, decoded. */

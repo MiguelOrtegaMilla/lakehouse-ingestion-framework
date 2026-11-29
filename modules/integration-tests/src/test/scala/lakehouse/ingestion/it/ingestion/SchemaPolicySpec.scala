@@ -270,6 +270,88 @@ final class SchemaPolicySpec
     assertLedger(widening, orders)
   }
 
+  /** A row of Parquet of `id`, and of a struct, an array of structs and a map of structs. */
+  private def nested(id: Int, fields: String): org.apache.spark.sql.DataFrame =
+    spark.sql(
+      s"SELECT $id AS id, named_struct($fields) AS s, array(named_struct($fields)) AS l, " +
+        s"map('k', named_struct($fields)) AS m"
+    )
+
+  test("a batch of Parquet whose structs have other fields is written, a field added within them") {
+    val orders = fileSource(format = "parquet")
+    dropParquet(orders, "a.parquet", nested(1, "'a', 1"))
+    ingested(launch(orders))
+
+    // In one batch: a file with a field more within each column, in another order, and one
+    // without it.
+    dropParquet(orders, "b.parquet", nested(2, "'b', 'x', 'a', 2"))
+    dropParquet(orders, "c.parquet", nested(3, "'a', 3"))
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+
+    val table = spark.read.format("delta").load(bronze(orders).uri)
+    table.schema("s").dataType.sql shouldBe "STRUCT<a: INT, b: STRING>"
+    table.schema("l").dataType.sql shouldBe "ARRAY<STRUCT<a: INT, b: STRING>>"
+    table.schema("m").dataType.sql shouldBe "MAP<STRING, STRUCT<a: INT, b: STRING>>"
+    table
+      .selectExpr("id", "s.a", "s.b", "l[0].b", "m['k'].a", "m['k'].b")
+      .orderBy("id")
+      .collect()
+      .map(_.toSeq)
+      .toSeq shouldBe Seq(
+      Seq[Any](1, 1, null, null, 1, null),
+      Seq[Any](2, 2, "x", "x", 2, "x"),
+      Seq[Any](3, 3, null, null, 3, null)
+    )
+    lastCommitSays(orders) should include(
+      """"within":{"added":[{"name":"s","path":["b"],"type":"STRING"},{"name":"l","path":""" +
+        """["{element}","b"],"type":"STRING"},{"name":"m","path":["{value}","b"],"type":""" +
+        """"STRING"}]"""
+    )
+    assertLedger(orders)
+  }
+
+  test("under fail, a file of Parquet without a field that another file adds is refused, by path") {
+    val orders = fileSource(format = "parquet", schema = Some("on_missing_column: fail"))
+    dropParquet(orders, "a.parquet", nested(1, "'a', 1"))
+    ingested(launch(orders))
+
+    dropParquet(orders, "b.parquet", nested(2, "'a', 2, 'b', 'x'"))
+    dropParquet(orders, "c.parquet", nested(3, "'a', 3"))
+    val refused = launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"a file without the field was let through: $other")
+    }
+    refused should include("the field s.b of the file ")
+    refused should include("b.parquet, which the table does not have yet, is not in the file ")
+    refused should include("c.parquet, and the policy of the source takes no column missing")
+    refused should include("the field l.{element}.b of the file ")
+    batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
+    tableVersion(orders) shouldBe 0L
+    assertLedger(orders)
+  }
+
+  test("under rescue, the leaves of Parquet that the table does not have go to _rescued_data") {
+    val orders = fileSource(format = "parquet", schema = Some("on_new_column: rescue"))
+    dropParquet(orders, "a.parquet", nested(1, "'a', 1"))
+    ingested(launch(orders))
+
+    dropParquet(orders, "b.parquet", nested(2, "'a', 2, 'x', 'p'"))
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+
+    val table = spark.read.format("delta").load(bronze(orders).uri)
+    table.schema("s").dataType.sql shouldBe "STRUCT<a: INT>"
+    table
+      .selectExpr("id", "s.a", "_rescued_data")
+      .orderBy("id")
+      .collect()
+      .map(_.toSeq)
+      .toSeq shouldBe Seq(
+      Seq[Any](1, 1, null),
+      Seq[Any](2, 2, """{"s":{"x":"p"},"l":[{"x":"p"}],"m":{"k":{"x":"p"}}}""")
+    )
+    assertLedger(orders)
+  }
+
   test("a batch whose records set apart were written is replayed under another policy (§9)") {
     // From add to rescue, and with a rename, as ADR-0025 §9 has it.
     val first = fileSource(format = "json", rejected = Some("0.5"))
