@@ -1458,6 +1458,49 @@ final class FileSourceConnectorSpec
       )
   }
 
+  test("files of Parquet whose structs have other fields are read as one, in an array and a map") {
+    // Spark joins rows of two shapes in a struct and an array, but not in the values of a map
+    // (SparkNestedTypesContractSpec): each group is given the type of the batch, by name, before
+    // the groups are joined (ADR-0027 §4).
+    val root = landingZone()
+    dropParquet(
+      root,
+      "a.parquet",
+      spark.sql(
+        "SELECT 1 AS id, named_struct('a', 1) AS s, array(named_struct('a', 1)) AS l, " +
+          "map('k', named_struct('a', 1)) AS m"
+      )
+    )
+    dropParquet(
+      root,
+      "b.parquet",
+      spark.sql(
+        "SELECT 2 AS id, named_struct('b', 'x', 'a', 2) AS s, " +
+          "array(named_struct('a', 2, 'b', 'x')) AS l, map('k', named_struct('b', 'x', 'a', 2)) AS m"
+      )
+    )
+
+    val result = ingest(root, source("parquet"))
+    result.rows.schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: INT, b: STRING>")
+    result.rows.schema("l").dataType shouldBe DataType.fromDDL("ARRAY<STRUCT<a: INT, b: STRING>>")
+    result.rows.schema("m").dataType shouldBe
+      DataType.fromDDL("MAP<STRING, STRUCT<a: INT, b: STRING>>")
+    rows(
+      result.rows.selectExpr("id", "s.a", "s.b", "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
+    ) shouldBe
+      Seq(Row(1, 1, null, 1, null, 1, null), Row(2, 2, "x", 2, "x", 2, "x"))
+    // Each part with the types of its files, for the decision to hold each to the policy.
+    result.parts.map(_.schema("s").dataType.sql) shouldBe
+      Vector("STRUCT<a: INT>", "STRUCT<b: STRING, a: INT>")
+
+    // A field of two types that neither widens to the other fails the batch, by its path.
+    dropParquet(root, "c.parquet", spark.sql("SELECT 3 AS id, named_struct('a', 'three') AS s"))
+    refused(ingest(root, source("parquet"))) should include(
+      "the field s.a is INT in the file shop/orders/a.parquet and STRING in the file " +
+        "shop/orders/c.parquet"
+    )
+  }
+
   // A value of CSV longer than the bound (P8.11): what a quote that is not closed takes in, the
   // rest of its file, and what a process would end for want of memory for.
   private val Bound = FileSourceConnector.MaxValueLength

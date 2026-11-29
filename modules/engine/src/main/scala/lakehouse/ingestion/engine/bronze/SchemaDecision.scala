@@ -593,29 +593,45 @@ object SchemaDecision {
     val columns = inOrder(reads)(_.key).map { case (_, same) =>
       val first = same.head
       val parts = same.map(read => (read.label, read.dataType, read.whole))
-      // The union of the types of its parts, in the order of the plan; at the first pair that
-      // neither widens to the other, the column is of two types, said once.
-      val (dataType, _) = same.tail.foldLeft((first.dataType, false)) {
-        case ((current, true), _) => (current, true)
-        case ((current, false), read) =>
-          union(current, read.dataType, Vector.empty) match {
-            case Right(joined) => (joined, false)
-            case Left((path, had, other)) =>
-              val column = Unified(first.spelling, current, first.label, Vector.empty, parts)
-              mixed += TwoTypes(
-                first.spelling,
-                had,
-                column.partWith(path, had),
-                other,
-                read.label,
-                path
-              )
-              (current, true)
-          }
-      }
+      val dataType = joined(first.spelling, parts).fold(
+        { case (twoTypes, before) => mixed += twoTypes; before },
+        identity
+      )
       Unified(first.spelling, dataType, first.label, same.map(_.name).distinct, parts)
     }
     (columns, mixed.result())
+  }
+
+  /**
+   * The type of a column over the parts of a batch that have it, by the rule of ADR-0027 §4: what
+   * the decision compares with the table, and what a connector gives the groups of a batch before
+   * it joins them, so that both are one.
+   *
+   * @param parts what each part is, and the type that it has the column of, in the order of the
+   *   plan: one at least
+   * @return the type; or the first two types, at a path, of which neither widens to the other
+   */
+  def unionOf(column: String, parts: Seq[(String, DataType)]): Either[TwoTypes, DataType] =
+    joined(column, parts.toVector.map { case (label, t) => (label, t, true) }).left.map(_._1)
+
+  /**
+   * The union of the types of a column over its parts, in the order of the plan. At the first
+   * pair that neither widens to the other, the column is of two types, said once with the union
+   * of the parts before.
+   */
+  private def joined(
+      column: String,
+      parts: Vector[(String, DataType, Boolean)]
+  ): Either[(TwoTypes, DataType), DataType] = {
+    require(parts.nonEmpty, "a column of a batch is of a part at least")
+    parts.tail.foldLeft[Either[(TwoTypes, DataType), DataType]](Right(parts.head._2)) {
+      case (Right(current), (label, t, _)) =>
+        union(current, t, Vector.empty).left.map { case (path, had, other) =>
+          val of = Unified(column, current, parts.head._1, Vector.empty, parts)
+          (TwoTypes(column, had, of.partWith(path, had), other, label, path), current)
+        }
+      case (refused, _) => refused
+    }
   }
 
   /**

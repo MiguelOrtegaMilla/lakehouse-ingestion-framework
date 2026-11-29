@@ -191,7 +191,7 @@ object BronzeWriter {
   ): SparkColumn = {
     def of(name: String): SparkColumn =
       ofTheRows.get(keyOf(name)).fold(col(quoted(name)).cast(column.dataType)) { read =>
-        shaped(col(quoted(name)), read, column.dataType)
+        Shapes.byName(col(quoted(name)), read, column.dataType)
       }
     column.read match {
       case Vector() => lit(null).cast(column.dataType)
@@ -199,36 +199,6 @@ object BronzeWriter {
       case names => coalesce(names.map(of): _*)
     }
   }
-
-  /**
-   * A value of the read, given a type of the table by the names of its fields (ADR-0027 §3): a
-   * struct made again with the fields of the type, in its order, each from the field of its name
-   * in the read, or with nothing in it; an array element by element; a map value by value, its
-   * keys cast. Never a cast from a struct of other fields or of the same fields in another order:
-   * Spark casts a struct by the place of its fields, and would give each value to another field
-   * (`SparkNestedTypesContractSpec`). A null stays null. A value that a cast gives the type with
-   * each value in its field is cast, and nothing else (`SchemaDecision.castsByPlace`).
-   */
-  private def shaped(value: SparkColumn, read: DataType, to: DataType): SparkColumn =
-    if (SchemaDecision.castsByPlace(read, to)) value.cast(to)
-    else
-      (read, to) match {
-        case (r: StructType, t: StructType) =>
-          val ofTheRead = r.fields.map(f => keyOf(f.name) -> f).toMap
-          val fields = t.fields.toSeq.map { field =>
-            ofTheRead
-              .get(keyOf(field.name))
-              .fold(lit(null).cast(field.dataType)) { of =>
-                shaped(value.getField(of.name), of.dataType, field.dataType)
-              }
-              .as(field.name)
-          }
-          when(value.isNull, lit(null).cast(t)).otherwise(struct(fields: _*))
-        case (ArrayType(re, _), ArrayType(te, _)) => transform(value, shaped(_, re, te))
-        case (MapType(_, rv, _), MapType(_, tv, _)) =>
-          transform_values(value, (_, v) => shaped(v, rv, tv)).cast(to)
-        case _ => value.cast(to)
-      }
 
   /**
    * What of a row the table does not take: an object of JSON whose fields are the columns
