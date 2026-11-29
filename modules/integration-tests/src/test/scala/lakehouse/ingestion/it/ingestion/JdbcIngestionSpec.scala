@@ -17,7 +17,6 @@ import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
-import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -109,13 +108,15 @@ final class JdbcIngestionSpec
    *
    * @param watermark the settings of the watermark after its column, as a file writes them
    * @param range the widest stretch of the watermark that a batch takes; none, unless said
+   * @param schema the section `schema` of the file, inside its braces; none, unless said
    */
   private def watermarkSource(
       table: String,
       id: String = newSourceId().value,
       column: String = "updated_at",
       watermark: String = "safety_margin: 1h",
-      range: Option[String] = None
+      range: Option[String] = None,
+      schema: Option[String] = None
   ): Source =
     jdbcSource(
       table,
@@ -123,7 +124,8 @@ final class JdbcIngestionSpec
                  |  mode: incremental
                  |  watermark: { column: $column, $watermark }
                  |  ${range.fold("")(widest => s"max_batch_range: $widest")}""".stripMargin,
-      id = id
+      id = id,
+      schema = schema
     )
 
   /** A table of changes, as a load by a watermark reads one: each row with when it changed. */
@@ -882,31 +884,69 @@ final class JdbcIngestionSpec
     assertLedger(altered)
   }
 
+  test("a window that a dead run planned is read again with a column added since, by the policy") {
+    changesTable("grown")
+    stamped("grown", 1, "a", Day.plus(1, ChronoUnit.HOURS))
+    stamped("grown", 2, "b", Day.plus(25, ChronoUnit.HOURS))
+    val settings = "safety_margin: 1h, start: \"2026-01-01T00:00:00Z\""
+    val strict = watermarkSource(
+      "public.grown",
+      watermark = settings,
+      range = Some("1d"),
+      schema = Some("on_new_column: fail")
+    )
+    ingested(launch(strict, reading())).batch shouldBe batchId(strict, 1)
+    dies(strict, FaultPoint.AfterPlan)
+    val planned = windowOf(batchId(strict, 2))
+
+    // The owner adds a column after the plan, and gives the row of the window a value in it.
+    // Its moment is the same: the row is still in the window that was planned.
+    asOwner { c =>
+      execute(c, "ALTER TABLE grown ADD COLUMN note text")
+      execute(c, "UPDATE grown SET note = 'a note' WHERE id = 2")
+    }
+
+    // A replay reads the window as the table is by then, and the policy refuses the column: the
+    // batch waits as it was planned, and nothing is written.
+    val refused = failed(launch(strict, reading()))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include("the column note (STRING)")
+    refused.message should include("schema.on_new_column: fail")
+    batchesOf(strict) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+    tableVersion(strict) shouldBe 0L
+
+    // A policy that takes it unblocks the batch, with the window as it was planned (ADR-0025 §9).
+    val taking = watermarkSource(
+      "public.grown",
+      id = strict.id.value,
+      watermark = settings,
+      range = Some("1d"),
+      schema = Some("on_new_column: add")
+    )
+    val done = ingested(launch(taking, reading()))
+    done.batch shouldBe batchId(strict, 2)
+    done.counts.rowsWritten shouldBe Some(1)
+    windowOf(done.batch) shouldBe planned
+    typesOf(taking) shouldBe
+      Seq("id" -> "INT", "name" -> "STRING", "updated_at" -> "TIMESTAMP", "note" -> "STRING")
+    lastCommitSays(taking) should include(
+      """"schema":{"added":[{"name":"note","type":"STRING"}],"widened":[],"rescued":[],""" +
+        """"missing":[],"rescued_data_added":false}"""
+    )
+    spark.read
+      .format("delta")
+      .load(bronze(taking).uri)
+      .select("_batch_seq", "id", "note")
+      .orderBy("_batch_seq", "id")
+      .collect()
+      .map(row => (row.getLong(0), row.getInt(1), Option(row.getString(2))))
+      .toSeq shouldBe Seq((1L, 1, None), (2L, 2, Some("a note")))
+    assertLedger(taking, strict)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // A type that the table of a source changes (ADR-0025 §3, §4)
   // ---------------------------------------------------------------------------------------------
-
-  /** What the table of Bronze of a source says of type widening: none, if it says nothing. */
-  private def typeWideningOf(of: Source): Option[String] =
-    DeltaLog
-      .forTable(spark, bronze(of).uri)
-      .update()
-      .metadata
-      .configuration
-      .get(
-        "delta.enableTypeWidening"
-      )
-
-  /** The columns of the table of Bronze of a source that are its source's, with their types. */
-  private def typesOf(of: Source): Seq[(String, String)] =
-    spark.read
-      .format("delta")
-      .load(bronze(of).uri)
-      .schema
-      .fields
-      .toSeq
-      .filterNot(_.name.startsWith("_"))
-      .map(field => field.name -> field.dataType.sql)
 
   /** What the last commit of the table of Bronze of a source says of itself. */
   private def lastCommitSays(of: Source): String =
