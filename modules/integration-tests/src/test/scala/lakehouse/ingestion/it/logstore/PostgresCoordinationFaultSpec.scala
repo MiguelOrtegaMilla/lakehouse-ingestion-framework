@@ -302,8 +302,8 @@ final class PostgresCoordinationFaultSpec extends AnyFunSuite with Matchers with
     Using.resource(
       other.prepareStatement(
         """INSERT INTO delta_coordination.commit_entry
-          |  (table_uri, version, temp_path, writer_instance, generation)
-          |SELECT table_uri, ?, ?, 'another-writer', generation
+          |  (table_uri, version, temp_path, writer_instance, generation, changes_metadata)
+          |SELECT table_uri, ?, ?, 'another-writer', generation, false
           |FROM delta_coordination.coordinated_table WHERE table_uri = ?""".stripMargin
       )
     ) { statement =>

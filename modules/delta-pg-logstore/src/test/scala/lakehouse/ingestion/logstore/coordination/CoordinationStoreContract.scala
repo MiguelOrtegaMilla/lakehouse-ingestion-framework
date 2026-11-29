@@ -6,6 +6,7 @@ import java.util.UUID
 import lakehouse.ingestion.logstore.Concurrently
 import lakehouse.ingestion.logstore.coordination.RegisterResult.{AlreadyRegistered, Registered}
 import lakehouse.ingestion.logstore.coordination.TakeResult.{
+  ChangedSinceBase,
   EpochNotInForce,
   NotRegistered,
   RegistrationChanged,
@@ -93,8 +94,16 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val run = UUID.randomUUID()
     val generation = generationOf(table)
     val first = Claim(table, 3L, ".tmp/3.json.first", "host-a:1:app", Some(run), generation)
-    val owned =
-      CommitEntry(table, 3L, ".tmp/3.json.first", complete = false, "host-a:1:app", Some(run))
+    val owned = CommitEntry(
+      table,
+      3L,
+      ".tmp/3.json.first",
+      complete = false,
+      "host-a:1:app",
+      Some(run),
+      changesMetadata = Some(true),
+      basedOn = None
+    )
 
     store.take(first) shouldBe Taken
     store.entry(table, 3L) shouldBe Some(owned)
@@ -356,6 +365,132 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
       taken shouldBe seenByTheNext
     }
   }
+
+  // -------------------------------------------------------------------------------------------
+  // The base of a claim (ADR-0026)
+  // -------------------------------------------------------------------------------------------
+
+  test("an entry records what its commit may change and the base that it named") {
+    val table = registered()
+    store.take(claim(table, 0L).copy(base = Some(-1L))) shouldBe Taken
+    store.take(claim(table, 1L).copy(changesMetadata = false)) shouldBe Taken
+
+    store.entry(table, 0L).map(e => (e.changesMetadata, e.basedOn)) shouldBe
+      Some((Some(true), Some(-1L)))
+    store.entry(table, 1L).map(e => (e.changesMetadata, e.basedOn)) shouldBe
+      Some((Some(false), None))
+  }
+
+  test("a claim with a base takes its version where no commit after the base changes the table") {
+    val table = registered()
+    inOrder(table, true, false, false)
+
+    val mine = claim(table, 3L).copy(base = Some(0L), changesMetadata = false)
+    store.take(mine) shouldBe Taken
+    store.entry(table, 3L).flatMap(_.basedOn) shouldBe Some(0L)
+    // With no version between the base and the claim, there is nothing to look at.
+    store.take(claim(table, 4L).copy(base = Some(3L))) shouldBe Taken
+  }
+
+  test("a claim with a base is refused where a commit after it may change the table") {
+    val table = registered()
+    inOrder(table, true, false, true, false)
+
+    // The first version after the base that may have changed it is the one named.
+    store.take(claim(table, 4L).copy(base = Some(0L))) shouldBe ChangedSinceBase(2L)
+    store.take(claim(table, 4L).copy(base = Some(1L))) shouldBe ChangedSinceBase(2L)
+    store.entry(table, 4L) shouldBe None
+    // Shaped again, against the version that changed it or a later one: taken.
+    store.take(claim(table, 4L).copy(base = Some(2L))) shouldBe Taken
+  }
+
+  test("a version after the base that is not taken may have changed the table") {
+    val table = registered()
+    inOrder(table, false, false)
+
+    // Version 2 is nobody's yet: what it will change is not known.
+    store.take(claim(table, 3L).copy(base = Some(0L))) shouldBe ChangedSinceBase(2L)
+    store.entry(table, 3L) shouldBe None
+  }
+
+  test("the versions before a table was adopted may have changed it, as far as a claim can tell") {
+    val table = newTable()
+    store.register(table, 5L, Some("id-of-the-adopted-table")) shouldBe a[Registered]
+    store.take(claim(table, 6L).copy(changesMetadata = false)) shouldBe Taken
+
+    // Versions 4 and 5 have no entry: the registry has none from before the adoption.
+    store.take(claim(table, 7L).copy(base = Some(3L))) shouldBe ChangedSinceBase(4L)
+    store.take(claim(table, 7L).copy(base = Some(5L))) shouldBe Taken
+  }
+
+  test("a claim with a base of -1 is held to every version of the table") {
+    val table = registered()
+    // The creation: there is nothing before version 0.
+    store.take(claim(table, 0L).copy(base = Some(-1L))) shouldBe Taken
+    // A writer that found no table, and finds one made by another: its creation changed it.
+    store.take(claim(table, 1L).copy(base = Some(-1L))) shouldBe ChangedSinceBase(0L)
+  }
+
+  test("a claim refused for its base is refused again, and one that took its version owns it") {
+    val table = registered()
+    inOrder(table, false, true)
+    val refused = claim(table, 2L).copy(base = Some(0L))
+    store.take(refused) shouldBe ChangedSinceBase(1L)
+    store.take(refused) shouldBe ChangedSinceBase(1L)
+
+    // The writer whose reply was lost asks again: the version is its own.
+    val taken = claim(table, 2L).copy(base = Some(1L))
+    store.take(taken) shouldBe Taken
+    store.take(taken) shouldBe Taken
+    store.entry(table, 2L).map(_.tempPath) shouldBe Some(taken.tempPath)
+  }
+
+  test("a claim on a version that another has is told who has it, whatever its base") {
+    val table = registered()
+    inOrder(table, false, true)
+    val other = claim(table, 2L)
+    store.take(other) shouldBe Taken
+
+    // Delta then looks for a conflict with the winner, and tries the next version.
+    store.take(claim(table, 2L).copy(base = Some(0L))) match {
+      case TakenBy(owner) => owner.tempPath shouldBe other.tempPath
+      case unexpected => fail(s"expected the version to be taken, got $unexpected")
+    }
+  }
+
+  test("a claim that names no base is held to none, and what its commit changes holds others") {
+    val table = registered()
+    inOrder(table, false)
+    // An operator's ALTER, a writer outside a run: taken whatever was committed before it.
+    store.take(claim(table, 1L)) shouldBe Taken
+    store.take(claim(table, 2L).copy(base = Some(0L))) shouldBe ChangedSinceBase(1L)
+  }
+
+  test("a claim under an epoch and a base is held to both, its epoch first") {
+    val table = registered()
+    val key = newKey()
+    val turn = WriterEpoch(key, 1L)
+    inOrder(table, false, true)
+
+    store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(0L))) shouldBe
+      EpochNotInForce(None)
+    store.announce(turn) shouldBe 1L
+    store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(0L))) shouldBe
+      ChangedSinceBase(1L)
+    store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(1L))) shouldBe Taken
+  }
+
+  test("a base is a version before the claim's, or -1") {
+    val table = registered()
+    an[IllegalArgumentException] should be thrownBy claim(table, 2L).copy(base = Some(2L))
+    an[IllegalArgumentException] should be thrownBy claim(table, 2L).copy(base = Some(-2L))
+  }
+
+  /** Takes versions 0, 1, … of `table`, each saying whether its commit may change the table. */
+  private def inOrder(table: TableUri, changes: Boolean*): Unit =
+    changes.zipWithIndex.foreach { case (changing, version) =>
+      store.take(claim(table, version.toLong).copy(changesMetadata = changing)) shouldBe Taken
+    }
 
   private def registered(): TableUri = {
     val table = newTable()

@@ -40,7 +40,12 @@ import org.slf4j.LoggerFactory
  *
  * '''Attribution.''' A commit written inside a `CommitContext` records the run it is for in
  * its entry, next to the instance that wrote it, and tells the context of each version it
- * loses to another writer (§3.7).
+ * loses to another writer (§3.7). It is held to the epoch of the context, if it has one
+ * (ADR-0019), and to the base that its thread named, if it named one (ADR-0026).
+ *
+ * '''What a commit may change.''' Every entry records whether its commit may change the
+ * metadata or the protocol of the table, read from its lines as they are written
+ * (`CommitLines`), whether the commit names a base or not.
  *
  * '''Reading.''' Delta finds a table's versions by listing its log, so `listFrom` is where a
  * reader meets the protocol: before the listing, a commit that was taken and not published is
@@ -104,7 +109,8 @@ final class PostgresLogStore private[logstore] (
           version,
           file,
           actions.asScala,
-          CommitContext.current
+          CommitContext.current,
+          CommitContext.currentBase
         )
       case None =>
         writeWhole(storage, file, actions.asScala, overwrite)

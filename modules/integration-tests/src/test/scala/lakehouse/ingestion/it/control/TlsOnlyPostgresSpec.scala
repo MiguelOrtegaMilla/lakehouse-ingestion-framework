@@ -81,7 +81,7 @@ final class TlsOnlyPostgresSpec
     withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
     again.lines.map(_.takeWhile(_ != '(').trim) shouldBe Seq(
       "control: version 9, nothing to apply",
-      "delta_coordination: version 5, nothing to apply"
+      "delta_coordination: version 6, nothing to apply"
     )
 
     // The example profile as it is: TLS off, for a database on the machine.

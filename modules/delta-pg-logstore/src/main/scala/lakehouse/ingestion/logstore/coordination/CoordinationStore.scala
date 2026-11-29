@@ -49,12 +49,15 @@ trait CoordinationStore {
 
   /**
    * Gives the claimed version to the claim if nobody has it, if the table's registration is
-   * still of the generation the claim names, and, for a claim that names an epoch, if that
-   * epoch is the one in force under its key: the linearisation point of a commit. Every
-   * condition is decided in the one step that takes the version, also against an operator's
-   * change of the registration and against an announcement of an epoch that are in flight. A
-   * claim that already owns the version, from an earlier call whose reply was lost, is told so
-   * again.
+   * still of the generation the claim names, for a claim that names an epoch, if that epoch is
+   * the one in force under its key, and, for a claim that names a base, if every entry after
+   * the base and before the version says that its commit does not change the metadata or the
+   * protocol of the table: the linearisation point of a commit. Every condition is decided in
+   * the one step that takes the version, also against an operator's change of the registration
+   * and against an announcement of an epoch that are in flight. A claim that already owns the
+   * version, from an earlier call whose reply was lost, is told so again.
+   *
+   * The entry records what the claim says its commit may change, and the base that it names.
    */
   @throws[IOException]
   def take(claim: Claim): TakeResult
@@ -130,4 +133,15 @@ object TakeResult {
    * @param inForce the epoch in force under the key of the claim; none, if none was announced
    */
   final case class EpochNotInForce(inForce: Option[Long]) extends TakeResult
+
+  /**
+   * The claim names a base, and a commit after it may have changed the metadata or the
+   * protocol of the table (ADR-0026): what the writer commits was shaped against a table that
+   * may no longer be the one there. It gets no version, and would get none at a later one:
+   * the entries below a version that can be claimed do not change.
+   *
+   * @param version the first version after the base whose entry says that its commit may
+   *   change them, says nothing, or is not there
+   */
+  final case class ChangedSinceBase(version: Long) extends TakeResult
 }

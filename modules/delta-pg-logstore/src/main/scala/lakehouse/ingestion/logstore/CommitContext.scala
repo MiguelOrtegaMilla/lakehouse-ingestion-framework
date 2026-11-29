@@ -39,6 +39,14 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * know it yet, is kept from committing anything more. A context that names no epoch, and a
  * commit outside any context, are held to none.
  *
+ * '''Nor is the base''' (ADR-0026). A write that shapes what it commits against a version of
+ * the table enters the context with that version, `basedOn(version)`, on the thread that writes.
+ * Each commit made in it is then refused where a commit after that version may have changed the
+ * metadata or the protocol of the table (`TableChangedSinceBaseException`). The base is of the
+ * thread and of the block, and not of the context: one context is entered on several threads,
+ * and each write has a shape of its own. A commit entered with `attribute` names no base, and
+ * is held to none.
+ *
  * One context may be entered on several threads at once, and any number of times.
  *
  * @param epoch the epoch that the commits of the run are made under, if it has one
@@ -52,13 +60,17 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
    * Runs `body` with this thread's commits attributed to the run. Inside another context, this
    * one applies until `body` ends, and then the outer one again.
    */
-  def attribute[A](body: => A): A = {
-    val outer = CommitContext.onThisThread.get()
-    CommitContext.onThisThread.set(this)
-    try body
-    finally
-      if (outer == null) CommitContext.onThisThread.remove()
-      else CommitContext.onThisThread.set(outer)
+  def attribute[A](body: => A): A = CommitContext.entered(this, base = None)(body)
+
+  /**
+   * Runs `body` as `attribute` does, and has each commit that it makes on this thread name
+   * `base` (ADR-0026): the version of the table that what it commits was shaped against, or -1
+   * where there was no table. A commit is refused where a commit after `base` may have changed
+   * the metadata or the protocol of the table.
+   */
+  def basedOn[A](base: Long)(body: => A): A = {
+    require(base >= -1, s"the base of a commit is a version of its table, or -1: $base")
+    CommitContext.entered(this, Some(base))(body)
   }
 
   /**
@@ -87,8 +99,21 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
 
 object CommitContext {
 
+  /** A context as a thread is in it: with the base of its commits, if it names one. */
+  final private case class Entered(context: CommitContext, base: Option[Long])
+
   // Not inheritable, on purpose: see the class.
-  private val onThisThread = new ThreadLocal[CommitContext]
+  private val onThisThread = new ThreadLocal[Entered]
+
+  /** Inside another context, or the same, the one entered applies until `body` ends. */
+  private def entered[A](context: CommitContext, base: Option[Long])(body: => A): A = {
+    val outer = onThisThread.get()
+    onThisThread.set(Entered(context, base))
+    try body
+    finally
+      if (outer == null) onThisThread.remove()
+      else onThisThread.set(outer)
+  }
 
   /** A context for the run, with nothing counted. One per run, kept for all its writes. */
   def forRun(runId: UUID): CommitContext =
@@ -106,5 +131,8 @@ object CommitContext {
     )
 
   /** The context the calling thread is in, if any. */
-  private[logstore] def current: Option[CommitContext] = Option(onThisThread.get())
+  private[logstore] def current: Option[CommitContext] = Option(onThisThread.get()).map(_.context)
+
+  /** The base that the commits of the calling thread name, if it is in a context with one. */
+  private[logstore] def currentBase: Option[Long] = Option(onThisThread.get()).flatMap(_.base)
 }

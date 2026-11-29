@@ -31,10 +31,12 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 
 ```text
 control: version 9, 9 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-delta_coordination: version 5, 5 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
+
+**A new version of `delta_coordination` is applied with every writer stopped.** Stop every process of the application that writes a table, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and a process of the old version that was started before the migration goes on with what it checked when it started. Since version 6 ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)), the database refuses the commits of such a process, which fail until it is stopped; and a commit of a new process whose base is before a commit of an old one is refused once, until it names a base after them.
 
 `ControlSchemaSpec` and `CoordinationSchemaSpec` test what the constraints of each schema guarantee whatever the code does, and what each role may and may not do; `MigrateCommandSpec`, the command against a database as the bootstrap leaves it.
 

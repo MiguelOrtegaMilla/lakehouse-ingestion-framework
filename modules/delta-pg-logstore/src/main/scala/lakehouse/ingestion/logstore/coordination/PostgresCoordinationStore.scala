@@ -31,13 +31,20 @@ final class CoordinationSchemaException(message: String, cause: Throwable = null
  * version are two operations: a registered table without entries is a harmless state, and the
  * foreign key rules out the opposite order.
  *
- * '''A claim that names an epoch is the one: a transaction of two statements''' (ADR-0019). It
- * locks the row of its key, shared, reads the epoch in force there, and inserts its entry only
- * if that epoch is its own. An announcement updates that row, so the two wait for each other:
- * an announcement returns once every claim that read the epoch before it has committed its
- * entry or given up, and a claim that waited for an announcement reads what it announced.
- * Claims of one key do not wait for each other. A claim that names no epoch locks nothing, and
- * is the one statement that it was.
+ * '''A claim that names an epoch or a base is the one: a transaction of its own.''' Under an
+ * epoch (ADR-0019), it locks the row of its key, shared, reads the epoch in force there, and
+ * inserts its entry only if that epoch is its own. An announcement updates that row, so the two
+ * wait for each other: an announcement returns once every claim that read the epoch before it
+ * has committed its entry or given up, and a claim that waited for an announcement reads what
+ * it announced. Claims of one key do not wait for each other. A claim that names no epoch locks
+ * nothing.
+ *
+ * '''A claim that names a base''' (ADR-0026), once its INSERT has taken the version, looks at
+ * the entries between its base and its version, by the primary key, and undoes the INSERT if
+ * one may have changed the table. It locks nothing for that: a version
+ * is claimed only once the one before it is taken, and the commit path cannot rewrite what an
+ * entry says, so those entries are what they will be. A claim that names neither an epoch nor
+ * a base is the one statement that it was.
  *
  * '''A claim and an operator's change exclude each other in the database.''' An entry refers to
  * its table's registration by generation. The foreign key check of the `INSERT` waits for a
@@ -113,33 +120,42 @@ final class PostgresCoordinationStore(
 
   override def take(claim: Claim): TakeResult = {
     val action = s"take version ${claim.version} of ${claim.table}"
-    claim.epoch match {
-      case None => run(action)(connection => settled(connection, claim, insert(connection, claim)))
-
-      case Some(epoch) =>
-        // The lock on the epoch and the INSERT are one transaction. An announcement of a later
-        // epoch waits for it to end, and finds the entry there; one that got to the row first
-        // is waited for, and what it announced is what the lock reads.
-        val attempt = transactionUnless[Attempt](action) { connection =>
+    if (claim.epoch.isEmpty && claim.base.isEmpty)
+      run(action)(connection => settled(connection, claim, insert(connection, claim)))
+    else {
+      // The lock on the epoch, the INSERT and the look at the entries after the base are one
+      // transaction. An announcement of a later epoch waits for it to end, and finds the entry
+      // there; one that got to the row first is waited for, and what it announced is what the
+      // lock reads.
+      val attempt = transactionUnless[Attempt](action) { connection =>
+        val outOfTurn = claim.epoch.flatMap { epoch =>
           val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(_.getLong(1))
-          if (!inForce.contains(epoch.epoch)) Left(OutOfTurn(inForce))
-          else
-            insert(connection, claim) match {
-              // The foreign key ended the transaction: there is nothing to keep.
-              case None => Left(Inserted(None))
-              case rows => Right(Inserted(rows))
-            }
+          Option.when(!inForce.contains(epoch.epoch))(OutOfTurn(inForce))
         }
-        attempt match {
-          case Inserted(rows) => run(action)(settled(_, claim, rows))
-          // Unless the version is this claim's already: an earlier call took it while its
-          // epoch was in force, and its reply was lost. The commit exists, and its writer is
-          // told so, whatever was announced since.
-          case OutOfTurn(inForce) =>
-            val owned = run(action)(readEntry(_, claim.table, claim.version))
-              .exists(_.tempPath == claim.tempPath)
-            if (owned) TakeResult.Taken else TakeResult.EpochNotInForce(inForce)
+        outOfTurn.toLeft(()).flatMap { _ =>
+          insert(connection, claim) match {
+            // The foreign key ended the transaction: there is nothing to keep.
+            case None => Left(Inserted(None))
+            // The entry is this claim's, and goes only if nothing changed after the base: the
+            // entries below the version are what they will be (ADR-0026 §7).
+            case inserted @ Some(1) =>
+              changedSinceBase(connection, claim).map(Changed(_)).toLeft(Inserted(inserted))
+            case rows => Right(Inserted(rows))
+          }
         }
+      }
+      attempt match {
+        case Inserted(rows) => run(action)(settled(_, claim, rows))
+        // Unless the version is this claim's already: an earlier call took it while its epoch
+        // was in force, and its reply was lost. The commit exists, and its writer is told so,
+        // whatever was announced since.
+        case OutOfTurn(inForce) =>
+          val owned = run(action)(readEntry(_, claim.table, claim.version))
+            .exists(_.tempPath == claim.tempPath)
+          if (owned) TakeResult.Taken else TakeResult.EpochNotInForce(inForce)
+        // The INSERT was this call's: an earlier one would have left it nothing to insert.
+        case Changed(version) => TakeResult.ChangedSinceBase(version)
+      }
     }
   }
 
@@ -288,8 +304,28 @@ final class PostgresCoordinationStore(
             statement.setNull(7, Types.VARCHAR)
             statement.setNull(8, Types.BIGINT)
         }
+        statement.setBoolean(9, claim.changesMetadata)
+        claim.base match {
+          case Some(base) => statement.setLong(10, base)
+          case None => statement.setNull(10, Types.BIGINT)
+        }
       })
     catch { case e: SQLException if e.getSQLState == ForeignKeyViolation => None }
+
+  /**
+   * The first version after the base of the claim, and before its version, whose entry says
+   * that its commit may change the metadata or the protocol of the table, says nothing, or is
+   * not there (ADR-0026 §3). None, if the claim names no base or no version is in between, and
+   * then nothing is read.
+   */
+  private def changedSinceBase(connection: Connection, claim: Claim): Option[Long] =
+    claim.base.filter(_ + 1 < claim.version).flatMap { base =>
+      query(connection, ChangedSinceBase) { statement =>
+        statement.setLong(1, base + 1)
+        statement.setLong(2, claim.version - 1)
+        statement.setString(3, claim.table.value)
+      }(row => Option(row.getObject(1, classOf[java.lang.Long])).map(_.longValue)).flatten
+    }
 
   /** What an INSERT that took a version or did not means for its claim. */
   private def settled(connection: Connection, claim: Claim, inserted: Option[Int]): TakeResult =
@@ -333,8 +369,8 @@ final class PostgresCoordinationStore(
 
 object PostgresCoordinationStore {
 
-  /** The version of schema `delta_coordination` this code works with: its migrations up to V5. */
-  val SchemaVersion = 5
+  /** The version of schema `delta_coordination` this code works with: its migrations up to V6. */
+  val SchemaVersion = 6
 
   /** How far a claim that names an epoch got, in its transaction. */
   sealed private trait Attempt
@@ -344,6 +380,9 @@ object PostgresCoordinationStore {
 
   /** The epoch of the claim is not the one in force, and nothing was inserted. */
   final private case class OutOfTurn(inForce: Option[Long]) extends Attempt
+
+  /** A commit after the base of the claim may have changed the table: the INSERT is undone. */
+  final private case class Changed(version: Long) extends Attempt
 
   /** What a session of this store calls itself in `pg_stat_activity`. */
   val ApplicationName = "delta-pg-logstore"
@@ -376,7 +415,9 @@ object PostgresCoordinationStore {
       |ON CONFLICT DO NOTHING
       |RETURNING generation""".stripMargin
 
-  private val EntryColumns = "version, temp_path, complete, writer_instance, run_id"
+  /** The columns that an entry is read from (`toEntry`). */
+  private[coordination] val EntryColumns =
+    "version, temp_path, complete, writer_instance, run_id, changes_metadata, based_on"
 
   private val ReadEntry =
     s"""SELECT $EntryColumns FROM delta_coordination.commit_entry
@@ -389,9 +430,18 @@ object PostgresCoordinationStore {
 
   private val Take =
     """INSERT INTO delta_coordination.commit_entry
-      |  (table_uri, version, temp_path, writer_instance, run_id, generation, epoch_key, epoch)
-      |VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      |  (table_uri, version, temp_path, writer_instance, run_id, generation, epoch_key, epoch,
+      |   changes_metadata, based_on)
+      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       |ON CONFLICT DO NOTHING""".stripMargin
+
+  // Each version between the base and the claim, looked for by the primary key. A version
+  // whose entry is not there has nothing in `e`, and is one that may have changed the table, as
+  // is one whose entry says nothing (made before V6).
+  private val ChangedSinceBase =
+    """SELECT min(v) FROM generate_series(?::bigint, ?::bigint) AS between_them(v)
+      |LEFT JOIN delta_coordination.commit_entry e ON e.table_uri = ? AND e.version = v
+      |WHERE e.changes_metadata IS DISTINCT FROM false""".stripMargin
 
   // Shared: claims of one key do not wait for each other, and an announcement, which updates
   // the row, waits for every one of them and is waited for by the ones that come after it.
@@ -505,6 +555,9 @@ object PostgresCoordinationStore {
       tempPath = row.getString("temp_path"),
       complete = row.getBoolean("complete"),
       writerInstance = row.getString("writer_instance"),
-      runId = Option(row.getObject("run_id", classOf[UUID]))
+      runId = Option(row.getObject("run_id", classOf[UUID])),
+      changesMetadata =
+        Option(row.getObject("changes_metadata", classOf[java.lang.Boolean])).map(_.booleanValue),
+      basedOn = Option(row.getObject("based_on", classOf[java.lang.Long])).map(_.longValue)
     )
 }
