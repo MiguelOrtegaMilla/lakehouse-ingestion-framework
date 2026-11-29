@@ -856,6 +856,14 @@ final class FileSourceConnectorSpec
     drop(cased, "a.json", """{"id":"2","Cust":"bea","customer":"b"}""" + "\n")
     refused(ingest(cased, source("json", schema = "renames: { cust: customer }"))) should
       include("a record of the file shop/orders/a.json has the fields Cust and customer")
+
+    // The old name as written in one file, and the name in another case beside the new name in
+    // another: the spellings are one column of the read, which the rename takes whole.
+    val spread = landingZone()
+    drop(spread, "a.json", """{"id":"1","Cust":"ann"}""" + "\n")
+    drop(spread, "b.json", """{"id":"2","cust":"bea","customer":"b"}""" + "\n")
+    refused(ingest(spread, source("json", schema = "renames: { Cust: customer }"))) should
+      include("a record of the file shop/orders/b.json has the fields cust and customer")
   }
 
   test("a record of JSON with a field twice at its first level is set apart, by its name") {
