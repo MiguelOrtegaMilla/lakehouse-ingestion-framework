@@ -110,6 +110,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.LostAnswerSpec
         lakehouse.ingestion.it.ingestion.FanInSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreEndToEndSpec
+        lakehouse.ingestion.it.ingestion.SchemaPolicySpec
         lakehouse.ingestion.it.cli.BackfillCommandSpec
         lakehouse.ingestion.it.ingestion.RetriesSpec
         lakehouse.ingestion.it.delta.DeltaTableTransactionsSpec
@@ -123,6 +124,7 @@ jobs:
         lakehouse.ingestion.it.cli.RunCommandLogsSpec
         lakehouse.ingestion.it.ingestion.LeaseLossSpec
         lakehouse.ingestion.it.ingestion.JdbcIngestionSpec
+        lakehouse.ingestion.it.ingestion.ChangedAfterShapeSpec
         lakehouse.ingestion.it.logstore.DeltaLogStoreContractSpec
         lakehouse.ingestion.it.ingestion.QuarantineReaderSpec
         lakehouse.ingestion.it.control.LeaseFencingSpec
