@@ -219,6 +219,70 @@ final class RunCommandSpec
     runsOf(returns) shouldBe Seq("FAILED" -> Some("permanent"))
   }
 
+  // A column that the table of a source does not have (ADR-0025): names that a line is not to
+  // write as they are, one with a mark of the direction of the text in it.
+  private val Marked = "nota\u202Ex"
+  private val MarkedShown = "nota\\u{202E}x"
+
+  test("a run whose batch adds columns to its table ends in 0, and says them on its line") {
+    val returns = fileSource()
+    drop(returns, "a.csv", "id,amount\n1,10\n")
+    withClue(launch(returns).err)(batchesOf(returns) shouldBe Seq("1" -> "COMMITTED"))
+
+    drop(returns, "b.csv", s"id,amount,año,$Marked\n2,20,1990,y\n")
+    val ran = launch(returns)
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    ran.out should include(s"of ${returns.id.value} committed the batch")
+    ran.out should include(
+      s" What its source changed of the table: added año (STRING), $MarkedShown (STRING)."
+    )
+    ran.out should not include "\u202E"
+    said(ran) shouldBe empty
+    batchesOf(returns) shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
+    commitsOf(returns) should have size 2
+
+    // A batch that changes nothing of its table says nothing of it.
+    drop(returns, "c.csv", s"id,amount,año,$Marked\n3,30,1991,z\n")
+    val third = launch(returns)
+    withClue(third.err)(third.exit shouldBe Main.Exit.Ok)
+    third.out should not include "What its source changed"
+    assertLedger(returns)
+  }
+
+  test("a column that the policy of its source refuses ends in 4, with the file and ways on") {
+    val returns = files.fileSource(newSourceId(), schema = Some("on_new_column: fail"))
+    drop(returns, "a.csv", "id,amount\n1,10\n")
+    withClue(launch(returns).err)(batchesOf(returns) shouldBe Seq("1" -> "COMMITTED"))
+
+    drop(returns, "b.csv", s"id,amount,$Marked\n2,20,y\n")
+    val ran = launch(returns)
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Permanent)
+    val failed = said(ran).loneElement
+    failed should include("failed (permanent)")
+    failed should include(s"the column $MarkedShown (STRING) of the file ")
+    failed should include("b.csv is not in the table")
+    failed should include("schema.on_new_column: fail")
+    // The ways on: the policy, a rename, and the file out of the landing zone.
+    failed should include("once the policy of the source takes it (schema)")
+    failed should include("schema.renames")
+    failed should include("the file is taken out of its landing zone")
+    ran.err should not include "\u202E"
+    ran.out shouldBe empty
+    batchesOf(returns) shouldBe Seq("1" -> "COMMITTED", "2" -> "PLANNED")
+    commitsOf(returns) shouldBe Seq("00000000000000000000.json")
+    runsOf(returns).last shouldBe ("FAILED" -> Some("permanent"))
+
+    // The policy changed, the same command takes the batch that waits.
+    files.fileSource(returns.id, schema = Some("on_new_column: add"))
+    val again = launch(returns)
+    withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
+    again.out should include(s"added $MarkedShown (STRING).")
+    batchesOf(returns) shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
+    assertLedger(returns)
+  }
+
   test("a control plane that is not there ends in 3, and nothing is started") {
     val returns = fileSource()
     drop(returns, "a.csv", "id\n1\n")
