@@ -269,11 +269,22 @@ final class PostgresCoordinationStore(
               e
             )
         }
-      if (!found.contains(SchemaVersion))
-        throw new CoordinationSchemaException(
-          s"the coordination schema is at version ${found.getOrElse("none")}, and this LogStore " +
-            s"needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
-        )
+      found match {
+        case Some(SchemaVersion) => ()
+        // Migrated past what this code was built for: what is behind is the process, and a
+        // migration would change nothing.
+        case Some(newer) if newer > SchemaVersion =>
+          throw new CoordinationSchemaException(
+            s"the coordination schema is at version $newer, and this LogStore was built for " +
+              s"version $SchemaVersion: it is older than the database. Run the version of the " +
+              "application that the schema was migrated for."
+          )
+        case _ =>
+          throw new CoordinationSchemaException(
+            s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
+              s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
+          )
+      }
       schemaVerified.set(true)
     }
 

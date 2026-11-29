@@ -50,7 +50,7 @@ What a process of a version before 6 does once version 6 is applied ([ADR-0026](
 - **Started after the migration.** It does not start, and ends in **4**; nothing was run:
 
   ```text
-  error: the coordination database cannot be used: the coordination schema is at version 6, and this LogStore needs version 5. Apply the migrations of delta-pg-logstore.
+  error: the coordination database cannot be used: the coordination schema is at version 6, and this LogStore was built for version 5: it is older than the database. Run the version of the application that the schema was migrated for.
   ```
 
   The migrations are applied: what is behind is the process, and not the schema.
