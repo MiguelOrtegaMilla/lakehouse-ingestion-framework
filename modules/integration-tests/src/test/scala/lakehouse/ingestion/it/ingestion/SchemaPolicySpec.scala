@@ -214,6 +214,92 @@ final class SchemaPolicySpec
     assertLedger(padding, orders)
   }
 
+  test("a file of no bytes is read with the files of CSV of a header, and is not named with them") {
+    val failing = fileSource(schema = Some("on_new_column: fail"))
+    drop(failing, "a.csv", "id,name\n1,ann\n")
+    ingested(launch(failing))
+
+    // The file of no bytes first in the plan: it has no header, and goes with the first group.
+    drop(failing, "b-empty.csv", "")
+    drop(failing, "c.csv", "id,name,note\n2,bea,late\n")
+    val refused = launch(failing) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"the new column was let through: $other")
+    }
+    // What has the column is the file with it alone: the other has no column at all.
+    val directory = failing.id.value.replace('.', '_')
+    refused should include(s"the column note (STRING) of the file $directory/c.csv is not in")
+    refused should not include "b-empty.csv"
+    batchOf(batchId(failing, 2)).status shouldBe BatchStatus.Planned
+
+    // Taken under add, the file of no bytes is taken with the batch, with no row.
+    val adding = withSchema(failing, "on_new_column: add", "csv", rejected = None)
+    ingested(launch(adding)).batch shouldBe batchId(failing, 2)
+    bronzeOf(adding, "id", "name", "note") shouldBe
+      Seq(Seq("1", "ann", null), Seq("2", "bea", "late"))
+    takenOf(adding).map(_._1) shouldBe Seq("a.csv", "b-empty.csv", "c.csv")
+    assertLedger(adding, failing)
+  }
+
+  test("under fail, files of CSV with no row are not refused for a column that they lack") {
+    val orders = fileSource(schema = Some("on_missing_column: fail"))
+    drop(orders, "a.csv", "id,name,note\n1,ann,early\n")
+    ingested(launch(orders))
+
+    // A header alone, without a column of the table, beside a file with rows that has them all:
+    // no row would have nothing in it.
+    drop(orders, "b.csv", "id,name\n")
+    drop(orders, "c.csv", "id,name,note\n2,bea,late\n")
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    bronzeOf(orders, "id", "name", "note") shouldBe
+      Seq(Seq("1", "ann", "early"), Seq("2", "bea", "late"))
+
+    // A batch of files with no row, one of no bytes and one of a header alone: nothing to write.
+    drop(orders, "d.csv", "")
+    drop(orders, "e.csv", "id\n")
+    ingested(launch(orders)).batch shouldBe batchId(orders, 3)
+    takenOf(orders).map(_._1) shouldBe Seq("a.csv", "b.csv", "c.csv", "d.csv", "e.csv")
+
+    // A file with a row that lacks the column is refused all the same.
+    drop(orders, "f.csv", "id,name\n3,cy\n")
+    launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) =>
+        message should include("the column note of the table is not in the file ")
+      case other => fail(s"a file without the column was let through: $other")
+    }
+    assertLedger(orders)
+  }
+
+  test("under fail, a file of Parquet with no row is not refused for a column that it lacks") {
+    val orders = fileSource(format = "parquet", schema = Some("on_missing_column: fail"))
+    dropParquet(orders, "a.parquet", spark.sql("SELECT CAST(1 AS INT) AS id, 'ann' AS name"))
+    ingested(launch(orders))
+
+    // Its footer says no row: no row of it would have nothing in the name.
+    dropParquet(orders, "b.parquet", spark.sql("SELECT CAST(9 AS INT) AS id WHERE false"))
+    dropParquet(orders, "c.parquet", spark.sql("SELECT CAST(2 AS INT) AS id, 'bea' AS name"))
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    spark.read
+      .format("delta")
+      .load(bronze(orders).uri)
+      .select("id", "name")
+      .collect()
+      .map(row => row.getInt(0) -> row.getString(1))
+      .toSeq
+      .sorted shouldBe Seq(1 -> "ann", 2 -> "bea")
+
+    // One with a row is refused all the same.
+    dropParquet(orders, "d.parquet", spark.sql("SELECT CAST(3 AS INT) AS id"))
+    dropParquet(orders, "e.parquet", spark.sql("SELECT CAST(4 AS INT) AS id, 'cy' AS name"))
+    launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) =>
+        message should include("the column name of the table is not in the file ")
+        message should include("d.parquet")
+      case other => fail(s"a file without the column was let through: $other")
+    }
+    assertLedger(orders)
+  }
+
   test("a rename takes a column in another case, and its column of Bronze has nothing from then") {
     val contacts = fileSource()
     drop(contacts, "a.csv", "id,email\n1,a@x\n")

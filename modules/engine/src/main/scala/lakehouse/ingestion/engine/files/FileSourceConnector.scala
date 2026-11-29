@@ -933,7 +933,7 @@ final class FileSourceConnector(
       val ofTheSource = group.read.schema.fields.toSeq
         .filterNot(field => Set(Unparsed, NoColumn)(field.name))
         .map(field => field.copy(name = nameOf(field.name)))
-      withFile -> ReadResult.Part.Whole(labelOf(group.files), StructType(ofTheSource))
+      withFile -> ReadResult.Part.Whole(labelOf(group.named), StructType(ofTheSource), group.rows)
     }
     // The groups joined by name, case aside: a file without a column has nothing in it. The
     // columns of the source first, in the order in which the groups first have them.
@@ -967,12 +967,14 @@ final class FileSourceConnector(
       labelOf: Vector[Int] => String,
       renames: Map[String, SqlIdentifier]
   ): Vector[Group] = {
-    // One file is no group: Spark reads it alone, and says what it cannot read of it.
+    // One file is no group: Spark reads it alone, and says what it cannot read of it. Whether it
+    // has a row is not asked: a batch of one file with none has no row, and writes nothing.
     val footers =
-      if (locations.size == 1) Vector("") else ParquetFooters.of(spark, locations)
+      if (locations.size == 1) Vector(ParquetFooters.Footer("", rows = 1L))
+      else ParquetFooters.of(spark, locations)
     val byFooter = mutable.LinkedHashMap.empty[String, Vector[Int]]
     footers.zipWithIndex.foreach { case (footer, i) =>
-      byFooter.updateWith(footer)(had => Some(had.getOrElse(Vector.empty) :+ i))
+      byFooter.updateWith(footer.schema)(had => Some(had.getOrElse(Vector.empty) :+ i))
     }
     val read = byFooter.values.toVector.map { files =>
       files -> oneNameEach("a file of Parquet")(
@@ -1014,7 +1016,14 @@ final class FileSourceConnector(
           field.name -> (field.dataType -> batch)
         )
       }.toMap
-      Group(files, parquet, inTheRead(parquet.schema.fieldNames.toSeq, renames), shapes)
+      Group(
+        files,
+        parquet,
+        inTheRead(parquet.schema.fieldNames.toSeq, renames),
+        named = files,
+        rows = files.exists(footers(_).rows > 0),
+        shapes
+      )
     }
   }
 
@@ -1022,7 +1031,9 @@ final class FileSourceConnector(
    * The files of CSV of a batch, by groups of the same header (ADR-0025 §7): the header of each
    * file, all in one job (`CsvHeaders`); the files of each header, in the order of the plan, read
    * by Spark with that header, which it checks each of them has (`enforceSchema` off). A file
-   * with no record has nothing to read, and goes with the first group.
+   * with no record has nothing to read, and goes with the first group: it is read with it, and
+   * is not one of the files that the group is named by, which have its header. A group whose files
+   * have no record after their header has no row (`Part.Whole.rows`).
    *
    * The dialect is the plan's, each of its fields given to Spark, its defaults included: Spark's
    * own escape is a backslash, under which a quote doubled, as RFC 4180 writes one, is no quote
@@ -1045,25 +1056,32 @@ final class FileSourceConnector(
       "encoding" -> dialect.encoding.name,
       "maxCharsPerColumn" -> MaxValueLength.toString
     )
-    // One file is no group: Spark reads its header, and says what it cannot read of it.
+    // One file is no group: Spark reads its header, and says what it cannot read of it. Whether
+    // a record follows it is not asked: a batch of one file with none has no row, and writes
+    // nothing.
     val headers =
-      if (locations.size == 1)
-        Vector(
-          Some(everyFile(spark.read).options(options).csv(locations: _*).schema.fieldNames.toVector)
-        )
-      else CsvHeaders.of(spark, locations, options)
+      if (locations.size == 1) {
+        val header =
+          everyFile(spark.read).options(options).csv(locations: _*).schema.fieldNames.toVector
+        Vector(Some(CsvHeaders.Found(header, records = true)))
+      } else CsvHeaders.of(spark, locations, options)
     val byHeader = mutable.LinkedHashMap.empty[Vector[String], Vector[Int]]
-    headers.zipWithIndex.foreach { case (header, i) =>
-      header.foreach(h => byHeader.updateWith(h)(had => Some(had.getOrElse(Vector.empty) :+ i)))
+    headers.zipWithIndex.foreach { case (found, i) =>
+      found.foreach { f =>
+        byHeader.updateWith(f.header)(had => Some(had.getOrElse(Vector.empty) :+ i))
+      }
     }
+    val withRecords = headers.zipWithIndex.collect { case (Some(f), i) if f.records => i }.toSet
     val none = headers.zipWithIndex.collect { case (None, i) => i }
+    // Each header, the files read with it, and those of them that have it.
     val grouped =
-      if (byHeader.isEmpty) Vector(Vector.empty[String] -> none)
+      if (byHeader.isEmpty) Vector((Vector.empty[String], none, none))
       else {
         val all = byHeader.toVector
-        (all.head._1 -> (all.head._2 ++ none).sorted) +: all.tail
+        (all.head._1, (all.head._2 ++ none).sorted, all.head._2) +:
+          all.tail.map { case (header, files) => (header, files, files) }
       }
-    grouped.map { case (header, files) =>
+    grouped.map { case (header, files, named) =>
       val columns =
         inTheRead(ofAProducer(CsvHeaders.names(spark, header, options)), renames)
       val csv = everyFile(spark.read)
@@ -1073,7 +1091,7 @@ final class FileSourceConnector(
         .option("columnNameOfCorruptRecord", Unparsed)
         .schema(asText(columns.map(_._1)))
         .csv(files.map(locations): _*)
-      Group(files, csv, columns)
+      Group(files, csv, columns, named, rows = named.exists(withRecords))
     }
   }
 
@@ -1156,11 +1174,17 @@ object FileSourceConnector {
   /**
    * Some files of a batch that Spark reads together, in the order of the plan, with their columns,
    * each with its name in the read; and of those of another type than the batch's, both types.
+   *
+   * @param named the files that the messages name it by: those of its header or of its footer,
+   *   and not a file of CSV with no header that is read with them
+   * @param rows whether a file of it has a record (`Part.Whole.rows`)
    */
   final private case class Group(
       files: Vector[Int],
       read: DataFrame,
       columns: Seq[(String, String)],
+      named: Vector[Int],
+      rows: Boolean,
       shapes: Map[String, (DataType, DataType)] = Map.empty
   )
 

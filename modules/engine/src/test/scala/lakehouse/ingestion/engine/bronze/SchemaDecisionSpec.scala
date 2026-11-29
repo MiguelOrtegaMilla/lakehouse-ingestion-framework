@@ -220,6 +220,10 @@ object SchemaDecisionSpec {
   private def whole(label: String, fields: (String, DataType)*): Part =
     Part.Whole(label, schema(fields: _*))
 
+  /** A part whose files have no record: a header alone, a file of Parquet of no row. */
+  private def rowless(label: String, fields: (String, DataType)*): Part =
+    Part.Whole(label, schema(fields: _*), rows = false)
+
   private def sparse(label: String, fields: (String, DataType)*): Part =
     Part.Sparse(label, schema(fields: _*))
 
@@ -673,6 +677,30 @@ object SchemaDecisionSpec {
           SchemaChange.Unchanged.copy(rescued = Vector("note"), rescuedData = true)
         )
       )
+    ),
+    Case(
+      "under fail, a part with no record is held to no column that it lacks",
+      Seq(whole(A, "id" -> StringType, "total" -> StringType), rowless(B, "id" -> StringType)),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      Fail,
+      unchanged(column("id", StringType, "id"), column("total", StringType, "total"))
+    ),
+    Case(
+      "under fail, a part with no record that has a column more holds the others to it",
+      Seq(whole(A, "id" -> StringType), rowless(B, "id" -> StringType, "note" -> StringType)),
+      Some(table("id" -> StringType)),
+      Fail,
+      Left(Vector(MissingColumn("note", Vector(A), Some(B))))
+    ),
+    Case(
+      "under fail, a part with no record is held to no field within a column that it lacks",
+      Seq(
+        whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>")),
+        rowless(B, "s" -> ddl("STRUCT<a: INT>"))
+      ),
+      Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
+      Fail,
+      unchanged(column("s", ddl("STRUCT<a: INT, b: STRING>"), "s"))
     ),
     Case(
       "under fail, the records of JSON are held as one: a column that one of them has is there",

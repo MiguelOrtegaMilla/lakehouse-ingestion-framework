@@ -54,8 +54,10 @@ import org.apache.spark.sql.types._
  *     not have. Each part whose rows each have every column of it (`Part.Whole`) is to have every
  *     column of the table as its commit leaves it: those of the table, those that the batch adds,
  *     and, with no table, those that the batch makes it with. So whether a file is refused does
- *     not depend on the files that it is read with. The records of JSON (`Part.Sparse`) each have
- *     some of their columns, and are held as one: a column is refused that none of them has.
+ *     not depend on the files that it is read with. A part with no record (`Part.Whole.rows`),
+ *     as a header alone, gives no row nothing, and is held to no column. The records of JSON
+ *     (`Part.Sparse`) each have some of their columns, and are held as one: a column is refused
+ *     that none of them has.
  *
  * The columns of the engine are not compared: a read gives those of the source alone, and those
  * of the table are the engine's. Whether the batch has rows is not looked at either. A batch with
@@ -463,6 +465,8 @@ object SchemaDecision {
   /**
    * A column of a part of the read, with its name in Bronze.
    *
+   * @param whole whether each row of its part has every column of it
+   * @param rows whether its part has a record: one that has none is held to no column
    * @param renamed whether a rename gave it its name in Bronze
    * @param by the old names of the renames that gave it its name; or, for one that renames would
    *   give more than one name, which are left undone, of those renames
@@ -471,6 +475,7 @@ object SchemaDecision {
       part: Int,
       label: String,
       whole: Boolean,
+      rows: Boolean,
       name: String,
       spelling: String,
       dataType: DataType,
@@ -488,7 +493,8 @@ object SchemaDecision {
    *
    * @param dataType its type over the parts: their union (ADR-0027 §4)
    * @param parts each part that has it, in the order of the plan: what it is, the type that it
-   *   has the column of, and whether each of its rows has every column of it
+   *   has the column of, and whether it is held to every column of it: each of its rows has
+   *   them, and it has a record
    */
   final private case class Unified(
       spelling: String,
@@ -546,6 +552,10 @@ object SchemaDecision {
         index,
         part.label,
         part.isInstanceOf[Part.Whole],
+        part match {
+          case whole: Part.Whole => whole.rows
+          case _: Part.Sparse => true
+        },
         field.name,
         spelling,
         field.dataType,
@@ -592,7 +602,7 @@ object SchemaDecision {
     val mixed = Vector.newBuilder[Reason]
     val columns = inOrder(reads)(_.key).map { case (_, same) =>
       val first = same.head
-      val parts = same.map(read => (read.label, read.dataType, read.whole))
+      val parts = same.map(read => (read.label, read.dataType, read.whole && read.rows))
       val dataType = joined(first.spelling, parts).fold(
         { case (twoTypes, before) => mixed += twoTypes; before },
         identity
@@ -716,11 +726,12 @@ object SchemaDecision {
       case _ => Vector.empty
     }
 
-  /** Each part whose rows each have every column of it, with the keys of its columns. */
+  /** Each part whose rows each have every column of it and that has a record, with its keys. */
   private def wholesOf(parts: Vector[Part], reads: Vector[Read]): Vector[(String, Set[String])] = {
     val keys = reads.groupBy(_.part).map { case (part, of) => part -> of.map(_.key).toSet }
-    parts.zipWithIndex.collect { case (part: Part.Whole, index) =>
-      part.label -> keys.getOrElse(index, Set.empty[String])
+    parts.zipWithIndex.collect {
+      case (part: Part.Whole, index) if part.rows =>
+        part.label -> keys.getOrElse(index, Set.empty[String])
     }
   }
 
@@ -728,8 +739,8 @@ object SchemaDecision {
    * What `on_missing_column: fail` holds the parts of a read to: every column of the table as
    * the commit of the rows leaves it, and every field within it (ADR-0027 §2).
    *
-   * @param wholes each part whose rows each have every column of it, with the keys of its
-   *   columns, in the order of the plan
+   * @param wholes each part whose rows each have every column of it, and that has a record, with
+   *   the keys of its columns, in the order of the plan
    * @param inTheBatch the keys of the columns that some part of the read has
    * @param ofEachColumn the parts of each column of the batch, by its key (`Unified.parts`)
    */
