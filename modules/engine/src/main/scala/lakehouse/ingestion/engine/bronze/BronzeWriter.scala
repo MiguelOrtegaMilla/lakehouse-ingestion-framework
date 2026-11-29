@@ -4,7 +4,6 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.util.Locale
 
-import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ColumnSpec,
   EngineColumns,
@@ -18,8 +17,27 @@ import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, La
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column => SparkColumn, DataFrame}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
-import org.apache.spark.sql.functions.{coalesce, col, lit, struct, to_json, when}
-import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.sql.functions.{
+  coalesce,
+  col,
+  forall,
+  lit,
+  map_filter,
+  size,
+  struct,
+  to_json,
+  transform,
+  transform_values,
+  when
+}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  DataType,
+  MapType,
+  StringType,
+  StructField,
+  StructType
+}
 
 /**
  * A batch that is to be written to Bronze.
@@ -103,7 +121,6 @@ final class BronzeWriter(
         SchemaDecision.decide(read, schema, policy, declared) match {
           case Left(refusal) => throw refused(table, batch, refusal)
           case Right(adjustment) =>
-            unshaped(rows, adjustment).foreach(column => throw notMadeAgain(table, batch, column))
             BatchAppend.Shaped(
               withEngineColumns(adjusted(rows, adjustment), batch),
               adjustment.change
@@ -153,77 +170,128 @@ object BronzeWriter {
    * rescued of it where the read gives `_rescued_data` or the policy rescues a column.
    */
   private def adjusted(rows: DataFrame, adjustment: SchemaDecision.Adjustment): DataFrame = {
-    val columns = adjustment.columns.map(column => valueOf(column).as(column.name))
+    val ofTheRows = rows.schema.fields.map(f => keyOf(f.name) -> f.dataType).toMap
+    val columns = adjustment.columns.map(column => valueOf(column, ofTheRows).as(column.name))
     val file =
       rows.columns.toSeq.filter(_ == EngineColumns.SourceFile).map(name => col(quoted(name)))
+    val ofTheTable = adjustment.columns.map(c => keyOf(c.name)).toSet
     val rescued = Option.when(
       adjustment.rescued.nonEmpty || rows.columns.contains(EngineColumns.RescuedData)
-    )(rescuedData(adjustment.rescued).as(EngineColumns.RescuedData))
+    )(rescuedData(adjustment.rescued, ofTheTable, ofTheRows).as(EngineColumns.RescuedData))
     rows.select(columns ++ file ++ rescued: _*)
   }
 
-  /** The value of a column as the rows are written: from its names in the read, cast. */
-  private def valueOf(column: SchemaDecision.Column): SparkColumn = {
-    val value = column.read match {
-      case Vector() => lit(null)
-      case Vector(name) => col(quoted(name))
-      case names => coalesce(names.map(name => col(quoted(name))): _*)
+  /**
+   * The value of a column as the rows are written: from its names in the read, each given the
+   * type of the column field by field (`shaped`), and the first that has a value.
+   */
+  private def valueOf(
+      column: SchemaDecision.Column,
+      ofTheRows: Map[String, DataType]
+  ): SparkColumn = {
+    def of(name: String): SparkColumn =
+      ofTheRows.get(keyOf(name)).fold(col(quoted(name)).cast(column.dataType)) { read =>
+        shaped(col(quoted(name)), read, column.dataType)
+      }
+    column.read match {
+      case Vector() => lit(null).cast(column.dataType)
+      case Vector(name) => of(name)
+      case names => coalesce(names.map(of): _*)
     }
-    value.cast(column.dataType)
   }
+
+  /**
+   * A value of the read, given a type of the table by the names of its fields (ADR-0027 §3): a
+   * struct made again with the fields of the type, in its order, each from the field of its name
+   * in the read, or with nothing in it; an array element by element; a map value by value, its
+   * keys cast. Never a cast from a struct of other fields or of the same fields in another order:
+   * Spark casts a struct by the place of its fields, and would give each value to another field
+   * (`SparkNestedTypesContractSpec`). A null stays null. A value that a cast gives the type with
+   * each value in its field is cast, and nothing else (`SchemaDecision.castsByPlace`).
+   */
+  private def shaped(value: SparkColumn, read: DataType, to: DataType): SparkColumn =
+    if (SchemaDecision.castsByPlace(read, to)) value.cast(to)
+    else
+      (read, to) match {
+        case (r: StructType, t: StructType) =>
+          val ofTheRead = r.fields.map(f => keyOf(f.name) -> f).toMap
+          val fields = t.fields.toSeq.map { field =>
+            ofTheRead
+              .get(keyOf(field.name))
+              .fold(lit(null).cast(field.dataType)) { of =>
+                shaped(value.getField(of.name), of.dataType, field.dataType)
+              }
+              .as(field.name)
+          }
+          when(value.isNull, lit(null).cast(t)).otherwise(struct(fields: _*))
+        case (ArrayType(re, _), ArrayType(te, _)) => transform(value, shaped(_, re, te))
+        case (MapType(_, rv, _), MapType(_, tv, _)) =>
+          transform_values(value, (_, v) => shaped(v, rv, tv)).cast(to)
+        case _ => value.cast(to)
+      }
 
   /**
    * What of a row the table does not take: an object of JSON whose fields are the columns
    * rescued, by their names in Bronze and in the order of the read, each with its value in the
-   * type of the read (ADR-0025 §2). A row with nothing in them has nothing in `_rescued_data`,
-   * and not an object with no field: a value there says that something did not fit the table.
+   * type of the read (ADR-0025 §2). A column of the table with leaves that the table does not
+   * have is there with those leaves alone, by their path (ADR-0027 §5). A row with nothing in
+   * them has nothing in `_rescued_data`, and not an object with no field: a value there says that
+   * something did not fit the table.
+   *
+   * @param ofTheTable the keys of the columns of the table, of which only leaves are rescued
    */
-  private def rescuedData(rescued: Vector[SchemaDecision.Column]): SparkColumn =
+  private def rescuedData(
+      rescued: Vector[SchemaDecision.Column],
+      ofTheTable: Set[String],
+      ofTheRows: Map[String, DataType]
+  ): SparkColumn =
     if (rescued.isEmpty) lit(null).cast(StringType)
     else {
-      val json = to_json(
-        struct(rescued.map(column => valueOf(column).as(column.name)): _*),
-        RescuedAsJson
-      )
+      val values = rescued.map { column =>
+        val value =
+          if (!ofTheTable(keyOf(column.name))) valueOf(column, ofTheRows)
+          else
+            column.read
+              .map(name => leavesOf(col(quoted(name)), ofTheRows(keyOf(name)), column.dataType))
+              .reduce((a, b) => coalesce(a, b))
+        value.as(column.name)
+      }
+      val json = to_json(struct(values: _*), RescuedAsJson)
       when(json =!= lit("{}"), json)
     }
+
+  /**
+   * The leaves of a value that are rescued, by the type that has them and no other (ADR-0027 §5):
+   * a struct with its fields of them, an array of the same length with each element by its
+   * place, a map by key with the keys that have some. What has none of them is null, so that a
+   * row with nothing rescued has nothing, and never an object or a list with nothing in it.
+   */
+  private def leavesOf(value: SparkColumn, read: DataType, rescued: DataType): SparkColumn =
+    (read, rescued) match {
+      case (r: StructType, t: StructType) =>
+        val ofTheRead = r.fields.map(f => keyOf(f.name) -> f).toMap
+        val fields = t.fields.toSeq.map { field =>
+          val of = ofTheRead(keyOf(field.name))
+          leavesOf(value.getField(of.name), of.dataType, field.dataType).as(field.name)
+        }
+        when(fields.map(_.isNull).reduce(_ && _), lit(null).cast(t)).otherwise(struct(fields: _*))
+      case (ArrayType(re, _), ArrayType(te, _)) =>
+        val elements = transform(value, leavesOf(_, re, te))
+        when(forall(elements, _.isNull), lit(null).cast(rescued)).otherwise(elements)
+      case (MapType(_, rv, _), MapType(_, tv, _)) =>
+        val byKey =
+          map_filter(transform_values(value, (_, v) => leavesOf(v, rv, tv)), (_, v) => v.isNotNull)
+        when(size(byKey) === 0, lit(null).cast(rescued)).otherwise(byKey)
+      case _ => value
+    }
+
+  private def keyOf(name: String): String = name.toLowerCase(Locale.ROOT)
 
   /**
    * A name as Spark is to take it: the name of a column, and never an expression. A dot would
    * be read as a field of a struct, and a grave accent as a quote, which is doubled here.
    */
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
-
-  /**
-   * The first column of the rows that a cast would not give the shape that the decision gives it
-   * with each value in its field (`SchemaDecision.castsByPlace`): a struct within it with a field
-   * more or less than the read's, or its fields in another order. Such a value is to be made
-   * again field by field (ADR-0027 §3), which the write does from P9.11h. Until then it is
-   * refused, so that nothing is written by the place of a field.
-   */
-  private def unshaped(rows: DataFrame, adjustment: SchemaDecision.Adjustment): Option[String] = {
-    val ofTheRows = rows.schema.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
-    (adjustment.columns ++ adjustment.rescued).collectFirst {
-      case column if column.read.exists { name =>
-            ofTheRows
-              .get(name.toLowerCase(Locale.ROOT))
-              .exists(!SchemaDecision.castsByPlace(_, column.dataType))
-          } =>
-        column.name
-    }
-  }
-
-  private def notMadeAgain(
-      table: TableLocation,
-      batch: BronzeBatch,
-      column: String
-  ): RunFailedException =
-    RunFailedException.permanent(
-      s"the rows of ${batch.id} have the column ${Text.printable(column)} of a shape that is to " +
-        s"be made again field by field to be written to the table at ${table.uri} (ADR-0027 " +
-        "§3), which this build of the engine does not do: nothing was written, and the batch " +
-        "stays planned"
-    )
 
   private def refused(
       table: TableLocation,

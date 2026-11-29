@@ -706,43 +706,241 @@ final class BronzeWriterSpec
       Seq(Row("1", 7), Row("2", null), Row("3", 70001))
   }
 
-  test("rows of a struct that a cast gives the shape of the table are written, and no other yet") {
-    // A field that the rows lack, and the fields of a struct in another order: the decision takes
-    // them (ADR-0027), and a cast would refuse the first and give the second's values to each
-    // other's fields. Until the write makes such a value again by name, it is refused, and
-    // nothing is written.
-    val target = table("bronze/shop/nested-not-yet")
+  // ---------------------------------------------------------------------------------------------
+  // Within a column: a value given the shape of its table by the names of its fields (ADR-0027)
+  // ---------------------------------------------------------------------------------------------
+
+  /** A change within columns alone, each field by the texts of its path. */
+  private def within(
+      added: Seq[(String, Seq[String], DataType)] = Nil,
+      widened: Seq[(String, Seq[String], DataType, DataType)] = Nil,
+      rescued: Seq[(String, Seq[String])] = Nil,
+      missing: Seq[(String, Seq[String])] = Nil
+  ): SchemaChange.Within = {
+    import SchemaChange.{Inside, Step, Within}
+    def at(column: String, path: Seq[String]): Inside = Inside(
+      column,
+      path.toVector.map {
+        case "{element}" => Step.Element
+        case "{key}" => Step.Key
+        case "{value}" => Step.Value
+        case name => Step.Field(name)
+      }
+    )
+    Within(
+      added.toVector.map { case (c, p, t) => Within.Added(at(c, p), t) },
+      widened.toVector.map { case (c, p, f, t) => Within.Widened(at(c, p), f, t) },
+      rescued.toVector.map { case (c, p) => at(c, p) },
+      missing.toVector.map { case (c, p) => at(c, p) }
+    )
+  }
+
+  /** A table of a struct, an array of structs and a map of structs, each of the fields `a, b`. */
+  private def nested(name: String): TableLocation = {
+    val target = table(name)
     write(
       target,
       batch(orders, 1),
-      spark.sql("SELECT '1' AS id, named_struct('a', 1, 'b', 2) AS s")
+      spark.sql(
+        "SELECT '1' AS id, named_struct('a', 'A1', 'b', 'B1') AS s, " +
+          "array(named_struct('a', 'A1', 'b', 'B1')) AS l, " +
+          "map('k', named_struct('a', 'A1', 'b', 'B1')) AS m"
+      )
     )
+    target
+  }
 
-    Seq("named_struct('a', 3)", "named_struct('b', 4, 'a', 3)").foreach { value =>
-      val refused =
-        refusal(write(target, batch(orders, 2), spark.sql(s"SELECT '2' AS id, $value AS s")))
-      refused.failure shouldBe FailureClass.Permanent
-      refused.getMessage should include("have the column s of a shape that is to be made again")
-    }
-    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+  test("a struct with its fields in another order reaches the table with each value in its field") {
+    // Of one type, so that a cast, which Spark makes by the place of a field, would give each
+    // value to the other field without a word; within an array and a map too.
+    val target = nested("bronze/shop/reordered")
+    write(
+      target,
+      batch(orders, 2),
+      spark.sql(
+        "SELECT '2' AS id, named_struct('b', 'B2', 'a', 'A2') AS s, " +
+          "array(named_struct('b', 'B2', 'a', 'A2'), CAST(NULL AS STRUCT<b: STRING, a: STRING>)) " +
+          "AS l, map('k', named_struct('b', 'B2', 'a', 'A2')) AS m"
+      )
+    ) shouldBe Appended(1, conflicts = 0, rows = Some(1))
 
-    // A field added at the end of the struct is given its place by a cast: written, and said
-    // within its column.
-    val added = SchemaChange.Unchanged.copy(within =
-      SchemaChange.Within.Empty.copy(added =
-        Vector(
-          SchemaChange.Within
-            .Added(SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("c"))), IntegerType)
+    read(target).schema.simpleString should include(
+      "s:struct<a:string,b:string>,l:array<struct<a:string,b:string>>," +
+        "m:map<string,struct<a:string,b:string>>"
+    )
+    read(target)
+      .selectExpr("id", "s.a", "s.b", "l[0].a", "l[0].b", "get(l, 1)", "m['k'].a", "m['k'].b")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", "A1", "B1", "A1", "B1", null, "A1", "B1"),
+      Row("2", "A2", "B2", "A2", "B2", null, "A2", "B2")
+    )
+  }
+
+  test("under add, a field within a struct, an array and a map is added, where it is in the read") {
+    val target = nested("bronze/shop/added-within")
+    val second = batch(orders, 2)
+    val change = SchemaChange.Unchanged.copy(within =
+      within(added =
+        Seq(
+          ("s", Seq("c"), IntegerType),
+          ("l", Seq("{element}", "c"), IntegerType),
+          ("m", Seq("{value}", "c"), IntegerType)
         )
       )
     )
     write(
       target,
+      second,
+      spark.sql(
+        "SELECT '2' AS id, named_struct('c', 3, 'b', 'B2', 'a', 'A2') AS s, " +
+          "array(named_struct('a', 'A2', 'c', 3, 'b', 'B2')) AS l, " +
+          "map('k', named_struct('c', 3, 'a', 'A2', 'b', 'B2')) AS m"
+      )
+    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = change)
+
+    says(target, 1) shouldBe CommitMetadata(second.run, orders, second.id, change).text
+    read(target).schema.simpleString should include(
+      "s:struct<a:string,b:string,c:int>,l:array<struct<a:string,b:string,c:int>>," +
+        "m:map<string,struct<a:string,b:string,c:int>>"
+    )
+    read(target)
+      .selectExpr("id", "s.a", "s.b", "s.c", "l[0].a", "l[0].c", "m['k'].b", "m['k'].c")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", "A1", "B1", null, "A1", null, "B1", null),
+      Row("2", "A2", "B2", 3, "A2", 3, "B2", 3)
+    )
+  }
+
+  test("under null, a field that the rows lack has nothing in it, and the commit says it missing") {
+    val target = nested("bronze/shop/missing-within")
+    val change = SchemaChange.Unchanged.copy(within =
+      within(missing =
+        Seq(("s", Seq("b")), ("l", Seq("{element}", "b")), ("m", Seq("{value}", "b")))
+      )
+    )
+    write(
+      target,
       batch(orders, 2),
-      spark.sql("SELECT '2' AS id, named_struct('a', 3, 'b', 4, 'c', 5) AS s")
-    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = added)
-    read(target).select("id", "s.a", "s.b", "s.c").orderBy("id").collect().toSeq shouldBe
-      Seq(Row("1", 1, 2, null), Row("2", 3, 4, 5))
+      spark.sql(
+        "SELECT '2' AS id, named_struct('a', 'A2') AS s, array(named_struct('a', 'A2')) AS l, " +
+          "map('k', named_struct('a', 'A2')) AS m"
+      )
+    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = change)
+
+    read(target)
+      .selectExpr("id", "s.a", "s.b", "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", "A1", "B1", "A1", "B1", "A1", "B1"),
+      Row("2", "A2", null, "A2", null, "A2", null)
+    )
+    // A null stays null: of a struct, an array, an element and a map.
+    write(
+      target,
+      batch(orders, 3),
+      spark.sql(
+        "SELECT '3' AS id, CAST(NULL AS STRUCT<a: STRING>) AS s, " +
+          "array(CAST(NULL AS STRUCT<a: STRING>)) AS l, " +
+          "CAST(NULL AS MAP<STRING, STRUCT<a: STRING>>) AS m"
+      )
+    ) shouldBe a[Appended]
+    read(target).where("id = '3'").selectExpr("s", "l[0]", "m").head() shouldBe Row(
+      null,
+      null,
+      null
+    )
+  }
+
+  test("under rescue, the leaves that the table does not have are rescued by their path") {
+    val target = nested("bronze/shop/rescued-within")
+    val change = SchemaChange.Unchanged.copy(
+      rescuedData = true,
+      within = within(rescued =
+        Seq(("s", Seq("x")), ("l", Seq("{element}", "c")), ("m", Seq("{value}", "e")))
+      )
+    )
+    write(
+      target,
+      batch(orders, 2),
+      spark.sql(
+        """SELECT * FROM VALUES
+          |  ('2', named_struct('a', 'A2', 'x', 'p', 'b', 'B2'),
+          |   array(named_struct('a', 'A2', 'b', 'B2', 'c', 3),
+          |         named_struct('a', 'A3', 'b', 'B3', 'c', CAST(NULL AS INT))),
+          |   map('k', named_struct('e', 'q', 'a', 'A2', 'b', 'B2'),
+          |       'j', named_struct('e', CAST(NULL AS STRING), 'a', 'A4', 'b', 'B4'))),
+          |  ('3', named_struct('a', 'A5', 'x', CAST(NULL AS STRING), 'b', 'B5'),
+          |   array(named_struct('a', 'A5', 'b', 'B5', 'c', CAST(NULL AS INT))),
+          |   map('k', named_struct('e', CAST(NULL AS STRING), 'a', 'A5', 'b', 'B5')))
+          |  AS t(id, s, l, m)""".stripMargin
+      ),
+      Rescue
+    ) shouldBe Appended(1, conflicts = 0, rows = Some(2), change = change)
+
+    // The table is as it was, with _rescued_data, and each value of it in its field.
+    read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: STRING, b: STRING>")
+    read(target)
+      .selectExpr("id", "s.a", "s.b", "get(l, 1).a", "m['j'].b", "_rescued_data")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", "A1", "B1", null, null, null),
+      // Only the leaves, an array of the same length, a map by the keys that have some.
+      Row(
+        "2",
+        "A2",
+        "B2",
+        "A3",
+        "B4",
+        """{"s":{"x":"p"},"l":[{"c":3},null],"m":{"k":{"e":"q"}}}"""
+      ),
+      // A row with nothing rescued has nothing there, and no object or list with nothing in it.
+      Row("3", "A5", "B5", null, null, null)
+    )
+  }
+
+  test(
+    "a field widened within a struct of fields in another order, and a key of a map, are widened"
+  ) {
+    val target = table("bronze/shop/widened-within")
+    write(
+      target,
+      batch(orders, 1),
+      spark.sql(
+        "SELECT '1' AS id, named_struct('a', CAST(1 AS INT), 'b', 'B1') AS s, " +
+          "map(CAST(1 AS INT), 'x') AS m"
+      ),
+      Widen
+    )
+    val change = SchemaChange.Unchanged.copy(within =
+      within(widened =
+        Seq(("s", Seq("a"), IntegerType, LongType), ("m", Seq("{key}"), IntegerType, LongType))
+      )
+    )
+    write(
+      target,
+      batch(orders, 2),
+      spark.sql(
+        "SELECT '2' AS id, named_struct('b', 'B2', 'a', CAST(5000000000 AS BIGINT)) AS s, " +
+          "map(CAST(5000000000 AS BIGINT), 'y') AS m"
+      ),
+      Widen
+    ) shouldBe Appended(2, conflicts = 0, rows = Some(1), change = change)
+
+    typeWideningOf(target) shouldBe Some("true")
+    read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: BIGINT, b: STRING>")
+    read(target).schema("m").dataType shouldBe DataType.fromDDL("MAP<BIGINT, STRING>")
+    read(target)
+      .selectExpr("id", "s.a", "s.b", "map_keys(m)[0]")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe
+      Seq(Row("1", 1L, "B1", 1L), Row("2", 5000000000L, "B2", 5000000000L))
   }
 
   test("type widening set off by an operator is not set on again: the widening is refused") {
