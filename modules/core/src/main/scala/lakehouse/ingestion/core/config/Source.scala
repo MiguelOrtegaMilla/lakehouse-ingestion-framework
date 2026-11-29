@@ -702,12 +702,20 @@ object Source {
    *    twice. A swap of two names is two renames to new ones.
    *  - '''For a column that `columns` says holds personal data or is masked, a new name that
    *    `columns` says so of too''': its values go to the new name, where a mask of a column by its
-   *    name would not reach them.
+   *    name would not reach them. Both are looked for in `columns` case aside, as the decision
+   *    looks for them and as Delta tells columns apart: `columns.email` says it of a column
+   *    `Email` that a rename gives a new name.
    */
   private def renamesOf(source: Source): Seq[Problem] = {
     val renames = source.schema.renames
-    def personal(name: String): Boolean =
-      source.columns.get(name).exists(spec => spec.pii.nonEmpty || spec.mask.nonEmpty)
+    // The key of `columns` that says that a column holds personal data or is masked, if one does.
+    def personal(name: String): Option[String] =
+      source.columns.collectFirst {
+        case (key, spec)
+            if SchemaPolicy.caseAside(key) == SchemaPolicy.caseAside(name) &&
+              (spec.pii.nonEmpty || spec.mask.nonEmpty) =>
+          key
+      }
     renames.toSeq.flatMap { case (old, to) =>
       val at = Read.pathOf("schema.renames", old)
       val again =
@@ -728,14 +736,14 @@ object Source {
                   "column is renamed once, and a name that a rename gives is not renamed again"
               )
             }
-      val unmasked = Option.when(personal(old) && !personal(to.value))(
+      val unmasked = personal(old).filter(_ => personal(to.value).isEmpty).map { declared =>
         Problem(
           at,
-          s"gives $to to a column that columns.$old says holds personal data or is masked, " +
-            s"and columns does not say so of $to: its values would be where no mask of a " +
-            s"column reaches them. columns.$to says what columns.$old says"
+          s"gives $to to a column that columns.$declared says holds personal data or is " +
+            s"masked, and columns does not say so of $to: its values would be where no mask " +
+            s"of a column reaches them. columns.$to says what columns.$declared says"
         )
-      )
+      }
       again.toSeq ++ unmasked
     }
   }
