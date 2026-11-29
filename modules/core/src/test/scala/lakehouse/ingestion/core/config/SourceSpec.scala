@@ -672,6 +672,27 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       .isRight shouldBe true
   }
 
+  test("a column of personal data is found in columns case aside, under its old name and its new") {
+    // As the decision and Delta tell columns apart: columns.email is said of the column Email,
+    // whose values the rename gives mail, which columns says nothing of.
+    errorsOf(Jdbc + "columns: { email: { pii: email } }\nschema: { renames: { Email: mail } }\n")
+      .shouldBe(
+        Seq(
+          s"$File: schema.renames.Email gives mail to a column that columns.email says holds " +
+            "personal data or is masked, and columns does not say so of mail: its values would " +
+            "be where no mask of a column reaches them. columns.mail says what columns.email says"
+        )
+      )
+    // Said of the new name in another case, it is said of the column there.
+    Source
+      .load(
+        File,
+        Jdbc + "columns: { email: { pii: email }, Mail: { pii: email } }\n" +
+          "schema: { renames: { Email: mail } }\n"
+      )
+      .isRight shouldBe true
+  }
+
   test("a mask needs Silver to be applied in") {
     errorsOf(Jdbc + "columns:\n  email: { pii: email, silver: { mask: hmac } }\n") shouldBe
       Seq(s"$File: columns.email.silver.mask is set, and there is no targets.silver to mask it in")
