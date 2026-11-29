@@ -7,7 +7,7 @@ Each ADR records one decision: its context, the decision, the alternatives consi
 | [0001](0001-development-environment.md) | Development environment: WSL2 + Docker Engine + VS Code/Metals | Accepted |
 | [0002](0002-technology-stack.md) | Technology stack and versions | Accepted · version rows superseded by ADR-0014 |
 | [0003](0003-control-plane-in-postgresql.md) | Control plane in PostgreSQL | Accepted |
-| [0004](0004-postgresql-coordinated-delta-logstore.md) | PostgreSQL-coordinated Delta LogStore for multi-writer tables — **highest-risk component** | Accepted · `file://` publish superseded by ADR-0015, handling of a failed publish by ADR-0017 · the epoch of a writer added by ADR-0019 |
+| [0004](0004-postgresql-coordinated-delta-logstore.md) | PostgreSQL-coordinated Delta LogStore for multi-writer tables — **highest-risk component** | Accepted · `file://` publish superseded by ADR-0015, handling of a failed publish by ADR-0017 · the epoch of a writer added by ADR-0019 · the base of a commit, by ADR-0026 |
 | [0005](0005-batch-wal-and-idempotent-writes.md) | Batch write-ahead log and idempotent Delta writes | Accepted · a second way out of a planned batch added by ADR-0018 · what a zombie may commit, by ADR-0019 |
 | [0006](0006-source-leases-with-epoch-fencing.md) | Source leases with expiry, heartbeat and epoch fencing | Accepted · the epoch is checked for the tables too, by ADR-0019 · the key of a backfill's lease, by ADR-0021 |
 | [0007](0007-metadata-format.md) | Source metadata as YAML with startup validation | Accepted |
@@ -28,7 +28,8 @@ Each ADR records one decision: its context, the decision, the alternatives consi
 | [0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md) | A failure of a run is classified once, and a run that may pass resumes where it is durable | Accepted · built in P8.2 to P8.5 · a conflict that asks for a re-plan superseded by ADR-0025 |
 | [0023](0023-a-file-that-cannot-be-read.md) | A file that cannot be read stops its source, or is skipped and recorded, as the source says | Accepted · a third kind of file that cannot be read added by ADR-0024, and two more by the bounds of P8.11 |
 | [0024](0024-the-dialect-and-the-encoding-of-a-source-of-csv.md) | A source of CSV says its dialect and its encoding, a plan says how its files are read, and a file that is not in its encoding cannot be read | Accepted · a value of CSV bounded in P8.11 |
-| [0025](0025-the-schema-policy-of-a-source.md) | A read is held to its table by the schema policy of its source, and a change is made in the commit of its rows | Accepted · built in P9.3 to P9.10 |
+| [0025](0025-the-schema-policy-of-a-source.md) | A read is held to its table by the schema policy of its source, and a change is made in the commit of its rows | Accepted · built in P9.3 to P9.12 · the table that its §1 compares a read with, held by ADR-0026 |
+| [0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md) | A commit names the version of the table that its rows were shaped against, and the LogStore refuses it where the metadata or the protocol changed after that version | Accepted |
 
 Superseded decisions:
 - *ADR-0002, version rows* (Spark 4.1.3, Delta 4.4.0, Scala and sbt to be pinned): replaced by ADR-0014 in P1.
@@ -47,9 +48,11 @@ Amended decisions:
 - *ADR-0018, points 3 and 5, nothing of an abandoned batch is recorded, and the run that gives it up ends in 3*: ADR-0023 (P8.7a) has a batch given up under `skip` record its files that cannot be read as `FAILED`, in the same transaction, and its run end well. A batch whose source changed is given up as before.
 - *ADR-0008 and ADR-0013 §2, a file that cannot be read, or outside the root, is recorded as `FAILED` and then the policy applies*: ADR-0023 (P8.7a) records it under `skip` alone. Under `fail` the run names it and fails, and a file outside the root is refused when it is listed, as before.
 - *ADR-0023 §2, what a file that cannot be read is*: ADR-0024 (P8.9a) adds a third kind, a file whose bytes are not of the encoding of its source, found by a look at its bytes once Spark has read it. The policy, and what each of its values does, stand as they are.
+- *ADR-0025 §1, a read is compared with the snapshot on which its write commits*: as built, the rows were shaped against a snapshot that another writer could change before the transaction of the write read it, and where the rows still fitted, Delta took them. ADR-0026 (P9.10b) has the commit name the version that its rows were shaped against, and the LogStore refuse it where the metadata or the protocol changed after that version. The policy, and what each of its values does, stand as they are.
+- *ADR-0004 §3.1, §3.2 and §3.7, the entry of a commit, the claim of a version and the commit context*: ADR-0026 (P9.10b) has every entry record whether its commit may change the metadata or the protocol, read from its lines, and the base that it names; the claim of a version that names a base refused where an entry after the base is marked, has no mark or is not there; and a context name a base on the thread of a write.
 - *ADR-0008, Bronze renames nothing*: ADR-0025 (P9.2) lets a source give a column of its own another name in Bronze, by `schema.renames`: an alias of a name at read, which changes no value and no table.
 
-Schema evolution (P9) has ADR-0025, written once P9.1 had pinned what Delta 4.4.1 does with a change of a schema (`DeltaSchemaContractSpec`).
+Schema evolution (P9) has ADR-0025, written once P9.1 had pinned what Delta 4.4.1 does with a change of a schema (`DeltaSchemaContractSpec`), and ADR-0026, written once P9.10a had pinned what Delta gives the LogStore in each kind of commit (`DeltaLogStoreContractSpec`).
 
 ## Template
 
