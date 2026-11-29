@@ -63,6 +63,46 @@ final class CommitMetadataSpec
       "extra; missing old; _rescued_data added"
   }
 
+  test("a change within a column is said under within, by its path, and only where there is one") {
+    import SchemaChange.{Inside, Step, Within}
+    val items = Inside("order", Vector(Step.Field("items"), Step.Element, Step.Field("qty")))
+    val change = SchemaChange.Unchanged.copy(
+      added = Vector(StructField("note", StringType)),
+      within = Within(
+        added = Vector(Within.Added(Inside("s", Vector(Step.Field("b"))), StringType)),
+        widened = Vector(
+          Within.Widened(items, IntegerType, LongType),
+          Within.Widened(Inside("m", Vector(Step.Key)), IntegerType, LongType)
+        ),
+        rescued = Vector(Inside("m", Vector(Step.Value, Step.Field("extra")))),
+        missing = Vector(Inside("a.b", Vector(Step.Field("c.d"))))
+      )
+    )
+
+    CommitMetadata(run, source, batch, change).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,"schema":{"added":[{"name":""" +
+      """"note","type":"STRING"}],"widened":[],"rescued":[],"missing":[],""" +
+      """"rescued_data_added":false,"within":{"added":[{"name":"s","path":["b"],""" +
+      """"type":"STRING"}],"widened":[{"name":"order","path":["items","{element}","qty"],""" +
+      """"from":"INT","to":"BIGINT"},{"name":"m","path":["{key}"],"from":"INT","to":""" +
+      """"BIGINT"}],"rescued":[{"name":"m","path":["{value}","extra"]}],"missing":[""" +
+      """{"name":"a.b","path":["c.d"]}]}}}"""
+    change.summary shouldBe
+      "added note (STRING), s.b (STRING); widened order.items.{element}.qty (INT to BIGINT), " +
+      "m.{key} (INT to BIGINT); rescued m.{value}.extra; missing `a.b`.`c.d`"
+    change.changesTable shouldBe true
+    change.widens shouldBe true
+
+    // A change of the first level alone is written as it was before there was within.
+    CommitMetadata(run, source, batch, change.copy(within = Within.Empty)).text should
+      not include "within"
+    // A change within alone changes the table, and is something to say.
+    val nested = SchemaChange.Unchanged.copy(within = change.within)
+    nested.isEmpty shouldBe false
+    nested.changesTable shouldBe true
+  }
+
   test("the names of the tests of injection are said in a commit as they are, and in no line") {
     val names = Vector(
       "a\"b",

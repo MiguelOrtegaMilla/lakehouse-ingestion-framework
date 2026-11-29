@@ -686,13 +686,63 @@ final class BronzeWriterSpec
     write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
     versionOf(target.uri) shouldBe 2
 
-    val inStruct = widening("s", "STRUCT<a: SMALLINT>", "STRUCT<a: INT>")
+    // A change within the column, said by its path (ADR-0027 §6).
+    val inStruct = SchemaChange.Unchanged.copy(within =
+      SchemaChange.Within.Empty.copy(widened =
+        Vector(
+          SchemaChange.Within.Widened(
+            SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("a"))),
+            ShortType,
+            IntegerType
+          )
+        )
+      )
+    )
     write(target, batch(orders, 3), rows("3", "70001", "INT"), Widen) shouldBe
       Appended(3, conflicts = 0, rows = Some(1), change = inStruct)
     transactionsIn(target, 3).map(_.version) shouldBe Seq(3L)
     read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: INT>")
     read(target).select("id", "s.a").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", 7), Row("2", null), Row("3", 70001))
+  }
+
+  test("rows of a struct that a cast gives the shape of the table are written, and no other yet") {
+    // A field that the rows lack, and the fields of a struct in another order: the decision takes
+    // them (ADR-0027), and a cast would refuse the first and give the second's values to each
+    // other's fields. Until the write makes such a value again by name, it is refused, and
+    // nothing is written.
+    val target = table("bronze/shop/nested-not-yet")
+    write(
+      target,
+      batch(orders, 1),
+      spark.sql("SELECT '1' AS id, named_struct('a', 1, 'b', 2) AS s")
+    )
+
+    Seq("named_struct('a', 3)", "named_struct('b', 4, 'a', 3)").foreach { value =>
+      val refused =
+        refusal(write(target, batch(orders, 2), spark.sql(s"SELECT '2' AS id, $value AS s")))
+      refused.failure shouldBe FailureClass.Permanent
+      refused.getMessage should include("have the column s of a shape that is to be made again")
+    }
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+
+    // A field added at the end of the struct is given its place by a cast: written, and said
+    // within its column.
+    val added = SchemaChange.Unchanged.copy(within =
+      SchemaChange.Within.Empty.copy(added =
+        Vector(
+          SchemaChange.Within
+            .Added(SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("c"))), IntegerType)
+        )
+      )
+    )
+    write(
+      target,
+      batch(orders, 2),
+      spark.sql("SELECT '2' AS id, named_struct('a', 3, 'b', 4, 'c', 5) AS s")
+    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = added)
+    read(target).select("id", "s.a", "s.b", "s.c").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", 1, 2, null), Row("2", 3, 4, 5))
   }
 
   test("type widening set off by an operator is not set on again: the widening is refused") {

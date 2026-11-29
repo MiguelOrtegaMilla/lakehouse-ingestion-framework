@@ -13,7 +13,7 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.sql.delta.DeltaTableFeatureException
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.slf4j.LoggerFactory
 
@@ -144,7 +144,7 @@ final class BatchAppend(
       val shaped = shape(against)
       afterShape()
       // Type widening is turned on only for rows that widen a column, which needs a table.
-      val widening = now.filter(_ => shaped.change.widened.nonEmpty).map {
+      val widening = now.filter(_ => shaped.change.widens).map {
         typeWideningFor(table, batch, shaped, _)
       }
       widening match {
@@ -255,11 +255,18 @@ final class BatchAppend(
       }
   }
 
-  /** The columns that a change widens, each from its type to the other: names and types only. */
-  private def widenings(change: SchemaChange): String =
-    change.widened
-      .map(w => s"${Text.printable(w.column)} from ${w.from.sql} to ${w.to.sql}")
+  /**
+   * The columns and the fields within them that a change widens, each from its type to the other:
+   * names and types only, with nothing in them that ends a line.
+   */
+  private def widenings(change: SchemaChange): String = {
+    def typed(dataType: DataType): String = Text.printable(dataType.sql)
+    (change.widened.map(w =>
+      s"${Text.printable(w.column)} from ${typed(w.from)} to ${typed(w.to)}"
+    ) ++
+      change.within.widened.map(w => s"${w.at.shown} from ${typed(w.from)} to ${typed(w.to)}"))
       .mkString(", ")
+  }
 
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
