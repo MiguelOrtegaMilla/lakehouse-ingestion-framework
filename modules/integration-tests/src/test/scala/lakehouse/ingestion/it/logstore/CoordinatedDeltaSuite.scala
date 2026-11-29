@@ -104,6 +104,24 @@ trait CoordinatedDeltaSuite extends LocalSparkSuite with Assertions { self: Suit
   protected def entry(path: String, version: Long): CommitEntry =
     store.entry(keyOf(path), version).getOrElse(fail(s"version $version has no entry"))
 
+  /**
+   * Has the entry of `version` say nothing of what its commit may change, as an entry made before
+   * migration V6 says (ADR-0026). As the superuser: no role of the application may rewrite it.
+   */
+  protected def forgetWhatItChanged(path: String, version: Long): Unit =
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      Using.resource(
+        c.prepareStatement(
+          "UPDATE delta_coordination.commit_entry SET changes_metadata = NULL " +
+            "WHERE table_uri = ? AND version = ? AND complete"
+        )
+      ) { statement =>
+        statement.setString(1, keyOf(path).value)
+        statement.setLong(2, version)
+        if (statement.executeUpdate() != 1) fail(s"version $version has no complete entry")
+      }
+    }
+
   /** The names of the temporary files in the table's log. */
   protected def tempsOf(path: String): Set[String] = {
     val directory = logOf(path).resolve(".tmp")

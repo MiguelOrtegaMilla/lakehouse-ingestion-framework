@@ -22,7 +22,7 @@ import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.control.{ControlDatabase, Runs}
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite.EmptyCommit
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, Died, ProxiedPostgres}
@@ -199,6 +199,89 @@ final class FailureClassesSpec
       try body
       finally HookedLogStore.disarm()
     outcome -> changes.get
+  }
+
+  /**
+   * Each time that the rows of the write of the batch of `orders` are shaped, for the first
+   * `times`, another writer commits a change of a property of the table before the write starts
+   * its transaction: Delta does not look at it, and the LogStore refuses the commit of the write
+   * for the version that its rows were shaped against (ADR-0026). The other writer is a LogStore
+   * of its own, in a thread of its own, at the version after the latest.
+   *
+   * @return the service whose runs meet it, and how many changes were made
+   */
+  private def changedAfterEachShape(
+      orders: Source,
+      times: Int,
+      tries: Profile.Retries = retries
+  ): (IngestionService, AtomicInteger) = {
+    val changes = new AtomicInteger
+    def changeTheTable(): Unit = Await.result(
+      Future {
+        val log = DeltaLog.forTable(spark, bronze(orders).uri)
+        val latest = log.update()
+        val changed = latest.metadata.copy(configuration =
+          latest.metadata.configuration
+            .updated("lakehouse.test.change", changes.incrementAndGet().toString)
+        )
+        val hadoopConf = spark.sessionState.newHadoopConf()
+        new PostgresLogStore(hadoopConf).write(
+          commitFile(orders, latest.version + 1),
+          Iterator(EmptyCommit, changed.json).asJava,
+          false,
+          hadoopConf
+        )
+      },
+      1.minute
+    )
+    val hooks = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def afterShape(batch: PlannedBatch): Unit =
+        if (changes.get < times) changeTheTable()
+    }
+    (service(hooks = hooks, tries = tries), changes)
+  }
+
+  test("a table that another writer changes after each shape of a write is a conflict, in 3") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    drop(orders, "b.csv", "id\n2\n")
+
+    val (changing, changes) = changedAfterEachShape(orders, times = 2)
+    val outcome = launch(orders, changing)
+
+    // Refused for its base at each of its two attempts, and shaped again in between: the run
+    // is to try again, which a budget of nothing does not.
+    changes.get shouldBe 2
+    val said = failed(outcome, FailureClass.Conflict)
+    said should include("the schema or the protocol of the table")
+    said should include("2 times in a row")
+    said should include("was not committed: what it commits was shaped against version")
+    batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
+
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    rowsOf(orders).map(_._1).sorted shouldBe Seq("1", "2")
+    assertLedger(orders)
+  }
+
+  test("a run with a budget writes the batch whose table another changed after each shape") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    drop(orders, "b.csv", "id\n2\n")
+
+    val budget = Profile.Retries(30.seconds, firstBackoff = 100.millis, maxBackoff = 1.second)
+    val (changing, changes) = changedAfterEachShape(orders, times = 2, budget)
+    val done = ingested(launch(orders, changing))
+
+    changes.get shouldBe 2
+    done.batch shouldBe batchId(orders, 2)
+    done.counts.retries shouldBe None
+    done.counts.writeConflicts shouldBe Some(1)
+    runOf(done.run).counts.writeConflicts shouldBe Some(1)
+    rowsOf(orders).map(_._1).sorted shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test("a table that another writer keeps changing under a write is a conflict, in 3") {

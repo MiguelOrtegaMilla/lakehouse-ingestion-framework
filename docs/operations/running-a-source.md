@@ -36,7 +36,26 @@ delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
 
-**A new version of `delta_coordination` is applied with every writer stopped.** Stop every process of the application that writes a table, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and a process of the old version that was started before the migration goes on with what it checked when it started. Since version 6 ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)), the database refuses the commits of such a process, which fail until it is stopped; and a commit of a new process whose base is before a commit of an old one is refused once, until it names a base after them.
+**A new version of `delta_coordination` is applied with every writer stopped.** Stop every process of the application that writes a table, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and a process of the old version that was started before the migration goes on with what it checked when it started.
+
+What a process of a version before 6 does once version 6 is applied ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)), and what it says:
+
+- **Started before the migration, and still running.** The database refuses its next commit, and the run ends in **4**, its batch planned and nothing committed:
+
+  ```text
+  error: The run <run> of <source> failed (permanent): the LogStore could not have a commit of the run coordinated by its database: ERROR: new row for relation "commit_entry" violates check constraint "changes_metadata_said" (SQLState 23514)
+  ```
+
+  Its log has three warnings before it, one for each time that it asked for the version (`Could not take version <n> of <table> (attempt <k> of 3)`).
+- **Started after the migration.** It does not start, and ends in **4**; nothing was run:
+
+  ```text
+  error: the coordination database cannot be used: the coordination schema is at version 6, and this LogStore needs version 5. Apply the migrations of delta-pg-logstore.
+  ```
+
+  The migrations are applied: what is behind is the process, and not the schema.
+
+Either way, running it again at its version changes nothing. Stop it, and start it at the version of the schema: its next run writes the batch that was left planned. The entries of the commits made before version 6 say nothing of what each changed. A write whose rows were shaped against a version before one of them is refused once, shaped again and written, and counted as a conflict (`write_conflicts`). A write shapes its rows against the table as it is when it starts, so where every writer was stopped for the migration, none is.
 
 `ControlSchemaSpec` and `CoordinationSchemaSpec` test what the constraints of each schema guarantee whatever the code does, and what each role may and may not do; `MigrateCommandSpec`, the command against a database as the bootstrap leaves it.
 

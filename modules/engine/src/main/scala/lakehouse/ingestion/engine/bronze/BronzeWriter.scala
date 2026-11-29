@@ -49,11 +49,18 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
  * @param context the context of the run that every batch given here is written by
+ * @param afterShape what a test does once the rows of an attempt are shaped, before the write
+ *   starts (`FaultHooks.afterShape`): nothing, outside tests
  */
-final class BronzeWriter(lake: Lake, tables: DeltaTableTransactions, context: CommitContext) {
+final class BronzeWriter(
+    lake: Lake,
+    tables: DeltaTableTransactions,
+    context: CommitContext,
+    afterShape: () => Unit = () => ()
+) {
   import BronzeWriter._
 
-  private val appends = new BatchAppend(lake, tables, context)
+  private val appends = new BatchAppend(lake, tables, context, afterShape)
 
   /**
    * @param rows what was read for the batch: the columns of the source, and those of the
