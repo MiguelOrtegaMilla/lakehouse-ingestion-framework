@@ -1,5 +1,6 @@
 package lakehouse.ingestion.it.delta
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
@@ -301,6 +302,80 @@ final class DeltaSchemaContractSpec
     columnsOf(path) shouldBe Seq("id", "v")
     lastCommit(path).metadata shouldBe empty
     valueOf(path, id = 2) shouldBe 7
+  }
+
+  test("names are one case aside as toLowerCase(Locale.ROOT) has them, and not equalsIgnoreCase") {
+    // The engine tells names apart case aside by toLowerCase(Locale.ROOT) (SchemaDecision,
+    // ReadNames, SchemaPolicy.renameOf). String.equalsIgnoreCase takes ſ for s, ı for i and İ
+    // for i, by their upper case; Spark and Delta do not, and neither does that fold.
+    def fold(name: String): String = name.toLowerCase(Locale.ROOT)
+    var tables = 0
+    def withColumn(name: String): String = {
+      tables += 1
+      val path = tablePath(s"fold-$tables")
+      spark.sql(s"SELECT 1 AS id, 'old' AS `$name`").write.format("delta").save(path)
+      path
+    }
+    def appended(path: String, name: String, mergeSchema: Boolean): Unit =
+      append(path, spark.sql(s"SELECT 2 AS id, 'new' AS `$name`"), mergeSchema)
+
+    Seq("s" -> LongS, "i" -> DotlessI, "i" -> DottedI, "I" -> DotlessI).foreach {
+      case (letter, other) =>
+        withClue(s"$letter and U+${other.codePointAt(0).toHexString}: ") {
+          other.equalsIgnoreCase(letter) shouldBe true
+          fold(other) should not be fold(letter)
+
+          // Spark resolves neither by the other, and a row with both is not ambiguous.
+          val unresolved = intercept[AnalysisException] {
+            spark.sql(s"SELECT 1 AS `$letter`").select(s"`$other`")
+          }
+          conditionOf(unresolved) shouldBe Some("UNRESOLVED_COLUMN.WITH_SUGGESTION")
+          spark
+            .sql(s"SELECT 1 AS `$letter`, 2 AS `$other`")
+            .select(s"`$letter`")
+            .head()
+            .get(0) shouldBe 1
+
+          // Delta adds the other as a column of its own, or refuses it without mergeSchema.
+          val added = withColumn(letter)
+          appended(added, other, mergeSchema = true)
+          columnsOf(added) shouldBe Seq("id", letter, other)
+          spark.read.format("delta").load(added).orderBy("id").collect().map(_.toSeq).toSeq shouldBe
+            Seq(Seq[Any](1, "old", null), Seq[Any](2, null, "new"))
+          val strict = withColumn(letter)
+          conditionOf(refusedBy(strict)(appended(strict, other, mergeSchema = false))) shouldBe
+            Some("DELTA_METADATA_MISMATCH")
+          val both = tablePath(s"fold-both-$tables")
+          spark.sql(s"SELECT 1 AS `$letter`, 2 AS `$other`").write.format("delta").save(both)
+          columnsOf(both) shouldBe Seq(letter, other)
+        }
+    }
+
+    // The Kelvin sign folds to k: one name for the fold, for Spark and for Delta.
+    fold(Kelvin) shouldBe "k"
+    spark.sql("SELECT 1 AS k").select(s"`$Kelvin`").columns.toSeq shouldBe Seq(Kelvin)
+    conditionOf(intercept[AnalysisException] {
+      spark.sql(s"SELECT 1 AS k, 2 AS `$Kelvin`").select("k")
+    }) shouldBe Some("AMBIGUOUS_REFERENCE")
+    val kelvin = withColumn("k")
+    appended(kelvin, Kelvin, mergeSchema = false)
+    columnsOf(kelvin) shouldBe Seq("id", "k")
+    spark.read
+      .format("delta")
+      .load(kelvin)
+      .orderBy("id")
+      .select("k")
+      .collect()
+      .map(_.get(0))
+      .toSeq shouldBe
+      Seq("old", "new")
+    conditionOf(intercept[AnalysisException] {
+      spark
+        .sql(s"SELECT 1 AS k, 2 AS `$Kelvin`")
+        .write
+        .format("delta")
+        .save(tablePath("fold-kelvin"))
+    }) shouldBe Some("DELTA_DUPLICATE_COLUMNS_FOUND.DATA")
   }
 
   test("rows with two columns whose names differ only in their case are refused") {
@@ -803,6 +878,12 @@ object DeltaSchemaContractSpec {
   private val TimestampNtzFeature = "delta.feature.timestampNtz"
   private val TimestampNtz = "TIMESTAMP_NTZ"
   private val TypeChanges = "delta.typeChanges"
+
+  /** Letters that String.equalsIgnoreCase takes for s and i, and the sign that folds to k. */
+  private val LongS = "\u017F"
+  private val DotlessI = "\u0131"
+  private val DottedI = "\u0130"
+  private val Kelvin = "\u212A"
 
   private val TimeTravelForSchema =
     "spark.databricks.delta.changeDataFeed.allowTimeTravelOptionsForSchema"
