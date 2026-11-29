@@ -19,6 +19,7 @@ import lakehouse.ingestion.core.config.{
   FileConnectorConfig,
   Profile,
   RelativePath,
+  SchemaPolicy,
   Source,
   SqlIdentifier
 }
@@ -523,8 +524,10 @@ final class FileSourceConnector(
 
     val ofEachFile = fieldsOfJson(lines, inOrder)
     val spellings = ofEachFile.flatMap(_._2).distinct
-    val inTheirNames = inTheRead(spellings, renames).toMap
-    oneOfARename(lines, renames)
+    // The spellings of one name are one column over the read (ADR-0025 §6), and are renamed
+    // together, as the decision of the write renames them.
+    val inTheirNames = inTheRead(spellings, renames, oneColumnCaseAside = true).toMap
+    oneOfARename(lines, toBronzeOf(spellings, renames))
     // Each name of the read once, case aside, under the first, with each spelling that is it.
     val folded = mutable.LinkedHashMap.empty[String, (String, Vector[String])]
     spellings.foreach { spelling =>
@@ -566,6 +569,25 @@ final class FileSourceConnector(
   }
 
   /**
+   * The spellings of the fields of a read of JSON that `schema.renames` renames, each with its
+   * new name, by the rule of the decision of the write (`SchemaPolicy.renameOf`): the spellings
+   * of one name, case aside, are one column of the read. A spelling that renames would give
+   * two names is left out: the decision refuses its batch.
+   */
+  private def toBronzeOf(
+      spellings: Seq[String],
+      renames: Map[String, SqlIdentifier]
+  ): Map[String, String] = {
+    val read = spellings.toSet
+    spellings.flatMap { spelling =>
+      SchemaPolicy.renameOf(renames, spelling, read, oneColumnCaseAside = true) match {
+        case SchemaPolicy.Renamed.To(to, _) => Some(spelling -> to.value)
+        case _ => None
+      }
+    }.toMap
+  }
+
+  /**
    * Whether a record has two names that `schema.renames` makes one column of Bronze: a name and
    * its rename's new name, or two old names of one new name, case aside. One of the two values
    * would be left out, so the batch fails, and the record is not set apart: what is set apart is
@@ -573,9 +595,8 @@ final class FileSourceConnector(
    *
    * @throws RunFailedException a permanent failure, for the first such record found
    */
-  private def oneOfARename(lines: DataFrame, renames: Map[String, SqlIdentifier]): Unit =
-    if (renames.nonEmpty) {
-      val toBronze = renames.map { case (old, to) => old -> to.value }
+  private def oneOfARename(lines: DataFrame, toBronze: Map[String, String]): Unit =
+    if (toBronze.nonEmpty) {
       val together = udf { (names: Seq[String]) =>
         names
           .map(name => (name, toBronze.getOrElse(name, name).toLowerCase(Locale.ROOT)))
@@ -1240,7 +1261,8 @@ object FileSourceConnector {
    */
   private def inTheRead(
       columns: Seq[String],
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      oneColumnCaseAside: Boolean = false
   ): Seq[(String, String)] = {
     val unparsed = columns.filter(_.toLowerCase(Locale.ROOT) == Unparsed)
     if (unparsed.nonEmpty)
@@ -1251,7 +1273,7 @@ object FileSourceConnector {
           "was written: the files are to give the column another name"
       )
     ReadNames
-      .of(columns, renames)
+      .of(columns, renames, oneColumnCaseAside)
       .fold(
         problem => throw RunFailedException.permanent(s"the files $problem. Nothing was written"),
         identity

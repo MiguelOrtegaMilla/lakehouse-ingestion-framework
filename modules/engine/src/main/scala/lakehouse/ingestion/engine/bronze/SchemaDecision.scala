@@ -5,7 +5,12 @@ import java.util.Locale
 
 import scala.collection.mutable
 
-import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
+import lakehouse.ingestion.core.config.SchemaPolicy.{
+  OnMissingColumn,
+  OnNewColumn,
+  OnTypeChange,
+  Renamed
+}
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
@@ -16,16 +21,20 @@ import org.apache.spark.sql.types._
  * The schema policy of a source as a function with no I/O (ADR-0025): what the rows of a batch
  * are to be in their table, or every reason why the table does not take them.
  *
- * It is given the parts of a read (`ReadResult.Part`), in the order of its plan; the schema of the table, if there is
- * one; and the policy of the source. It is made at each attempt of a write, against the snapshot
- * on which the write commits (ADR-0025 §1, §10), and gives the same for the same three.
+ * It is given the parts of a read (`ReadResult.Part`), in the order of its plan; the schema of
+ * the table, if there is one; and the policy of the source. It is made at each attempt of a
+ * write, against the snapshot on which the write commits (ADR-0025 §1, §10), and gives the same
+ * for the same three.
  *
  *   - '''Names.''' A column of the source is given its name in Bronze by `schema.renames`, matched
- *     by its name exactly as the read has it (§5, §6), and in its form of Unicode: a rename that
- *     only a column in another form has is refused, as names are not normalized. A name of the
- *     engine's, case aside, and one that a table of Delta cannot have, are refused: a rename is
- *     the way on. The same rule is what a connector asks before it plans (`namesOf`). A name is
- *     shown in a message with nothing in it that ends a line (`Text.printable`).
+ *     by its name as the read has it, or else case aside where its part has no other column of
+ *     that name as written (`SchemaPolicy.renameOf`; §5, §6), and in its form of Unicode: a
+ *     rename that only a column in another form has is refused, as names are not normalized.
+ *     The fields of records of JSON are one column for each name, case aside, over the read,
+ *     and are renamed together. A column that renames would give two names is refused. A name
+ *     of the engine's, case aside, and one that a table of Delta cannot have, are refused: a
+ *     rename is the way on. The same rule is what a connector asks before it plans (`namesOf`).
+ *     A name is shown in a message with nothing in it that ends a line (`Text.printable`).
  *   - '''One row.''' Names that differ only in their case are one column for Delta. In a part
  *     whose rows have every one of its columns, two such are two columns of one row, and are
  *     refused; and so are two names of one rename.
@@ -117,10 +126,25 @@ object SchemaDecision {
     final case class RenameInAnotherForm(key: String, column: String, part: String) extends Reason {
       def message: String =
         s"schema.renames has ${shown(key)} (${form(key)}), which no column of ${shown(part)} " +
-          s"is as it is written, and the column ${shown(column)} (${form(column)}) is that " +
-          "name in another form of Unicode: a rename takes a column by its name exactly as the " +
-          "source writes it, and names are not normalized. The rename is to be written as the " +
-          "source writes the name"
+          s"is as it is written, nor case aside, and the column ${shown(column)} " +
+          s"(${form(column)}) is that name in another form of Unicode: a rename takes a column " +
+          "by its name as the source writes it, or case aside, and names are not normalized. " +
+          "The rename is to be written as the source writes the name"
+    }
+
+    /**
+     * A column that renames of its name, case aside, would give more than one name: none of them
+     * is of the column as the source writes it, or the column is the fields of records of JSON
+     * in several spellings, each renamed otherwise. Taking one would be a guess.
+     */
+    final case class RenameUnclear(column: String, by: Vector[String], part: String)
+        extends Reason {
+      def message: String =
+        s"the column ${shown(column)} of ${shown(part)} is, case aside, the old name of " +
+          s"renames that give it more than one name (${by.map(shown).mkString(", ")} in " +
+          "schema.renames), and which it takes is not known. A rename of the column as the " +
+          "source writes it says which, and the spellings of a field of records of JSON, which " +
+          "are one column, are to be given one name (schema.renames)"
     }
 
     /** A name of a column of the source that Bronze cannot have as it is. */
@@ -312,7 +336,11 @@ object SchemaDecision {
     val refusedNames = namesRefused(reads)
     // A column whose name is refused is said once, and not compared again as a column.
     val usable = reads.filterNot(read => refusedNames.exists(_.column == read.name))
-    (refusedNames ++ inAnotherForm(reads, policy) ++ rowsRefused(usable), usable)
+    // Said once for a column: the spellings of a field of JSON are one.
+    val unclear = reads.filter(_.unclear).distinctBy(r => if (r.whole) r.name else r.key).map {
+      read => RenameUnclear(read.name, read.by, read.label)
+    }
+    (refusedNames ++ inAnotherForm(reads, policy) ++ unclear ++ rowsRefused(usable), usable)
   }
 
   /**
@@ -320,19 +348,26 @@ object SchemaDecision {
    * another form of Unicode and is renamed by no rename of its own.
    */
   private def inAnotherForm(reads: Vector[Read], policy: SchemaPolicy): Vector[Reason] = {
-    def nfc(name: String): String = Normalizer.normalize(name, Normalizer.Form.NFC)
-    val written = reads.map(_.name).toSet
-    val byForm =
-      reads.filterNot(read => policy.renames.contains(read.name)).groupBy(r => nfc(r.name))
-    policy.renames.keys.toVector.filterNot(written).flatMap { key =>
+    def form(name: String): String = keyOf(Normalizer.normalize(name, Normalizer.Form.NFC))
+    // The old names that a column was matched by, as written or case aside, and those of renames
+    // that a column was matched by and are unclear: each has its column.
+    val matched = reads.flatMap(_.by).toSet
+    val byForm = reads.filter(_.by.isEmpty).groupBy(read => form(read.name))
+    policy.renames.keys.toVector.filterNot(matched).flatMap { key =>
       byForm
-        .getOrElse(nfc(key), Vector.empty)
+        .getOrElse(form(key), Vector.empty)
         .distinctBy(_.name)
         .map(read => RenameInAnotherForm(key, read.name, read.label))
     }
   }
 
-  /** A column of a part of the read, with its name in Bronze. */
+  /**
+   * A column of a part of the read, with its name in Bronze.
+   *
+   * @param renamed whether a rename gave it its name in Bronze
+   * @param by the old names of the renames that gave it its name; or, for one that renames would
+   *   give more than one name, which are left undone, of those renames
+   */
   final private case class Read(
       part: Int,
       label: String,
@@ -340,9 +375,13 @@ object SchemaDecision {
       name: String,
       spelling: String,
       dataType: DataType,
-      renamed: Boolean
+      renamed: Boolean,
+      by: Vector[String]
   ) {
     def key: String = keyOf(spelling)
+
+    /** Whether renames would give it more than one name. */
+    def unclear: Boolean = !renamed && by.nonEmpty
   }
 
   /** A column of the batch: one name, case aside, over its parts. */
@@ -367,22 +406,37 @@ object SchemaDecision {
       case (name, spec) if spec.pii.nonEmpty || spec.mask.nonEmpty => keyOf(name) -> name
     }
 
-  private def named(parts: Vector[Part], policy: SchemaPolicy): Vector[Read] =
+  private def named(parts: Vector[Part], policy: SchemaPolicy): Vector[Read] = {
+    // The fields of records of JSON are one column for each name, case aside, over the read
+    // (§6): a name is renamed as each of its spellings is, wherever it is.
+    val ofTheRecords = parts.collect { case part: Part.Sparse => part.schema.fieldNames }.flatten
     for {
       (part, index) <- parts.zipWithIndex
       field <- part.schema.fields.toVector
     } yield {
-      val renamed = policy.renames.get(field.name)
+      val renamed = part match {
+        case _: Part.Whole =>
+          SchemaPolicy.renameOf(policy.renames, field.name, part.schema.fieldNames.toSet, false)
+        case _: Part.Sparse =>
+          SchemaPolicy.renameOf(policy.renames, field.name, ofTheRecords.toSet, true)
+      }
+      val (spelling, by) = renamed match {
+        case Renamed.To(to, by) => (to.value, by)
+        case Renamed.Unclear(by) => (field.name, by)
+        case Renamed.Kept => (field.name, Vector.empty)
+      }
       Read(
         index,
         part.label,
         part.isInstanceOf[Part.Whole],
         field.name,
-        renamed.fold(field.name)(_.value),
+        spelling,
         field.dataType,
-        renamed.nonEmpty
+        renamed.isInstanceOf[Renamed.To],
+        by
       )
     }
+  }
 
   /** The names of the source that Bronze cannot have, each once. */
   private def namesRefused(reads: Vector[Read]): Vector[NameOfTheSource] =

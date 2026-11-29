@@ -624,6 +624,20 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
     )
     errorsOf(Jdbc + "schema: { renames: { a: a } }\n") shouldBe
       Seq(s"$File: schema.renames.a gives the column the name that it has")
+    // Case aside, as a rename is matched: B would be renamed again by the rename of b.
+    errorsOf(Jdbc + "schema: { renames: { a: B, b: c } }\n") shouldBe Seq(
+      s"$File: schema.renames.a gives the name B, which is, case aside, the old name of another " +
+        "rename (schema.renames.b): a column is renamed once, and a name that a rename gives is " +
+        "not renamed again"
+    )
+    // A name in another case than the column's own is a name in Bronze, and no other rename's.
+    Source
+      .load(File, Jdbc + "schema: { renames: { Email: email } }\n")
+      .value
+      .value
+      .schema
+      .renames
+      .toMap shouldBe Map("Email" -> id("email"))
     // Two old names may be one column of Bronze; a swap is two renames to new names.
     Source
       .load(File, Jdbc + "schema: { renames: { a: x, b: x, c: d } }\n")

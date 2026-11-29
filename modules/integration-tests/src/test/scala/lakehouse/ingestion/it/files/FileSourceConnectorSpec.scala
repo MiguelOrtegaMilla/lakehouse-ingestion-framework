@@ -644,6 +644,23 @@ final class FileSourceConnectorSpec
       Seq(Row(1L, "theirs.txt", "shop/orders/a.parquet"))
   }
 
+  test("a column under a name that the read gives a row takes a rename of it in another case") {
+    // As the decision of the write matches a rename (SchemaPolicy.renameOf): the column has no
+    // rename as it is written, and its file no column of the old name.
+    val renamed = "renames: { _source_file: theirs, _Rescued_Data: rescued }"
+    val csv = landingZone()
+    drop(csv, "a.csv", "id,_SOURCE_FILE\n1,theirs.txt\n")
+    rows(ingest(csv, source("csv", schema = renamed)).rows.select("id", "theirs")) shouldBe
+      Seq(Row("1", "theirs.txt"))
+
+    // The spellings of a field of JSON are one column of the read, renamed together.
+    val json = landingZone()
+    drop(json, "a.json", """{"id": "1", "_rescued_data": "a"}""" + "\n")
+    drop(json, "b.json", """{"id": "2", "_RESCUED_DATA": "b"}""" + "\n")
+    rows(ingest(json, source("json", schema = renamed)).rows.select("id", "rescued")) shouldBe
+      Seq(Row("1", "a"), Row("2", "b"))
+  }
+
   test("a column under a name that the read gives a row is refused without a rename") {
     val root = landingZone()
     drop(root, "a.csv", "id,_SOURCE_FILE\n1,x\n")
@@ -832,6 +849,13 @@ final class FileSourceConnectorSpec
     said should include("which schema.renames makes one column of Bronze")
     // Without the rename, the two are two columns.
     ingest(root, source("json")).rows.columns.toSeq.take(3) shouldBe Seq("id", "cust", "Customer")
+
+    // A name in another case than the old name of the rename is renamed as the decision of the
+    // write renames it, and is one column with the new name all the same.
+    val cased = landingZone()
+    drop(cased, "a.json", """{"id":"2","Cust":"bea","customer":"b"}""" + "\n")
+    refused(ingest(cased, source("json", schema = "renames: { cust: customer }"))) should
+      include("a record of the file shop/orders/a.json has the fields Cust and customer")
   }
 
   test("a record of JSON with a field twice at its first level is set apart, by its name") {
