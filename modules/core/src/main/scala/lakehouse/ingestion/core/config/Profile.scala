@@ -296,6 +296,16 @@ object Profile {
      * until its next commit by a session of the engine.
      */
     val FilesInChecksum = "spark.databricks.delta.allFilesInCrc.enabled"
+
+    /**
+     * Whether a session tells the names of columns apart by their case. It is off in every
+     * session of the engine, as it is by default, and as Delta tells the columns of a table
+     * apart: the policy of a schema matches names case aside (ADR-0025 §5, §6), and the rows of
+     * a batch of JSON have each field under one spelling where its parts have several, which a
+     * session that tells them apart would not resolve. On, a run would fail as it gives its rows
+     * the shape of their table, as nothing classified.
+     */
+    val CaseSensitive = "spark.sql.caseSensitive"
   }
 
   /**
@@ -350,6 +360,12 @@ object Profile {
       Some(
         "is set by the engine: every session of a run reads the encodings that a source of " +
           "CSV may say, windows-1252 among them, only while this is on (ADR-0024)"
+      )
+    else if (is(EngineSpark.CaseSensitive))
+      Some(
+        "is set by the engine: every session of a run tells names apart case aside, as Delta " +
+          "tells the columns of a table apart and as the policy of a schema matches them " +
+          "(ADR-0025)"
       )
     else if (is(EngineSpark.FilesInChecksum))
       Some(
