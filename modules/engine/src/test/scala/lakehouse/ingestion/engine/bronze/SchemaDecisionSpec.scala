@@ -100,6 +100,33 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
     forged.message should include("the column a\\nERROR forged of the source has a space")
   }
 
+  test("a column missing says the parts that lack it, a few, and where a new column is from") {
+    def refused(parts: Seq[Part], table: Option[StructType]): String =
+      decide(parts, table, Fail, Map.empty).left.toOption.get.message
+    val ids = (1 to 5).map(i => whole(s"the file f$i.csv", "id" -> StringType))
+
+    refused(
+      ids.take(1),
+      Some(SchemaDecisionSpec.table("id" -> StringType, "total" -> StringType))
+    ) shouldBe
+      "the column total of the table is not in the file f1.csv, and the policy of the source " +
+      "takes no column missing (schema.on_missing_column: fail)"
+    refused(
+      ids.take(3),
+      Some(SchemaDecisionSpec.table("id" -> StringType, "total" -> StringType))
+    ) should
+      include("is not in the file f1.csv, the file f2.csv or the file f3.csv, and the policy")
+    refused(ids :+ whole(A, "id" -> StringType, "note" -> StringType), None) shouldBe
+      s"the column note of $A, which the table does not have yet, is not in the file f1.csv, " +
+      "the file f2.csv, the file f3.csv or 2 more parts of the read, and the policy of the " +
+      "source takes no column missing (schema.on_missing_column: fail)"
+    refused(
+      Seq(sparse(A, "id" -> StringType)),
+      Some(SchemaDecisionSpec.table("id" -> StringType, "total" -> StringType))
+    ) should
+      startWith("the column total of the table is not in the read, and")
+  }
+
   test("a column of personal data that would be rescued is refused, with the ways on") {
     val refusal = decide(
       Seq(Part.Whole(Orders, schema("id" -> IntegerType, "email" -> StringType))),
@@ -167,6 +194,8 @@ object SchemaDecisionSpec {
 
   private val Rescue = policy(onNewColumn = OnNewColumn.Rescue)
 
+  private val Fail = policy(onMissingColumn = OnMissingColumn.Fail)
+
   /** One name in the two forms of Unicode: a character for each letter, or a letter and a mark. */
   private val Nfc = "\u00f1and\u00fa"
   private val Nfd = "n\u0303andu\u0301"
@@ -189,12 +218,13 @@ object SchemaDecisionSpec {
 
   private val A = "the file landing/a.parquet"
   private val B = "the file landing/b.parquet"
+  private val C = "the file landing/c.parquet"
   private val Orders = "the table public.orders"
 
   private val Cases = Seq(
     // --- A batch that makes its table -----------------------------------------------------------
     Case(
-      "a batch with no table makes it as it is, whatever the policy says",
+      "a batch with no table makes it as it is, whatever the policy says, of one part",
       Seq(whole(A, "id" -> StringType, "amount" -> StringType)),
       None,
       policy(OnNewColumn.Fail, OnMissingColumn.Fail, OnTypeChange.Fail),
@@ -552,8 +582,67 @@ object SchemaDecisionSpec {
       "under fail, a column that the read lacks is refused",
       Seq(whole(Orders, "id" -> IntegerType)),
       Some(table("id" -> IntegerType, "total" -> DecimalType(10, 2))),
-      policy(onMissingColumn = OnMissingColumn.Fail),
-      Left(Vector(MissingColumn("total")))
+      Fail,
+      Left(Vector(MissingColumn("total", Vector(Orders))))
+    ),
+    Case(
+      "under fail, each part is held to every column of the table, whatever the others have",
+      Seq(
+        whole(A, "id" -> StringType),
+        whole(B, "id" -> StringType, "total" -> StringType),
+        whole(C, "id" -> StringType)
+      ),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      Fail,
+      Left(Vector(MissingColumn("total", Vector(A, C))))
+    ),
+    Case(
+      "under fail, a column that a part adds is one that each other part is held to",
+      Seq(whole(A, "id" -> StringType, "note" -> StringType), whole(B, "id" -> StringType)),
+      Some(table("id" -> StringType)),
+      Fail,
+      Left(Vector(MissingColumn("note", Vector(B), Some(A))))
+    ),
+    Case(
+      "under fail, a batch that makes its table is held to the columns that it makes it with",
+      Seq(whole(A, "id" -> StringType), whole(B, "ID" -> StringType, "note" -> StringType)),
+      None,
+      Fail,
+      Left(Vector(MissingColumn("note", Vector(A), Some(B))))
+    ),
+    Case(
+      "under fail, a column rescued is not of the table, and no part is held to it",
+      Seq(whole(A, "id" -> StringType, "note" -> StringType), whole(B, "id" -> StringType)),
+      Some(table("id" -> StringType)),
+      policy(onNewColumn = OnNewColumn.Rescue, onMissingColumn = OnMissingColumn.Fail),
+      Right(
+        Adjustment(
+          Vector(column("id", StringType, "id")),
+          Vector(column("note", StringType, "note")),
+          SchemaChange.Unchanged.copy(rescued = Vector("note"), rescuedData = true)
+        )
+      )
+    ),
+    Case(
+      "under fail, the records of JSON are held as one: a column that one of them has is there",
+      Seq(sparse(A, "id" -> StringType, "total" -> StringType), sparse(B, "id" -> StringType)),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      Fail,
+      unchanged(column("id", StringType, "id"), column("total", StringType, "total"))
+    ),
+    Case(
+      "under fail, a column that no record of JSON has is refused, as the read's",
+      Seq(sparse(A, "id" -> StringType), sparse(B, "id" -> StringType)),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      Fail,
+      Left(Vector(MissingColumn("total", Vector.empty)))
+    ),
+    Case(
+      "under null, a part without a column that another has is no change: missing is the batch's",
+      Seq(whole(A, "id" -> StringType, "total" -> StringType), whole(B, "id" -> StringType)),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      SchemaPolicy.Default,
+      unchanged(column("id", StringType, "id"), column("total", StringType, "total"))
     ),
     // --- Names ------------------------------------------------------------------------------------
     Case(
@@ -664,7 +753,7 @@ object SchemaDecisionSpec {
           EngineName("_batch_seq", "_batch_seq"),
           TwoTypes("v", LongType, A, StringType, B),
           TypeChanged("v", IntegerType, LongType, A),
-          MissingColumn("total"),
+          MissingColumn("total", Vector(A, B)),
           NewColumn("note", StringType, A)
         )
       )

@@ -145,7 +145,9 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     // its base, and the rows, shaped again against the table as the other left it, are refused
     // by the policy of their source: for good, with the batch planned and nothing written.
     withClue(ended.log)(ended.exit shouldBe Main.Exit.Permanent)
-    ended.log should include("the column note of the table is not in the read")
+    ended.log should include(
+      s"the column note of the table is not in the file ${files.directoryOf(held.id).getFileName}/a.csv"
+    )
     ended.log should include("schema.on_missing_column: fail")
     run.status shouldBe RunStatus.Failed
     run.failure.value.failure shouldBe FailureClass.Permanent

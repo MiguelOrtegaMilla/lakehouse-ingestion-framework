@@ -32,13 +32,20 @@ import org.apache.spark.sql.types._
  *   - '''The batch.''' Its columns are those of its parts, by name and case aside, in the order in
  *     which they are first met, under the first spelling met. A column of two types has the wider,
  *     where one is a widening of the other (§3); two that are not refuse the batch (§7).
- *   - '''The table.''' Where there is none, the batch makes it as it is, whatever the policy says.
- *     Otherwise a column takes the spelling of the table. A type that the table has, or one
- *     narrower than it, is cast to the type of the table, under any policy; a wider one is
- *     widened under `widen`, and refused under `fail`; any other is refused. A column that the
- *     table does not have is added, rescued or refused; one that the read lacks is null or
- *     refused. A column that the configuration says holds personal data or is masked
- *     (`columns`) is never rescued: its values would be out of reach of a mask of Silver.
+ *   - '''The table.''' Where there is none, the batch makes it as it is, whatever the policy says
+ *     but `on_missing_column: fail`. Otherwise a column takes the spelling of the table. A type
+ *     that the table has, or one narrower than it, is cast to the type of the table, under any
+ *     policy; a wider one is widened under `widen`, and refused under `fail`; any other is
+ *     refused. A column that the table does not have is added, rescued or refused; one that the
+ *     read lacks is null or refused. A column that the configuration says holds personal data or
+ *     is masked (`columns`) is never rescued: its values would be out of reach of a mask of
+ *     Silver.
+ *   - '''A column missing, under `fail`.''' No row is given nothing in a column that its part did
+ *     not have. Each part whose rows each have every column of it (`Part.Whole`) is to have every
+ *     column of the table as its commit leaves it: those of the table, those that the batch adds,
+ *     and, with no table, those that the batch makes it with. So whether a file is refused does
+ *     not depend on the files that it is read with. The records of JSON (`Part.Sparse`) each have
+ *     some of their columns, and are held as one: a column is refused that none of them has.
  *
  * The columns of the engine are not compared: a read gives those of the source alone, and those
  * of the table are the engine's. Whether the batch has rows is not looked at either. A batch with
@@ -201,12 +208,40 @@ object SchemaDecision {
           "of the source takes no new column (schema.on_new_column: fail)"
     }
 
-    /** A column of the table that the read lacks, under `on_missing_column: fail`. */
-    final case class MissingColumn(column: String) extends Reason {
-      def message: String =
-        s"the column ${shown(column)} of the table is not in the read, and the policy of the " +
-          "source " +
-          "takes no column missing (schema.on_missing_column: fail)"
+    /**
+     * A column of the table as the commit of the rows leaves it, that the read lacks, under
+     * `on_missing_column: fail`.
+     *
+     * @param lacking the parts of the read whose rows each have every column of theirs and not
+     *   this one, in the order of the plan; none, where the column is in no record of a read of
+     *   records that each have some of their columns
+     * @param from the part that has the column first, for a column that the table does not have
+     *   yet: one that the batch adds to it, or makes it with; none, for a column of the table
+     */
+    final case class MissingColumn(
+        column: String,
+        lacking: Vector[String],
+        from: Option[String] = None
+    ) extends Reason {
+      def message: String = {
+        val of = from.fold(" of the table")(part =>
+          s" of ${shown(part)}, which the table does not have yet,"
+        )
+        s"the column ${shown(column)}$of is not in ${parts(lacking)}, and the policy of the " +
+          "source takes no column missing (schema.on_missing_column: fail)"
+      }
+    }
+
+    /** How many parts a reason names, before it says how many more. */
+    private val Named = 3
+
+    /** The parts that a reason names: the read, or some of them, and how many more. */
+    private def parts(labels: Vector[String]): String = labels.map(shown) match {
+      case Vector() => "the read"
+      case Vector(one) => one
+      case few if few.size <= Named => s"${few.init.mkString(", ")} or ${few.last}"
+      case many =>
+        s"${many.take(Named).mkString(", ")} or ${many.size - Named} more parts of the read"
     }
 
     /** A widening of a type, under `on_type_change: fail`. */
@@ -251,7 +286,9 @@ object SchemaDecision {
     reasons ++= ofTheNames
     val (batch, mixed) = unified(usable)
     reasons ++= mixed
-    val adjusted = table.fold(made(batch))(against(batch, _, policy, personal(declared)))
+    val held = Unpadded(policy, wholesOf(parts.toVector, usable), batch.map(_.key).toSet)
+    val adjusted =
+      table.fold(made(batch, held))(against(batch, _, policy, personal(declared), held))
     adjusted.left.foreach(reasons ++= _)
     val all = reasons.result()
     adjusted match {
@@ -410,22 +447,65 @@ object SchemaDecision {
     (columns, mixed.result())
   }
 
+  /** Each part whose rows each have every column of it, with the keys of its columns. */
+  private def wholesOf(parts: Vector[Part], reads: Vector[Read]): Vector[(String, Set[String])] = {
+    val keys = reads.groupBy(_.part).map { case (part, of) => part -> of.map(_.key).toSet }
+    parts.zipWithIndex.collect { case (part: Part.Whole, index) =>
+      part.label -> keys.getOrElse(index, Set.empty[String])
+    }
+  }
+
+  /**
+   * What `on_missing_column: fail` holds the parts of a read to: every column of the table as
+   * the commit of the rows leaves it.
+   *
+   * @param wholes each part whose rows each have every column of it, with the keys of its
+   *   columns, in the order of the plan
+   * @param inTheBatch the keys of the columns that some part of the read has
+   */
+  final private case class Unpadded(
+      policy: SchemaPolicy,
+      wholes: Vector[(String, Set[String])],
+      inTheBatch: Set[String]
+  ) {
+
+    /**
+     * The reason why the rows of a column of the table, as the commit leaves it, would be given
+     * nothing where their part did not have it; none, under `null`.
+     *
+     * @param from the part that has it first, for a column that the table does not have yet
+     */
+    def missing(column: String, from: Option[String]): Option[MissingColumn] =
+      policy.onMissingColumn match {
+        case OnMissingColumn.Null => None
+        case OnMissingColumn.Fail =>
+          val key = keyOf(column)
+          val lacking = wholes.collect { case (label, keys) if !keys(key) => label }
+          Option.when(lacking.nonEmpty || !inTheBatch(key))(MissingColumn(column, lacking, from))
+      }
+  }
+
   /** The batch that makes its table. */
-  private def made(batch: Vector[Unified]): Either[Vector[Reason], Adjustment] =
-    Right(
-      Adjustment(
-        batch.map(c => Column(c.spelling, c.dataType, c.read)),
-        Vector.empty,
-        SchemaChange.Unchanged
+  private def made(batch: Vector[Unified], held: Unpadded): Either[Vector[Reason], Adjustment] = {
+    val missing = batch.flatMap(c => held.missing(c.spelling, Some(c.firstPart)))
+    if (missing.nonEmpty) Left(missing)
+    else
+      Right(
+        Adjustment(
+          batch.map(c => Column(c.spelling, c.dataType, c.read)),
+          Vector.empty,
+          SchemaChange.Unchanged
+        )
       )
-    )
+  }
 
   /** The batch, against the table that it is written to. */
   private def against(
       batch: Vector[Unified],
       table: StructType,
       policy: SchemaPolicy,
-      personal: Map[String, String]
+      personal: Map[String, String],
+      held: Unpadded
   ): Either[Vector[Reason], Adjustment] = {
     val reasons = Vector.newBuilder[Reason]
     val widened = Vector.newBuilder[SchemaChange.Widening]
@@ -434,7 +514,7 @@ object SchemaDecision {
     val byKey = batch.map(c => c.key -> c).toMap
 
     val kept = ofTheTable.map { field =>
-      byKey.get(keyOf(field.name)) match {
+      val column = byKey.get(keyOf(field.name)) match {
         case Some(read) if sameType(field.dataType, read.dataType) =>
           Column(field.name, field.dataType, read.read)
         case Some(read) if widens(read.dataType, field.dataType) =>
@@ -453,12 +533,11 @@ object SchemaDecision {
           reasons += Incompatible(field.name, field.dataType, read.dataType, read.typePart)
           Column(field.name, field.dataType, read.read)
         case None =>
-          policy.onMissingColumn match {
-            case OnMissingColumn.Null => missing += field.name
-            case OnMissingColumn.Fail => reasons += MissingColumn(field.name)
-          }
+          if (policy.onMissingColumn == OnMissingColumn.Null) missing += field.name
           Column(field.name, field.dataType, Vector.empty)
       }
+      reasons ++= held.missing(field.name, None)
+      column
     }
 
     val inTheTable = ofTheTable.map(f => keyOf(f.name)).toSet
@@ -467,7 +546,10 @@ object SchemaDecision {
     batch.filterNot(c => inTheTable(c.key)).foreach { read =>
       val column = Column(read.spelling, read.dataType, read.read)
       policy.onNewColumn match {
-        case OnNewColumn.Add => added += column
+        case OnNewColumn.Add =>
+          // A column of the table as the commit leaves it, which each part is held to.
+          added += column
+          reasons ++= held.missing(read.spelling, Some(read.firstPart))
         case OnNewColumn.Rescue =>
           personal.get(read.key) match {
             case Some(declared) =>
