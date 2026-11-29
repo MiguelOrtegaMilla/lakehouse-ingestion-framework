@@ -13,7 +13,8 @@ import org.scalatest.matchers.should.Matchers
  * and to its quarantine: on real files, real Delta on the coordinated LogStore, and a real
  * control plane. A record with text after its object and one with a field twice at its first
  * level are set apart with why, as is a line that is no whole object, and count against the
- * share that the source allows. Each test ends with the ledger of the source.
+ * share that the source allows. A field in two cases over the records is one column (P9.9).
+ * Each test ends with the ledger of the source.
  */
 final class JsonRecordsSpec extends AnyFunSuite with Matchers with IngestionSuite {
 
@@ -107,16 +108,42 @@ final class JsonRecordsSpec extends AnyFunSuite with Matchers with IngestionSuit
     assertLedger(of)
   }
 
-  test("a source of JSON with fields that differ only in their case still fails, as permanent") {
-    // The case of names is the policy of a schema (P9): set apart, a record would hide it.
-    val of = fileSource("json")
-    drop(of, "a.json", """{"id":"1"}""" + "\n" + """{"ID":"2"}""" + "\n")
+  test("fields of JSON that differ only in their case are one column, with the values of each") {
+    // The spellings of a field over the records of a read are one column, under the first met,
+    // as Spark and Delta take names case aside (P9.9): no value is lost for how its field is
+    // spelt (P5.14). A record with both spellings cannot be one row, and is set apart.
+    val of = fileSource("json", rejected = Some("0.5"))
+    val file = drop(
+      of,
+      "a.json",
+      Seq("""{"id":"1"}""", """{"ID":"2"}""", """{"Id":"3","iD":"4"}""").mkString("", "\n", "\n")
+    )
 
-    launch(of) match {
-      case Outcome.Failed(_, FailureClass.Permanent, message) =>
-        message should include("'ID' and 'id'")
-      case other => fail(s"the run did not fail as permanent: $other")
-    }
+    val done = ingested(launch(of))
+
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .columns
+      .filterNot(_.startsWith("_"))
+      .toSeq shouldBe Seq("id")
+    rowsOf(of).map(_._1) shouldBe Seq("1", "2")
+    apart(of) shouldBe Seq(
+      (
+        "duplicate_field",
+        "the fields 'Id' and 'iD', which differ only in their case, at the first level of the " +
+          "record",
+        """{"Id":"3","iD":"4"}"""
+      )
+    )
+    done.counts shouldBe RunCounts(
+      rowsRead = Some(3),
+      rowsWritten = Some(2),
+      rowsRejected = Some(1),
+      bytesRead = Some(Files.size(file)),
+      writeConflicts = Some(0),
+      commitContention = Some(0)
+    )
     assertLedger(of)
   }
 }
