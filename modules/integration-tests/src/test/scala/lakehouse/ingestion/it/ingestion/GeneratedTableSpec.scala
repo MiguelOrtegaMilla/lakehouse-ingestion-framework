@@ -4,6 +4,9 @@ import java.sql.Timestamp
 import java.time.temporal.ChronoUnit
 import java.time.Instant
 
+import scala.concurrent.duration._
+import scala.util.Using
+
 import lakehouse.ingestion.core.config.{EngineColumns, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.WatermarkPlan
@@ -144,6 +147,68 @@ final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngest
     // The held transaction was never committed: it is as if it had not been.
     asOwner(readBack(_, "generated_itself")) shouldBe
       second.whenRead(table).rows.values.toVector
+  }
+
+  /** The columns of a table of the database, in their order, with their types. */
+  private def shapeOf(table: String): Shape =
+    asOwner { c =>
+      Using.resource(c.createStatement()) { statement =>
+        val columns = statement.executeQuery(
+          "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute " +
+            s"WHERE attrelid = 'public.$table'::regclass AND attnum > 0 AND NOT attisdropped " +
+            "ORDER BY attnum"
+        )
+        Shape(
+          Iterator
+            .continually(columns.next())
+            .takeWhile(identity)
+            .map(_ => columns.getString(1) -> columns.getString(2))
+            .toVector
+        )
+      }
+    }
+
+  test("the generator alters the table as it says, and no alteration waits on a held one") {
+    val name = "generated_altered"
+    asOwner(TableGenerator.create(_, name))
+    shapeOf(name) shouldBe Shape.Created
+
+    // An alteration while a transaction is held fails, and does not hang: the table is as it was.
+    val first = round(6, 1, day(1), Table.Empty, Everything.copy(updates = 0, deletes = 0))
+    val held = write(first, name, ownersConnection)
+    try {
+      val refused = the[IllegalStateException] thrownBy
+        alter(Alteration.AddChannel, name, ownersConnection, lockTimeout = 200.millis)
+      refused.getMessage shouldBe
+        s"$name is held by a transaction that is open: commit or close it before an alteration"
+      shapeOf(name) shouldBe Shape.Created
+      held.commit()
+    } finally held.close()
+
+    // Each alteration, and a round after it, made for the table as it is then.
+    Seq(
+      Alteration.AddChannel,
+      Alteration.DropEmail,
+      Alteration.WidenAmount,
+      Alteration.AmountAsText
+    ).zipWithIndex.foldLeft(first.afterwards(Table.Empty)) { case (table, (alteration, i)) =>
+      withClue(s"$alteration: ") {
+        alter(alteration, name, ownersConnection)
+        val before = table.altered(alteration)
+        shapeOf(name) shouldBe before.shape
+        asOwner(readBack(_, name)) shouldBe before.rows.values.toVector
+
+        val made = round(6, i + 2, day(i + 2), before, Everything)
+        val held = write(made, name, ownersConnection)
+        try {
+          asOwner(readBack(_, name)) shouldBe made.whenRead(before).rows.values.toVector
+          held.commit()
+        } finally held.close()
+        val after = made.afterwards(before)
+        asOwner(readBack(_, name)) shouldBe after.rows.values.toVector
+        after
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

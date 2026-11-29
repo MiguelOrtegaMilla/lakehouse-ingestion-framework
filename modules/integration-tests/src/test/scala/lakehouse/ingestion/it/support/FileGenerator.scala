@@ -16,8 +16,10 @@ import io.circe.{Json, JsonNumber}
  * has, their values, and where the records that cannot be parsed are.
  *
  *  - '''A column more, a column less.''' Some files have one column that the others do not
- *    (`Added`), some lack one that the others have: a producer that changed what it writes. The
- *    files that lack a column all lack the same one.
+ *    (`Added`, or the columns that the delivery says), some lack one that the others have: a
+ *    producer that changed what it writes. The files that lack a column all lack the same one.
+ *  - '''An amount of another type.''' Of JSON, files whose amount is a text and not a number,
+ *    with the same digits: a producer that changed the type of a field. CSV has no types.
  *  - '''Records that cannot be parsed.''' Of CSV, a record with a value more than its header,
  *    or with two values alone; of JSON, a line that is cut short.
  *  - '''Empty files.''' Of no bytes; of CSV, with a header and no record as well, by turns.
@@ -63,15 +65,16 @@ object FileGenerator {
   /** The columns of a delivery: every file has them, but those that lack one. */
   val Columns: Seq[String] = Seq("id", "customer", "amount", "placed_at", "note")
 
-  /** The column that only the files with a column more have. */
+  /** The column that only the files with a column more have, unless a delivery says others. */
   val Added = "channel"
 
   /**
    * What a delivery has. Every number is of files, but `corrupt` and `records`.
    *
    * @param files files with the columns of the delivery
-   * @param added files with those and one more
+   * @param added files with those and one more, or those that the delivery adds
    * @param missing files without one of them
+   * @param retyped files of JSON with the columns of the delivery, whose amount is a text
    * @param corrupt records that cannot be parsed, among the files above
    * @param empty files with no record
    * @param repeated files that are one of the files with records again, under another name
@@ -84,10 +87,14 @@ object FileGenerator {
       corrupt: Int = 0,
       empty: Int = 0,
       repeated: Int = 0,
-      records: Int = 12
+      records: Int = 12,
+      retyped: Int = 0
   ) {
-    private[FileGenerator] val withRecords: Int = files + added + missing
-    require(Seq(files, added, missing, corrupt, empty, repeated).forall(_ >= 0), "no negative")
+    private[FileGenerator] val withRecords: Int = files + added + missing + retyped
+    require(
+      Seq(files, added, missing, corrupt, empty, repeated, retyped).forall(_ >= 0),
+      "no negative"
+    )
     require(records >= 1, "a file with records has one at least")
     require(withRecords >= 1 || corrupt + repeated == 0, "no file to put a record in, or to repeat")
   }
@@ -97,6 +104,9 @@ object FileGenerator {
     case object Plain extends Kind
     case object WithAdded extends Kind
     final case class Without(column: String) extends Kind
+
+    /** Of JSON: the columns of the delivery, and the amount a text, with the same digits. */
+    case object AmountAsText extends Kind
     case object Empty extends Kind
     final case class Again(of: String) extends Kind
   }
@@ -145,17 +155,25 @@ object FileGenerator {
    *   ids of the records of two deliveries of one seed are apart
    * @param dialect how its files of CSV are written: RFC 4180 in UTF-8 unless it says otherwise,
    *   which gives the same files as before dialects, byte for byte
+   * @param adds the columns that the files with a column more have after the others, in this
+   *   order: `Added` alone unless it says others. Each has values of its own.
    */
   def deliver(
       seed: Long,
       format: Format,
       mix: Mix,
       number: Int = 1,
-      dialect: Dialect = Dialect.Rfc4180
+      dialect: Dialect = Dialect.Rfc4180,
+      adds: Seq[String] = Seq(Added)
   ): Delivery = {
     require(number >= 1 && number <= 99, "a delivery from 1 to 99")
     require(format == Format.Csv || dialect == Dialect.Rfc4180, "a dialect is of CSV")
-    val values = new Values(dialect)
+    require(format == Format.Json || mix.retyped == 0, "an amount of another type is of JSON")
+    require(
+      adds.nonEmpty && adds.distinct == adds && !adds.exists(Columns.contains),
+      "columns more, each once, none of the delivery's"
+    )
+    val values = new Values(dialect, adds)
     // The number is spread over every bit of the seed (by the constant of the golden ratio), so
     // that the deliveries of one seed, and the first deliveries of seeds next to each other,
     // have nothing in common.
@@ -167,6 +185,7 @@ object FileGenerator {
       Vector.fill(mix.files)(Kind.Plain: Kind) ++
         Vector.fill(mix.added)(Kind.WithAdded) ++
         Vector.fill(mix.missing)(Kind.Without(missing)) ++
+        Vector.fill(mix.retyped)(Kind.AmountAsText) ++
         Vector.fill(mix.empty)(Kind.Empty) ++
         // Which file each is again is decided once the files are there.
         Vector.fill(mix.repeated)(Kind.Again(""))
@@ -200,7 +219,7 @@ object FileGenerator {
       case (Kind.Again(_), _) => None
       case (kind, at) =>
         val columns = kind match {
-          case Kind.WithAdded => Columns :+ Added
+          case Kind.WithAdded => Columns ++ adds
           case Kind.Without(column) => Columns.filterNot(_ == column)
           case _ => Columns
         }
@@ -262,7 +281,7 @@ object FileGenerator {
             else s"${record("id")}$delimiter${word(random)}"
           // Cut short, anywhere after its first character: no such line is JSON.
           case Format.Json =>
-            val whole = jsonLine(columns, record)
+            val whole = jsonLine(columns, record, kind)
             whole.take(1 + random.nextInt(whole.length - 1))
         })
     }
@@ -273,7 +292,7 @@ object FileGenerator {
         ))
           .mkString("", "\n", "\n")
       case Format.Json =>
-        lines.map(_.fold(identity, jsonLine(columns, _))).mkString("", "\n", "\n")
+        lines.map(_.fold(identity, jsonLine(columns, _, kind))).mkString("", "\n", "\n")
     }
     Generated(
       name,
@@ -310,7 +329,7 @@ object FileGenerator {
    * for a dialect of its own, those that its encoding can write, and some with each of the
    * characters of the dialect, its own letters and the euro among them.
    */
-  final private class Values(dialect: Dialect) {
+  final private class Values(dialect: Dialect, adds: Seq[String]) {
 
     private def ofTheDialect(more: Vector[String]): Vector[String] => Vector[String] =
       default =>
@@ -339,6 +358,8 @@ object FileGenerator {
         case "placed_at" => Epoch.plusSeconds(random.nextInt(300 * 86400).toLong).toString
         case "note" => oneOf(notes)
         case Added => oneOf(Channels)
+        // A column that a delivery adds besides the channel: a value that names it.
+        case more if adds.contains(more) => s"$more ${word(random)}"
         case other => throw new IllegalArgumentException(s"no column $other")
       }
     }
@@ -368,10 +389,14 @@ object FileGenerator {
       .mkString(dialect.delimiter.toString)
   }
 
-  /** One object to a line; the amount is a number, with the digits it was given. */
-  private def jsonLine(columns: Seq[String], record: Map[String, String]): String =
+  /**
+   * One object to a line; the amount is a number, with the digits it was given, or a text of
+   * them in a file whose amount is of another type.
+   */
+  private def jsonLine(columns: Seq[String], record: Map[String, String], kind: Kind): String =
     Json
       .obj(columns.map {
+        case "amount" if kind == Kind.AmountAsText => "amount" -> Json.fromString(record("amount"))
         case "amount" =>
           "amount" -> Json.fromJsonNumber(JsonNumber.fromDecimalStringUnsafe(record("amount")))
         case column => column -> Json.fromString(record(column))
