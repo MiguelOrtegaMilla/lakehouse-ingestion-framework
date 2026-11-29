@@ -729,7 +729,10 @@ final class RunCommandSpec
       committedOf(source) should be >= 1
     }
 
+    // The second once the first is taken: two of a kind that come before the first is delivered
+    // are one signal, and the process would end well, as the first asks.
     process.signal("TERM")
+    process.awaitPrinted("SIGTERM received", 30.seconds)
     process.signal("TERM")
     val ended = process.await()
 
