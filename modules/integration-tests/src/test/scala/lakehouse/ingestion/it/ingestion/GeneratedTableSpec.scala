@@ -7,13 +7,16 @@ import java.time.Instant
 import scala.concurrent.duration._
 import scala.util.Using
 
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{EngineColumns, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.delta.{CommitMetadata, SchemaChange}
 import lakehouse.ingestion.it.support.TableGenerator
 import lakehouse.ingestion.it.support.TableGenerator._
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.types.{DecimalType, StringType, StructField}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -33,8 +36,14 @@ import org.scalatest.matchers.should.Matchers
  * behind any clock, so nothing here depends on the time: the moment of every row is the
  * generator's. What the margin of a load does against the clock of a source is in
  * `JdbcIngestionSpec`.
+ *
+ * Between two rounds the owner may alter the table (P9, ADR-0025): each batch is then what the
+ * policy of the source makes of the table as it is when the batch is read, and its commit says
+ * what it changed, against the table as the batch before left it.
  */
 final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngestionSuite {
+
+  import GeneratedTableSpec._
 
   private val Start = Instant.parse("2026-01-01T00:00:00Z")
 
@@ -97,21 +106,23 @@ final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngest
       )
       .collect()
       .map { row =>
-        val moment = row.get(4) match {
-          case at: Timestamp => at.toInstant
-          case at: Instant => at
-          case other => fail(s"updated_at read as $other")
-        }
         row.getLong(5) -> Row(
           row.getLong(0),
           Option(row.getString(1)),
           BigDecimal(row.getDecimal(2)),
           row.getString(3),
-          moment
+          momentOf(row.get(4))
         )
       }
       .toVector
       .sortBy { case (batch, row) => (batch, row.orderId) }
+
+  /** A moment of `updated_at`, as Spark reads it back. */
+  private def momentOf(value: Any): Instant = value match {
+    case at: Timestamp => at.toInstant
+    case at: Instant => at
+    case other => fail(s"updated_at read as $other")
+  }
 
   /** The rows of Bronze by the batch that wrote them, each batch by key. */
   private def batches(of: Source): Map[Long, Vector[Row]] =
@@ -355,4 +366,179 @@ final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngest
     batches(orders) shouldBe expected
     assertLedger(orders)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table that its owner alters (ADR-0025)
+  // ---------------------------------------------------------------------------------------------
+
+  private def imageOf(row: Row, amountAsText: Boolean): Image =
+    Image(
+      row.orderId,
+      row.customerEmail,
+      Option.when(!amountAsText)(row.amount),
+      Option.when(amountAsText)(row.amount.bigDecimal.toPlainString),
+      row.status,
+      row.updatedAt,
+      row.channel
+    )
+
+  /** Each row of Bronze of a table that its owner altered, by the batch that wrote it, by key. */
+  private def alteredImages(of: Source): Map[Long, Vector[Image]] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .select(
+        col("order_id"),
+        col("customer_email"),
+        col("amount"),
+        col("amount_text"),
+        col("status"),
+        col("updated_at"),
+        col("channel"),
+        col(EngineColumns.BatchSeq)
+      )
+      .collect()
+      .toVector
+      .map { row =>
+        row.getLong(7) -> Image(
+          row.getLong(0),
+          Option(row.getString(1)),
+          Option(row.getDecimal(2)).map(BigDecimal(_)),
+          Option(row.getString(3)),
+          row.getString(4),
+          momentOf(row.get(5)),
+          Option(row.getString(6))
+        )
+      }
+      .groupBy(_._1)
+      .map { case (batch, rows) => batch -> rows.map(_._2).sortBy(_.orderId) }
+
+  /** What the commit of the rows of a batch of a source says of itself. */
+  private def commitOf(of: Source, seq: Long): String = {
+    val batch = batchOf(batchId(of, seq))
+    val version = batch.outputs.value.find(_.table == of.targets.bronze.table).value.version.value
+    DeltaTable
+      .forPath(spark, bronze(of).uri)
+      .history()
+      .where(col("version") === version)
+      .select("userMetadata")
+      .head()
+      .getString(0)
+  }
+
+  test("a watermark over a table that its owner alters: each batch is as its policy makes it") {
+    val name = "generated_altered_by_window"
+    asOwner(TableGenerator.create(_, name))
+    val policy = """on_new_column: add, on_missing_column: "null", on_type_change: widen"""
+    val orders = jdbcSource(s"public.$name", IncrementalLoad, schema = Some(policy))
+    // Once the amount is text, which is no widening, its way on: a column of Bronze of its own.
+    val renamed = jdbcSource(
+      s"public.$name",
+      IncrementalLoad,
+      id = orders.id.value,
+      schema = Some(s"$policy, renames: { amount: amount_text }")
+    )
+    val alterations = Map(
+      2 -> Alteration.AddChannel,
+      3 -> Alteration.DropEmail,
+      4 -> Alteration.WidenAmount,
+      5 -> Alteration.AmountAsText
+    )
+    val asText = 5
+    val last = 5
+
+    // Round by round: the alteration before it, its changes, the batch of their window, and then
+    // what was held. A batch after the last round reads what the last held.
+    val (_, expected) = (1 to last + 1).foldLeft((Table.Empty, Map.empty[Long, Vector[Image]])) {
+      case ((table, expected), n) =>
+        val before = alterations.get(n).fold(table) { alteration =>
+          alter(alteration, name, ownersConnection)
+          table.altered(alteration)
+        }
+        val made = Option.when(n <= last) {
+          val mix = if (n == 1) Everything.copy(updates = 0, deletes = 0) else Everything
+          round(43, n, day(n), before, mix)
+        }
+        val held = made.map(write(_, name, ownersConnection))
+        try {
+          val rows = made.fold(before)(_.whenRead(before)).visibleIn(day(n))
+          if (n == asText) {
+            // No widening: the batch is refused for good, and waits planned for a way on.
+            launch(orders, reading()) match {
+              case refused: Outcome.Failed =>
+                refused.failure shouldBe FailureClass.Permanent
+                refused.message should include(
+                  s"the column amount is DECIMAL(16,2) in the table and STRING in the table " +
+                    s"public.$name"
+                )
+                refused.message should include("schema.renames")
+              case other => fail(s"the run did not fail: $other")
+            }
+            batchesOf(orders).last shouldBe ((asText.toLong, "PLANNED"))
+          }
+          val batch = readBy(if (n >= asText) renamed else orders, rows)
+          batch.batch shouldBe batchId(orders, n.toLong)
+          held.foreach(_.commit())
+          val images = rows.map(imageOf(_, amountAsText = n >= asText))
+          (made.fold(before)(_.afterwards(before)), expected + (n.toLong -> images))
+        } finally held.foreach(_.close())
+    }
+
+    // Each batch is what the source had committed in its window when it was read, as the table
+    // was then: nothing in a column before it was added, or after it was dropped.
+    alteredImages(orders) shouldBe expected.filter(_._2.nonEmpty)
+    typesOf(orders) shouldBe Seq(
+      "order_id" -> "BIGINT",
+      "customer_email" -> "STRING",
+      "amount" -> "DECIMAL(16,2)",
+      "status" -> "STRING",
+      "updated_at" -> "TIMESTAMP",
+      "channel" -> "STRING",
+      "amount_text" -> "STRING"
+    )
+    typeWideningOf(orders) shouldBe Some("true")
+
+    // The commit of each batch says what it changed of the table as the batch before left it,
+    // and the first, which made the table, nothing.
+    val unchanged = SchemaChange.Unchanged
+    val noEmail = Vector("customer_email")
+    Map(
+      1L -> unchanged,
+      2L -> unchanged.copy(added = Vector(StructField("channel", StringType))),
+      3L -> unchanged.copy(missing = noEmail),
+      4L -> unchanged.copy(
+        widened = Vector(SchemaChange.Widening("amount", DecimalType(12, 2), DecimalType(16, 2))),
+        missing = noEmail
+      ),
+      5L -> unchanged.copy(
+        added = Vector(StructField("amount_text", StringType)),
+        missing = noEmail :+ "amount"
+      ),
+      6L -> unchanged.copy(missing = noEmail :+ "amount")
+    ).foreach { case (seq, change) =>
+      withClue(s"batch $seq: ") {
+        val batch = batchOf(batchId(orders, seq))
+        commitOf(orders, seq) shouldBe
+          CommitMetadata(batch.committedBy.value, orders.id, batch.id, change).text
+      }
+    }
+    assertLedger(orders)
+  }
+}
+
+object GeneratedTableSpec {
+
+  /**
+   * A row of Bronze of a table that its owner altered: the amount of the source in the column
+   * of its type, `amount` while it is a number and `amount_text` once it is text.
+   */
+  final private case class Image(
+      orderId: Long,
+      email: Option[String],
+      amount: Option[BigDecimal],
+      amountText: Option[String],
+      status: String,
+      updatedAt: Instant,
+      channel: Option[String]
+  )
 }

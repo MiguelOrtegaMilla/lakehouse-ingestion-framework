@@ -11,6 +11,7 @@ import lakehouse.ingestion.engine.connector.ConnectorRegistry
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.Suite
 import org.scalatest.matchers.should.Matchers
 
@@ -134,6 +135,26 @@ trait JdbcIngestionSuite extends IngestionSuite {
   /** The watermark of a source, as the control plane has it. */
   protected def watermarkOf(of: Source): Option[Instant] =
     stateOf(of).flatMap(_.watermark).map(StoredWatermark.fromJson(_).value.value)
+
+  /** What the table of Bronze of a source says of type widening: none, if it says nothing. */
+  protected def typeWideningOf(of: Source): Option[String] =
+    DeltaLog
+      .forTable(spark, bronze(of).uri)
+      .update()
+      .metadata
+      .configuration
+      .get("delta.enableTypeWidening")
+
+  /** The columns of the table of Bronze of a source that are its source's, with their types. */
+  protected def typesOf(of: Source): Seq[(String, String)] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .schema
+      .fields
+      .toSeq
+      .filterNot(_.name.startsWith("_"))
+      .map(field => field.name -> field.dataType.sql)
 
   /** Where the log of the server ends now: what it logs after is what a test caused. */
   protected def logMark(): Int = pg.serverLog().length
