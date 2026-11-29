@@ -210,7 +210,6 @@ object RunCommand {
         "as FAILED, as the source says (connector.on_unreadable_file: skip). The next run plans " +
         "without them.")).mkString("\n")
 
-  /** The tables that a batch was written to, each at its version, as a line ends with them. */
   /**
    * What the batch did to its table of Bronze beyond its rows, after the rest of its line: what
    * its source changed of the schema, as the commit of the rows records it, and type widening,
@@ -224,6 +223,7 @@ object RunCommand {
         Option.when(changed.typeWideningTurnedOn)("type widening turned on for the table"))
         .mkString(" What its source changed of the table: ", "; ", ".")
 
+  /** The tables that a batch was written to, each at its version, as a line ends with them. */
   private[cli] def written(outputs: Seq[lakehouse.ingestion.core.control.BatchOutput]): String =
     if (outputs.isEmpty) ", into no table"
     else
