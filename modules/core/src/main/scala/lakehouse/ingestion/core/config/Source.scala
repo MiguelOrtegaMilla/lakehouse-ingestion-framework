@@ -1,6 +1,7 @@
 package lakehouse.ingestion.core.config
 
 import java.time.Instant
+import java.util.Locale
 
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration._
@@ -211,6 +212,61 @@ object SchemaPolicy {
   /** What discovery §13.1 shows: a new column is taken, a missing one is null, a type stays. */
   val Default: SchemaPolicy =
     SchemaPolicy(OnNewColumn.Add, OnMissingColumn.Null, OnTypeChange.Fail, SortedMap.empty)
+
+  /** What `renames` does with a column of a read (`renameOf`). */
+  sealed trait Renamed
+
+  object Renamed {
+
+    /** No rename takes the column: it keeps its name. */
+    case object Kept extends Renamed
+
+    /**
+     * @param name the name in Bronze
+     * @param by the old names of the renames that give it, as `renames` has them
+     */
+    final case class To(name: SqlIdentifier, by: Vector[String]) extends Renamed
+
+    /** Renames that would give the column more than one name, by their old names. */
+    final case class Unclear(by: Vector[String]) extends Renamed
+  }
+
+  /**
+   * What `renames` gives a column of a read (ADR-0025 §5, §6; as built P9.11). A rename of the
+   * column as the source writes it, first. Else a rename of its name case aside, as Spark and
+   * Delta compare names, whose old name no other column of its part has as it is written: that
+   * one is the other column's, as in a table of a database with both `Email` and `email`.
+   *
+   * One rule, for the decision of a write and for the names that a read gives
+   * (`ReadNames`), so that a column is renamed once, and the same way, wherever it is.
+   *
+   * @param name the column, as the source writes it
+   * @param part the names of the columns of its part, as written
+   * @param oneColumnCaseAside whether the names of the part that differ only in their case are
+   *   this one column, as the fields of the records of JSON are over a read (§6), and not columns
+   *   of one row
+   */
+  def renameOf(
+      renames: Map[String, SqlIdentifier],
+      name: String,
+      part: Set[String],
+      oneColumnCaseAside: Boolean
+  ): Renamed = {
+    val key = caseAside(name)
+    val spellings = if (oneColumnCaseAside) part.filter(caseAside(_) == key) + name else Set(name)
+    val exact = renames.keys.filter(spellings).toVector.sorted
+    val by =
+      if (exact.nonEmpty) exact
+      else renames.keys.filter(old => caseAside(old) == key && !part(old)).toVector.sorted
+    by.map(renames).distinct match {
+      case Vector() => Renamed.Kept
+      case Vector(one) => Renamed.To(one, by)
+      case _ => Renamed.Unclear(by)
+    }
+  }
+
+  /** A name as Spark and Delta compare names: case aside. */
+  private[config] def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
 }
 
 /**
@@ -639,7 +695,8 @@ object Source {
   /**
    * What a rename may give (ADR-0025, as built P9.8).
    *
-   *  - '''A name in Bronze that is no old name of a rename''', its own among them. A column is
+   *  - '''A name in Bronze that is no old name of another rename''', case aside, as a rename is
+   *    matched (`SchemaPolicy.renameOf`), and not the name that the column has. A column is
    *    renamed once, wherever it is renamed: a connector gives some columns their names in Bronze
    *    as it reads them, and the decision renames what it is given again, which renames nothing
    *    twice. A swap of two names is two renames to new ones.
@@ -657,14 +714,20 @@ object Source {
         if (to.value == old)
           Some(Problem(at, "gives the column the name that it has"))
         else
-          Option.when(renames.contains(to.value))(
-            Problem(
-              at,
-              s"gives the name $to, which is the old name of another rename " +
-                s"(${Read.pathOf("schema.renames", to.value)}): a column is renamed once, and " +
-                "a name that a rename gives is not renamed again"
-            )
-          )
+          // Case aside, as a rename is matched (SchemaPolicy.renameOf): a name that a read
+          // gives under its rename would be renamed again by the other.
+          renames.keys
+            .find { other =>
+              other != old && SchemaPolicy.caseAside(other) == SchemaPolicy.caseAside(to.value)
+            }
+            .map { other =>
+              Problem(
+                at,
+                s"gives the name $to, which is${if (other == to.value) "" else ", case aside,"} " +
+                  s"the old name of another rename (${Read.pathOf("schema.renames", other)}): a " +
+                  "column is renamed once, and a name that a rename gives is not renamed again"
+              )
+            }
       val unmasked = Option.when(personal(old) && !personal(to.value))(
         Problem(
           at,

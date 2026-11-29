@@ -207,7 +207,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     val columns = columnsOf(source, config)
     // Each column under its name in the read, as `kept` took it (`ReadNames`).
     val inTheRead = ReadNames
-      .of(columns.map(_.name), source.schema.renames)
+      .of(columns.map(_.name), source.schema.renames, oneColumnCaseAside = false)
       .fold(
         problem => throw new IllegalStateException(s"kept took a table that $problem"),
         identity
@@ -409,7 +409,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
         s"has columns that Bronze cannot keep as they are: ${names.map(_.message).mkString("; ")}"
       )
     ReadNames
-      .of(columns.map(_.name), source.schema.renames)
+      .of(columns.map(_.name), source.schema.renames, oneColumnCaseAside = false)
       .left
       .foreach(problem => refused(problem))
     val unknown = config.textColumns.map(_.value).filterNot(columns.map(_.name).toSet)

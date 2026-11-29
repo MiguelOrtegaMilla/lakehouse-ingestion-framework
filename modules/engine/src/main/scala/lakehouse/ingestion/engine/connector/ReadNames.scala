@@ -3,7 +3,8 @@ package lakehouse.ingestion.engine.connector
 import java.util.Locale
 
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.{EngineColumns, SqlIdentifier}
+import lakehouse.ingestion.core.config.SchemaPolicy.Renamed
+import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SqlIdentifier}
 
 /**
  * The names under which a read gives the columns of its source (ADR-0025, as built P9.8).
@@ -12,10 +13,10 @@ import lakehouse.ingestion.core.config.{EngineColumns, SqlIdentifier}
  * `_rescued_data` (`ReadResult.rows`), which the writer of Bronze knows by their names. A column
  * of the source under one of those names, case aside, would be taken for the engine's, or would
  * be a second column of one name in the rows of the read. So it is read under its name in Bronze,
- * by its rename (`schema.renames`), and refused without one. Every other column is read under its
- * own name, and renamed by the decision of the write (`SchemaDecision`): the decision renames
- * again the names that a read gives, which renames nothing twice, since a rename gives no old
- * name of another.
+ * by its rename (`schema.renames`), matched as the decision matches it (`SchemaPolicy.renameOf`),
+ * and refused without one. Every other column is read under its own name, and renamed by the
+ * decision of the write (`SchemaDecision`): the decision renames again the names that a read
+ * gives, which renames nothing twice, since a rename gives no old name of another, case aside.
  */
 object ReadNames {
 
@@ -25,20 +26,25 @@ object ReadNames {
   /**
    * @param columns the columns of the source, as it writes them
    * @param renames the renames of the source, from the names as it writes them
+   * @param oneColumnCaseAside whether the columns that differ only in their case are one column,
+   *   as the fields of the records of JSON are (ADR-0025 §6), and not columns of one row
    * @return each column with its name in the read; or what is wrong, to follow what has the
-   *   columns: a column under a name of the read's own with no rename, or one whose name by its
-   *   rename another column has, case aside
+   *   columns: a column under a name of the read's own with no rename, one that renames would
+   *   give two names, or one whose name by its rename another column has, case aside
    */
   def of(
       columns: Seq[String],
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      oneColumnCaseAside: Boolean
   ): Either[String, Seq[(String, String)]] = {
     def key(name: String): String = name.toLowerCase(Locale.ROOT)
     val ofTheRead = OfTheRead.map(key).toSet
-    val named = columns.map { name =>
-      name -> (if (ofTheRead(key(name))) renames.get(name).map(_.value) else Some(name))
+    val part = columns.toSet
+    val underTheirs = columns.filter(name => ofTheRead(key(name))).map { name =>
+      name -> SchemaPolicy.renameOf(renames, name, part, oneColumnCaseAside)
     }
-    val unnamed = named.collect { case (name, None) => name }
+    val unnamed = underTheirs.collect { case (name, Renamed.Kept) => name }
+    val unclear = underTheirs.collect { case (name, Renamed.Unclear(by)) => name -> by }
     if (unnamed.nonEmpty)
       Left(
         s"has columns under the names of the columns that a read gives a row of its own, case " +
@@ -46,12 +52,31 @@ object ReadNames {
           "A column of the source would be taken there for the engine's own, and needs another " +
           "name in Bronze (schema.renames)"
       )
+    else if (unclear.nonEmpty)
+      Left(
+        s"has columns under the names of the columns that a read gives a row of its own, case " +
+          s"aside (${OfTheRead.mkString(", ")}), that renames of their names, case aside, " +
+          "would give more than one name: " +
+          unclear
+            .map { case (name, by) =>
+              s"${Text.printable(name)}, by ${by.map(Text.printable).mkString(", ")}"
+            }
+            .mkString("; ") +
+          ". A rename of the column as the source writes it says which (schema.renames)"
+      )
     else {
-      val read = named.collect { case (name, Some(as)) => name -> as }
+      val renamedTo = underTheirs.collect { case (name, Renamed.To(to, _)) =>
+        name -> to.value
+      }.toMap
+      val read = columns.map(name => name -> renamedTo.getOrElse(name, name))
       val clashes = read.collect {
         case (name, as) if name != as =>
+          // The spellings of one name of the records of JSON are one column, and no clash.
           val others = read.collect {
-            case (other, theirs) if other != name && key(theirs) == key(as) => other
+            case (other, theirs)
+                if other != name && key(theirs) == key(as) &&
+                  !(oneColumnCaseAside && key(other) == key(name)) =>
+              other
           }
           Option.when(others.nonEmpty)(
             s"${Text.printable(name)}, which schema.renames gives the name $as, and " +

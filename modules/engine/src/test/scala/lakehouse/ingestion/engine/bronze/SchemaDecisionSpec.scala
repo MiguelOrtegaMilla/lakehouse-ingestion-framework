@@ -85,9 +85,18 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
     ).left.toOption.get
     refusal.message shouldBe
       s"schema.renames has $Nfc (in NFC, of 5 characters), which no column of $A is as it is " +
-      s"written, and the column $Nfd (in NFD, of 7 characters) is that name in another form of " +
-      "Unicode: a rename takes a column by its name exactly as the source writes it, and names " +
-      "are not normalized. The rename is to be written as the source writes the name"
+      s"written, nor case aside, and the column $Nfd (in NFD, of 7 characters) is that name in " +
+      "another form of Unicode: a rename takes a column by its name as the source writes it, or " +
+      "case aside, and names are not normalized. The rename is to be written as the source " +
+      "writes the name"
+
+    // In another form and in another case: refused as well, and not left undone.
+    decide(
+      Seq(Part.Whole(A, schema("id" -> StringType, NfdUpper -> StringType))),
+      Some(table("id" -> StringType)),
+      policy(renames = Seq(Nfc -> "nandu")),
+      Map.empty
+    ).left.toOption.get.reasons shouldBe Vector(RenameInAnotherForm(Nfc, NfdUpper, A))
 
     // A name of the source with a line feed, and what a part is: shown by their escapes.
     val forged = decide(
@@ -199,6 +208,7 @@ object SchemaDecisionSpec {
   /** One name in the two forms of Unicode: a character for each letter, or a letter and a mark. */
   private val Nfc = "\u00f1and\u00fa"
   private val Nfd = "n\u0303andu\u0301"
+  private val NfdUpper = "N\u0303ANDU\u0301"
 
   /** What a configuration says of its columns: personal data, a mask, both, or nothing. */
   private val Declared: Map[String, ColumnSpec] = Map(
@@ -738,6 +748,50 @@ object SchemaDecisionSpec {
         column("a.b", StringType, "a.b"),
         column("ñandú", StringType, "ñandú")
       )
+    ),
+    Case(
+      "a rename takes a column in another case, where its part has no column of the old name",
+      Seq(
+        whole(A, "id" -> StringType, "Email" -> StringType),
+        whole(B, "id" -> StringType, "EMAIL" -> StringType)
+      ),
+      None,
+      policy(renames = Seq("Email" -> "mail")),
+      unchanged(column("id", StringType, "id"), column("mail", StringType, "Email", "EMAIL"))
+    ),
+    Case(
+      "renames of one name, case aside, that give other names refuse a column written as neither",
+      Seq(whole(A, "id" -> StringType, "EMAIL" -> StringType)),
+      Some(table("id" -> StringType)),
+      policy(renames = Seq("Email" -> "mail", "email" -> "contact")),
+      Left(Vector(RenameUnclear("EMAIL", Vector("Email", "email"), A)))
+    ),
+    Case(
+      "renames of one name, case aside, that give one name take a column written as neither",
+      Seq(whole(A, "id" -> StringType, "EMAIL" -> StringType)),
+      None,
+      policy(renames = Seq("Email" -> "mail", "email" -> "mail")),
+      unchanged(column("id", StringType, "id"), column("mail", StringType, "EMAIL"))
+    ),
+    Case(
+      "the spellings of a field of JSON are one column over the read, and are renamed together",
+      Seq(
+        sparse(A, "id" -> StringType, "Email" -> StringType),
+        sparse(B, "id" -> StringType, "email" -> StringType)
+      ),
+      None,
+      policy(renames = Seq("Email" -> "mail")),
+      unchanged(column("id", StringType, "id"), column("mail", StringType, "Email", "email"))
+    ),
+    Case(
+      "the spellings of a field of JSON that renames give two names refuse the column, once",
+      Seq(
+        sparse(A, "id" -> StringType, "Email" -> StringType),
+        sparse(B, "id" -> StringType, "email" -> StringType)
+      ),
+      None,
+      policy(renames = Seq("Email" -> "mail", "email" -> "contact")),
+      Left(Vector(RenameUnclear("Email", Vector("Email", "email"), A)))
     ),
     // --- Every reason at once ---------------------------------------------------------------------
     Case(

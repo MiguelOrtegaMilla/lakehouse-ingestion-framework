@@ -191,6 +191,23 @@ final class SchemaPolicySpec
     assertLedger(padding, orders)
   }
 
+  test("a rename takes a column in another case, and its column of Bronze has nothing from then") {
+    val contacts = fileSource()
+    drop(contacts, "a.csv", "id,email\n1,a@x\n")
+    ingested(launch(contacts))
+
+    // A rename of the producer's first spelling takes the others, case aside: the column of the
+    // table under another spelling of the old name has nothing in the rows written from then.
+    val renamed = withSchema(contacts, "renames: { Email: mail }", "csv", rejected = None)
+    drop(renamed, "b.csv", "id,Email\n2,b@x\n")
+    drop(renamed, "c.csv", "id,email\n3,c@x\n")
+    ingested(launch(renamed)).batch shouldBe batchId(contacts, 2)
+    columnsOf(renamed).filterNot(_.startsWith("_")) shouldBe Seq("id", "email", "mail")
+    bronzeOf(renamed, "id", "email", "mail") shouldBe
+      Seq(Seq("1", "a@x", null), Seq("2", null, "b@x"), Seq("3", null, "c@x"))
+    assertLedger(renamed, contacts)
+  }
+
   /** A file of Parquet of a source, written by Spark, changed an hour ago. */
   private def dropParquet(of: Source, name: String, rows: org.apache.spark.sql.DataFrame): Unit = {
     val written = java.nio.file.Files.createTempDirectory("parquet-")
