@@ -14,10 +14,11 @@ import org.apache.hadoop.fs.{FileStatus, Path}
  * to it, and two switches a test can turn.
  *
  * `PostgresLogStore` (ADR-0004) is a port, so it depends on how Delta 4.4 drives a LogStore:
- * which files it writes and with which `overwrite`, on which thread, how instances are created,
- * and what it does when a write fails. `DeltaLogStoreContractSpec` pins those facts with this
- * class. Delta loads it exactly as it will load `PostgresLogStore`: by name, from
- * `spark.delta.logStore.file.impl`, through the constructor that takes a Hadoop `Configuration`.
+ * which files it writes and with which `overwrite`, which lines it gives for each, on which
+ * thread, how instances are created, and what it does when a write fails.
+ * `DeltaLogStoreContractSpec` pins those facts with this class. Delta loads it exactly as it
+ * will load `PostgresLogStore`: by name, from `spark.delta.logStore.file.impl`, through the
+ * constructor that takes a Hadoop `Configuration`.
  *
  * Delta creates the instances, so the journal and the switches live in the companion object and
  * are shared by the whole JVM. Suites that use this class must not run in parallel.
@@ -34,9 +35,19 @@ final class RecordingLogStore(initHadoopConf: Configuration) extends HDFSLogStor
       overwrite: java.lang.Boolean,
       hadoopConf: Configuration
   ): Unit = {
+    // Taken whole first: the journal keeps what Delta gave, and the file is written from it.
+    val lines = actions.asScala.toVector
     def recorded(outcome: Outcome): Unit =
       record(
-        Write(instance, ThreadRef.current(), path, overwrite, outcome, probeSettings(hadoopConf))
+        Write(
+          instance,
+          ThreadRef.current(),
+          path,
+          overwrite,
+          lines,
+          outcome,
+          probeSettings(hadoopConf)
+        )
       )
 
     val behaviour =
@@ -45,7 +56,7 @@ final class RecordingLogStore(initHadoopConf: Configuration) extends HDFSLogStor
     try
       behaviour match {
         case Delegate =>
-          super.write(path, actions, overwrite, hadoopConf)
+          super.write(path, lines.iterator.asJava, overwrite, hadoopConf)
           recorded(Written)
         case ReturnWithoutWriting =>
           recorded(NotWritten)
@@ -113,12 +124,16 @@ object RecordingLogStore {
     def directory: String = path.getParent.toUri.getPath
   }
 
-  /** @param settings the probe settings found in the `Configuration` passed with the call */
+  /**
+   * @param lines what Delta gave to be written, one element for each element of its iterator
+   * @param settings the probe settings found in the `Configuration` passed with the call
+   */
   final case class Write(
       instance: Int,
       thread: ThreadRef,
       path: Path,
       overwrite: Boolean,
+      lines: Seq[String],
       outcome: Outcome,
       settings: Map[String, String]
   ) extends Call {

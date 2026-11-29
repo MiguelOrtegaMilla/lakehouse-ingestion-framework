@@ -12,6 +12,7 @@ import scala.annotation.tailrec
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import com.fasterxml.jackson.core.{JsonFactory, JsonToken}
 import io.delta.exceptions.MetadataChangedException
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.RecordingLogStore._
@@ -114,6 +115,85 @@ final class DeltaLogStoreContractSpec
         FileKind.LastCheckpoint -> true
       )
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What Delta gives the LogStore to write in a commit
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a commit is given one line for each action: a JSON object of one field, the action's name"
+  ) {
+    val path = tablePath("lines")
+    appendBatch(path, batch("1 AS id, 1 AS v"), seq = 0) // made by its first batch
+    appendBatch(path, batch("2 AS id, 2 AS v"), seq = 1)
+    appendBatch(path, batch("3 AS id, 3 AS v, 'x' AS w"), seq = 2, mergeSchema = true)
+    turnOnTypeWidening(path)
+    appendBatch(path, batch("4 AS id, CAST(4 AS BIGINT) AS v, 'y' AS w"), 3, mergeSchema = true)
+
+    val given = committed(path)
+    given.map(_._1) shouldBe (0L to 4L)
+    given.foreach { case (version, lines) =>
+      withClue(s"version $version: ") {
+        lines should not be empty
+        actionsIn(lines).foreach(DeltaActions should contain(_))
+        // As written to its file, where each line ends with a newline: what a reader reads.
+        Files.readAllLines(Paths.get(logDir(path), commitFileName(version))).asScala shouldBe lines
+      }
+    }
+  }
+
+  test("a commit that changes the metadata or the protocol is given its line, and others neither") {
+    val observed = CommitKinds.zipWithIndex.map { case (kind, index) =>
+      withClue(s"${kind.name}: ") {
+        val path = tablePath(s"kind-$index")
+        kind.before(path)
+        RecordingLogStore.clearJournal()
+        kind.commit(path)
+
+        val given = committed(path).map { case (version, lines) => version -> actionsIn(lines) }
+        given.map(_._2.toSet) shouldBe kind.actions
+        val log = DeltaLog.forTable(spark, path)
+        given.map { case (version, actions) =>
+          val after = log.getSnapshotAt(version)
+          val before = Option.when(version > 0)(log.getSnapshotAt(version - 1))
+          val metadataChanged = !before.exists(_.metadata == after.metadata)
+          val protocolChanged = !before.exists(_.protocol == after.protocol)
+          // What the LogStore stands on: a change that a commit makes, it is given the line of.
+          if (metadataChanged) actions should contain("metaData")
+          if (protocolChanged) actions should contain("protocol")
+          (kind.name, version, actions.contains("metaData") && !metadataChanged)
+        }
+      }
+    }
+    // The other way round it does not hold: SET TBLPROPERTIES is given the metadata whatever it
+    // sets, also where it sets none of it.
+    observed.flatten.collect { case (kind, _, true) => kind } shouldBe
+      Seq("type widening set on where it is on", "a feature added to the protocol alone")
+  }
+
+  test("with row tracking, which a profile may make a default, an append is given domainMetadata") {
+    val path = tablePath("row-tracking")
+    withSessionConf(RowTrackingDefault -> "true") {
+      appendBatch(path, batch("1 AS id, 1 AS v"), seq = 0)
+    }
+    val creation = committed(path)
+    creation.map(_._1) shouldBe Seq(0L)
+    actionsIn(creation.head._2).toSet shouldBe
+      Set("commitInfo", "metaData", "protocol", "domainMetadata", "txn", "add")
+
+    RecordingLogStore.clearJournal()
+    appendBatch(path, batch("2 AS id, 2 AS v"), seq = 1)
+    val given = committed(path)
+    given.map(_._1) shouldBe Seq(1L)
+    actionsIn(given.head._2).toSet shouldBe Set("commitInfo", "domainMetadata", "txn", "add")
+    // The table's high water mark of its row ids: neither its metadata nor its protocol.
+    given.head._2.filter(_.startsWith("""{"domainMetadata":""")).foreach {
+      _ should include(""""domain":"delta.rowTracking"""")
+    }
+    val log = DeltaLog.forTable(spark, path)
+    log.getSnapshotAt(1L).metadata shouldBe log.getSnapshotAt(0L).metadata
+    log.getSnapshotAt(1L).protocol shouldBe log.getSnapshotAt(0L).protocol
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -446,6 +526,216 @@ final class DeltaLogStoreContractSpec
     Operation.findFirstMatchIn(commit).map(_.group(1)).getOrElse(fail(s"no operation in $version"))
   }
 
+  /** Rows as `SELECT` gives them: an integer is of type `INT`. */
+  private def batch(columns: String): DataFrame = spark.sql(s"SELECT $columns")
+
+  /** Four rows, of `id` and `v`, both `INT`, in one file. */
+  private def fourRows: DataFrame =
+    batch("CAST(id AS INT) AS id, CAST(id AS INT) AS v FROM range(4)").coalesce(1)
+
+  /**
+   * Appends rows as the engine appends a batch to Bronze (`BatchAppend`): with the transaction of
+   * the batch, a text of its own in the commit, `mergeSchema` said, and the properties of the
+   * table that the write makes, if it makes one.
+   */
+  private def appendBatch(
+      path: String,
+      rows: DataFrame,
+      seq: Long,
+      mergeSchema: Boolean = false,
+      properties: Map[String, String] = Map.empty
+  ): Unit =
+    rows.write
+      .format("delta")
+      .mode("append")
+      .option("txnAppId", "contract")
+      .option("txnVersion", seq)
+      .option("userMetadata", s"""{"batch":$seq}""")
+      .option("mergeSchema", mergeSchema.toString)
+      .options(properties)
+      .save(path)
+
+  /** A table made by its first batch, of `fourRows`. */
+  private def made(path: String): Unit = appendBatch(path, fourRows, seq = 0)
+
+  /** And with type widening turned on, as the engine turns it on. */
+  private def madeWithWidening(path: String): Unit = {
+    made(path)
+    turnOnTypeWidening(path)
+  }
+
+  private def turnOnTypeWidening(path: String): Unit =
+    sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+
+  private def sql(statement: String): Unit = spark.sql(statement).collect(): Unit
+
+  private val CommitKinds: Seq[Kind] = Seq(
+    Kind(
+      "the append that makes the table",
+      _ => (),
+      made,
+      Seq(Set("commitInfo", "metaData", "protocol", "txn", "add"))
+    ),
+    Kind(
+      "an append of rows that the table takes",
+      made,
+      appendBatch(_, batch("9 AS id, 9 AS v"), seq = 1),
+      Seq(Set("commitInfo", "txn", "add"))
+    ),
+    Kind(
+      "an append with mergeSchema of rows that the table takes",
+      made,
+      appendBatch(_, batch("9 AS id, 9 AS v"), seq = 1, mergeSchema = true),
+      Seq(Set("commitInfo", "txn", "add"))
+    ),
+    Kind(
+      "an append that adds a column",
+      made,
+      appendBatch(_, batch("9 AS id, 9 AS v, 'x' AS w"), seq = 1, mergeSchema = true),
+      Seq(Set("commitInfo", "txn", "metaData", "add"))
+    ),
+    Kind(
+      "an append of no rows",
+      made,
+      appendBatch(_, batch("9 AS id, 9 AS v WHERE false"), seq = 1),
+      Seq(Set("commitInfo", "txn"))
+    ),
+    Kind(
+      "an append of no rows that adds a column",
+      made,
+      appendBatch(_, batch("9 AS id, 9 AS v, 'x' AS w WHERE false"), seq = 1, mergeSchema = true),
+      Seq(Set("commitInfo", "txn", "metaData"))
+    ),
+    Kind(
+      "type widening turned on",
+      made,
+      turnOnTypeWidening,
+      Seq(Set("commitInfo", "protocol", "metaData"))
+    ),
+    Kind(
+      "type widening set on where it is on",
+      madeWithWidening,
+      turnOnTypeWidening,
+      Seq(Set("commitInfo", "metaData"))
+    ),
+    Kind(
+      "an append that widens a column",
+      madeWithWidening,
+      appendBatch(_, batch("9 AS id, CAST(9 AS BIGINT) AS v"), seq = 1, mergeSchema = true),
+      Seq(Set("commitInfo", "txn", "metaData", "add"))
+    ),
+    Kind(
+      "an append that widens a column and adds one",
+      madeWithWidening,
+      appendBatch(
+        _,
+        batch("9 AS id, CAST(9 AS BIGINT) AS v, 'x' AS w"),
+        seq = 1,
+        mergeSchema = true
+      ),
+      Seq(Set("commitInfo", "txn", "metaData", "add"))
+    ),
+    Kind(
+      "a column added by ALTER TABLE",
+      made,
+      p => sql(s"ALTER TABLE delta.`$p` ADD COLUMNS (w STRING)"),
+      Seq(Set("commitInfo", "metaData"))
+    ),
+    Kind(
+      "a property set by ALTER TABLE",
+      made,
+      p => sql(s"ALTER TABLE delta.`$p` SET TBLPROPERTIES ('lakehouse.x' = 'y')"),
+      Seq(Set("commitInfo", "metaData"))
+    ),
+    Kind(
+      "a feature added to the protocol alone",
+      made,
+      p =>
+        sql(
+          s"ALTER TABLE delta.`$p` SET TBLPROPERTIES ('delta.feature.typeWidening' = 'supported')"
+        ),
+      Seq(Set("commitInfo", "protocol", "metaData"))
+    ),
+    Kind(
+      "type widening dropped from a table with a column widened",
+      p => {
+        madeWithWidening(p)
+        appendBatch(p, batch("9 AS id, CAST(9 AS BIGINT) AS v"), seq = 1, mergeSchema = true)
+      },
+      p => sql(s"ALTER TABLE delta.`$p` DROP FEATURE typeWidening"),
+      // The property unset, the files of the old types written again (REORG), the changes of
+      // type taken off the columns, three empty commits that protect the checkpoints before
+      // them, and the feature taken off the protocol.
+      Seq(
+        Set("commitInfo", "metaData"),
+        Set("commitInfo", "add", "remove"),
+        Set("commitInfo", "metaData"),
+        Set("commitInfo"),
+        Set("commitInfo"),
+        Set("commitInfo"),
+        Set("commitInfo", "protocol", "metaData")
+      )
+    ),
+    Kind(
+      "OPTIMIZE",
+      p => {
+        made(p)
+        appendBatch(p, batch("9 AS id, 9 AS v"), seq = 1)
+      },
+      p => DeltaTable.forPath(spark, p).optimize().executeCompaction(): Unit,
+      Seq(Set("commitInfo", "add", "remove"))
+    ),
+    Kind(
+      "DELETE",
+      made,
+      p => DeltaTable.forPath(spark, p).delete("id = 1"),
+      Seq(Set("commitInfo", "remove", "add"))
+    ),
+    Kind(
+      "DELETE from a table with its change data",
+      appendBatch(_, fourRows, seq = 0, properties = Map("delta.enableChangeDataFeed" -> "true")),
+      p => DeltaTable.forPath(spark, p).delete("id = 1"),
+      Seq(Set("commitInfo", "remove", "add", "cdc"))
+    ),
+    Kind(
+      "MERGE",
+      made,
+      merge(_, batch("1 AS id, 10 AS v UNION ALL SELECT 9, 9")),
+      Seq(Set("commitInfo", "remove", "add"))
+    ),
+    Kind("VACUUM", made, vacuum, Seq(Set("commitInfo"), Set("commitInfo")))
+  )
+
+  /** The commits written to the table since the journal was last cleared, each with its lines. */
+  private def committed(path: String): Seq[(Long, Seq[String])] =
+    commitWrites(path).collect {
+      case w if w.outcome == Written => commitVersion(w.path) -> w.lines
+    }
+
+  /**
+   * The name of the action of each line, the line read as the protocol of Delta's log has one:
+   * a JSON object of one field, whose name is the action's and whose value is an object. Fails
+   * on a line that is not one.
+   */
+  private def actionsIn(lines: Seq[String]): Seq[String] = lines.map { line =>
+    withClue(s"the line $line: ") {
+      line should not include "\n"
+      val parser = Json.createParser(line)
+      try {
+        parser.nextToken() shouldBe JsonToken.START_OBJECT
+        parser.nextToken() shouldBe JsonToken.FIELD_NAME
+        val name = parser.currentName()
+        parser.nextToken() shouldBe JsonToken.START_OBJECT
+        parser.skipChildren()
+        parser.nextToken() shouldBe JsonToken.END_OBJECT
+        parser.nextToken() shouldBe null
+        // Written with nothing between the brace and the name.
+        line should startWith(s"""{"$name":{""")
+        name
+      } finally parser.close()
+    }
+  }
+
   private def calls: Seq[Call] = RecordingLogStore.events.collect { case c: Call => c }
 
   /** The calls on the table's `_delta_log`, in order. */
@@ -527,6 +817,39 @@ object DeltaLogStoreContractSpec {
   private val Operation = """"operation":"([^"]+)"""".r
 
   private def commitFileName(version: Long): String = f"$version%020d.json"
+
+  /**
+   * A kind of commit to a table, of the engine, of an operator or of a layer above Bronze.
+   *
+   * @param before what makes the table that the commit finds
+   * @param commit what makes the commit, or the commits
+   * @param actions the actions of each commit that it makes, by name
+   */
+  final private case class Kind(
+      name: String,
+      before: String => Unit,
+      commit: String => Unit,
+      actions: Seq[Set[String]]
+  )
+
+  private val Json = new JsonFactory
+
+  /** The actions of the protocol of Delta's log, by the names of their lines (PROTOCOL.md). */
+  private val DeltaActions = Set(
+    "metaData",
+    "add",
+    "remove",
+    "cdc",
+    "txn",
+    "protocol",
+    "commitInfo",
+    "domainMetadata",
+    "sidecar",
+    "checkpointMetadata"
+  )
+
+  /** What gives every table that Delta makes row tracking: a setting a profile may set. */
+  private val RowTrackingDefault = "spark.databricks.delta.properties.defaults.enableRowTracking"
 
   private def isCommitWrite(call: Call): Boolean = call match {
     case w: Write => w.kind == FileKind.Commit
