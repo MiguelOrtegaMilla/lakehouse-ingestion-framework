@@ -29,7 +29,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
 import lakehouse.ingestion.engine.delta.{

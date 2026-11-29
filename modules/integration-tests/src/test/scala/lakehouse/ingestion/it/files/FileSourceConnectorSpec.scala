@@ -15,7 +15,7 @@ import io.circe.Json
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, LandedFile}
-import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.files.{

@@ -1,7 +1,7 @@
 package lakehouse.ingestion.engine.bronze
 
 import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy}
-import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Reason.EngineName
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.scalatest.funsuite.AnyFunSuite
