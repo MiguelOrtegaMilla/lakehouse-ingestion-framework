@@ -363,8 +363,14 @@ object ReadResult {
     /**
      * Each row has every column of it: a table of a database, a file of Parquet, the files of
      * CSV under one header.
+     *
+     * @param rows whether its files have a record, as a connector knows it from what it reads
+     *   of them before their rows: files of CSV with a header alone, or of Parquet with no row,
+     *   have none. A part with no record gives no row nothing in a column, and is held to no
+     *   column that it lacks (`on_missing_column: fail`). A connector that does not know says
+     *   that it has.
      */
-    final case class Whole(label: String, schema: StructType) extends Part
+    final case class Whole(label: String, schema: StructType, rows: Boolean = true) extends Part
 
     /**
      * Each record has some of its columns: the records of JSON. No record has two of them that

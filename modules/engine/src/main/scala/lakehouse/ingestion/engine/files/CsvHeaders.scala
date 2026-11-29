@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.files
 
+import scala.util.control.NonFatal
+
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -31,21 +33,30 @@ import org.apache.spark.util.SerializableConfiguration
 object CsvHeaders {
 
   /**
+   * The header of a file, and whether a record follows it: one that the read gives as a row, or
+   * sets apart. Asked of the parser as Spark's reader goes on after a header, blank lines passed
+   * over as it passes them. A record that the parser cannot take here is a record all the same:
+   * the read of the group reads it, and says what it cannot read of it, as it did without this.
+   */
+  final case class Found(header: Vector[String], records: Boolean)
+
+  /**
    * @param locations each file, as Spark is given it to read
    * @param options the options of Spark's reader of CSV that the batch is read with
-   * @return the header of each, in their order; none, for a file that has no record
+   * @return the header of each, and whether a record follows it, in their order; none, for a
+   *   file that has no record
    */
   def of(
       spark: SparkSession,
       locations: Vector[String],
       options: Map[String, String]
-  ): Vector[Option[Vector[String]]] =
+  ): Vector[Option[Found]] =
     if (locations.isEmpty) Vector.empty
     else {
       val hadoop = new SerializableConfiguration(spark.sessionState.newHadoopConf())
       val found = spark.sparkContext
         .parallelize(locations.zipWithIndex, locations.size)
-        .map { case (location, index) => index -> firstRecord(location, options, hadoop.value) }
+        .map { case (location, index) => index -> headerOf(location, options, hadoop.value) }
         .collect()
         .toMap
       locations.indices.toVector.map(found)
@@ -65,11 +76,11 @@ object CsvHeaders {
       )
       .toVector
 
-  private def firstRecord(
+  private def headerOf(
       location: String,
       options: Map[String, String],
       hadoop: Configuration
-  ): Option[Vector[String]] = {
+  ): Option[Found] = {
     val settings = new CSVOptions(ofTheParser(options), false, "UTC").asParserSettings
     // So much of a file at a time: its header is found without the rest of it being read.
     settings.setInputBufferSize(FileBytes.BufferSize)
@@ -77,7 +88,12 @@ object CsvHeaders {
     val parser = new CsvParser(settings)
     try {
       parser.beginParsing(in, options.getOrElse("encoding", "UTF-8"))
-      Option(parser.parseNext()).map(_.toVector)
+      Option(parser.parseNext()).map { header =>
+        val records =
+          try parser.parseNext() != null
+          catch { case NonFatal(_) => true }
+        Found(header.toVector, records)
+      }
     } finally {
       parser.stopParsing()
       in.close()

@@ -511,8 +511,10 @@ final class FileSourceConnectorSpec
     )
     def whole(label: String, names: String*): Part =
       Part.Whole(label, StructType(names.map(StructField(_, StringType))))
+    // The file of no bytes is read with the first group, and is not one of the files of its
+    // header, that the group is named by.
     result.parts shouldBe Vector(
-      whole("the files shop/orders/a.csv, shop/orders/e.csv", "id", "name"),
+      whole("the file shop/orders/a.csv", "id", "name"),
       whole("the file shop/orders/b.csv", "id", "name", "note"),
       whole("the file shop/orders/c.csv", "name", "id"),
       whole("the file shop/orders/d.csv", "ID", "Name")
@@ -551,8 +553,10 @@ final class FileSourceConnectorSpec
     heard.settle()
     heard.tagged(tag) should have size 1
 
-    files.zip(headers).init.foreach { case (file, header) =>
-      withClue(file)(CsvHeaders.names(spark, header.value, options) shouldBe bySpark(file))
+    files.zip(headers).init.foreach { case (file, found) =>
+      withClue(file)(CsvHeaders.names(spark, found.value.header, options) shouldBe bySpark(file))
+      // Each has a record after its header.
+      withClue(file)(found.value.records shouldBe true)
     }
     headers.last shouldBe None
 
@@ -561,9 +565,46 @@ final class FileSourceConnectorSpec
     val theirs =
       options ++ Map("sep" -> ";", "quote" -> "'", "escape" -> "'", "encoding" -> "windows-1252")
     val found = CsvHeaders.of(spark, Vector(s"file:$other"), theirs).head.value
-    CsvHeaders.names(spark, found, theirs) shouldBe
+    CsvHeaders.names(spark, found.header, theirs) shouldBe
       spark.read.options(theirs).csv(s"file:$other").schema.fieldNames.toSeq
-    found shouldBe Vector("id", "a;b", "été")
+    found shouldBe CsvHeaders.Found(Vector("id", "a;b", "été"), records = true)
+  }
+
+  test("a header says whether a record follows it, as Spark's reader reads one or none") {
+    // A header alone, with blank lines after it, with a record of one value too many, with a
+    // record that is a quote never closed, and in gzip with no record.
+    val root = landingZone()
+    val alone = drop(root, "alone.csv", "id,name\n")
+    val blank = drop(root, "blank.csv", "id,name\n\n\n")
+    val more = drop(root, "more.csv", "id,name\n1,a,b\n")
+    val open = drop(root, "open.csv", "id,name\n\"1,a\n")
+    val one = drop(root, "one.csv", "id,name\n1,a")
+    val files = Seq(alone, blank, more, open, one).map(p => s"file:$p")
+    val options = Map(
+      "header" -> "true",
+      "multiLine" -> "true",
+      "sep" -> ",",
+      "quote" -> "\"",
+      "escape" -> "\"",
+      "encoding" -> "UTF-8",
+      "maxCharsPerColumn" -> FileSourceConnector.MaxValueLength.toString
+    )
+    // What Spark's reader gives of each, set apart or not.
+    def bySpark(file: String): Long =
+      spark.read
+        .options(options + ("mode" -> "PERMISSIVE", "columnNameOfCorruptRecord" -> "_corrupt"))
+        .schema("id STRING, name STRING, _corrupt STRING")
+        .csv(file)
+        .count()
+
+    val found = CsvHeaders.of(spark, files.toVector, options)
+    files.zip(found).foreach { case (file, header) =>
+      withClue(file) {
+        header.value.header shouldBe Vector("id", "name")
+        header.value.records shouldBe (bySpark(file) > 0)
+      }
+    }
+    found.map(_.value.records) shouldBe Seq(false, false, true, true, true)
   }
 
   test("an empty file of CSV has no rows, and no header to differ") {
@@ -1443,6 +1484,7 @@ final class FileSourceConnectorSpec
     heard.settle()
     heard.tagged(tag) should have size 1
     footers.distinct should have size 3
+    footers.map(_.rows) shouldBe Seq(1L, 1L, 1L)
 
     val result = ingest(root, source("parquet"))
     result.rows.schema("id").dataType shouldBe LongType
