@@ -52,23 +52,28 @@ final class CoordinationSchemaCheckSpec extends AnyFunSuite with Matchers with B
     }
   }
 
-  test("F13: with the schema at another version, the store refuses to work") {
+  test("F13: with the schema at another version, the store refuses to work, and says what to do") {
     CoordinationSchema.migrate(pg)
     val table = CoordinationStoreContract.newTable()
-    val newer = PostgresCoordinationStore.SchemaVersion + 1
+    val built = PostgresCoordinationStore.SchemaVersion
+    // A claim as a writer makes one. Nothing of it is looked at: the schema comes first.
+    val claim = Claim(table, 0L, ".tmp/0.json.a", "host:1:app", runId = None, generation = 1L)
+    def refusal(version: Int): String = {
+      setVersion(version)
+      try
+        Using.resource(new PostgresCoordinationStore(settings)) { store =>
+          (the[CoordinationSchemaException] thrownBy store.take(claim)).getMessage
+        }
+      finally setVersion(built)
+    }
 
-    setVersion(newer)
-    try
-      Using.resource(new PostgresCoordinationStore(settings)) { store =>
-        // A claim as a writer makes one. Nothing of it is looked at: the schema comes first.
-        val claim = Claim(table, 0L, ".tmp/0.json.a", "host:1:app", runId = None, generation = 1L)
-        val failure = the[CoordinationSchemaException] thrownBy store.take(claim)
-        failure.getMessage should include(s"version $newer")
-        failure.getMessage should include(
-          s"needs version ${PostgresCoordinationStore.SchemaVersion}"
-        )
-      }
-    finally setVersion(PostgresCoordinationStore.SchemaVersion)
+    // Behind the code: the migrations are what is missing.
+    refusal(built - 1) shouldBe s"the coordination schema is at version ${built - 1}, and " +
+      s"this LogStore needs version $built. Apply the migrations of delta-pg-logstore."
+    // Ahead of it: the process is behind, and a migration would change nothing.
+    refusal(built + 1) shouldBe s"the coordination schema is at version ${built + 1}, and " +
+      s"this LogStore was built for version $built: it is older than the database. Run the " +
+      "version of the application that the schema was migrated for."
 
     Using.resource(new PostgresCoordinationStore(settings)) { store =>
       store.registration(table) shouldBe None
