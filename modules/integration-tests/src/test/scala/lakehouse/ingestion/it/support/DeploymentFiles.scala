@@ -107,13 +107,15 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   it says so
    * @param table its table of Bronze, under the lake; one of its own, unless it is given one,
    *   which another source may be given as well
+   * @param schema the section `schema` of the file, within its braces; the defaults, unless said
    */
   def fileSource(
       id: SourceId,
       rejected: Option[String] = None,
       format: String = "csv",
       table: Option[String] = None,
-      options: String = ""
+      options: String = "",
+      schema: Option[String] = None
   ): Source = {
     Files.createDirectories(directoryOf(id))
     val text =
@@ -124,6 +126,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
           s"bronze/${id.value.replace('.', '/')}"
         )} } }
          |${rejected.fold("")(share => s"quality: { max_rejected_ratio: $share }")}
+         |${schema.fold("")(section => s"schema: { $section }")}
          |""".stripMargin
     Files.write(sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
     Source.load(s"$id.yaml", text) match {

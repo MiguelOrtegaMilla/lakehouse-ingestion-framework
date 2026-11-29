@@ -6,12 +6,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration._
 
 import lakehouse.ingestion.cli.{Main, Stop}
+import lakehouse.ingestion.core.control.PlannedBatch
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
 
 /**
  * The application, held at a fault point to be killed there (discovery §17, P7.10): what a test
- * then does to it, `kill -9`, it does to a process in the middle of a run.
+ * then does to it, `kill -9`, it does to a process in the middle of a run. Or held after the shape
+ * of a write, for another writer to change the table under it, and let go (P9.10).
  *
  *  - `HeldMain --hold <point> -- <command line>`, at a point of the engine: the first time a run
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
@@ -19,6 +21,10 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *  - `HeldMain --wait-in <point> -- <command line>`, at a point of the LogStore, inside a commit:
  *    a writer waits there for `WaitInside`, and the LogStore says so the first time
  *    (`waitingIn`).
+ *  - `HeldMain --hold-after-shape -- <command line>`, in the window of ADR-0026: the first time
+ *    that a write of the command has shaped its rows, before its transaction starts, the process
+ *    says so (`heldAfterShape`), and waits there until its standard input is closed
+ *    (`CommandProcess.letGo`). The write then goes on, as a run that was slow there does.
  *
  * Everything else is `Main`'s, signals included: the hooks and the waits alone are this
  * launcher's, and no argument of `Main` gives them.
@@ -30,6 +36,9 @@ object HeldMain {
 
   /** How long a writer waits at its point of the LogStore: far longer than a test takes. */
   val WaitInside: FiniteDuration = 10.minutes
+
+  /** What the process says, and then the batch, once a write of it is held after its shape. */
+  val heldAfterShape: String = "held after the shape of"
 
   /** What the LogStore says the first time that a writer waits at the point. */
   def waitingIn(point: LogStorePoint): String =
@@ -72,9 +81,21 @@ object HeldMain {
           hooks = holding(point)
         )
       )
+    case "--hold-after-shape" :: "--" :: command =>
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err),
+          hooks = heldOnceShaped
+        )
+      )
     case _ =>
       throw new IllegalArgumentException(
-        "usage: HeldMain --hold <point> -- <command line>, or --wait-in <point> -- <command line>"
+        "usage: HeldMain --hold <point> -- <command line>, --wait-in <point> -- <command line>, " +
+          "or --hold-after-shape -- <command line>"
       )
   }
 
@@ -87,6 +108,24 @@ object HeldMain {
         System.out.flush()
         // Counted down by nobody: the run stays here until the process is killed.
         new CountDownLatch(1).await()
+      }
+  }
+
+  /**
+   * Hooks that hold the first write that shapes its rows, until the standard input of the
+   * process is closed, and do nothing else: a write that shapes its rows again is not held.
+   */
+  private def heldOnceShaped: FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def afterShape(batch: PlannedBatch): Unit =
+      if (held.compareAndSet(false, true)) {
+        System.out.println(s"$heldAfterShape ${batch.id}")
+        System.out.flush()
+        // Nothing is written to it: what lets the write go is the end of the input.
+        while (System.in.read() != -1) ()
       }
   }
 }
