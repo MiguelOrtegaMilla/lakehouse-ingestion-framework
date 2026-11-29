@@ -126,8 +126,9 @@ final class DeltaTableTransactions(
   def schemaOf(table: TableLocation): Option[StructType] = shapeOf(table).map(_.schema)
 
   /**
-   * A table as it is now, as the rows of a write are shaped against it: its schema, and whether
-   * it widens types, both of one snapshot; none, if there is no table there.
+   * A table as it is now, as the rows of a write are shaped against it: its schema, whether it
+   * widens types, and the version of the snapshot that both are of; none, if there is no table
+   * there.
    *
    * @throws RunFailedException a permanent failure, for a table that forgets its transactions
    */
@@ -139,7 +140,8 @@ final class DeltaTableTransactions(
           case None => TableShape.TypeWidening.Unset
           case Some(value) if value.trim.equalsIgnoreCase("true") => TableShape.TypeWidening.On
           case Some(_) => TableShape.TypeWidening.Off
-        }
+        },
+        snapshot.version
       )
     }
 

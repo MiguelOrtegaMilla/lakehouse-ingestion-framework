@@ -21,6 +21,7 @@ import lakehouse.ingestion.logstore.{
   CommitPublicationPendingException,
   RegistrationChangedException,
   StaleRegistrationException,
+  TableChangedSinceBaseException,
   TableIdentity,
   TableNotRegisteredException,
   TableTaintedException,
@@ -107,6 +108,20 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
         classOf(error) shouldBe FailureClass.Transient
         classOf(inAJob(error)) shouldBe FailureClass.Transient
       }
+    }
+  }
+
+  test("a commit that the LogStore refuses for its base is a conflict, which may pass") {
+    // What a write that names its base takes in itself (ADR-0026); one that reaches the end of
+    // the run without that is tried again by the run, as a conflict of Delta is.
+    val refused = new TableChangedSinceBaseException(table, 7L, base = 5L, changedAt = 6L)
+    Seq(refused, inAJob(refused)).foreach { error =>
+      val known = Failures.classify(error).value
+      known.failure shouldBe FailureClass.Conflict
+      known.getMessage should startWith(
+        "another writer changed the schema or the protocol of a table after a write of the run " +
+          "was shaped against it: version 7 of"
+      )
     }
   }
 

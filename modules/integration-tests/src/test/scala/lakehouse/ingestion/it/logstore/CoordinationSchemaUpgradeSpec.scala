@@ -1,9 +1,12 @@
 package lakehouse.ingestion.it.logstore
 
+import java.io.IOException
 import java.sql.{Connection, SQLException}
 
 import scala.util.Using
 
+import lakehouse.ingestion.core.control.FailureClass
+import lakehouse.ingestion.engine.Failures
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, CoordinationSchema, CoordinationStores}
 import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable}
 import lakehouse.ingestion.logstore.coordination.{
@@ -207,6 +210,23 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
     }
     refused.getSQLState shouldBe CheckViolation
     refused.getMessage should include("changes_metadata_said")
+
+    // And what its run ends in. The store of then wraps the refusal as it wraps every failure of
+    // its database, and the run classifies it as `Failures` does now, unchanged since: a failure
+    // that running again does not mend (4), which names the constraint. Restarting the process
+    // at the version of the schema does.
+    val wrapped =
+      new IOException(
+        s"coordination store: cannot take version 5 of $table: ${refused.getMessage}",
+        refused
+      )
+    val classified = Failures.classify(wrapped).getOrElse(fail("the failure has no class"))
+    classified.failure shouldBe FailureClass.Permanent
+    classified.getMessage should startWith(
+      "the LogStore could not have a commit of the run coordinated by its database: ERROR: new " +
+        "row for relation \"commit_entry\" violates check constraint \"changes_metadata_said\""
+    )
+    classified.getMessage should endWith("(SQLState 23514)")
   }
 
   /** A claim of a writer that read the registration just now, and whose commit is an append. */

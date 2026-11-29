@@ -21,6 +21,7 @@ import lakehouse.ingestion.logstore.{
   CommitPublicationPendingException,
   RegistrationChangedException,
   StaleRegistrationException,
+  TableChangedSinceBaseException,
   TableNotRegisteredException,
   TableTaintedException,
   UncoordinatedWriteException,
@@ -44,7 +45,9 @@ import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, T
  *     published, or was written without it; a coordination schema of another version. Two of
  *     its failures pass once the transaction starts again from the table as it is now: a
  *     registration that an operator changed under the commit, and a commit that took its
- *     version and whose publication is pending, which the next look at the table publishes;
+ *     version and whose publication is pending, which the next look at the table publishes.
+ *     And a commit that it refused for the version that its rows were shaped against, which
+ *     another writer changed the table after, is a conflict (ADR-0026);
  *  3. the conflicts of Delta, as ADR-0010 §1 has them;
  *  4. an error of a database, by its SQLState (`DatabaseFailure`). The LogStore gives every
  *     failure of its own database as a failure of I/O around it, so one that a failure of I/O
@@ -118,6 +121,17 @@ object Failures {
         )
       case _: CoordinationSchemaException =>
         refused(". The schema is brought to its version by the command migrate")
+      // A write that names the version its rows were shaped against shapes them again when the
+      // LogStore refuses it for that (`BatchAppend`, ADR-0026). One that comes here may pass once
+      // the table is left alone, as the run tries it again.
+      case _: TableChangedSinceBaseException =>
+        Some(
+          RunFailedException.conflict(
+            "another writer changed the schema or the protocol of a table after a write of the " +
+              s"run was shaped against it: ${firstLine(cause.getMessage)}",
+            error
+          )
+        )
       case _: RegistrationChangedException | _: CommitPublicationPendingException =>
         Some(
           RunFailedException.transient(

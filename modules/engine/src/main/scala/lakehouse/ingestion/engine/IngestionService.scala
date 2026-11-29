@@ -1038,7 +1038,7 @@ final class IngestionService(
         // The one pass over the rows. Nothing was counted, so the commit is held to nothing.
         val written = this.written(table, batch, counted = None) {
           overItsRows {
-            new BronzeWriter(confinement, tables, commits)
+            new BronzeWriter(confinement, tables, commits, () => hooks.afterShape(batch))
               .write(
                 table,
                 BronzeBatch(start.id, source.id, batch.id, readAt),
@@ -1171,7 +1171,7 @@ final class IngestionService(
         val data = Option.when(rows > 0) {
           leased.verify()
           val written = this.written(table, batch, counted = Some(rows)) {
-            new BronzeWriter(confinement, tables, commits)
+            new BronzeWriter(confinement, tables, commits, () => hooks.afterShape(batch))
               .write(
                 table,
                 BronzeBatch(start.id, source.id, batch.id, readAt),

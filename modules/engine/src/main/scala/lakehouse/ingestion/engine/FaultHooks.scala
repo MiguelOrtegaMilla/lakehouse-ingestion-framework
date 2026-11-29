@@ -70,6 +70,15 @@ trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
   def at(point: FaultPoint, batch: PlannedBatch): Unit
+
+  /**
+   * Where a test changes the table of Bronze under a write of `batch`, in the window of
+   * ADR-0026: the rows of an attempt are shaped against the table as it was, and the write has
+   * not started its transaction. It is no point of the protocol of a run, and not one of
+   * `FaultPoint.All`: it leaves nothing behind, and a run that dies here leaves what one that
+   * dies after its counts leaves. A write gets here at each of its attempts.
+   */
+  def afterShape(batch: PlannedBatch): Unit = ()
 }
 
 object FaultHooks {

@@ -665,6 +665,9 @@ final class BronzeWriterSpec
     entry(target.uri, 1).runId shouldBe Some(second.run.uuid)
 
     // Version 2: the rows, which widen the column, and say so. Delta records it on the column.
+    // Each commit names the version that it was shaped against: the rows, the one that turned
+    // type widening on, and so are not refused for it (ADR-0026).
+    (entry(target.uri, 1).basedOn, entry(target.uri, 2).basedOn) shouldBe ((Some(0L), Some(1L)))
     transactionsIn(target, 2).map(_.version) shouldBe Seq(2L)
     says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, widened).text
     read(target).schema("v").dataType shouldBe IntegerType
@@ -1344,6 +1347,165 @@ final class BronzeWriterSpec
     refused.failure shouldBe FailureClass.Permanent
     refused.getMessage should include("does not take the rows")
     shapes shouldBe 1
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Another writer between the shape of a write and its transaction (ADR-0026)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Writes `held` with a writer that lets `meanwhile` run whole once the rows of its first
+   * attempt are shaped, before its transaction starts: the window that Delta does not look at,
+   * where the rows of the other are taken as they are if they fit the table.
+   */
+  private def shapedThen(
+      target: TableLocation,
+      held: BronzeBatch,
+      heldRows: DataFrame,
+      policy: SchemaPolicy = SchemaPolicy.Default
+  )(meanwhile: => Any): Either[Throwable, BatchAppend.Result] = {
+    var shapes = 0
+    val writer = new BronzeWriter(
+      lake,
+      delta,
+      CommitContext.forRun(held.run.uuid),
+      afterShape = () => {
+        shapes += 1
+        if (shapes == 1) meanwhile: Unit
+      }
+    )
+    scala.util.Try(writer.write(target, held, heldRows, policy, Map.empty, Vector.empty)).toEither
+  }
+
+  /** Another source of the table, whose rows have a column `note` that the table does not. */
+  private def notedByAnother(target: TableLocation): BatchAppend.Result = {
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), Seq(("r1", "5", "a note")).toDF("id", "amount", "note"))
+  }
+
+  test("under fail, a column that another writer adds after the shape refuses the batch") {
+    val target = table("bronze/shop/added-after-shape")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val strict = policy(onMissingColumn = OnMissingColumn.Fail)
+    val held =
+      shapedThen(target, batch(orders, 2), rows("2" -> "20"), strict)(notedByAnother(target))
+
+    // Delta would take rows without the column; the LogStore refuses the commit for its base,
+    // and the rows, shaped again, are refused by the policy.
+    val refused = held.left.value
+    refused shouldBe a[RunFailedException]
+    refused.asInstanceOf[RunFailedException].failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column note of the table is not in the read")
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+    idsOf(target) shouldBe Seq("1", "r1")
+  }
+
+  test("under null, the commit of a write says the column that another adds after its shape") {
+    val target = table("bronze/shop/missing-after-shape")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val second = batch(orders, 2)
+    val held = shapedThen(target, second, rows("2" -> "20"))(notedByAnother(target))
+
+    val missing = SchemaChange.Unchanged.copy(missing = Vector("note"))
+    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1), change = missing)
+    says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, missing).text
+    // The commit names the version that its rows were shaped against the second time.
+    entry(target.uri, 2).basedOn shouldBe Some(1L)
+  }
+
+  test("a column that another writer adds after the shape, which the write rescued, is written") {
+    val target = table("bronze/shop/rescued-after-shape")
+    val session = spark
+    import session.implicits._
+    write(target, batch(orders, 1), rows("1" -> "10"), Rescue)
+
+    val notes = Seq(("2", "20", "rescued at first")).toDF("id", "amount", "note")
+    val held = shapedThen(target, batch(orders, 2), notes, Rescue)(notedByAnother(target))
+
+    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    read(target).columns should not contain "_rescued_data"
+    read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", null), Row("2", "rescued at first"), Row("r1", "a note"))
+  }
+
+  test("of two writers that add one column with two types, Delta widens nothing by itself") {
+    // The table widens types, and the policy of the source does not (on_type_change: fail).
+    val target = table("bronze/shop/added-twice")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${target.uri}` SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')"
+      )
+      .collect(): Unit
+
+    val ours = spark.sql("SELECT '2' AS id, '20' AS amount, CAST(5000000000 AS BIGINT) AS w")
+    val held = shapedThen(target, batch(orders, 2), ours) {
+      write(target, batch(returns, 1), spark.sql("SELECT 'r1' AS id, '5' AS amount, 5 AS w"))
+    }
+
+    // Shaped against the table without `w`, the rows would add it as a long, and Delta, finding
+    // it an int, would widen it with mergeSchema. Shaped again, they widen a column that the
+    // other added, which the policy refuses.
+    val refused = held.left.value
+    refused shouldBe a[RunFailedException]
+    refused.asInstanceOf[RunFailedException].failure shouldBe FailureClass.Permanent
+    read(target).schema("w").dataType shouldBe IntegerType
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Bronze)) shouldBe Some(1)
+  }
+
+  test("an append of another writer after the shape changes nothing of a write") {
+    val target = table("bronze/shop/appended-after-shape")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val held = shapedThen(target, batch(orders, 2), rows("2" -> "20")) {
+      write(target, batch(returns, 1), rows("r1" -> "5"))
+    }
+
+    // The other's commit has no line of a change: the commit after it is taken at once.
+    held.value shouldBe Appended(2, conflicts = 0, rows = Some(1))
+    entry(target.uri, 1).changesMetadata shouldBe Some(false)
+    entry(target.uri, 2).basedOn shouldBe Some(0L)
+  }
+
+  test("type widening that an operator sets off after the shape is not set on by the write") {
+    val target = table("bronze/shop/off-after-shape")
+    write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
+
+    val held = shapedThen(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) {
+      spark
+        .sql(
+          s"ALTER TABLE delta.`${target.uri}` " +
+            "SET TBLPROPERTIES ('delta.enableTypeWidening' = 'false')"
+        )
+        .collect(): Unit
+    }
+
+    // The write was to turn it on, against the table as it was: the LogStore refuses that
+    // commit, and the table as it is now has it set off, which the engine does not undo.
+    val refused = held.left.value
+    refused shouldBe a[RunFailedException]
+    refused.getMessage should include("has type widening set off")
+    typeWideningOf(target) shouldBe Some("false")
+    read(target).schema("v").dataType shouldBe ShortType
+  }
+
+  test("a commit after the shape that says nothing of what it changed refuses the write once") {
+    // As an entry made before migration V6 says nothing: the first write that names a base
+    // before it is refused, shaped again, and written.
+    val target = table("bronze/shop/unmarked-after-shape")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val held = shapedThen(target, batch(orders, 2), rows("2" -> "20")) {
+      write(target, batch(returns, 1), rows("r1" -> "5"))
+      forgetWhatItChanged(target.uri, 1L)
+    }
+
+    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    entry(target.uri, 2).basedOn shouldBe Some(1L)
+    idsOf(target) shouldBe Seq("1", "2", "r1")
   }
 }
 

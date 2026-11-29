@@ -11,7 +11,7 @@ import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.logstore.CommitContext
+import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{AnalysisException, DataFrame}
@@ -42,11 +42,26 @@ import org.slf4j.LoggerFactory
  * every check of the run that may keep the rows from being written, and after their shape, which
  * may refuse them. It is never set again where it is on, nor where it is set off.
  *
+ * '''A commit of rows shaped against the table names the version that they were shaped against'''
+ * (ADR-0026), and so does the commit that turns type widening on for them: the LogStore refuses
+ * either where a commit after that version may have changed the metadata or the protocol of the
+ * table, which Delta does not look at where it is before the version that its own transaction
+ * read. The refusal is a change of the table under the write, as a conflict of Delta is, and the
+ * rows are shaped again. The rows of a quarantine are not shaped against their table, and name
+ * no version.
+ *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
  * @param context the context of the run that every batch given here is written by
+ * @param afterShape what a test does once the rows of an attempt are shaped, before the write
+ *   starts (`FaultHooks.afterShape`): nothing, outside tests
  */
-final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: CommitContext) {
+final class BatchAppend(
+    lake: Lake,
+    tables: DeltaTableTransactions,
+    context: CommitContext,
+    afterShape: () => Unit = () => ()
+) {
   import BatchAppend._
 
   /**
@@ -64,7 +79,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       batch: Written,
       rows: DataFrame,
       properties: Map[String, String] = Map.empty
-  ): Result = appendShaped(table, batch, properties)(_ => Shaped(rows))
+  ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = false)(_ => Shaped(rows))
 
   /**
    * @param properties the properties of Delta (`delta.`) that the table is made with, if this
@@ -80,7 +95,18 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
    */
   def appendShaped(table: TableLocation, batch: Written, properties: Map[String, String])(
       shape: Option[StructType] => Shaped
-  ): Result = {
+  ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = true)(shape)
+
+  /**
+   * @param shapedAgainstTheTable whether the rows are shaped against the table, and the commits
+   *   of the write name the version that they were shaped against (ADR-0026)
+   */
+  private def writeOf(
+      table: TableLocation,
+      batch: Written,
+      properties: Map[String, String],
+      shapedAgainstTheTable: Boolean
+  )(shape: Option[StructType] => Shaped): Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -90,7 +116,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       s"a property of a table of Delta starts with $TableProperty"
     )
     lake.confine(table)
-    attempts(table, batch, shape, properties, conflicts = 0)
+    attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts = 0)
   }
 
   private def has(table: TableLocation, batch: BatchId): Boolean =
@@ -102,6 +128,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       batch: Written,
       shape: Option[StructType] => Shaped,
       properties: Map[String, String],
+      shapedAgainstTheTable: Boolean,
       conflicts: Int
   ): Result =
     // Asked before every attempt: Delta skips a write that the table has without a word, and
@@ -113,55 +140,67 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       // write here, for good.
       val now = tables.shapeOf(table)
       val against = now.map(_.schema)
+      val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
       val shaped = shape(against)
+      afterShape()
       // Type widening is turned on only for rows that widen a column, which needs a table.
-      val turnedOn = now.filter(_ => shaped.change.widened.nonEmpty).flatMap {
+      val widening = now.filter(_ => shaped.change.widened.nonEmpty).map {
         typeWideningFor(table, batch, shaped, _)
       }
-      turnedOn.orElse(attempt(table, batch, shaped, against, properties)) match {
-        case None =>
-          // The table is asked for the batch after the write: where it is, and how many rows
-          // its commit counted. For rows that are read from their source as they are written,
-          // it is the one count there is.
-          val commit = tables.commit(table, batch.id).getOrElse {
-            throw new IllegalStateException(
-              s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
-            )
+      widening match {
+        // Turned on by this write, in a commit of its own: the rows are shaped again against the
+        // table that it left. Named against the version before it, their commit would be refused
+        // for the change that this one made.
+        case Some(TypeWidening.TurnedOn) =>
+          attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts)
+        case _ =>
+          val lost = widening.collect { case TypeWidening.Lost(conflict) => conflict }
+          lost.orElse(attempt(table, batch, shaped, against, base, properties)) match {
+            case None =>
+              // The table is asked for the batch after the write: where it is, and how many rows
+              // its commit counted. For rows that are read from their source as they are
+              // written, it is the one count there is.
+              val commit = tables.commit(table, batch.id).getOrElse {
+                throw new IllegalStateException(
+                  s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
+                )
+              }
+              Appended(commit.version, conflicts, commit.rows, shaped.change)
+
+            // Another writer committed under the name of this sequence while the batch was
+            // written: a run that lost its lease and went on, or this one, if it is the one that
+            // lost it. It is never tried again (ADR-0010). If the table has the batch, the other
+            // wrote the same plan, and the batch is there.
+            case Some(e: ConcurrentTransactionException) =>
+              if (has(table, batch.id)) AlreadyThere(tables.committedAt(table, batch.id))
+              else
+                throw RunFailedException.permanent(
+                  s"another writer committed to ${table.uri} under ${batch.id.app} while " +
+                    s"${batch.id} was written, and the table does not have the batch: two " +
+                    "writers of one sequence, which the lease of the source is there to prevent",
+                  e
+                )
+
+            // The table was made, or its schema or protocol changed, after this write looked at
+            // it: another source of the same table, most often making it at the same moment, or
+            // turning type widening on as this one was. The rows are shaped again against the
+            // table as it is now, by the policy of their source, and written again
+            // (ADR-0025 §10, ADR-0026).
+            case Some(_) if conflicts < Retries =>
+              attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts + 1)
+
+            // A table that keeps changing under the write, each time into one that the policy of
+            // the source takes: a conflict, which the run tries again within its budget, from
+            // where it is durable (ADR-0022 §4, §5), and which ends it in 3 once the budget is
+            // spent. A table that the policy refuses has ended the write above, for good.
+            case Some(e) =>
+              throw RunFailedException.conflict(
+                s"the schema or the protocol of the table at ${table.uri} was changed by " +
+                  s"another writer under ${batch.id}, ${conflicts + 1} times in a row, and " +
+                  s"nothing of the batch was written: ${firstLine(e.getMessage)}",
+                e
+              )
           }
-          Appended(commit.version, conflicts, commit.rows, shaped.change)
-
-        // Another writer committed under the name of this sequence while the batch was written:
-        // a run that lost its lease and went on, or this one, if it is the one that lost it. It
-        // is never tried again (ADR-0010). If the table has the batch, the other wrote the same
-        // plan, and the batch is there.
-        case Some(e: ConcurrentTransactionException) =>
-          if (has(table, batch.id)) AlreadyThere(tables.committedAt(table, batch.id))
-          else
-            throw RunFailedException.permanent(
-              s"another writer committed to ${table.uri} under ${batch.id.app} while ${batch.id} " +
-                "was written, and the table does not have the batch: two writers of one " +
-                "sequence, which the lease of the source is there to prevent",
-              e
-            )
-
-        // The table was made, or its schema or protocol changed, after this write looked at it:
-        // another source of the same table, most often making it at the same moment, or turning
-        // type widening on as this one was. The rows are shaped again against the table as it
-        // is now, by the policy of their source, and written again (ADR-0025 §10).
-        case Some(_) if conflicts < Retries =>
-          attempts(table, batch, shape, properties, conflicts + 1)
-
-        // A table that keeps changing under the write, each time into one that the policy of the
-        // source takes: a conflict, which the run tries again within its budget, from where it
-        // is durable (ADR-0022 §4, §5), and which ends it in 3 once the budget is spent. A table
-        // that the policy refuses has ended the write above, for good.
-        case Some(e) =>
-          throw RunFailedException.conflict(
-            s"the schema or the protocol of the table at ${table.uri} was changed by another " +
-              s"writer under ${batch.id}, ${conflicts + 1} times in a row, and nothing of the " +
-              s"batch was written: ${firstLine(e.getMessage)}",
-            e
-          )
       }
     }
 
@@ -172,8 +211,10 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
    * where it is set already, it would commit the metadata again, and fail every write in course
    * on the table (P9.1).
    *
-   * @return none, if the table has it on now; the conflict that turning it on lost to, if the
-   *   table changed under it
+   * The commit names the version of `shape` as its base (ADR-0026): where another writer turned
+   * it on, or an operator set it off, after that version, it is refused, and the shape is read
+   * again. The engine never sets on what an operator set off after it looked.
+   *
    * @throws RunFailedException a permanent failure, for a table where it is set off
    */
   private def typeWideningFor(
@@ -181,8 +222,8 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       batch: Written,
       shaped: Shaped,
       shape: TableShape
-  ): Option[Throwable] = shape.typeWidening match {
-    case TableShape.TypeWidening.On => None
+  ): TypeWidening = shape.typeWidening match {
+    case TableShape.TypeWidening.On => TypeWidening.AlreadyOn
     case TableShape.TypeWidening.Off =>
       throw RunFailedException.permanent(
         s"the rows of ${batch.id} widen ${widenings(shaped.change)}, and the table at " +
@@ -194,7 +235,7 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       )
     case TableShape.TypeWidening.Unset =>
       try {
-        context.attribute {
+        context.basedOn(shape.version) {
           shaped.rows.sparkSession
             .sql(
               s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
@@ -206,9 +247,11 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
           s"type widening was turned on for the table at ${table.uri} by the run ${batch.run}, " +
             s"for ${batch.id}, which widens ${widenings(shaped.change)}"
         )
-        None
+        TypeWidening.TurnedOn
       } catch {
-        case e @ (_: ProtocolChangedException | _: MetadataChangedException) => Some(e)
+        case e @ (_: ProtocolChangedException | _: MetadataChangedException) =>
+          TypeWidening.Lost(e)
+        case e: Exception if changedSinceBase(e) => TypeWidening.Lost(e)
       }
   }
 
@@ -221,10 +264,16 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
 
+  /** Runs a write in the context of the run, naming its base if it has one. */
+  private def inContext[A](base: Option[Long])(write: => A): A =
+    base.fold(context.attribute(write))(context.basedOn(_)(write))
+
   /**
    * One write of the batch.
    *
    * @param against the schema of the table that the rows were shaped against
+   * @param base the version of the table that the rows were shaped against, which the commit
+   *   names (ADR-0026); none, for rows that are not shaped against the table
    * @return none, if Delta took it; the conflict that it lost to, if the table changed under it
    */
   private def attempt(
@@ -232,10 +281,11 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
       batch: Written,
       shaped: Shaped,
       against: Option[StructType],
+      base: Option[Long],
       properties: Map[String, String]
   ): Option[Throwable] =
     try {
-      context.attribute {
+      inContext(base) {
         shaped.rows.write
           .format("delta")
           .mode("append")
@@ -257,6 +307,10 @@ final class BatchAppend(lake: Lake, tables: DeltaTableTransactions, context: Com
     } catch {
       case e @ (_: ConcurrentTransactionException | _: ProtocolChangedException |
           _: MetadataChangedException) =>
+        Some(e)
+      // The LogStore refused the commit: a commit after the version that the rows were shaped
+      // against may have changed the table, before the version that Delta's transaction read.
+      case e: Exception if changedSinceBase(e) =>
         Some(e)
       // What Delta says of rows before it writes one: columns that the table does not have,
       // of another type, or under names that it does not take. Where the table is not the one
@@ -334,6 +388,35 @@ object BatchAppend {
    *   holds it
    */
   final case class AlreadyThere(version: Option[Long]) extends Result
+
+  /** What a write of rows that widen a column found of type widening, or did to it. */
+  sealed private trait TypeWidening
+
+  private object TypeWidening {
+
+    /** The table has it on. */
+    case object AlreadyOn extends TypeWidening
+
+    /** This write turned it on, in a commit of its own. */
+    case object TurnedOn extends TypeWidening
+
+    /** Turning it on lost to a change of the table by another writer. */
+    final case class Lost(conflict: Throwable) extends TypeWidening
+  }
+
+  /**
+   * Whether the LogStore refused a commit of a write for its base (ADR-0026), in whatever Delta
+   * or Spark wrapped it.
+   */
+  private def changedSinceBase(failure: Throwable): Boolean =
+    Iterator
+      .iterate(failure)(_.getCause)
+      .takeWhile(_ != null)
+      .take(MaxCauses)
+      .exists(_.isInstanceOf[TableChangedSinceBaseException])
+
+  /** How far the causes of a failure are followed: further than any chain that ends. */
+  private val MaxCauses = 64
 
   /**
    * How many times a write is made again on a table whose schema or protocol changed under it.
