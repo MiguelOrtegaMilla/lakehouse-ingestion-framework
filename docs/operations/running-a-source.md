@@ -76,6 +76,12 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 The run 019a… of sales.returns committed the batch sales.returns/bronze#1: 2 rows read, 2 written, 0 rejected, into bronze/sales/returns at version 0.
 ```
 
+A batch that changes its table beyond its rows says so at the end of its line, by names and types alone, as the commit of its rows records it: what its source added, widened, rescued into `_rescued_data` and left missing, a field within a column by its path, and type widening, where its write turned it on for the table, which changes the protocol of the table (`schema` in the [configuration reference](../configuration/reference.md)):
+
+```text
+The run 019a… of sales.returns committed the batch sales.returns/bronze#2: 1 rows read, 1 written, 0 rejected, into bronze/sales/returns at version 2. What its source changed of the table: added note (STRING); widened amount (INT to BIGINT); type widening turned on for the table.
+```
+
 Run it again and it finds nothing new. A source with more than one batch takes (`max_files_per_batch`, or a window that `max_batch_range` cuts) is run again in the same process, a batch a run, up to what was there when the invocation started; `--max-batches <n>` stops it sooner. `SIGTERM` or `SIGINT` lets the batch in course finish and starts no other; a second signal ends the process at once. The whole configuration is validated first, and what can be refused is refused before anything is started: a source that is not there, roots that are not there, a database that does not answer, a Spark setting that the engine sets or that would have Delta forget the batches of a table.
 
 | Code | Meaning |

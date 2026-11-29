@@ -649,11 +649,12 @@ final class BronzeWriterSpec
     write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
     typeWideningOf(target) shouldBe None
 
-    // A short to an int, which Delta would widen by itself without the feature, turns it on.
+    // A short to an int, which Delta would widen by itself without the feature, turns it on,
+    // and the write says that it did.
     val second = batch(orders, 2)
     val widened = widening("v", "SMALLINT", "INT")
     write(target, second, typed("2", "70000", "INT"), Widen) shouldBe
-      Appended(2, conflicts = 0, rows = Some(1), change = widened)
+      Appended(2, conflicts = 0, rows = Some(1), change = widened, typeWideningTurnedOn = true)
 
     // Version 1: the property and the protocol that it needs, with no batch in it, by the run.
     typeWideningOf(target) shouldBe Some("true")
@@ -686,7 +687,8 @@ final class BronzeWriterSpec
     write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
     versionOf(target.uri) shouldBe 2
 
-    // A change within the column, said by its path (ADR-0027 §6).
+    // A change within the column, said by its path (ADR-0027 §6), by a write that found type
+    // widening on, and did not turn it on.
     val inStruct = SchemaChange.Unchanged.copy(within =
       SchemaChange.Within.Empty.copy(widened =
         Vector(
@@ -930,7 +932,7 @@ final class BronzeWriterSpec
           "map(CAST(5000000000 AS BIGINT), 'y') AS m"
       ),
       Widen
-    ) shouldBe Appended(2, conflicts = 0, rows = Some(1), change = change)
+    ) shouldBe Appended(2, conflicts = 0, rows = Some(1), change, typeWideningTurnedOn = true)
 
     typeWideningOf(target) shouldBe Some("true")
     read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: BIGINT, b: STRING>")

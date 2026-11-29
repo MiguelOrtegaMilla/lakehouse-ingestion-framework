@@ -88,8 +88,8 @@ private[cli] object Chain {
           // What the next run plans against, if there is one: the horizon of the chain, or
           // none, for a first plan of the invocation after a batch of another.
           val more: Option[Option[Json]] = outcome match {
-            case Outcome.Ingested(_, _, _, _, Outcome.Next.Within(within)) => Some(Some(within))
-            case Outcome.Ingested(_, _, _, _, Outcome.Next.Afresh) => Some(None)
+            case Outcome.Ingested(_, _, _, _, Outcome.Next.Within(within), _) => Some(Some(within))
+            case Outcome.Ingested(_, _, _, _, Outcome.Next.Afresh, _) => Some(None)
             case _: Outcome.RolledForward => Some(None)
             // The batch was given up for files that the source skips, and nothing committed:
             // the next run plans without them, against what this one was given (ADR-0023 §5).
