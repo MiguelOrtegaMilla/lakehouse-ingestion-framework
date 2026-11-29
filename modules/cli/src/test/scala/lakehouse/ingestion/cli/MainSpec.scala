@@ -22,6 +22,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
+import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.logstore.coordination.CoordinationSettings
 import lakehouse.ingestion.logstore.{
@@ -32,6 +33,7 @@ import lakehouse.ingestion.logstore.{
   StartupRefusedException
 }
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField}
 import org.scalatest.{BeforeAndAfterAll, EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -899,6 +901,56 @@ final class MainSpec
     said(RunCounts(rowsRejected = Some(0))) shouldBe
       s"The run $run of sales.orders committed the batch $batch: an unknown number of rows " +
       "read, an unknown number written, 0 rejected, into bronze/sales/orders at version 7."
+  }
+
+  test("run: what a batch changed of its table is said on its line, type widening too") {
+    val run = RunId.generate()
+    val source = SourceId.parse("sales.orders").value
+    val batch = BatchId(TxnAppId.of(source, Layer.Bronze), BatchSeq.First)
+    val table = RelativePath.parse("bronze/sales/orders").value
+    val counts = RunCounts(rowsRead = Some(3), rowsWritten = Some(3), rowsRejected = Some(0))
+    val line = s"The run $run of sales.orders committed the batch $batch: 3 rows read, 3 " +
+      "written, 0 rejected, into bronze/sales/orders at version 7."
+    def said(changed: Outcome.TableChanged): String =
+      RunCommand
+        .report(
+          source,
+          Outcome.Ingested(
+            run,
+            batch,
+            Seq(BatchOutput(table, Some(7L))),
+            counts,
+            changed = changed
+          )
+        )
+        ._2
+
+    said(Outcome.TableChanged.Nothing) shouldBe line
+    // Added and widened, a column and a field within one, by the write that turned type
+    // widening on for the table: names and types, nothing that ends the line in them.
+    val change = SchemaChange.Unchanged.copy(
+      added = Vector(StructField("note\nx", StringType)),
+      widened = Vector(SchemaChange.Widening("qty", IntegerType, LongType)),
+      within = SchemaChange.Within.Empty.copy(widened =
+        Vector(
+          SchemaChange.Within.Widened(
+            SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("a"))),
+            IntegerType,
+            LongType
+          )
+        )
+      )
+    )
+    said(Outcome.TableChanged(change, typeWideningTurnedOn = true)) shouldBe line +
+      " What its source changed of the table: added note\\nx (STRING); widened qty (INT to " +
+      "BIGINT), s.a (INT to BIGINT); type widening turned on for the table."
+    // What goes elsewhere, which leaves the schema as it is, is said as well.
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged.copy(rescued = Vector("extra"), missing = Vector("amount")),
+        typeWideningTurnedOn = false
+      )
+    ) shouldBe line + " What its source changed of the table: rescued extra; missing amount."
   }
 
   test(

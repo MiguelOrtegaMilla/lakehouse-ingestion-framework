@@ -169,7 +169,7 @@ object RunCommand {
     outcome match {
       case Outcome.NothingNew(_) =>
         Stream.Out -> s"$run found nothing new, and ended well with no batch."
-      case Outcome.Ingested(_, batch, outputs, counts, _) =>
+      case Outcome.Ingested(_, batch, outputs, counts, _, changed) =>
         // A count that the run did not make is not zero: a batch that another writer of its
         // sequence wrote, or whose commit does not say its rows, has rows that nobody here
         // counted, and the control plane records the count as not known.
@@ -177,7 +177,7 @@ object RunCommand {
         Stream.Out -> (s"$run committed the batch $batch: " +
           s"${counts.rowsRead.fold("an unknown number of")(_.toString)} rows read, " +
           s"${counted(counts.rowsWritten)} written, " +
-          s"${counted(counts.rowsRejected)} rejected${written(outputs)}.")
+          s"${counted(counts.rowsRejected)} rejected${written(outputs)}.${changedOf(changed)}")
       case Outcome.RolledForward(_, batch, outputs, _) =>
         Stream.Out -> (s"$run committed the batch $batch, which a run before it had written " +
           s"and not committed: nothing was read${written(outputs)}.")
@@ -211,6 +211,19 @@ object RunCommand {
         "without them.")).mkString("\n")
 
   /** The tables that a batch was written to, each at its version, as a line ends with them. */
+  /**
+   * What the batch did to its table of Bronze beyond its rows, after the rest of its line: what
+   * its source changed of the schema, as the commit of the rows records it, and type widening,
+   * where its write turned it on, which changes the protocol of the table (ADR-0025 §11). Names
+   * and types alone, each with nothing in it that ends the line (`SchemaChange.summary`).
+   */
+  private[cli] def changedOf(changed: Outcome.TableChanged): String =
+    if (changed.isEmpty) ""
+    else
+      (Option.when(!changed.schema.isEmpty)(changed.schema.summary) ++
+        Option.when(changed.typeWideningTurnedOn)("type widening turned on for the table"))
+        .mkString(" What its source changed of the table: ", "; ", ".")
+
   private[cli] def written(outputs: Seq[lakehouse.ingestion.core.control.BatchOutput]): String =
     if (outputs.isEmpty) ", into no table"
     else

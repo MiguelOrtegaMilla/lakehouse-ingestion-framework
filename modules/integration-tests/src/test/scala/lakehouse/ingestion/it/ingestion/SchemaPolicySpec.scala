@@ -5,10 +5,12 @@ import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.it.support.Died
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField}
 
 /**
  * The schema policy of a source through `IngestionService`, on real tables (ADR-0025): a batch
@@ -67,7 +69,13 @@ final class SchemaPolicySpec
 
     // Changed by an operator, the policy is the run's, and the batch that was planned is taken.
     val adding = withSchema(failing, "on_new_column: add", "csv", rejected = None)
-    ingested(launch(adding)).batch shouldBe batchId(failing, 2)
+    val added = ingested(launch(adding))
+    added.batch shouldBe batchId(failing, 2)
+    // What the run says on its line (ADR-0025 §11).
+    added.changed shouldBe Outcome.TableChanged(
+      SchemaChange.Unchanged.copy(added = Vector(StructField("note", StringType))),
+      typeWideningTurnedOn = false
+    )
     columnsOf(adding).filterNot(_.startsWith("_")) shouldBe Seq("id", "name", "note")
     bronzeOf(adding, "id", "name", "note") shouldBe
       Seq(Seq("1", "ann", null), Seq("2", "bea", "late"))
@@ -257,7 +265,14 @@ final class SchemaPolicySpec
     // Under widen, the column is widened, and the files of the int are cast.
     val widening =
       fileSource(id = orders.id.value, format = "parquet", schema = Some("on_type_change: widen"))
-    ingested(launch(widening)).batch shouldBe batchId(orders, 2)
+    val widened = ingested(launch(widening))
+    widened.batch shouldBe batchId(orders, 2)
+    // The write turned type widening on for the table, and the run says so, with the widening.
+    widened.changed shouldBe Outcome.TableChanged(
+      SchemaChange.Unchanged
+        .copy(widened = Vector(SchemaChange.Widening("id", IntegerType, LongType))),
+      typeWideningTurnedOn = true
+    )
     spark.read.format("delta").load(bronze(orders).uri).schema("id").dataType.sql shouldBe "BIGINT"
     spark.read
       .format("delta")

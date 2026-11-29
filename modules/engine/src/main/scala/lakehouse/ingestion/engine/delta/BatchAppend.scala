@@ -116,7 +116,15 @@ final class BatchAppend(
       s"a property of a table of Delta starts with $TableProperty"
     )
     lake.confine(table)
-    attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts = 0)
+    attempts(
+      table,
+      batch,
+      shape,
+      properties,
+      shapedAgainstTheTable,
+      conflicts = 0,
+      turnedOn = false
+    )
   }
 
   private def has(table: TableLocation, batch: BatchId): Boolean =
@@ -129,7 +137,8 @@ final class BatchAppend(
       shape: Option[StructType] => Shaped,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
-      conflicts: Int
+      conflicts: Int,
+      turnedOn: Boolean
   ): Result =
     // Asked before every attempt: Delta skips a write that the table has without a word, and
     // what this write did is told by what the table said before it.
@@ -152,7 +161,15 @@ final class BatchAppend(
         // table that it left. Named against the version before it, their commit would be refused
         // for the change that this one made.
         case Some(TypeWidening.TurnedOn) =>
-          attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts)
+          attempts(
+            table,
+            batch,
+            shape,
+            properties,
+            shapedAgainstTheTable,
+            conflicts,
+            turnedOn = true
+          )
         case _ =>
           val lost = widening.collect { case TypeWidening.Lost(conflict) => conflict }
           lost.orElse(attempt(table, batch, shaped, against, base, properties)) match {
@@ -165,7 +182,7 @@ final class BatchAppend(
                   s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
                 )
               }
-              Appended(commit.version, conflicts, commit.rows, shaped.change)
+              Appended(commit.version, conflicts, commit.rows, shaped.change, turnedOn)
 
             // Another writer committed under the name of this sequence while the batch was
             // written: a run that lost its lease and went on, or this one, if it is the one that
@@ -187,7 +204,15 @@ final class BatchAppend(
             // table as it is now, by the policy of their source, and written again
             // (ADR-0025 §10, ADR-0026).
             case Some(_) if conflicts < Retries =>
-              attempts(table, batch, shape, properties, shapedAgainstTheTable, conflicts + 1)
+              attempts(
+                table,
+                batch,
+                shape,
+                properties,
+                shapedAgainstTheTable,
+                conflicts + 1,
+                turnedOn
+              )
 
             // A table that keeps changing under the write, each time into one that the policy of
             // the source takes: a conflict, which the run tries again within its budget, from
@@ -371,12 +396,15 @@ object BatchAppend {
    * @param rows how many rows the commit says that the write put in the table; none, if the
    *   commit does not say (`DeltaTableTransactions.commit`)
    * @param change what the rows of the attempt that committed changed of the table
+   * @param typeWideningTurnedOn whether this write turned type widening on for the table, in a
+   *   commit of its own before that of its rows, which changes the protocol of the table
    */
   final case class Appended(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
-      change: SchemaChange = SchemaChange.Unchanged
+      change: SchemaChange = SchemaChange.Unchanged,
+      typeWideningTurnedOn: Boolean = false
   ) extends Result
 
   /**

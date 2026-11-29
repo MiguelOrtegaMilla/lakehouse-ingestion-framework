@@ -168,13 +168,14 @@ object BackfillCommand {
     lazy val complete =
       s"The backfill ${request.id} of ${source.id.value} is complete: it has read ${request.range}."
     outcome match {
-      case Outcome.Ingested(_, batch, outputs, counts, next) =>
+      case Outcome.Ingested(_, batch, outputs, counts, next, changed) =>
         def counted(count: Option[Long]): String = count.fold("an unknown number")(_.toString)
         Seq(
           RunCommand.Stream.Out -> (s"$run committed ${chunk(batch)}: " +
             s"${counts.rowsRead.fold("an unknown number of")(_.toString)} rows read, " +
             s"${counted(counts.rowsWritten)} written, " +
-            s"${counted(counts.rowsRejected)} rejected${RunCommand.written(outputs)}.")
+            s"${counted(counts.rowsRejected)} rejected${RunCommand.written(outputs)}." +
+            RunCommand.changedOf(changed))
         ) ++ Option.when(next == Outcome.Next.Ends)(RunCommand.Stream.Out -> complete)
       case Outcome.RolledForward(_, batch, outputs, _) =>
         Seq(

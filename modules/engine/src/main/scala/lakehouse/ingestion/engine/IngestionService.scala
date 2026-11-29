@@ -40,7 +40,7 @@ import lakehouse.ingestion.engine.control.{
   ProcessedFiles,
   SourceStates
 }
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, SchemaChange}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
@@ -1068,7 +1068,7 @@ final class IngestionService(
         data.map(write => BatchOutput(source.targets.bronze.table, write.version)).toVector
       // What the table has of the batch is what this run read of its source: its rows, or
       // none, where the source had no first row. Not so if another writer wrote the batch.
-      commit(batch, progress, outputs, withWrites(counts, data.toSeq), data.forall(_.byThisRun))
+      commit(batch, progress, outputs, withWrites(counts, data.toSeq), data)
     }
 
     /**
@@ -1091,16 +1091,18 @@ final class IngestionService(
     /**
      * The commit of a batch that is written: step 7.
      *
-     * @param readByThisRun whether what the tables have of the batch is what this run read of
-     *   its source, and not what another writer of its sequence did
+     * @param data the write of its rows to Bronze, if it had rows: whether what the tables have
+     *   of the batch is what this run read of its source, and not what another writer of its
+     *   sequence did, and what the write did to the table
      */
     private def commit(
         batch: PlannedBatch,
         progress: Progress,
         outputs: Vector[BatchOutput],
         written: RunCounts,
-        readByThisRun: Boolean
+        data: Option[Written]
     ): Outcome = {
+      val readByThisRun = data.forall(_.byThisRun)
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
       // As in `rollForward`: the counts are made for each time the commit is, and once it is.
@@ -1126,7 +1128,14 @@ final class IngestionService(
             bound.more(batch.plan).fold[Outcome.Next](Outcome.Next.Ends)(Outcome.Next.Within)
           else if (readByThisRun && bound.wholeWhenRead(batch.plan)) Outcome.Next.Ends
           else Outcome.Next.Afresh
-        Outcome.Ingested(start.id, batch.id, outputs, counts, next)
+        Outcome.Ingested(
+          start.id,
+          batch.id,
+          outputs,
+          counts,
+          next,
+          data.fold(Outcome.TableChanged.Nothing)(_.changed)
+        )
       } else fenced(start, "another run holds it")
     }
 
@@ -1194,7 +1203,7 @@ final class IngestionService(
           counted.copy(rowsWritten = data.fold(Option(0L))(_.rows)),
           apart.toSeq ++ data
         )
-        commit(batch, progress, outputs, counts, data.forall(_.byThisRun))
+        commit(batch, progress, outputs, counts, data)
       }
     }
 
@@ -1207,7 +1216,7 @@ final class IngestionService(
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
         write: => BatchAppend.Result
     ): Written = write match {
-      case BatchAppend.Appended(version, conflicts, rows, change) =>
+      case BatchAppend.Appended(version, conflicts, rows, change, typeWideningTurnedOn) =>
         // What the rows changed of the table, as their commit records it (ADR-0025 §11).
         if (!change.isEmpty)
           log.info(
@@ -1230,7 +1239,13 @@ final class IngestionService(
               )
             }
         }
-        Written(Some(version), byThisRun = true, conflicts, rows)
+        Written(
+          Some(version),
+          byThisRun = true,
+          conflicts,
+          rows,
+          Outcome.TableChanged(change, typeWideningTurnedOn)
+        )
       // A run before this one wrote it: the quarantine of a batch that is run again.
       case BatchAppend.AlreadyThere(version) =>
         if (version.isEmpty)
@@ -1388,14 +1403,33 @@ object IngestionService {
      *
      * @param outputs the tables that it wrote, each with the version of its rows: none, for a
      *   batch that had no rows
+     * @param changed what the write of its rows did to the table of Bronze beyond them, which
+     *   the run says on its line (ADR-0025 §11)
      */
     final case class Ingested(
         run: RunId,
         batch: BatchId,
         outputs: Seq[BatchOutput],
         counts: RunCounts,
-        next: Next = Next.Ends
+        next: Next = Next.Ends,
+        changed: TableChanged = TableChanged.Nothing
     ) extends Outcome
+
+    /**
+     * What the write of the rows of a batch did to its table of Bronze beyond its rows: what it
+     * changed of the schema, and what of the read went elsewhere, as the commit of the rows
+     * records it (`SchemaChange`); and whether it turned type widening on for the table, in a
+     * commit of its own, which changes the protocol of the table. Nothing, for a batch with no
+     * rows, and for one that another writer of its sequence wrote, whose change was that
+     * writer's to make.
+     */
+    final case class TableChanged(schema: SchemaChange, typeWideningTurnedOn: Boolean) {
+      def isEmpty: Boolean = schema.isEmpty && !typeWideningTurnedOn
+    }
+
+    object TableChanged {
+      val Nothing: TableChanged = TableChanged(SchemaChange.Unchanged, typeWideningTurnedOn = false)
+    }
 
     /**
      * What an invocation is to do after a batch is committed (discovery §17, P6.10). A batch
@@ -1479,12 +1513,14 @@ object IngestionService {
    * @param conflicts how many times the write was made again because the table had changed
    * @param rows how many rows this write put there, as its commit says; none, for a batch that
    *   the table had already, and for a commit that does not say
+   * @param changed what this write did to the table beyond its rows
    */
   final private case class Written(
       version: Option[Long],
       byThisRun: Boolean,
       conflicts: Int,
-      rows: Option[Long]
+      rows: Option[Long],
+      changed: Outcome.TableChanged = Outcome.TableChanged.Nothing
   )
 
   /**
