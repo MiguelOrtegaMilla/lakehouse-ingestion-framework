@@ -99,6 +99,7 @@ lazy val engine = module("engine", artifact = "engine")
         jacksonCore,
         univocityParsers,
         parquetHadoop,
+        hadoopClientApi,
         postgresJdbc,
         hikari,
         slf4jApi,
@@ -121,8 +122,9 @@ lazy val cli = module("cli", artifact = "cli")
   .dependsOn(engine)
   .settings(
     rules(forbidden = Nil),
-    // Spark and Delta are `provided`, as in the engine: `run` builds the session of a run.
-    libraryDependencies ++= flyway ++ Seq(sparkSql, deltaSpark, scalatest),
+    // Spark and Delta are `provided`, as in the engine: `run` builds the session of a run. And
+    // the Hadoop API, which `maintain-table` and the commands on a source reach the lake with.
+    libraryDependencies ++= flyway ++ Seq(sparkSql, deltaSpark, hadoopClientApi, scalatest),
     Compile / mainClass := Some("lakehouse.ingestion.cli.Main"),
     // `sbt "cli/run validate …"`: a process of its own, so that its exit code is the command's
     // and not the end of sbt, started where sbt was, so that paths are those of the repository.
