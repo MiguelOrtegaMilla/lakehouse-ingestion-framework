@@ -2,9 +2,16 @@ package lakehouse.ingestion.it.ingestion
 
 import java.nio.charset.Charset
 
+import io.circe.Json
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import lakehouse.ingestion.core.control.{BatchStatus, FailureClass}
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.delta.{CommitMetadata, SchemaChange}
 import lakehouse.ingestion.it.support.FileGenerator._
+import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.types.{StringType, StructField}
+import org.scalatest.Assertion
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -18,9 +25,12 @@ import org.scalatest.matchers.should.Matchers
  * written and with the name of its file; every record that does not is in the quarantine of
  * the source, as it was written; and the control plane counts both.
  *
- * What the engine does with a column that a table does not have yet is the policy of a schema
- * (P9). Until then a batch of JSON has the columns of all its files, and a file that lacks a
- * column of its table is taken, with nothing in it: the deliveries here are those that P5 takes.
+ * The first batch of a source makes its table, with the columns of all its files, whatever the
+ * policy of its schema says; a file that lacks a column of its table is taken, with nothing in
+ * it. A later delivery with a column more meets the policy (ADR-0025): under `add` the column is
+ * added, under `rescue` its values are in `_rescued_data`, and under `fail` the batch waits
+ * planned until the policy takes it. What is set apart is the same under each, and set apart
+ * once.
  */
 final class GeneratedFilesSpec extends AnyFunSuite with Matchers with GeneratedDeliveries {
 
@@ -128,5 +138,118 @@ final class GeneratedFilesSpec extends AnyFunSuite with Matchers with GeneratedD
     rows.filter(_._1 == again.name).map(_._2) shouldBe rows.filter(_._1 == original).map(_._2)
     rows.filter(_._1 == again.name) should have size again.records.size.toLong
     assertLedger(orders)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A delivery with a column more, under each policy of the schema (ADR-0025)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * A source of CSV whose table a first delivery made, with the columns of the delivery, and a
+   * second delivery with a file of every kind left for it: files with a column more and a
+   * column less, records that cannot be parsed, empty files and files sent twice.
+   */
+  private def madeThenEverything(seed: Long, schema: String): (Source, Delivery, Delivery) = {
+    val orders = fileSource(rejected = Some("0.5"), schema = Some(schema))
+    val first = deliver(seed, Format.Csv, Mix(files = 3, corrupt = 2), number = 1)
+    leave(orders, first)
+    take(orders, first)
+    columnsOf(orders) shouldBe Columns.toSet ++ EngineColumns.All
+    val second = deliver(seed, Format.Csv, Everything, number = 2)
+    leave(orders, second)
+    (orders, first, second)
+  }
+
+  /** What the commit of the last batch of a source says of itself, as it is to say it. */
+  private def lastCommitIs(of: Source, seq: Long, change: SchemaChange): Assertion = {
+    val batch = batchOf(batchId(of, seq))
+    DeltaTable
+      .forPath(spark, bronze(of).uri)
+      .history(1)
+      .select("userMetadata")
+      .head()
+      .getString(0) shouldBe CommitMetadata(batch.committedBy.value, of.id, batch.id, change).text
+  }
+
+  private val ChannelAdded =
+    SchemaChange.Unchanged.copy(added = Vector(StructField(Added, StringType)))
+
+  test("CSV under add: a delivery with a column more adds it, and is in Bronze as written") {
+    val (orders, first, second) = madeThenEverything(51, "on_new_column: add")
+
+    take(orders, second).changed shouldBe
+      Outcome.TableChanged(ChannelAdded, typeWideningTurnedOn = false)
+
+    // The column at the end of the table; the rows of every file without it have nothing in it.
+    columnsOf(orders) shouldBe (Columns :+ Added).toSet ++ EngineColumns.All
+    written(orders, Columns :+ Added) shouldBe expected(Columns :+ Added, first, second)
+    lastCommitIs(orders, 2, ChannelAdded)
+    quarantinedOf(orders) shouldBe (setApart(1, first) ++ setApart(2, second)).sorted
+    takenOf(orders).map(_._1) shouldBe (first.files ++ second.files).map(_.name).sorted
+    launch(orders) shouldBe a[Outcome.NothingNew]
+    assertLedger(orders)
+  }
+
+  test("CSV under rescue: the values of a column more are in _rescued_data, as written") {
+    val (orders, first, second) = madeThenEverything(52, "on_new_column: rescue")
+
+    take(orders, second)
+
+    // The table takes no column of the source: each value of the column more is in the object
+    // of its row, by its name, and the rows of the files without it have no object.
+    columnsOf(orders) shouldBe Columns.toSet ++ EngineColumns.All
+    written(orders, Columns) shouldBe expected(Columns, first, second)
+    val rescued = spark.read
+      .format("delta")
+      .load(bronze(orders).uri)
+      .select(col(EngineColumns.SourceFile), col("id"), col(EngineColumns.RescuedData))
+      .collect()
+      .map(row => (row.getString(0).split('/').last, row.getString(1), Option(row.getString(2))))
+      .toSeq
+      .sorted
+    rescued shouldBe (first.files ++ second.files).flatMap { file =>
+      file.records.map { record =>
+        val value = record.get(Added).map(v => Json.obj(Added -> Json.fromString(v)).noSpaces)
+        (file.name, record("id"), value)
+      }
+    }.sorted
+    rescued.flatMap(_._3) should not be empty
+    lastCommitIs(orders, 2, SchemaChange.Unchanged.copy(rescued = Vector(Added)))
+    quarantinedOf(orders) shouldBe (setApart(1, first) ++ setApart(2, second)).sorted
+    launch(orders) shouldBe a[Outcome.NothingNew]
+    assertLedger(orders)
+  }
+
+  test("CSV under fail: a delivery with a column more waits planned, and is taken under add") {
+    val (orders, first, second) = madeThenEverything(53, "on_new_column: fail")
+    val version = tableVersion(orders)
+
+    // Refused for good, by the column and the files that have it: one part of the read, whose
+    // files share a header (ADR-0025 §7), each by its path in the landing zone.
+    val directory = orders.id.value.replace('.', '_')
+    val withTheColumn =
+      second.files.filter(_.columns.contains(Added)).map(file => s"$directory/${file.name}")
+    launch(orders) match {
+      case refused: Outcome.Failed =>
+        refused.failure shouldBe FailureClass.Permanent
+        refused.message should include(
+          s"the column $Added (STRING) of the files ${withTheColumn.sorted.mkString(", ")} is " +
+            "not in the table"
+        )
+        refused.message should include("schema.on_new_column: fail")
+      case other => fail(s"the column more was let through: $other")
+    }
+    batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
+    tableVersion(orders) shouldBe version
+
+    // The policy is the run's: under add the batch that waits is taken whole, and what it set
+    // apart is set apart once, however many runs read it.
+    val adding = fileSource(rejected = Some("0.5"), id = orders.id.value, schema = None)
+    take(adding, second).batch shouldBe batchId(orders, 2)
+    written(adding, Columns :+ Added) shouldBe expected(Columns :+ Added, first, second)
+    lastCommitIs(adding, 2, ChannelAdded)
+    quarantinedOf(adding) shouldBe (setApart(1, first) ++ setApart(2, second)).sorted
+    launch(adding) shouldBe a[Outcome.NothingNew]
+    assertLedger(adding, orders)
   }
 }
