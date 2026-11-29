@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
 
+import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
@@ -40,6 +41,33 @@ final class CommandProcess private (process: Process, log: Path) {
   }
 
   def isAlive: Boolean = process.isAlive
+
+  /** What the process printed so far. */
+  def printed: String = new String(Files.readAllBytes(log), UTF_8)
+
+  /**
+   * Waits for the process to print `line`, and fails the test if it ends first or does not
+   * print it in time: a process held at a point says so once it is there (`HeldMain`).
+   */
+  def awaitPrinted(line: String, within: FiniteDuration): Unit = {
+    val deadline = within.fromNow
+    @tailrec
+    def poll(): Unit =
+      if (!printed.contains(line)) {
+        if (!process.isAlive)
+          Assertions.fail(s"the process ended before it printed \"$line\":\n${await().log}")
+        if (deadline.isOverdue()) Assertions.fail(s"the process did not print \"$line\" in $within")
+        Thread.sleep(100)
+        poll()
+      }
+    poll()
+  }
+
+  /**
+   * Closes the standard input of the process, which nothing else writes to: a process held until
+   * its input ends (`HeldMain --hold-after-shape`) goes on.
+   */
+  def letGo(): Unit = process.getOutputStream.close()
 }
 
 object CommandProcess {

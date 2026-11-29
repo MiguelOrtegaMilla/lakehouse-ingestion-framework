@@ -1,12 +1,10 @@
 package lakehouse.ingestion.it.ingestion
 
-import java.nio.charset.StandardCharsets.UTF_8
 import java.net.URI
 import java.nio.file.{Files, Path, Paths}
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
 
-import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.util.Using
 
@@ -96,24 +94,6 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
       )
   }
 
-  /** What the process printed so far. */
-  private def printed(log: Path): String = new String(Files.readAllBytes(log), UTF_8)
-
-  /** Waits for the process to print `line`: that it is where it is to be killed. */
-  private def awaitPrinted(process: CommandProcess, log: Path, line: String): Unit = {
-    val deadline = HoldWithin.fromNow
-    @tailrec
-    def poll(): Unit =
-      if (!printed(log).contains(line)) {
-        if (!process.isAlive)
-          fail(s"the process ended before it printed \"$line\":\n${process.await().log}")
-        if (deadline.isOverdue()) fail(s"the process did not print \"$line\" in $HoldWithin")
-        Thread.sleep(100)
-        poll()
-      }
-    poll()
-  }
-
   /** The rows of the source in its table of Bronze, by their id, with their batch. */
   private def rowsIn(of: Source): Seq[(String, Long)] =
     spark.read
@@ -179,14 +159,13 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
   /** A run held at a point of the engine by the launcher of the tests, and killed there. */
   private def killedAt(kind: Kind, point: FaultPoint): Unit = {
     val of = sourceOf(kind)
-    val log = files.newLog()
     val held = CommandProcess.start(
       Seq("--hold", point.name, "--") ++ files.arguments(of),
-      log,
+      files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
-    awaitPrinted(held, log, HeldMain.heldAt(point))
+    held.awaitPrinted(HeldMain.heldAt(point), HoldWithin)
     killedAndRunAgain(of, held, recoveryAt(point), kind.rows)
   }
 
@@ -227,14 +206,13 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
     }
     files.drop(of, "a.csv", text): Unit
 
-    val log = files.newLog()
     val process = CommandProcess.start(
       Seq("--wait-in", point.key, "--") ++ files.arguments(of),
-      log,
+      files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
-    awaitPrinted(process, log, HeldMain.waitingIn(point))
+    process.awaitPrinted(HeldMain.waitingIn(point), HoldWithin)
     withClue(s"the first commit to ${table.name} at ${point.key}: ")(
       leftOf(target.uri) shouldBe
         leftAt(point)
