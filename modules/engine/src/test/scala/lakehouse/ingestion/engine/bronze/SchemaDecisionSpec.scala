@@ -8,6 +8,7 @@ import lakehouse.ingestion.engine.bronze.SchemaDecision.Reason._
 import lakehouse.ingestion.engine.bronze.SchemaDecision._
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.delta.SchemaChange
+import lakehouse.ingestion.engine.delta.SchemaChange.{Inside, Step, Within}
 import org.apache.spark.sql.types._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -136,6 +137,55 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
       startWith("the column total of the table is not in the read, and")
   }
 
+  test("a field within a column is named by its path, and a name or a type ends no line") {
+    val refusal = decide(
+      Seq(whole(A, "s" -> ddl("STRUCT<items: ARRAY<STRUCT<sku: STRING>>>"))),
+      Some(table("s" -> ddl("STRUCT<items: ARRAY<STRUCT<sku: STRING, qty: INT>>>"))),
+      Fail,
+      Map.empty
+    ).left.toOption.get
+    refusal.message shouldBe
+      s"the field s.items.{element}.qty of the table is not in $A, and the policy of the source " +
+      "takes no column missing (schema.on_missing_column: fail)"
+
+    // A field of the source with a line feed in its name, and in the type that has it.
+    val forged = StructType(Seq(StructField("x\nERROR forged", IntegerType)))
+    val both = decide(
+      Seq(
+        whole(A, "s" -> forged),
+        whole(B, "s" -> StructType(Seq(StructField("x\nERROR forged", StringType))))
+      ),
+      None,
+      SchemaPolicy.Default,
+      Map.empty
+    ).left.toOption.get
+    both.message should not include "\n"
+    both.message should include("the field s.x\\nERROR forged of")
+  }
+
+  test("a value is cast to a type with each value in its field only where its structs match") {
+    castsByPlace(
+      ddl("STRUCT<a: INT, b: STRING>"),
+      ddl("STRUCT<A: BIGINT, b: STRING>")
+    ) shouldBe true
+    castsByPlace(ddl("ARRAY<STRUCT<a: INT>>"), ddl("ARRAY<STRUCT<a: BIGINT>>")) shouldBe true
+    castsByPlace(ddl("MAP<INT, STRING>"), ddl("MAP<BIGINT, STRING>")) shouldBe true
+    castsByPlace(IntegerType, LongType) shouldBe true
+    // Spark would give the value of a field to another, or refuse the cast.
+    castsByPlace(ddl("STRUCT<a: INT, b: INT>"), ddl("STRUCT<b: INT, a: INT>")) shouldBe false
+    castsByPlace(ddl("STRUCT<a: INT>"), ddl("STRUCT<a: INT, b: STRING>")) shouldBe false
+    castsByPlace(
+      ddl("ARRAY<STRUCT<a: INT, b: INT>>"),
+      ddl("ARRAY<STRUCT<b: INT, a: INT>>")
+    ) shouldBe
+      false
+    castsByPlace(
+      ddl("MAP<STRING, STRUCT<a: INT>>"),
+      ddl("MAP<STRING, STRUCT<b: INT>>")
+    ) shouldBe false
+    castsByPlace(IntegerType, ddl("STRUCT<a: INT>")) shouldBe false
+  }
+
   test("a column of personal data that would be rescued is refused, with the ways on") {
     val refusal = decide(
       Seq(Part.Whole(Orders, schema("id" -> IntegerType, "email" -> StringType))),
@@ -204,6 +254,24 @@ object SchemaDecisionSpec {
   private val Rescue = policy(onNewColumn = OnNewColumn.Rescue)
 
   private val Fail = policy(onMissingColumn = OnMissingColumn.Fail)
+
+  /** A path within a column, by the texts of its steps. */
+  private def path(steps: String*): Vector[Step] = steps.toVector.map {
+    case "{element}" => Step.Element
+    case "{key}" => Step.Key
+    case "{value}" => Step.Value
+    case name => Step.Field(name)
+  }
+
+  private def at(column: String, steps: String*): Inside = Inside(column, path(steps: _*))
+
+  /** A change within columns alone. */
+  private def changed(
+      added: Vector[Within.Added] = Vector.empty,
+      widened: Vector[Within.Widened] = Vector.empty,
+      missing: Vector[Inside] = Vector.empty
+  ): SchemaChange =
+    SchemaChange.Unchanged.copy(within = Within(added, widened, Vector.empty, missing))
 
   /** One name in the two forms of Unicode: a character for each letter, or a letter and a mark. */
   private val Nfc = "\u00f1and\u00fa"
@@ -367,7 +435,7 @@ object SchemaDecisionSpec {
       Left(Vector(Incompatible("v", IntegerType, StringType, A)))
     ),
     Case(
-      "under widen, a field of a struct widened widens its column",
+      "under widen, a field of a struct widened is a change within its column, by its path",
       Seq(whole(A, "s" -> ddl("STRUCT<a: BIGINT, b: STRING>"))),
       Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
       Widen,
@@ -375,15 +443,7 @@ object SchemaDecisionSpec {
         Adjustment(
           Vector(column("s", ddl("STRUCT<a: BIGINT, b: STRING>"), "s")),
           Vector.empty,
-          SchemaChange.Unchanged.copy(
-            widened = Vector(
-              SchemaChange.Widening(
-                "s",
-                ddl("STRUCT<a: INT, b: STRING>"),
-                ddl("STRUCT<a: BIGINT, b: STRING>")
-              )
-            )
-          )
+          changed(widened = Vector(Within.Widened(at("s", "a"), IntegerType, LongType)))
         )
       )
     ),
@@ -413,34 +473,15 @@ object SchemaDecisionSpec {
             column("m", MapType(StringType, LongType, valueContainsNull = true), "m")
           ),
           Vector.empty,
-          SchemaChange.Unchanged.copy(
-            widened = Vector(
-              SchemaChange.Widening(
-                "s",
-                ddl("STRUCT<a: INT, b: STRING NOT NULL>"),
-                ddl("STRUCT<a: BIGINT, b: STRING>")
-              ),
-              SchemaChange.Widening(
-                "l",
-                ArrayType(IntegerType, containsNull = true),
-                ArrayType(LongType, containsNull = true)
-              ),
-              SchemaChange.Widening(
-                "m",
-                MapType(StringType, IntegerType, valueContainsNull = false),
-                MapType(StringType, LongType, valueContainsNull = true)
-              )
+          changed(widened =
+            Vector(
+              Within.Widened(at("s", "a"), IntegerType, LongType),
+              Within.Widened(at("l", "{element}"), IntegerType, LongType),
+              Within.Widened(at("m", "{value}"), IntegerType, LongType)
             )
           )
         )
       )
-    ),
-    Case(
-      "a field added inside a struct is a change of its type that is no widening",
-      Seq(whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>"))),
-      Some(table("s" -> ddl("STRUCT<a: INT>"))),
-      Widen,
-      Left(Vector(Incompatible("s", ddl("STRUCT<a: INT>"), ddl("STRUCT<a: INT, b: STRING>"), A)))
     ),
     // --- Columns that the table does not have ----------------------------------------------------
     Case(
@@ -792,6 +833,230 @@ object SchemaDecisionSpec {
       None,
       policy(renames = Seq("Email" -> "mail", "email" -> "contact")),
       Left(Vector(RenameUnclear("Email", Vector("Email", "email"), A)))
+    ),
+    // --- Within a column (ADR-0027) --------------------------------------------------------------
+    Case(
+      "under add, a field that the table does not have is added at the end of its struct",
+      Seq(whole(A, "s" -> ddl("STRUCT<b: STRING, a: INT>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT>"))),
+      Widen,
+      Right(
+        Adjustment(
+          Vector(column("s", ddl("STRUCT<a: INT, b: STRING>"), "s")),
+          Vector.empty,
+          changed(added = Vector(Within.Added(at("s", "b"), StringType)))
+        )
+      )
+    ),
+    Case(
+      "under add, a field is added within the elements of an array and the values of a map",
+      Seq(
+        whole(
+          A,
+          "l" -> ddl("ARRAY<STRUCT<a: INT, b: STRING>>"),
+          "m" -> ddl("MAP<STRING, STRUCT<a: INT, b: STRING>>")
+        )
+      ),
+      Some(table("l" -> ddl("ARRAY<STRUCT<a: INT>>"), "m" -> ddl("MAP<STRING, STRUCT<a: INT>>"))),
+      SchemaPolicy.Default,
+      Right(
+        Adjustment(
+          Vector(
+            column("l", ddl("ARRAY<STRUCT<a: INT, b: STRING>>"), "l"),
+            column("m", ddl("MAP<STRING, STRUCT<a: INT, b: STRING>>"), "m")
+          ),
+          Vector.empty,
+          changed(added =
+            Vector(
+              Within.Added(at("l", "{element}", "b"), StringType),
+              Within.Added(at("m", "{value}", "b"), StringType)
+            )
+          )
+        )
+      )
+    ),
+    Case(
+      "the fields of a struct are paired by name, in any order or case, under the table's spelling",
+      Seq(whole(A, "s" -> ddl("STRUCT<B: STRING, A: INT>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
+      policy(OnNewColumn.Fail, OnMissingColumn.Fail, OnTypeChange.Fail),
+      unchanged(column("s", ddl("STRUCT<a: INT, b: STRING>"), "s"))
+    ),
+    Case(
+      "under null, a field of the table that the read lacks has nothing, and is said by its path",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: INT>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
+      SchemaPolicy.Default,
+      Right(
+        Adjustment(
+          Vector(column("s", ddl("STRUCT<a: INT, b: STRING>"), "s")),
+          Vector.empty,
+          changed(missing = Vector(at("s", "b")))
+        )
+      )
+    ),
+    Case(
+      "under fail, a field of the table that a part lacks is refused by the part, and its path",
+      Seq(
+        whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>")),
+        whole(B, "s" -> ddl("STRUCT<a: INT>"))
+      ),
+      Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
+      Fail,
+      Left(Vector(MissingColumn("s", Vector(B), None, path("b"))))
+    ),
+    Case(
+      "under fail, a field that one part adds within a column is one that each other part needs",
+      Seq(
+        whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>")),
+        whole(B, "s" -> ddl("STRUCT<a: INT>"))
+      ),
+      Some(table("s" -> ddl("STRUCT<a: INT>"))),
+      Fail,
+      Left(Vector(MissingColumn("s", Vector(B), Some(A), path("b"))))
+    ),
+    Case(
+      "under fail, a part that lacks a struct is refused for it once, and not for its fields",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: INT>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT, t: STRUCT<x: INT, y: INT>>"))),
+      Fail,
+      Left(Vector(MissingColumn("s", Vector(A), None, path("t"))))
+    ),
+    Case(
+      "under fail of on_new_column, a field that the table does not have is refused by its path",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: INT, b: STRING>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT>"))),
+      policy(onNewColumn = OnNewColumn.Fail),
+      Left(Vector(NewColumn("s", StringType, A, path("b"))))
+    ),
+    Case(
+      "under rescue, the leaves that the table does not have are rescued by their path, alone",
+      Seq(
+        whole(
+          A,
+          "s" -> ddl("STRUCT<a: INT, b: STRING, t: STRUCT<x: INT, y: INT>>"),
+          "l" -> ddl("ARRAY<STRUCT<a: INT, c: INT>>")
+        )
+      ),
+      Some(
+        table("s" -> ddl("STRUCT<a: INT, t: STRUCT<x: INT>>"), "l" -> ddl("ARRAY<STRUCT<a: INT>>"))
+      ),
+      Rescue,
+      Right(
+        Adjustment(
+          Vector(
+            column("s", ddl("STRUCT<a: INT, t: STRUCT<x: INT>>"), "s"),
+            column("l", ddl("ARRAY<STRUCT<a: INT>>"), "l")
+          ),
+          Vector(
+            column("s", ddl("STRUCT<b: STRING, t: STRUCT<y: INT>>"), "s"),
+            column("l", ddl("ARRAY<STRUCT<c: INT>>"), "l")
+          ),
+          SchemaChange.Unchanged.copy(
+            rescuedData = true,
+            within = Within(
+              Vector.empty,
+              Vector.empty,
+              Vector(at("s", "b"), at("s", "t", "y"), at("l", "{element}", "c")),
+              Vector.empty
+            )
+          )
+        )
+      )
+    ),
+    Case(
+      "under rescue, a column of personal data with a leaf that the table does not have is refused",
+      Seq(whole(A, "email" -> ddl("STRUCT<address: STRING, note: STRING>"))),
+      Some(table("email" -> ddl("STRUCT<address: STRING>"))),
+      Rescue,
+      Left(Vector(PersonalRescued("email", StringType, A, "email", path("note")))),
+      Declared
+    ),
+    Case(
+      "under widen, the key of a map is widened as a leaf is",
+      Seq(whole(A, "m" -> ddl("MAP<BIGINT, STRING>"))),
+      Some(table("m" -> ddl("MAP<INT, STRING>"))),
+      Widen,
+      Right(
+        Adjustment(
+          Vector(column("m", ddl("MAP<BIGINT, STRING>"), "m")),
+          Vector.empty,
+          changed(widened = Vector(Within.Widened(at("m", "{key}"), IntegerType, LongType)))
+        )
+      )
+    ),
+    Case(
+      "under fail, the key of a map widened is refused as any widening is",
+      Seq(whole(A, "m" -> ddl("MAP<BIGINT, STRING>"))),
+      Some(table("m" -> ddl("MAP<INT, STRING>"))),
+      SchemaPolicy.Default,
+      Left(Vector(TypeChanged("m", IntegerType, LongType, A, path("{key}"))))
+    ),
+    Case(
+      "a change of the key of a map that is no widening is refused under any policy",
+      Seq(
+        whole(
+          A,
+          "m" -> ddl("MAP<STRUCT<a: INT, b: INT>, STRING>"),
+          "n" -> ddl("MAP<STRING, STRING>")
+        )
+      ),
+      Some(table("m" -> ddl("MAP<STRUCT<a: INT>, STRING>"), "n" -> ddl("MAP<INT, STRING>"))),
+      Widen,
+      Left(
+        Vector(
+          Incompatible("m", ddl("STRUCT<a: INT>"), ddl("STRUCT<a: INT, b: INT>"), A, path("{key}")),
+          Incompatible("n", IntegerType, StringType, A, path("{key}"))
+        )
+      )
+    ),
+    Case(
+      "a change of kind within a column is refused by its path",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: STRUCT<x: INT>>"))),
+      Some(table("s" -> ddl("STRUCT<a: INT>"))),
+      Widen,
+      Left(Vector(Incompatible("s", IntegerType, ddl("STRUCT<x: INT>"), A, path("a"))))
+    ),
+    Case(
+      "within a batch, structs of other fields are one column, of the fields of all of them",
+      Seq(
+        whole(A, "s" -> ddl("STRUCT<a: INT>"), "l" -> ddl("ARRAY<STRUCT<a: INT>>")),
+        whole(B, "S" -> ddl("STRUCT<A: INT, b: STRING>"), "l" -> ddl("ARRAY<STRUCT<c: INT>>"))
+      ),
+      None,
+      SchemaPolicy.Default,
+      unchanged(
+        column("s", ddl("STRUCT<a: INT, b: STRING>"), "s", "S"),
+        column("l", ddl("ARRAY<STRUCT<a: INT, c: INT>>"), "l")
+      )
+    ),
+    Case(
+      "within a batch, a leaf of a type and of its widening is of the wider",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: INT>")), whole(B, "s" -> ddl("STRUCT<a: BIGINT>"))),
+      None,
+      SchemaPolicy.Default,
+      unchanged(column("s", ddl("STRUCT<a: BIGINT>"), "s"))
+    ),
+    Case(
+      "within a batch, a leaf of two types that neither widens to the other is refused, by path",
+      Seq(whole(A, "s" -> ddl("STRUCT<a: INT>")), whole(B, "s" -> ddl("STRUCT<a: STRING>"))),
+      None,
+      SchemaPolicy.Default,
+      Left(Vector(TwoTypes("s", IntegerType, A, StringType, B, path("a"))))
+    ),
+    Case(
+      "two fields of a struct whose names differ only in their case are refused, at any depth",
+      Seq(whole(A, "s" -> ddl("STRUCT<t: STRUCT<x: INT, X: INT>>"))),
+      None,
+      SchemaPolicy.Default,
+      Left(Vector(FieldTwice("s", path("t"), Vector("x", "X"), A)))
+    ),
+    Case(
+      "a field whose name a table of Delta cannot have is refused, as no rename is of a field",
+      Seq(whole(A, "s" -> StructType(Seq(StructField("a b", IntegerType))))),
+      None,
+      SchemaPolicy.Default,
+      Left(Vector(FieldNameRefused("s", path("a b"), A)))
     ),
     // --- Every reason at once ---------------------------------------------------------------------
     Case(

@@ -2,7 +2,9 @@ package lakehouse.ingestion.engine.bronze
 
 import java.sql.Timestamp
 import java.time.Instant
+import java.util.Locale
 
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ColumnSpec,
   EngineColumns,
@@ -101,6 +103,7 @@ final class BronzeWriter(
         SchemaDecision.decide(read, schema, policy, declared) match {
           case Left(refusal) => throw refused(table, batch, refusal)
           case Right(adjustment) =>
+            unshaped(rows, adjustment).foreach(column => throw notMadeAgain(table, batch, column))
             BatchAppend.Shaped(
               withEngineColumns(adjusted(rows, adjustment), batch),
               adjustment.change
@@ -190,6 +193,37 @@ object BronzeWriter {
    * be read as a field of a struct, and a grave accent as a quote, which is doubled here.
    */
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
+
+  /**
+   * The first column of the rows that a cast would not give the shape that the decision gives it
+   * with each value in its field (`SchemaDecision.castsByPlace`): a struct within it with a field
+   * more or less than the read's, or its fields in another order. Such a value is to be made
+   * again field by field (ADR-0027 §3), which the write does from P9.11h. Until then it is
+   * refused, so that nothing is written by the place of a field.
+   */
+  private def unshaped(rows: DataFrame, adjustment: SchemaDecision.Adjustment): Option[String] = {
+    val ofTheRows = rows.schema.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
+    (adjustment.columns ++ adjustment.rescued).collectFirst {
+      case column if column.read.exists { name =>
+            ofTheRows
+              .get(name.toLowerCase(Locale.ROOT))
+              .exists(!SchemaDecision.castsByPlace(_, column.dataType))
+          } =>
+        column.name
+    }
+  }
+
+  private def notMadeAgain(
+      table: TableLocation,
+      batch: BronzeBatch,
+      column: String
+  ): RunFailedException =
+    RunFailedException.permanent(
+      s"the rows of ${batch.id} have the column ${Text.printable(column)} of a shape that is to " +
+        s"be made again field by field to be written to the table at ${table.uri} (ADR-0027 " +
+        "§3), which this build of the engine does not do: nothing was written, and the batch " +
+        "stays planned"
+    )
 
   private def refused(
       table: TableLocation,

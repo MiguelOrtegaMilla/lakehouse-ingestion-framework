@@ -14,6 +14,7 @@ import lakehouse.ingestion.core.config.SchemaPolicy.{
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
+import lakehouse.ingestion.engine.delta.SchemaChange.{Inside, Step, Within}
 import lakehouse.ingestion.engine.delta.{DeltaNames, SchemaChange}
 import org.apache.spark.sql.types._
 
@@ -107,6 +108,14 @@ object SchemaDecision {
     /** A name, or what a part is, as a line can have it: nothing in it ends the line. */
     private[bronze] def shown(text: String): String = Text.printable(text)
 
+    /** A type as a line can have it: the names of its fields are the source's. */
+    private def typed(dataType: DataType): String = shown(dataType.sql)
+
+    /** A column, or a field within one by its path (ADR-0027 §6). */
+    private def subject(column: String, path: Vector[Step]): String =
+      if (path.isEmpty) s"the column ${shown(column)}"
+      else s"the field ${Inside(column, path).shown}"
+
     /** In which form of Unicode a name is, and how many characters it has. */
     private def form(name: String): String = {
       val characters = name.codePointCount(0, name.length)
@@ -186,17 +195,45 @@ object SchemaDecision {
           "(schema.renames)"
     }
 
+    /**
+     * Two fields of one struct whose names differ only in their case: Delta refuses them
+     * (ADR-0027 §2).
+     */
+    final case class FieldTwice(
+        column: String,
+        path: Vector[Step],
+        fields: Vector[String],
+        part: String
+    ) extends Reason {
+      def message: String =
+        s"the fields ${fields.map(shown).mkString(", ")} of ${subject(column, path)} in one row " +
+          s"of ${shown(part)} differ only in their case, and a table of Delta takes them for one"
+    }
+
+    /**
+     * A field within a struct whose name a table of Delta cannot have. A rename is of a column,
+     * and not of a field within it (ADR-0027 §7).
+     */
+    final case class FieldNameRefused(column: String, path: Vector[Step], part: String)
+        extends Reason {
+      def message: String =
+        s"${subject(column, path)} of ${shown(part)} has a space, a tab, a line break or one of " +
+          ",;{}()= in its name, which a table of Delta does not take. A rename is of a column, " +
+          "and not of a field within one: the source is to write the field under another name"
+    }
+
     /** A column of two types in the parts of a batch, neither a widening of the other. */
     final case class TwoTypes(
         column: String,
         first: DataType,
         firstPart: String,
         second: DataType,
-        secondPart: String
+        secondPart: String,
+        path: Vector[Step] = Vector.empty
     ) extends Reason {
       def message: String =
-        s"the column ${shown(column)} is ${first.sql} in ${shown(firstPart)} and " +
-          s"${second.sql} in ${shown(secondPart)}, " +
+        s"${subject(column, path)} is ${typed(first)} in ${shown(firstPart)} and " +
+          s"${typed(second)} in ${shown(secondPart)}, " +
           "and neither type is a widening of the other"
     }
 
@@ -212,22 +249,30 @@ object SchemaDecision {
         column: String,
         dataType: DataType,
         part: String,
-        declared: String
+        declared: String,
+        path: Vector[Step] = Vector.empty
     ) extends Reason {
-      def message: String =
-        s"the column ${shown(column)} (${dataType.sql}) of ${shown(part)} is not in the " +
+      def message: String = {
+        val holds = if (path.isEmpty) "it holds" else s"the column ${shown(column)} holds"
+        s"${subject(column, path)} (${typed(dataType)}) of ${shown(part)} is not in the " +
           "table, and " +
-          s"columns.$declared says that it holds personal data or is masked: rescued, its " +
+          s"columns.$declared says that $holds personal data or is masked: rescued, its " +
           "values would be in _rescued_data, where no mask of a column reaches them " +
           "(schema.on_new_column: rescue). It is written once the policy of the source adds it " +
           "(schema.on_new_column: add), or a rename gives it a column of the table " +
           "(schema.renames)"
+      }
     }
 
-    /** A column that the table does not have, under `on_new_column: fail`. */
-    final case class NewColumn(column: String, dataType: DataType, part: String) extends Reason {
+    /** A column, or a field, that the table does not have, under `on_new_column: fail`. */
+    final case class NewColumn(
+        column: String,
+        dataType: DataType,
+        part: String,
+        path: Vector[Step] = Vector.empty
+    ) extends Reason {
       def message: String =
-        s"the column ${shown(column)} (${dataType.sql}) of ${shown(part)} is not in the " +
+        s"${subject(column, path)} (${typed(dataType)}) of ${shown(part)} is not in the " +
           "table, and the policy " +
           "of the source takes no new column (schema.on_new_column: fail)"
     }
@@ -241,17 +286,19 @@ object SchemaDecision {
      *   records that each have some of their columns
      * @param from the part that has the column first, for a column that the table does not have
      *   yet: one that the batch adds to it, or makes it with; none, for a column of the table
+     * @param path that of a field within the column, which the parts lack (ADR-0027 §2)
      */
     final case class MissingColumn(
         column: String,
         lacking: Vector[String],
-        from: Option[String] = None
+        from: Option[String] = None,
+        path: Vector[Step] = Vector.empty
     ) extends Reason {
       def message: String = {
         val of = from.fold(" of the table")(part =>
           s" of ${shown(part)}, which the table does not have yet,"
         )
-        s"the column ${shown(column)}$of is not in ${parts(lacking)}, and the policy of the " +
+        s"${subject(column, path)}$of is not in ${parts(lacking)}, and the policy of the " +
           "source takes no column missing (schema.on_missing_column: fail)"
       }
     }
@@ -269,19 +316,32 @@ object SchemaDecision {
     }
 
     /** A widening of a type, under `on_type_change: fail`. */
-    final case class TypeChanged(column: String, from: DataType, to: DataType, part: String)
-        extends Reason {
+    final case class TypeChanged(
+        column: String,
+        from: DataType,
+        to: DataType,
+        part: String,
+        path: Vector[Step] = Vector.empty
+    ) extends Reason {
       def message: String =
-        s"the column ${shown(column)} is ${from.sql} in the table and ${to.sql} in " +
+        s"${subject(column, path)} is ${typed(from)} in the table and ${typed(to)} in " +
           s"${shown(part)}, a widening " +
           "that the policy of the source does not make (schema.on_type_change: fail)"
     }
 
-    /** A change of a type that is no widening, under any policy. */
-    final case class Incompatible(column: String, table: DataType, read: DataType, part: String)
-        extends Reason {
+    /**
+     * A change of a type that is no widening, under any policy: of a column, of a field within
+     * one, or of the key of a map other than a widening (ADR-0027 §2).
+     */
+    final case class Incompatible(
+        column: String,
+        table: DataType,
+        read: DataType,
+        part: String,
+        path: Vector[Step] = Vector.empty
+    ) extends Reason {
       def message: String =
-        s"the column ${shown(column)} is ${table.sql} in the table and ${read.sql} in " +
+        s"${subject(column, path)} is ${typed(table)} in the table and ${typed(read)} in " +
           s"${shown(part)}, which is " +
           "no widening that the engine makes: another column of Bronze takes it " +
           "(schema.renames)"
@@ -310,7 +370,12 @@ object SchemaDecision {
     reasons ++= ofTheNames
     val (batch, mixed) = unified(usable)
     reasons ++= mixed
-    val held = Unpadded(policy, wholesOf(parts.toVector, usable), batch.map(_.key).toSet)
+    val held = Unpadded(
+      policy,
+      wholesOf(parts.toVector, usable),
+      batch.map(_.key).toSet,
+      batch.map(c => c.key -> c.parts).toMap
+    )
     val adjusted =
       table.fold(made(batch, held))(against(batch, _, policy, personal(declared), held))
     adjusted.left.foreach(reasons ++= _)
@@ -340,7 +405,41 @@ object SchemaDecision {
     val unclear = reads.filter(_.unclear).distinctBy(r => if (r.whole) r.name else r.key).map {
       read => RenameUnclear(read.name, read.by, read.label)
     }
-    (refusedNames ++ inAnotherForm(reads, policy) ++ unclear ++ rowsRefused(usable), usable)
+    (
+      refusedNames ++ inAnotherForm(reads, policy) ++ unclear ++ rowsRefused(usable) ++
+        fieldsRefused(usable),
+      usable
+    )
+  }
+
+  /**
+   * Within the structs of a column, at any depth: two fields of one struct whose names differ only
+   * in their case, and a field whose name Delta refuses (ADR-0027 §2, §7). Each once for a column
+   * and a path, by the first part that has it.
+   */
+  private def fieldsRefused(reads: Vector[Read]): Vector[Reason] = {
+    def within(column: String, t: DataType, path: Vector[Step], part: String): Vector[Reason] =
+      t match {
+        case struct: StructType =>
+          val fields = struct.fields.toVector
+          inOrder(fields)(f => keyOf(f.name)).collect {
+            case (_, same) if same.size > 1 => FieldTwice(column, path, same.map(_.name), part)
+          } ++ fields.filterNot(f => DeltaNames.fits(f.name)).map { f =>
+            FieldNameRefused(column, path :+ Step.Field(f.name), part)
+          } ++ fields.flatMap(f => within(column, f.dataType, path :+ Step.Field(f.name), part))
+        case ArrayType(element, _) => within(column, element, path :+ Step.Element, part)
+        case MapType(key, value, _) =>
+          within(column, key, path :+ Step.Key, part) ++
+            within(column, value, path :+ Step.Value, part)
+        case _ => Vector.empty
+      }
+    reads
+      .flatMap(read => within(read.spelling, read.dataType, Vector.empty, read.label))
+      .distinctBy {
+        case FieldTwice(column, path, _, _) => ("twice", keyOf(column), path)
+        case FieldNameRefused(column, path, _) => ("refused", keyOf(column), path)
+        case other => ("other", other.message, Vector.empty)
+      }
   }
 
   /**
@@ -384,15 +483,33 @@ object SchemaDecision {
     def unclear: Boolean = !renamed && by.nonEmpty
   }
 
-  /** A column of the batch: one name, case aside, over its parts. */
+  /**
+   * A column of the batch: one name, case aside, over its parts.
+   *
+   * @param dataType its type over the parts: their union (ADR-0027 §4)
+   * @param parts each part that has it, in the order of the plan: what it is, the type that it
+   *   has the column of, and whether each of its rows has every column of it
+   */
   final private case class Unified(
       spelling: String,
       dataType: DataType,
-      typePart: String,
       firstPart: String,
-      read: Vector[String]
+      read: Vector[String],
+      parts: Vector[(String, DataType, Boolean)]
   ) {
     def key: String = keyOf(spelling)
+
+    /** The first part that has the column, or a field within it, of the type given. */
+    def partWith(path: Vector[Step], dataType: DataType): String =
+      parts
+        .collectFirst {
+          case (label, t, _) if typeAt(t, path).exists(sameType(_, dataType)) => label
+        }
+        .getOrElse(partHaving(path).getOrElse(firstPart))
+
+    /** The first part that has a field within the column. */
+    def partHaving(path: Vector[Step]): Option[String] =
+      parts.collectFirst { case (label, t, _) if typeAt(t, path).isDefined => label }
   }
 
   private def keyOf(name: String): String = name.toLowerCase(Locale.ROOT)
@@ -475,31 +592,113 @@ object SchemaDecision {
     val mixed = Vector.newBuilder[Reason]
     val columns = inOrder(reads)(_.key).map { case (_, same) =>
       val first = same.head
-      val start = Unified(first.spelling, first.dataType, first.label, first.label, Vector.empty)
-      val (column, _) = same.foldLeft((start, false)) { case ((column, refused), read) =>
-        val withName =
-          if (column.read.contains(read.name)) column
-          else column.copy(read = column.read :+ read.name)
-        if (sameType(withName.dataType, read.dataType) || widens(read.dataType, withName.dataType))
-          (withName, refused)
-        else if (widens(withName.dataType, read.dataType))
-          (withName.copy(dataType = read.dataType, typePart = read.label), refused)
-        else {
-          if (!refused)
-            mixed += TwoTypes(
-              withName.spelling,
-              withName.dataType,
-              withName.typePart,
-              read.dataType,
-              read.label
-            )
-          (withName, true)
-        }
+      val parts = same.map(read => (read.label, read.dataType, read.whole))
+      // The union of the types of its parts, in the order of the plan; at the first pair that
+      // neither widens to the other, the column is of two types, said once.
+      val (dataType, _) = same.tail.foldLeft((first.dataType, false)) {
+        case ((current, true), _) => (current, true)
+        case ((current, false), read) =>
+          union(current, read.dataType, Vector.empty) match {
+            case Right(joined) => (joined, false)
+            case Left((path, had, other)) =>
+              val column = Unified(first.spelling, current, first.label, Vector.empty, parts)
+              mixed += TwoTypes(
+                first.spelling,
+                had,
+                column.partWith(path, had),
+                other,
+                read.label,
+                path
+              )
+              (current, true)
+          }
       }
-      column
+      Unified(first.spelling, dataType, first.label, same.map(_.name).distinct, parts)
     }
     (columns, mixed.result())
   }
+
+  /**
+   * The type of a column over two parts (ADR-0027 §4): the fields of a struct by their names,
+   * case aside, under the first spelling, a field that one of them lacks with a null in the
+   * other's rows; the elements of an array and the keys and the values of a map in the same way;
+   * and a leaf of a type and of a widening of it, the wider.
+   *
+   * @return the union; or the path where neither type widens to the other, with both
+   */
+  private def union(
+      a: DataType,
+      b: DataType,
+      path: Vector[Step]
+  ): Either[(Vector[Step], DataType, DataType), DataType] = (a, b) match {
+    case (x: StructType, y: StructType) =>
+      val ofY = y.fields.map(f => keyOf(f.name) -> f).toMap
+      val inX = x.fields.map(f => keyOf(f.name)).toSet
+      val joined =
+        x.fields.toVector.foldLeft[Either[(Vector[Step], DataType, DataType), Vector[StructField]]](
+          Right(Vector.empty)
+        ) { (done, f) =>
+          done.flatMap { fields =>
+            ofY.get(keyOf(f.name)) match {
+              case Some(g) =>
+                union(f.dataType, g.dataType, path :+ Step.Field(f.name)).map { t =>
+                  fields :+ f.copy(dataType = t, nullable = f.nullable || g.nullable)
+                }
+              case None => Right(fields :+ f.copy(nullable = true))
+            }
+          }
+        }
+      joined.map { fields =>
+        StructType(
+          fields ++ y.fields.filterNot(g => inX(keyOf(g.name))).map(_.copy(nullable = true))
+        )
+      }
+    case (ArrayType(x, xNulls), ArrayType(y, yNulls)) =>
+      union(x, y, path :+ Step.Element).map(ArrayType(_, xNulls || yNulls))
+    case (MapType(xk, xv, xNulls), MapType(yk, yv, yNulls)) =>
+      for {
+        key <- leafUnion(xk, yk, path :+ Step.Key)
+        value <- union(xv, yv, path :+ Step.Value)
+      } yield MapType(key, value, xNulls || yNulls)
+    case _ => leafUnion(a, b, path)
+  }
+
+  /** Two types of one leaf, or of a key: the same, or one a widening of the other. */
+  private def leafUnion(
+      a: DataType,
+      b: DataType,
+      path: Vector[Step]
+  ): Either[(Vector[Step], DataType, DataType), DataType] =
+    if (sameType(a, b) || widens(b, a)) Right(a)
+    else if (widens(a, b)) Right(b)
+    else Left((path, a, b))
+
+  /** The type of a field within a type, by its path; none, if it has no such field. */
+  private def typeAt(t: DataType, path: Vector[Step]): Option[DataType] =
+    path.foldLeft(Option(t)) {
+      case (Some(struct: StructType), Step.Field(name)) =>
+        struct.fields.find(f => keyOf(f.name) == keyOf(name)).map(_.dataType)
+      case (Some(ArrayType(element, _)), Step.Element) => Some(element)
+      case (Some(MapType(key, _, _)), Step.Key) => Some(key)
+      case (Some(MapType(_, value, _)), Step.Value) => Some(value)
+      case _ => None
+    }
+
+  /**
+   * The paths of the fields within a type, at any depth, through the elements of an array and
+   * the values of a map, in the order of the type: what a part is held to within a column.
+   */
+  private def fieldsOf(t: DataType, path: Vector[Step] = Vector.empty): Vector[Vector[Step]] =
+    t match {
+      case struct: StructType =>
+        struct.fields.toVector.flatMap { f =>
+          val at = path :+ Step.Field(f.name)
+          at +: fieldsOf(f.dataType, at)
+        }
+      case ArrayType(element, _) => fieldsOf(element, path :+ Step.Element)
+      case MapType(_, value, _) => fieldsOf(value, path :+ Step.Value)
+      case _ => Vector.empty
+    }
 
   /** Each part whose rows each have every column of it, with the keys of its columns. */
   private def wholesOf(parts: Vector[Part], reads: Vector[Read]): Vector[(String, Set[String])] = {
@@ -511,37 +710,65 @@ object SchemaDecision {
 
   /**
    * What `on_missing_column: fail` holds the parts of a read to: every column of the table as
-   * the commit of the rows leaves it.
+   * the commit of the rows leaves it, and every field within it (ADR-0027 §2).
    *
    * @param wholes each part whose rows each have every column of it, with the keys of its
    *   columns, in the order of the plan
    * @param inTheBatch the keys of the columns that some part of the read has
+   * @param ofEachColumn the parts of each column of the batch, by its key (`Unified.parts`)
    */
   final private case class Unpadded(
       policy: SchemaPolicy,
       wholes: Vector[(String, Set[String])],
-      inTheBatch: Set[String]
+      inTheBatch: Set[String],
+      ofEachColumn: Map[String, Vector[(String, DataType, Boolean)]]
   ) {
 
     /**
-     * The reason why the rows of a column of the table, as the commit leaves it, would be given
-     * nothing where their part did not have it; none, under `null`.
+     * The reasons why the rows of a column of the table, as the commit leaves it, or of a field
+     * within it, would be given nothing where their part did not have it; none, under `null`.
+     * A part is said once for a field that it lacks with all that is within it.
      *
+     * @param target the type of the column as the commit leaves it
      * @param from the part that has it first, for a column that the table does not have yet
+     * @param table the type of the column in the table, if the table has it
      */
-    def missing(column: String, from: Option[String]): Option[MissingColumn] =
+    def missing(
+        column: String,
+        target: DataType,
+        from: Option[String],
+        table: Option[DataType]
+    ): Vector[MissingColumn] =
       policy.onMissingColumn match {
-        case OnMissingColumn.Null => None
+        case OnMissingColumn.Null => Vector.empty
         case OnMissingColumn.Fail =>
           val key = keyOf(column)
           val lacking = wholes.collect { case (label, keys) if !keys(key) => label }
-          Option.when(lacking.nonEmpty || !inTheBatch(key))(MissingColumn(column, lacking, from))
+          val ofTheColumn = Option.when(lacking.nonEmpty || !inTheBatch(key))(
+            MissingColumn(column, lacking, from)
+          )
+          val parts = ofEachColumn.getOrElse(key, Vector.empty)
+          val within = fieldsOf(target).flatMap { path =>
+            def above(t: DataType): Boolean = typeAt(t, path.init).isDefined
+            val lackingIt = parts.collect {
+              case (label, t, true) if typeAt(t, path).isEmpty && above(t) => label
+            }
+            val inSome = parts.exists { case (_, t, _) => typeAt(t, path).isDefined }
+            val underSome = parts.exists { case (_, t, _) => above(t) }
+            Option.when(lackingIt.nonEmpty || (!inSome && underSome)) {
+              val of =
+                if (table.exists(typeAt(_, path).isDefined)) None
+                else parts.collectFirst { case (label, t, _) if typeAt(t, path).isDefined => label }
+              MissingColumn(column, lackingIt, of, path)
+            }
+          }
+          ofTheColumn.toVector ++ within
       }
   }
 
   /** The batch that makes its table. */
   private def made(batch: Vector[Unified], held: Unpadded): Either[Vector[Reason], Adjustment] = {
-    val missing = batch.flatMap(c => held.missing(c.spelling, Some(c.firstPart)))
+    val missing = batch.flatMap(c => held.missing(c.spelling, c.dataType, Some(c.firstPart), None))
     if (missing.nonEmpty) Left(missing)
     else
       Right(
@@ -564,46 +791,59 @@ object SchemaDecision {
     val reasons = Vector.newBuilder[Reason]
     val widened = Vector.newBuilder[SchemaChange.Widening]
     val missing = Vector.newBuilder[String]
+    val within = Vector.newBuilder[Within]
+    val rescued = Vector.newBuilder[Column]
     val ofTheTable = table.fields.toVector.filter(f => EngineColumns.reserved(f.name).isEmpty)
     val byKey = batch.map(c => c.key -> c).toMap
 
     val kept = ofTheTable.map { field =>
       val column = byKey.get(keyOf(field.name)) match {
-        case Some(read) if sameType(field.dataType, read.dataType) =>
-          Column(field.name, field.dataType, read.read)
-        case Some(read) if widens(read.dataType, field.dataType) =>
-          // Narrower than its column: cast, and no change (ADR-0025 §2).
-          Column(field.name, field.dataType, read.read)
-        case Some(read) if widens(field.dataType, read.dataType) =>
-          val wider = withNullsOf(field.dataType, read.dataType)
-          policy.onTypeChange match {
-            case OnTypeChange.Widen =>
-              widened += SchemaChange.Widening(field.name, field.dataType, wider)
-            case OnTypeChange.Fail =>
-              reasons += TypeChanged(field.name, field.dataType, read.dataType, read.typePart)
-          }
-          Column(field.name, wider, read.read)
         case Some(read) =>
-          reasons += Incompatible(field.name, field.dataType, read.dataType, read.typePart)
-          Column(field.name, field.dataType, read.read)
+          val compared = new Compared(field.name, read, policy)
+          val (target, rescuedOfIt, rescuedPaths) =
+            compared(field.dataType, read.dataType, Vector.empty)
+          reasons ++= compared.reasons.result()
+          val (ofTheColumn, ofItsFields) = compared.widened.result().partition(_.at.path.isEmpty)
+          widened ++= ofTheColumn.map(w => SchemaChange.Widening(field.name, w.from, w.to))
+          rescuedOfIt.foreach { pruned =>
+            personal.get(read.key) match {
+              case Some(declared) =>
+                val first = rescuedPaths.head
+                val dataType = typeAt(read.dataType, first.path).getOrElse(pruned)
+                reasons += PersonalRescued(
+                  field.name,
+                  dataType,
+                  read.partHaving(first.path).getOrElse(read.firstPart),
+                  declared,
+                  first.path
+                )
+              case None => rescued += Column(field.name, pruned, read.read)
+            }
+          }
+          within += Within(
+            compared.added.result(),
+            ofItsFields,
+            if (personal.contains(read.key)) Vector.empty else rescuedPaths,
+            compared.missing.result()
+          )
+          Column(field.name, target, read.read)
         case None =>
           if (policy.onMissingColumn == OnMissingColumn.Null) missing += field.name
           Column(field.name, field.dataType, Vector.empty)
       }
-      reasons ++= held.missing(field.name, None)
+      reasons ++= held.missing(field.name, column.dataType, None, Some(field.dataType))
       column
     }
 
     val inTheTable = ofTheTable.map(f => keyOf(f.name)).toSet
     val added = Vector.newBuilder[Column]
-    val rescued = Vector.newBuilder[Column]
     batch.filterNot(c => inTheTable(c.key)).foreach { read =>
       val column = Column(read.spelling, read.dataType, read.read)
       policy.onNewColumn match {
         case OnNewColumn.Add =>
           // A column of the table as the commit leaves it, which each part is held to.
           added += column
-          reasons ++= held.missing(read.spelling, Some(read.firstPart))
+          reasons ++= held.missing(read.spelling, read.dataType, Some(read.firstPart), None)
         case OnNewColumn.Rescue =>
           personal.get(read.key) match {
             case Some(declared) =>
@@ -617,7 +857,9 @@ object SchemaDecision {
     val all = reasons.result()
     if (all.nonEmpty) Left(all)
     else {
-      val (adds, rescues) = (added.result(), rescued.result())
+      val adds = added.result()
+      val rescues = rescued.result()
+      val inside = within.result()
       val hasRescuedData =
         table.fields.exists(f => EngineColumns.reserved(f.name).contains(EngineColumns.RescuedData))
       Right(
@@ -627,11 +869,127 @@ object SchemaDecision {
           SchemaChange(
             adds.map(c => StructField(c.name, c.dataType)),
             widened.result(),
-            rescues.map(_.name),
+            rescues.filterNot(c => inTheTable(keyOf(c.name))).map(_.name),
             missing.result(),
-            rescuedData = rescues.nonEmpty && !hasRescuedData
+            rescuedData = rescues.nonEmpty && !hasRescuedData,
+            Within(
+              inside.flatMap(_.added),
+              inside.flatMap(_.widened),
+              inside.flatMap(_.rescued),
+              inside.flatMap(_.missing)
+            )
           )
         )
+      )
+    }
+  }
+
+  /**
+   * A column of the read against its column of the table, at every depth (ADR-0027 §2): the type
+   * that its rows are written of, what of them is rescued, and what is changed or refused, each
+   * field by its path.
+   *
+   * @param column its name in the table
+   */
+  final private class Compared(column: String, read: Unified, policy: SchemaPolicy) {
+    val reasons: mutable.Builder[Reason, Vector[Reason]] = Vector.newBuilder
+    val added: mutable.Builder[Within.Added, Vector[Within.Added]] = Vector.newBuilder
+    val widened: mutable.Builder[Within.Widened, Vector[Within.Widened]] = Vector.newBuilder
+    val missing: mutable.Builder[Inside, Vector[Inside]] = Vector.newBuilder
+
+    /**
+     * @return the type of the table, widened and with the fields added, that the rows are
+     *   written of; the type of what is rescued of the read, with the leaves that the table does
+     *   not have and none other, if there are any; and their paths, both in the order of the read
+     */
+    def apply(
+        table: DataType,
+        of: DataType,
+        path: Vector[Step]
+    ): (DataType, Option[DataType], Vector[Inside]) =
+      (table, of) match {
+        case _ if sameType(table, of) => (table, None, Vector.empty)
+        case (t: StructType, r: StructType) => struct(t, r, path)
+        case (ArrayType(te, tNulls), ArrayType(re, rNulls)) =>
+          val (element, rescues, paths) = apply(te, re, path :+ Step.Element)
+          (ArrayType(element, tNulls || rNulls), rescues.map(ArrayType(_, rNulls)), paths)
+        case (MapType(tk, tv, tNulls), MapType(rk, rv, rNulls)) =>
+          val key = leaf(tk, rk, path :+ Step.Key)
+          val (value, rescues, paths) = apply(tv, rv, path :+ Step.Value)
+          (MapType(key, value, tNulls || rNulls), rescues.map(MapType(rk, _, rNulls)), paths)
+        case _ => (leaf(table, of, path), None, Vector.empty)
+      }
+
+    /**
+     * A leaf, or a key: the type of the table, of which a narrower type is cast and is no change;
+     * a wider one, widened or refused by the policy; any other, refused. A key is a leaf for
+     * `widen`, and any other change of it is refused (ADR-0027 §2).
+     */
+    private def leaf(table: DataType, of: DataType, path: Vector[Step]): DataType =
+      if (sameType(table, of) || widens(of, table)) table
+      else if (widens(table, of)) {
+        val wider = withNullsOf(table, of)
+        policy.onTypeChange match {
+          case OnTypeChange.Widen => widened += Within.Widened(Inside(column, path), table, wider)
+          case OnTypeChange.Fail =>
+            reasons += TypeChanged(column, table, of, read.partWith(path, of), path)
+        }
+        wider
+      } else {
+        reasons += Incompatible(column, table, of, read.partWith(path, of), path)
+        table
+      }
+
+    /**
+     * The fields of the table, in its order, each against the field of its name in the read, or
+     * missing from it; then the fields of the read that the table does not have, in their order,
+     * added, rescued or refused. What is rescued is in the order of the read.
+     */
+    private def struct(
+        table: StructType,
+        of: StructType,
+        path: Vector[Step]
+    ): (DataType, Option[DataType], Vector[Inside]) = {
+      val ofTheRead = of.fields.map(f => keyOf(f.name) -> f).toMap
+      val kept = table.fields.toVector.map { t =>
+        val at = path :+ Step.Field(t.name)
+        ofTheRead.get(keyOf(t.name)) match {
+          case Some(r) =>
+            val (dataType, rescues, paths) = apply(t.dataType, r.dataType, at)
+            val field = t.copy(dataType = dataType, nullable = t.nullable || r.nullable)
+            keyOf(t.name) -> ((field, rescues.map(StructField(r.name, _)), paths))
+          case None =>
+            if (policy.onMissingColumn == OnMissingColumn.Null) missing += Inside(column, at)
+            keyOf(t.name) -> ((t, None, Vector.empty[Inside]))
+        }
+      }
+      val ofTheTable = kept.toMap
+      val addedFields = Vector.newBuilder[StructField]
+      // What is rescued, by the fields of the read in their order: of a field of the table, what
+      // is rescued within it; of one that the table does not have, the field whole.
+      val rescues = of.fields.toVector.flatMap { r =>
+        val at = path :+ Step.Field(r.name)
+        ofTheTable.get(keyOf(r.name)) match {
+          case Some((_, within, paths)) => within.map(_ -> paths).toVector
+          case None =>
+            policy.onNewColumn match {
+              case OnNewColumn.Add =>
+                added += Within.Added(Inside(column, at), r.dataType)
+                addedFields += r.copy(nullable = true)
+                Vector.empty
+              case OnNewColumn.Rescue =>
+                Vector(StructField(r.name, r.dataType) -> Vector(Inside(column, at)))
+              case OnNewColumn.Fail =>
+                val part = read.partHaving(at).getOrElse(read.firstPart)
+                reasons += NewColumn(column, r.dataType, part, at)
+                Vector.empty
+            }
+        }
+      }
+      (
+        StructType(kept.map(_._2._1) ++ addedFields.result()),
+        Option.when(rescues.nonEmpty)(StructType(rescues.map(_._1))),
+        rescues.flatMap(_._2)
       )
     }
   }
@@ -663,7 +1021,6 @@ object SchemaDecision {
     case _ => false
   }
 
-  /** Whether two types are one, whatever they say of nulls and whatever metadata they carry. */
   /**
    * The wider type of a read, with a null where the table takes one or the read has one: a
    * widening changes types, and never what the table says of the nulls of a field of a struct,
@@ -683,6 +1040,26 @@ object SchemaDecision {
     case _ => read
   }
 
+  /**
+   * Whether a value of `from` is given the type `to` by a cast with each value in its field.
+   * Spark casts a struct by the place of its fields, and not by their names (P9.11e): so only
+   * where each struct within it has the fields of the other, by name and in their order, and a
+   * cast of a struct to one with a field more is refused. Else the value is to be made again,
+   * field by field (ADR-0027 §3).
+   */
+  def castsByPlace(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (f: StructType, t: StructType) =>
+      f.length == t.length && f.fields.zip(t.fields).forall { case (a, b) =>
+        keyOf(a.name) == keyOf(b.name) && castsByPlace(a.dataType, b.dataType)
+      }
+    case (ArrayType(f, _), ArrayType(t, _)) => castsByPlace(f, t)
+    case (MapType(fk, fv, _), MapType(tk, tv, _)) => castsByPlace(fk, tk) && castsByPlace(fv, tv)
+    case (_: StructType | _: ArrayType | _: MapType, _) => false
+    case (_, _: StructType | _: ArrayType | _: MapType) => false
+    case _ => true
+  }
+
+  /** Whether two types are one, whatever they say of nulls and whatever metadata they carry. */
   def sameType(a: DataType, b: DataType): Boolean = (a, b) match {
     case (ArrayType(x, _), ArrayType(y, _)) => sameType(x, y)
     case (MapType(k1, v1, _), MapType(k2, v2, _)) => sameType(k1, k2) && sameType(v1, v2)
