@@ -301,9 +301,12 @@ object Unconnected {
     val members = mutable.Map.empty[Class[_], Set[String]]
 
     def extended(c: Class[_]): Seq[Class[_]] = Option(c.getSuperclass).toSeq ++ c.getInterfaces
+    // The classes declared in an ancestor are members of it as well, which a class that extends
+    // it is given: `GroupedIterator`, for one that extends `Iterator`.
     def membersOf(c: Class[_]): Set[String] = members.getOrElseUpdate(
       c,
-      (c.getDeclaredMethods.map(_.getName) ++ c.getDeclaredFields.map(_.getName))
+      (c.getDeclaredMethods.map(_.getName) ++ c.getDeclaredFields.map(_.getName) ++
+        c.getDeclaredClasses.map(_.getSimpleName))
         .map(NameTransformer.decode)
         .toSet ++ extended(c).flatMap(membersOf)
     )
