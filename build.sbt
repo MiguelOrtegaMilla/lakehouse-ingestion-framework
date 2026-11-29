@@ -93,7 +93,17 @@ lazy val engine = module("engine", artifact = "engine")
     rules(forbidden = Seq(Forbid.flyway, Forbid.jawn)),
     PackageCycles.rules,
     libraryDependencies ++=
-      Seq(sparkSql, deltaSpark, jacksonCore, postgresJdbc, hikari, slf4jApi, scalatest),
+      Seq(
+        sparkSql,
+        deltaSpark,
+        jacksonCore,
+        univocityParsers,
+        parquetHadoop,
+        postgresJdbc,
+        hikari,
+        slf4jApi,
+        scalatest
+      ),
     // What a run records as the version of the application that ran it: the version of the
     // build and the commit it was built from (project/ApplicationVersion.scala).
     Compile / resourceGenerators += Def.task {

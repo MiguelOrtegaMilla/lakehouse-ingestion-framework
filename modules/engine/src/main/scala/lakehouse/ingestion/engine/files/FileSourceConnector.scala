@@ -1339,9 +1339,9 @@ object FileSourceConnector {
 
   /**
    * Whether a failure of a read is univocity's for a value longer than the bound. It is known by
-   * the name of its class and the words of its message, and univocity is not a dependency of
-   * the engine: `SparkCsvValueBoundContractSpec` pins both. Its message is never repeated: it
-   * has the end of what it parsed, a value of the source.
+   * the name of its class and the words of its message, as Spark's reader raises it, wrapped
+   * or not: `SparkCsvValueBoundContractSpec` pins both. Its message is never repeated: it has
+   * the end of what it parsed, a value of the source.
    */
   private[files] def tooLong(failure: Throwable): Boolean =
     Iterator
