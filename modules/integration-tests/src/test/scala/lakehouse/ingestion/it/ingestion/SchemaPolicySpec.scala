@@ -165,6 +165,32 @@ final class SchemaPolicySpec
     assertLedger(orders)
   }
 
+  test("under fail, a file of CSV without a column of its table is refused, by its name") {
+    val orders = fileSource(schema = Some("on_missing_column: fail"))
+    drop(orders, "a.csv", "id,name\n1,ann\n")
+    ingested(launch(orders))
+
+    // Another file of the batch has the column: the file that does not is refused all the same.
+    drop(orders, "b.csv", "id,name\n2,bea\n")
+    drop(orders, "c.csv", "id\n3\n")
+    val refused = launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case other => fail(s"a file without the column was let through: $other")
+    }
+    refused should include("the column name of the table is not in the file ")
+    refused should include("c.csv, and the policy of the source takes no column missing")
+    refused should not include "b.csv"
+    batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
+    tableVersion(orders) shouldBe 0L
+
+    // Under null, the batch is written, and the column of the file that lacks it has nothing.
+    val padding = withSchema(orders, "on_missing_column: \"null\"", "csv", rejected = None)
+    ingested(launch(padding)).batch shouldBe batchId(orders, 2)
+    bronzeOf(padding, "id", "name") shouldBe
+      Seq(Seq("1", "ann"), Seq("2", "bea"), Seq("3", null))
+    assertLedger(padding, orders)
+  }
+
   /** A file of Parquet of a source, written by Spark, changed an hour ago. */
   private def dropParquet(of: Source, name: String, rows: org.apache.spark.sql.DataFrame): Unit = {
     val written = java.nio.file.Files.createTempDirectory("parquet-")
