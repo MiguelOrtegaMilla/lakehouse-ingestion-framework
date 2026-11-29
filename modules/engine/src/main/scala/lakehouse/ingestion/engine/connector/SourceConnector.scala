@@ -9,8 +9,8 @@ import io.circe.Json
 import lakehouse.ingestion.core.config.{ConnectorConfig, ConnectorKind, RelativePath, Source}
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.core.watermark.BackfillRange
-import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.failure.RunFailedException
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
 /**
@@ -339,14 +339,41 @@ sealed trait ReadResult {
 
   /**
    * What the rows were read from, part by part, as the schema policy of the source holds them
-   * to their table (`SchemaDecision.Part`, ADR-0025 §7): each with what it is, for the messages
+   * to their table (`ReadResult.Part`, ADR-0025 §7): each with what it is, for the messages
    * ("the file shop/orders/a.json"), and the columns of the source that it has, under their names
    * in `rows`. None, for rows that are one part: the writer takes them as the read of their batch.
    */
-  def parts: Vector[SchemaDecision.Part]
+  def parts: Vector[ReadResult.Part]
 }
 
 object ReadResult {
+
+  /**
+   * A part of a read: a schema, and what the part is, for the messages. The schema policy of a
+   * source holds each part to its table (`SchemaDecision`, ADR-0025 §7), so a connector says how
+   * the rows of each part have its columns.
+   */
+  sealed trait Part {
+    def label: String
+    def schema: StructType
+  }
+
+  object Part {
+
+    /**
+     * Each row has every column of it: a table of a database, a file of Parquet, the files of
+     * CSV under one header.
+     */
+    final case class Whole(label: String, schema: StructType) extends Part
+
+    /**
+     * Each record has some of its columns: the records of JSON. No record has two of them that
+     * are to be one, which the read makes sure of: it sets apart one with two that differ only
+     * in their case (ADR-0025 §6), and fails its batch for one with two names of one rename (§5).
+     * The columns are in the order in which the records first have them.
+     */
+    final case class Sparse(label: String, schema: StructType) extends Part
+  }
 
   /**
    * Rows that Spark holds apart from the source: going over them again asks the source for
@@ -365,7 +392,7 @@ object ReadResult {
   final case class Kept(
       rows: DataFrame,
       unparsed: Option[DataFrame],
-      parts: Vector[SchemaDecision.Part] = Vector.empty
+      parts: Vector[ReadResult.Part] = Vector.empty
   ) extends ReadResult
 
   /**
@@ -389,7 +416,7 @@ object ReadResult {
   final case class OnePass(
       rows: DataFrame,
       probe: DataFrame,
-      parts: Vector[SchemaDecision.Part] = Vector.empty
+      parts: Vector[ReadResult.Part] = Vector.empty
   ) extends ReadResult
 
   /** The column of an unparsed record that has its text, as it was in the source. */

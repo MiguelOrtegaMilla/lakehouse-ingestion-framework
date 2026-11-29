@@ -15,7 +15,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column => SparkColumn, DataFrame}
-import lakehouse.ingestion.engine.bronze.SchemaDecision.Part
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import org.apache.spark.sql.functions.{coalesce, col, lit, struct, to_json, when}
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 

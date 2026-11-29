@@ -8,6 +8,7 @@ import scala.collection.mutable
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy}
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.delta.{DeltaNames, SchemaChange}
 import org.apache.spark.sql.types._
 
@@ -15,7 +16,7 @@ import org.apache.spark.sql.types._
  * The schema policy of a source as a function with no I/O (ADR-0025): what the rows of a batch
  * are to be in their table, or every reason why the table does not take them.
  *
- * It is given the parts of a read, in the order of its plan; the schema of the table, if there is
+ * It is given the parts of a read (`ReadResult.Part`), in the order of its plan; the schema of the table, if there is
  * one; and the policy of the source. It is made at each attempt of a write, against the snapshot
  * on which the write commits (ADR-0025 §1, §10), and gives the same for the same three.
  *
@@ -44,29 +45,6 @@ import org.apache.spark.sql.types._
  * none writes nothing (ADR-0025 §11).
  */
 object SchemaDecision {
-
-  /** A part of a read: a schema, and what the part is, for the messages. */
-  sealed trait Part {
-    def label: String
-    def schema: StructType
-  }
-
-  object Part {
-
-    /**
-     * Each row has every column of it: a table of a database, a file of Parquet, the files of
-     * CSV under one header.
-     */
-    final case class Whole(label: String, schema: StructType) extends Part
-
-    /**
-     * Each record has some of its columns: the records of JSON. No record has two of them that
-     * are to be one, which the read makes sure of: it sets apart one with two that differ only
-     * in their case (ADR-0025 §6), and fails its batch for one with two names of one rename (§5).
-     * The columns are in the order in which the records first have them.
-     */
-    final case class Sparse(label: String, schema: StructType) extends Part
-  }
 
   /**
    * A column of the rows as they are written.

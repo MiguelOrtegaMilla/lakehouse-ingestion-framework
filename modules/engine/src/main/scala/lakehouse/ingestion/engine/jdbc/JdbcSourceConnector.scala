@@ -280,7 +280,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     ReadResult.OnePass(
       all,
       probe = rows(fetch = 1),
-      parts = Vector(SchemaDecision.Part.Whole(s"the table ${config.table}", all.schema))
+      parts = Vector(ReadResult.Part.Whole(s"the table ${config.table}", all.schema))
     )
   }
 
@@ -401,7 +401,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     // built P9.8): a batch planned of a table that Bronze cannot keep would wait for a rename.
     val asWritten = StructType(columns.map(column => StructField(column.name, StringType)))
     val names = SchemaDecision.namesOf(
-      Seq(SchemaDecision.Part.Whole(s"the table ${config.table}", asWritten)),
+      Seq(ReadResult.Part.Whole(s"the table ${config.table}", asWritten)),
       source.schema
     )
     if (names.nonEmpty)

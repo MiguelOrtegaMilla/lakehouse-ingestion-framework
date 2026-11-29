@@ -6,6 +6,7 @@ import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColum
 import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SchemaPolicy, SqlIdentifier}
 import lakehouse.ingestion.engine.bronze.SchemaDecision.Reason._
 import lakehouse.ingestion.engine.bronze.SchemaDecision._
+import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.delta.SchemaChange
 import org.apache.spark.sql.types._
 import org.scalatest.funsuite.AnyFunSuite

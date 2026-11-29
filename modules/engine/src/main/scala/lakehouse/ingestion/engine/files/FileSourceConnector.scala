@@ -491,7 +491,7 @@ final class FileSourceConnector(
    * once, case aside, under the first spelling that the plan has (the first file of the plan that
    * has it, and in it the first record), in the order in which the records first have them. Its
    * value is that of whichever spelling a record has. Each file is a part of the read whose
-   * records each have some of its columns (`SchemaDecision.Part.Sparse`), with the names as the
+   * records each have some of its columns (`ReadResult.Part.Sparse`), with the names as the
    * file has them, for the decision of the write, which takes the spelling of the table where
    * there is one.
    *
@@ -557,7 +557,7 @@ final class FileSourceConnector(
         col(s"$Look.detail").as(ReadResult.ErrorDetail)
       )
     val parts = ofEachFile.map { case (file, names) =>
-      SchemaDecision.Part.Sparse(
+      ReadResult.Part.Sparse(
         s"the file $file",
         StructType(names.map(inTheirNames).distinct.map(StructField(_, StringType)))
       )
@@ -909,7 +909,7 @@ final class FileSourceConnector(
       val ofTheSource = group.read.schema.fields.toSeq
         .filterNot(field => Set(Unparsed, NoColumn)(field.name))
         .map(field => field.copy(name = nameOf(field.name)))
-      withFile -> SchemaDecision.Part.Whole(labelOf(group.files), StructType(ofTheSource))
+      withFile -> ReadResult.Part.Whole(labelOf(group.files), StructType(ofTheSource))
     }
     // The groups joined by name, case aside: a file without a column has nothing in it. The
     // columns of the source first, in the order in which the groups first have them.
@@ -1125,7 +1125,7 @@ object FileSourceConnector {
       rows: DataFrame,
       placeholder: Option[String],
       apart: Option[DataFrame] = None,
-      parts: Vector[SchemaDecision.Part] = Vector.empty
+      parts: Vector[ReadResult.Part] = Vector.empty
   )
 
   /**
