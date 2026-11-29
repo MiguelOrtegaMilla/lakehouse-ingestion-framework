@@ -192,10 +192,9 @@ final class PostgresRegistryMaintenance(
 object PostgresRegistryMaintenance {
 
   // SQL text is constant: values go in as bind parameters only (ADR-0013 §1).
-  private val Columns = "version, temp_path, complete, writer_instance, run_id"
 
   private val Unfinished =
-    s"""SELECT $Columns FROM delta_coordination.commit_entry
+    s"""SELECT ${PostgresCoordinationStore.EntryColumns} FROM delta_coordination.commit_entry
        |WHERE table_uri = ? AND NOT complete ORDER BY version""".stripMargin
 
   private val Adopt =
@@ -204,7 +203,7 @@ object PostgresRegistryMaintenance {
       |ON CONFLICT DO NOTHING""".stripMargin
 
   private val Contradicted =
-    s"""SELECT $Columns FROM delta_coordination.commit_entry
+    s"""SELECT ${PostgresCoordinationStore.EntryColumns} FROM delta_coordination.commit_entry
        |WHERE table_uri = ? AND (version > ? OR NOT complete) ORDER BY version""".stripMargin
 
   // The id that is recorded stays unless another is given. The generation is the next one: the

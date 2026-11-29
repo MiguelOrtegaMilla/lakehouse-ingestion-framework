@@ -83,18 +83,35 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
             case None if registration.generation != claim.generation =>
               TakeResult.RegistrationChanged
             case None =>
-              entries += key -> CommitEntry(
-                claim.table,
-                claim.version,
-                claim.tempPath,
-                complete = false,
-                claim.writerInstance,
-                claim.runId
-              )
-              TakeResult.Taken
+              changedSinceBase(claim) match {
+                case Some(version) => TakeResult.ChangedSinceBase(version)
+                case None =>
+                  entries += key -> CommitEntry(
+                    claim.table,
+                    claim.version,
+                    claim.tempPath,
+                    complete = false,
+                    claim.writerInstance,
+                    claim.runId,
+                    changesMetadata = Some(claim.changesMetadata),
+                    basedOn = claim.base
+                  )
+                  TakeResult.Taken
+              }
           }
       }
   }
+
+  /**
+   * The first version between the base of a claim and its version whose entry does not say
+   * that its commit leaves the metadata and the protocol as they are. Called under the lock.
+   */
+  private def changedSinceBase(claim: Claim): Option[Long] =
+    claim.base.flatMap { base =>
+      (base + 1 until claim.version).find { version =>
+        !entries.get((claim.table, version)).flatMap(_.changesMetadata).contains(false)
+      }
+    }
 
   override def announce(epoch: WriterEpoch): Long = synchronized {
     val inForce = math.max(epochs.getOrElse(epoch.key, 0L), epoch.epoch)

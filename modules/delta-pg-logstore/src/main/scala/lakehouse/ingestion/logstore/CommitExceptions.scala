@@ -76,6 +76,32 @@ final class EpochNotInForceException(
     )
 
 /**
+ * What the writer commits was shaped against a version of the table, its base, and a commit
+ * after that version may have changed the metadata or the protocol of the table (ADR-0026).
+ * Nothing was committed, and no version was taken.
+ *
+ * It is not the exception that Delta answers by trying the next version: the next would be
+ * refused too, since what is after the base does not change. Nor is it a refusal of the table,
+ * or of the writer: what the writer commits is to be shaped again, against the table as it is
+ * now, and committed with that version as its base.
+ *
+ * @param base the version that what the writer commits was shaped against, or -1
+ * @param changedAt the first version after the base that may have changed the table: its entry
+ *   says so, says nothing (an entry from before the registry recorded it), or is not there
+ */
+final class TableChangedSinceBaseException(
+    val table: TableUri,
+    val version: Long,
+    val base: Long,
+    val changedAt: Long
+) extends IOException(
+      s"version $version of $table was not committed: what it commits was shaped against " +
+        s"version $base, and the commit of version $changedAt may have changed the metadata or " +
+        "the protocol of the table since (its entry says so, says nothing, or is not there). " +
+        "It is to be shaped again against the table as it is now"
+    )
+
+/**
  * The commit took its version and its file could not be given its name (ADR-0017). The commit
  * will appear: the next reader or writer of the table publishes it. The caller must therefore
  * not assume that it failed, and has to look at the table before writing the same data again.

@@ -36,10 +36,11 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
 
   private val Register =
     "INSERT INTO delta_coordination.coordinated_table (table_uri, registered_version) VALUES (?, ?)"
+  // As the commit path takes a version since V6: saying what its commit may change.
   private val TakeVersion =
     """INSERT INTO delta_coordination.commit_entry
-      |  (table_uri, version, temp_path, writer_instance, generation)
-      |VALUES (?, ?, ?, ?, ?)""".stripMargin
+      |  (table_uri, version, temp_path, writer_instance, generation, changes_metadata)
+      |VALUES (?, ?, ?, ?, ?, false)""".stripMargin
   private val NewGeneration =
     "UPDATE delta_coordination.coordinated_table SET generation = DEFAULT WHERE table_uri = ?"
   private val TakeVersionIfFree = s"$TakeVersion ON CONFLICT DO NOTHING"
@@ -50,11 +51,11 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     """INSERT INTO delta_coordination.table_taint (table_uri, reason) VALUES (?, ?)
       |ON CONFLICT DO NOTHING""".stripMargin
 
-  test("the migrations build version 5 of the schema, and applying them again changes nothing") {
+  test("the migrations build version 6 of the schema, and applying them again changes nothing") {
     CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 0
 
     as(CommitPath) { c =>
-      query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe Seq(Seq("5"))
+      query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe Seq(Seq("6"))
     }
     Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
       val owners = query(
@@ -277,8 +278,9 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     val table = "file:/lake/epochs"
     val withEpoch =
       """INSERT INTO delta_coordination.commit_entry
-        |  (table_uri, version, temp_path, writer_instance, generation, epoch_key, epoch)
-        |VALUES (?, ?, ?, 'host:1:app', ?, ?, ?)""".stripMargin
+        |  (table_uri, version, temp_path, writer_instance, generation, epoch_key, epoch,
+        |   changes_metadata)
+        |VALUES (?, ?, ?, 'host:1:app', ?, ?, ?, false)""".stripMargin
     as(CommitPath) { c =>
       update(c, Register, table, Long.box(-1))
       val generation = generationOf(c, table)
@@ -302,6 +304,30 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     }
   }
 
+  test("an entry says what its commit may change, and names a base before it, or none") {
+    val table = "file:/lake/bases"
+    val take =
+      """INSERT INTO delta_coordination.commit_entry
+        |  (table_uri, version, temp_path, writer_instance, generation, changes_metadata, based_on)
+        |VALUES (?, ?, ?, 'host:1:app', ?, ?, ?)""".stripMargin
+    as(CommitPath) { c =>
+      update(c, Register, table, Long.box(-1))
+      val generation = generationOf(c, table)
+      def taking(version: Long, changes: java.lang.Boolean, base: java.lang.Long) =
+        update(c, take, table, Long.box(version), s".tmp/$version", generation, changes, base)
+
+      taking(0L, true, Long.box(-1L)) shouldBe 1
+      taking(1L, false, null) shouldBe 1
+      taking(2L, false, Long.box(1L)) shouldBe 1
+      // A base is a version before the entry's, or -1.
+      sqlState(taking(3L, false, Long.box(3L))) shouldBe CheckViolation
+      sqlState(taking(3L, false, Long.box(-2L))) shouldBe CheckViolation
+      // An entry that says nothing of what its commit may change is refused from V6 on: what a
+      // LogStore of the version before writes, if it still runs once V6 is applied.
+      sqlState(taking(3L, null, null)) shouldBe CheckViolation
+    }
+  }
+
   test("the commit path cannot delete, rewrite, define, or read outside its tables") {
     val denied = Seq(
       // No deletes: a defect on the commit path cannot erase a commit, a registration or a taint.
@@ -319,6 +345,9 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
       // force is not forgotten, nor moved to another key.
       "UPDATE delta_coordination.commit_entry SET epoch = 9",
       "UPDATE delta_coordination.commit_entry SET epoch_key = 'other'",
+      // What a commit may change, and the base that it named, are said once (since V6).
+      "UPDATE delta_coordination.commit_entry SET changes_metadata = false",
+      "UPDATE delta_coordination.commit_entry SET based_on = NULL",
       "DELETE FROM delta_coordination.writer_epoch",
       "TRUNCATE delta_coordination.writer_epoch",
       "UPDATE delta_coordination.writer_epoch SET epoch_key = 'other'",

@@ -255,6 +255,90 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.store.calls.count(_ == Take) shouldBe 3 // the creation, and this commit twice
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // What a commit may change, and the base that it names (ADR-0026)
+  // ---------------------------------------------------------------------------------------------
+
+  test("every entry says whether its commit may change the metadata or the protocol") {
+    val lake = new Lake().withCommits(last = 1)
+    val withRowTracking = Seq(
+      """{"commitInfo":{"operation":"WRITE"}}""",
+      """{"txn":{"appId":"sales.orders","version":2}}""",
+      """{"domainMetadata":{"domain":"delta.rowTracking","configuration":"{}","removed":false}}""",
+      """{"add":{"path":"part-2.parquet","dataChange":true}}"""
+    )
+    lake.commit(2)(withRowTracking)
+    lake.commit(3)(append(3) :+ """{"metaData":{"id":"5a0d1a66","configuration":{}}}""")
+    lake.commit(4)(append(4) :+ """{"protocol":{"minReaderVersion":3,"minWriterVersion":7}}""")
+    lake.commit(5)(append(5) :+ """{"anActionOfALaterDelta":{}}""")
+
+    (0L to 5L).map(lake.entry(_).value.changesMetadata) shouldBe
+      Seq(true, false, false, true, true, true).map(Some(_))
+    // Written as they were given, whatever they say.
+    lake.committed(2) shouldBe withRowTracking
+    (0L to 5L).map(lake.entry(_).value.basedOn) shouldBe Seq.fill(6)(None)
+  }
+
+  test("a commit that names its base is written where nothing after the base changed the table") {
+    val lake = new Lake
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.basedOn(-1L)(lake.commit(0)(Creation))
+    lake.commit(1)(append(1))
+    lake.commit(2)(append(2))
+    run.basedOn(0L)(lake.commit(3)(append(3)))
+
+    lake.committed(3) shouldBe append(3)
+    lake.entry(0).value.basedOn shouldBe Some(-1L)
+    lake.entry(3).value.basedOn shouldBe Some(0L)
+    lake.entry(3).value.runId shouldBe Some(run.runId)
+  }
+
+  test("a commit whose base is before a change of the table is refused, once, and leaves nothing") {
+    val lake = new Lake().withCommits(last = 1)
+    // Another writer adds a column after this one shaped its rows against version 1.
+    lake.commit(2)(append(2) :+ """{"metaData":{"id":"5a0d1a66","configuration":{}}}""")
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
+
+    val refused =
+      the[TableChangedSinceBaseException] thrownBy run.basedOn(1L)(lake.commit(3)(append(3)))
+
+    refused.table shouldBe lake.table
+    (refused.version, refused.base, refused.changedAt) shouldBe ((3L, 1L, 2L))
+    refused.getMessage should include("shaped against version 1")
+    refused.getMessage should include("the commit of version 2 may have changed")
+    // Not the exception that Delta answers by trying the next version, which would be refused
+    // too, nor a refusal of the table or of the writer.
+    refused should not be a[FileAlreadyExistsException]
+    refused should not be a[WriteRefusedException]
+    refused should not be an[EpochNotInForceException]
+    // An answer of the store, asked once, and no version lost to another writer.
+    lake.store.calls.count(_ == Take) - takesBefore shouldBe 1
+    run.contention shouldBe 0L
+    Files.exists(lake.commitFile(3)) shouldBe false
+    lake.entry(3) shouldBe None
+    lake.temps shouldBe tempsBefore
+
+    // Shaped again against the table as it is now, the commit is written.
+    run.basedOn(2L)(lake.commit(3)(append(3)))
+    lake.committed(3) shouldBe append(3)
+    lake.entry(3).value.basedOn shouldBe Some(2L)
+  }
+
+  test("a commit with a base is held to a commit of a writer that names none, and of no run") {
+    val lake = new Lake().withCommits(last = 0)
+    // An operator's ALTER: no context, no base, and a change of the table all the same.
+    lake.commit(1)(Seq("""{"commitInfo":{"operation":"SET TBLPROPERTIES"}}""") ++ Creation.tail)
+
+    val run = CommitContext.forRun(UUID.randomUUID())
+    an[TableChangedSinceBaseException] should be thrownBy
+      run.basedOn(0L)(lake.commit(2)(append(2)))
+    // A writer that names no base is held to none.
+    run.attribute(lake.commit(2)(append(2)))
+    lake.committed(2) shouldBe append(2)
+  }
+
   test("F9: a table deleted and created again at its path is refused until its registry is reset") {
     val lake = new Lake().withCommits(last = 2)
     val entriesBefore = (0L to 2L).map(lake.entry)

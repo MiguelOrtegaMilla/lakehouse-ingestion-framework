@@ -15,6 +15,13 @@ import java.util.UUID
  * @param epoch the epoch that the writer commits under, if it said one (ADR-0019). The version
  *   is given only while that epoch is the one in force under its key. A claim that names none
  *   is held to none.
+ * @param base the version of the table that what the writer commits was shaped against, or -1
+ *   where there was no table, if it said one (ADR-0026). The version is given only where no
+ *   commit after the base may have changed the metadata or the protocol of the table. A claim
+ *   that names none is held to none.
+ * @param changesMetadata whether the commit may change the metadata or the protocol of the
+ *   table, as its lines say (`CommitLines`): what a claim with a base after it is held to. A
+ *   claim that does not say is taken to (fail closed).
  */
 final case class Claim(
     table: TableUri,
@@ -23,11 +30,19 @@ final case class Claim(
     writerInstance: String,
     runId: Option[UUID],
     generation: Long,
-    epoch: Option[WriterEpoch] = None
+    epoch: Option[WriterEpoch] = None,
+    base: Option[Long] = None,
+    changesMetadata: Boolean = true
 ) {
   require(version >= 0, s"a commit version cannot be negative: $version")
   require(tempPath.nonEmpty, "a claim needs the path of its temporary file")
   require(writerInstance.nonEmpty, "a claim needs the instance that makes it")
+  base.foreach { named =>
+    require(
+      named >= -1 && named < version,
+      s"the base of a commit is a version before it, or -1: $named, for version $version"
+    )
+  }
 }
 
 /**
@@ -37,6 +52,10 @@ final case class Claim(
  * publishes `tempPath` as the commit file.
  *
  * @param complete the commit file is published and that was acknowledged
+ * @param changesMetadata whether the commit may change the metadata or the protocol of the
+ *   table (ADR-0026); none, for an entry made before the registry recorded it, which is taken
+ *   as one that may
+ * @param basedOn the base that the commit named; none, if it named none
  */
 final case class CommitEntry(
     table: TableUri,
@@ -44,5 +63,7 @@ final case class CommitEntry(
     tempPath: String,
     complete: Boolean,
     writerInstance: String,
-    runId: Option[UUID]
+    runId: Option[UUID],
+    changesMetadata: Option[Boolean],
+    basedOn: Option[Long]
 )

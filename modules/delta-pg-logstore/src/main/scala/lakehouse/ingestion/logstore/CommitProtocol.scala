@@ -72,6 +72,9 @@ final private[logstore] class CommitProtocol(
    * @param target the commit file, as Delta named it
    * @param context the run the calling thread commits for, if it said so: its id goes into the
    *   entry, and it is told of each version lost (ADR-0004 §3.7)
+   * @param base the version that what is committed was shaped against, if the thread named one
+   *   (ADR-0026): the claim takes its version only where no commit after it may have changed
+   *   the metadata or the protocol of the table
    * @throws java.nio.file.FileAlreadyExistsException the version belongs to another writer.
    *   It is the one exception Delta answers by checking for conflicts and trying the next
    *   version (ADR-0004 §8, item 2).
@@ -80,6 +83,8 @@ final private[logstore] class CommitProtocol(
    *   this writer had looked at it
    * @throws EpochNotInForceException the context names an epoch, and it is not the one in force
    *   under its key: the writer has lost its turn (ADR-0019). Nothing was committed
+   * @throws TableChangedSinceBaseException a commit after `base` may have changed the table:
+   *   what is committed is to be shaped again. Nothing was committed
    * @throws CommitMissingException the commit before this one is recorded as published, and
    *   its file is not in the log
    * @throws CommitPublicationPendingException the version is this writer's, and its file
@@ -93,7 +98,8 @@ final private[logstore] class CommitProtocol(
       version: Long,
       target: Path,
       actions: Iterator[String],
-      context: Option[CommitContext]
+      context: Option[CommitContext],
+      base: Option[Long]
   ): Unit = {
     // Not the mutual exclusion, which is the entry. It spares a temporary file and an INSERT
     // when the version is plainly gone.
@@ -101,17 +107,23 @@ final private[logstore] class CommitProtocol(
 
     val (registration, lines) = admit(log, version, actions, context)
 
+    val tempPath = tempPathFor(target)
+    val temp = log.tempFile(tempPath)
+    // What the commit may change is read from its lines as they are written, for every commit:
+    // a writer that names a base is held to the commits of those that name none too.
+    val marking = new CommitLines.Marking(lines)
+    log.storage.writeTemp(temp, marking)
     val claim = Claim(
       log.table,
       version,
-      tempPathFor(target),
+      tempPath,
       writerInstance,
       context.map(_.runId),
       registration.generation,
-      context.flatMap(_.epoch)
+      context.flatMap(_.epoch),
+      base,
+      marking.changesMetadata
     )
-    val temp = log.tempFile(claim.tempPath)
-    log.storage.writeTemp(temp, lines)
     hooks.at(FaultPoint.BeforeInsert)
 
     // Repeated when it fails, because a lost reply says nothing about the INSERT. The claim's
@@ -127,7 +139,9 @@ final private[logstore] class CommitProtocol(
           claim.tempPath,
           complete = false,
           writerInstance,
-          claim.runId
+          claim.runId,
+          Some(claim.changesMetadata),
+          claim.base
         )
         val published =
           try publish(log, entry, target)
@@ -166,6 +180,16 @@ final private[logstore] class CommitProtocol(
           )
         }
         throw new EpochNotInForceException(log.table, version, epoch, inForce)
+
+      // An answer too. The next version would be refused for the same commit, so it is not
+      // the exception that has Delta try it, and nothing is lost to another writer.
+      case TakeResult.ChangedSinceBase(changedAt) =>
+        discard(log, temp)
+        // A claim has a base only from a thread that named one.
+        val named = claim.base.getOrElse {
+          throw new IllegalStateException(s"a claim that names no base was refused for one: $claim")
+        }
+        throw new TableChangedSinceBaseException(log.table, version, named, changedAt)
     }
   }
 

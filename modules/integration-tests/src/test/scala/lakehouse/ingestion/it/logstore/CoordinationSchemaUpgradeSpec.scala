@@ -1,12 +1,13 @@
 package lakehouse.ingestion.it.logstore
 
-import java.sql.Connection
+import java.sql.{Connection, SQLException}
 
 import scala.util.Using
 
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, CoordinationSchema, CoordinationStores}
 import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable}
 import lakehouse.ingestion.logstore.coordination.{
+  CoordinationStore,
   MaintenanceRequest,
   PostgresCoordinationStore,
   PostgresRegistryMaintenance,
@@ -23,7 +24,8 @@ import org.scalatest.matchers.should.Matchers
 /**
  * The coordination schema upgraded under a registry that is in use: tables and entries made by
  * version 2 of the schema, then migration V3 (the generation of a registration, ADR-0004 §3.5)
- * and migration V4 (the epoch of a writer, ADR-0019).
+ * and migration V4 (the epoch of a writer, ADR-0019); and entries made by version 5, then
+ * migration V6 (what a commit may change, and the base that it names, ADR-0026).
  * `CoordinationSchemaSpec` has the schema as the migrations build it on an empty database.
  */
 final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
@@ -31,6 +33,8 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
   private lazy val pg = BootstrappedPostgres.start()
 
   private val asked = MaintenanceRequest("ops.oncall", "its log was looked at, and it is right")
+
+  private val CheckViolation = "23514"
 
   override def afterAll(): Unit = pg.stop()
 
@@ -71,12 +75,47 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
     table
   }
 
+  /**
+   * A table with complete entries for versions 0 and 1 and a taken version 2, as V5 stored them:
+   * with the generation of the registration, and nothing of what each commit may change.
+   *
+   * @return the table, and the temporary path of version 2
+   */
+  private def tableOfVersion5(c: Connection): (TableUri, String) = {
+    val table = newTable()
+    update(
+      c,
+      "INSERT INTO delta_coordination.coordinated_table (table_uri, registered_version) " +
+        "VALUES (?, -1)",
+      table.value
+    ) shouldBe 1
+    (0L to 2L).foreach { version =>
+      update(c, TakeOfVersion5, Long.box(version), tempOfVersion5(version), table.value) shouldBe 1
+    }
+    update(
+      c,
+      "UPDATE delta_coordination.commit_entry SET complete = true, completed_at = now() " +
+        "WHERE table_uri = ? AND version < 2",
+      table.value
+    ) shouldBe 2
+    (table, tempOfVersion5(2L))
+  }
+
+  private def tempOfVersion5(version: Long): String = s".tmp/$version.json.of-version-5"
+
+  /** The INSERT that the commit path of version 5 took a version with. */
+  private val TakeOfVersion5 =
+    """INSERT INTO delta_coordination.commit_entry
+      |  (table_uri, version, temp_path, writer_instance, generation)
+      |SELECT table_uri, ?, ?, 'host:1:app', generation
+      |FROM delta_coordination.coordinated_table WHERE table_uri = ?""".stripMargin
+
   test("V3 gives the registrations and entries of version 2 their generations, and they go on") {
     CoordinationSchema.migrate(pg, upTo = "2").migrationsExecuted shouldBe 2
     val (one, other) = asCommitPath(c => (tableOfVersion2(c), tableOfVersion2(c)))
 
-    // V3, and V4 and V5 on top of it: the store works with the schema that it was built for.
-    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 3
+    // V3, and V4 to V6 on top of it: the store works with the schema that it was built for.
+    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 4
 
     val commitPath = CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)
     val operator = CoordinationStores.settings(
@@ -132,4 +171,45 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
       store.take(claim(store, other, 6L)) shouldBe TakeResult.Taken
     }
   }
+
+  test(
+    "V6: an entry of before says nothing, a claim with a base after it is refused once, and taken shaped again"
+  ) {
+    CoordinationSchema.drop(pg)
+    CoordinationSchema.migrate(pg, upTo = "5").migrationsExecuted shouldBe 5
+    val (table, takenAtVersion5) = asCommitPath(tableOfVersion5)
+
+    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 1
+
+    val commitPath = CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)
+    Using.resource(new PostgresCoordinationStore(commitPath)) { store =>
+      // What the commits of then may change is not known: their entries say nothing.
+      (0L to 2L).map(store.entry(table, _).map(_.changesMetadata)) shouldBe Seq.fill(3)(Some(None))
+      // The entry that was taken and not finished is finished now, as any other is.
+      store.complete(table, 2L, takenAtVersion5) shouldBe true
+
+      // The first writer that names a base after the migration, against version 1: version 2
+      // may have changed the table. It is refused, and takes nothing.
+      store.take(claimOf(store, table, 3L, base = 1L)) shouldBe TakeResult.ChangedSinceBase(2L)
+      store.entry(table, 3L) shouldBe None
+      // Shaped again, against the table as it is now: taken. And from there on the entries say
+      // what their commits may change, and the next writer is held to them alone.
+      store.take(claimOf(store, table, 3L, base = 2L)) shouldBe TakeResult.Taken
+      store.take(claimOf(store, table, 4L, base = 2L)) shouldBe TakeResult.Taken
+      store.entry(table, 3L).map(e => (e.changesMetadata, e.basedOn)) shouldBe
+        Some((Some(false), Some(2L)))
+    }
+
+    // A LogStore of version 5 that is still running once V6 is applied takes no version: its
+    // INSERT says nothing of what its commit may change, and is refused (ADR-0026).
+    val refused = intercept[SQLException] {
+      asCommitPath(update(_, TakeOfVersion5, Long.box(5L), tempOfVersion5(5L), table.value))
+    }
+    refused.getSQLState shouldBe CheckViolation
+    refused.getMessage should include("changes_metadata_said")
+  }
+
+  /** A claim of a writer that read the registration just now, and whose commit is an append. */
+  private def claimOf(store: CoordinationStore, table: TableUri, version: Long, base: Long) =
+    claim(store, table, version).copy(base = Some(base), changesMetadata = false)
 }
