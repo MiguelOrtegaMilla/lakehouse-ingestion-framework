@@ -243,31 +243,37 @@ final class CommitContextSpec extends AnyFunSuite with Matchers with LakeFixture
     run.contention shouldBe writers.toLong
   }
 
+  /** The base of the calling thread, as the table and the version that its block names. */
+  private def base: Option[(String, Long)] =
+    CommitContext.currentBase.map(b => (b.table, b.version))
+
   test("a base is named by the block that enters the context with it, on its thread alone") {
     val run = newRun()
 
-    CommitContext.currentBase shouldBe None
-    run.basedOn(4L) {
+    base shouldBe None
+    run.basedOn("/lake/orders", 4L) {
       CommitContext.current shouldBe Some(run)
-      CommitContext.currentBase shouldBe Some(4L)
+      base shouldBe Some(("/lake/orders", 4L))
       // A block of the same context, or of another, without a base: its commits name none.
-      run.attribute(CommitContext.currentBase) shouldBe None
-      newRun().basedOn(7L)(CommitContext.currentBase) shouldBe Some(7L)
-      CommitContext.currentBase shouldBe Some(4L)
+      run.attribute(base) shouldBe None
+      newRun().basedOn("/lake/returns", 7L)(base) shouldBe Some(("/lake/returns", 7L))
+      base shouldBe Some(("/lake/orders", 4L))
       // A thread started in the block is in no context, and names no base.
-      Concurrently.atOnce(Seq(1))(_ => CommitContext.currentBase) shouldBe Seq(None)
+      Concurrently.atOnce(Seq(1))(_ => base) shouldBe Seq(None)
     }
-    CommitContext.currentBase shouldBe None
+    base shouldBe None
     CommitContext.current shouldBe None
 
     // Also when the block fails.
-    an[IOException] should be thrownBy run.basedOn(4L)(throw new IOException("failed"))
-    CommitContext.currentBase shouldBe None
+    an[IOException] should be thrownBy run.basedOn("/lake/orders", 4L)(
+      throw new IOException("failed")
+    )
+    base shouldBe None
   }
 
   test("a base is a version of the table, or -1 where there was no table") {
-    an[IllegalArgumentException] should be thrownBy newRun().basedOn(-2L)(())
-    newRun().basedOn(-1L)(CommitContext.currentBase) shouldBe Some(-1L)
+    an[IllegalArgumentException] should be thrownBy newRun().basedOn("/lake/orders", -2L)(())
+    newRun().basedOn("/lake/orders", -1L)(base) shouldBe Some(("/lake/orders", -1L))
   }
 
   test("a context needs its run") {

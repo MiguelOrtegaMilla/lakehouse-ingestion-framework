@@ -283,10 +283,10 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     val lake = new Lake
     val run = CommitContext.forRun(UUID.randomUUID())
 
-    run.basedOn(-1L)(lake.commit(0)(Creation))
+    run.basedOn(lake.location, -1L)(lake.commit(0)(Creation))
     lake.commit(1)(append(1))
     lake.commit(2)(append(2))
-    run.basedOn(0L)(lake.commit(3)(append(3)))
+    run.basedOn(lake.location, 0L)(lake.commit(3)(append(3)))
 
     lake.committed(3) shouldBe append(3)
     lake.entry(0).value.basedOn shouldBe Some(-1L)
@@ -302,7 +302,9 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
 
     val refused =
-      the[TableChangedSinceBaseException] thrownBy run.basedOn(1L)(lake.commit(3)(append(3)))
+      the[TableChangedSinceBaseException] thrownBy run.basedOn(lake.location, 1L)(
+        lake.commit(3)(append(3))
+      )
 
     refused.table shouldBe lake.table
     (refused.version, refused.base, refused.changedAt) shouldBe ((3L, 1L, 2L))
@@ -321,7 +323,7 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.temps shouldBe tempsBefore
 
     // Shaped again against the table as it is now, the commit is written.
-    run.basedOn(2L)(lake.commit(3)(append(3)))
+    run.basedOn(lake.location, 2L)(lake.commit(3)(append(3)))
     lake.committed(3) shouldBe append(3)
     lake.entry(3).value.basedOn shouldBe Some(2L)
   }
@@ -333,10 +335,74 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
 
     val run = CommitContext.forRun(UUID.randomUUID())
     an[TableChangedSinceBaseException] should be thrownBy
-      run.basedOn(0L)(lake.commit(2)(append(2)))
+      run.basedOn(lake.location, 0L)(lake.commit(2)(append(2)))
     // A writer that names no base is held to none.
     run.attribute(lake.commit(2)(append(2)))
     lake.committed(2) shouldBe append(2)
+  }
+
+  test("a base is of its table: a commit of another table in its block names none") {
+    val orders = new Lake().withCommits(last = 0)
+    val returns = new Lake().withCommits(last = 0)
+    // The other table changed after its version 0, which a commit based on 0 is refused for.
+    returns.commit(1)(append(1) :+ ChangeOfMetadata)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.basedOn(orders.location, 0L) {
+      returns.commit(2)(append(2))
+      orders.commit(1)(append(1))
+    }
+
+    returns.committed(2) shouldBe append(2)
+    returns.entry(2).value.basedOn shouldBe None
+    // The run's all the same.
+    returns.entry(2).value.runId shouldBe Some(run.runId)
+    orders.entry(1).value.basedOn shouldBe Some(0L)
+  }
+
+  test("a base is spent by the first commit of its table in its block: a later one names none") {
+    val lake = new Lake().withCommits(last = 1)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.basedOn(lake.location, 1L) {
+      // The commit of the write, which changes the table; and one that Delta makes after it in
+      // the same operation, as a compaction, of the table as that commit left it.
+      lake.commit(2)(append(2) :+ ChangeOfMetadata)
+      lake.commit(3)(append(3))
+    }
+
+    lake.entry(2).value.basedOn shouldBe Some(1L)
+    lake.committed(3) shouldBe append(3)
+    lake.entry(3).value.basedOn shouldBe None
+    lake.entry(3).value.runId shouldBe Some(run.runId)
+  }
+
+  test("a version lost to another writer does not spend the base: the next version names it") {
+    val lake = new Lake().withCommits(last = 1)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.basedOn(lake.location, 0L) {
+      a[FileAlreadyExistsException] should be thrownBy lake.commit(1)(append(99))
+      lake.commit(2)(append(2))
+    }
+
+    lake.entry(2).value.basedOn shouldBe Some(0L)
+  }
+
+  test("a base is of its table however its path is written: through a link, or without a scheme") {
+    val lake = new Lake().withCommits(last = 0)
+    lake.commit(1)(append(1) :+ ChangeOfMetadata)
+    val link = Files.createSymbolicLink(lake.directory.resolveSibling("by-a-link"), lake.directory)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    Seq(link.toString, lake.directory.toString).foreach { location =>
+      withClue(location) {
+        an[TableChangedSinceBaseException] should be thrownBy
+          run.basedOn(location, 0L)(lake.commit(2)(append(2)))
+      }
+    }
+    run.basedOn(link.toString, 1L)(lake.commit(2)(append(2)))
+    lake.entry(2).value.basedOn shouldBe Some(1L)
   }
 
   test("F9: a table deleted and created again at its path is refused until its registry is reset") {
@@ -770,6 +836,9 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
 }
 
 object PostgresLogStoreWriteSpec {
+
+  /** An action that changes the metadata of a table, as a column added does. */
+  private val ChangeOfMetadata = """{"metaData":{"id":"5a0d1a66","configuration":{}}}"""
 
   /** A storage whose first publishes fail, as one with a passing fault does. */
   final private class FailingPublishes(failures: Int) extends LogStorage {

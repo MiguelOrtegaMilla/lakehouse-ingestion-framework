@@ -489,6 +489,39 @@ final class BronzeWriterSpec
     says(target, 1) should include(""""schema":{"added":[{"name":"note","type":"STRING"}]""")
   }
 
+  test(
+    "a compaction that Delta makes after a write that changed the table is not held to its base"
+  ) {
+    // Auto compaction, which a table or a session may turn on, runs in the operation of the
+    // write, after its commit: on its thread, and within its base. It compacts the table as the
+    // commit of the write left it, and was not shaped against the version that the rows were.
+    val target = table("bronze/shop/compacted")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+    write(target, batch(returns, 2), rows("2" -> "20"))
+    val third = batch(returns, 3)
+    val compacting = Seq(
+      "spark.databricks.delta.autoCompact.enabled" -> "true",
+      "spark.databricks.delta.autoCompact.minNumFiles" -> "2"
+    )
+    compacting.foreach { case (key, value) => spark.conf.set(key, value) }
+    val written =
+      try write(target, third, Seq(("3", "30", "a note")).toDF("id", "amount", "note"))
+      finally compacting.foreach { case (key, _) => spark.conf.unset(key) }
+
+    val added = SchemaChange.Unchanged.copy(added = Vector(StructField("note", StringType)))
+    written shouldBe Appended(2, conflicts = 0, rows = Some(1), change = added)
+    // The commit of the rows names its base; the compaction after it names none, and is the run's.
+    entry(target.uri, 2).basedOn shouldBe Some(1L)
+    DeltaTable.forPath(spark, target.uri).history(1).select("version", "operation").head() shouldBe
+      Row(3L, "OPTIMIZE")
+    entry(target.uri, 3).basedOn shouldBe None
+    entry(target.uri, 3).runId shouldBe Some(third.run.uuid)
+    read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
+      Seq(Row("1", null), Row("2", null), Row("3", "a note"))
+  }
+
   test("under fail, a new column is refused, with its ways on, and nothing is written") {
     val target = table("bronze/shop/no-new")
     val session = spark

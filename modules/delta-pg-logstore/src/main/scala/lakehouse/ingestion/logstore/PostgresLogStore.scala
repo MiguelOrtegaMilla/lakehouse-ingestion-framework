@@ -102,16 +102,21 @@ final class PostgresLogStore private[logstore] (
           s"refusing to overwrite the commit $file: a commit is never rewritten"
         )
       case Some(version) =>
+        val log = tableLog(file.getParent, fs, storage)
         // Delta calls this on the thread that called the operation: the thread whose context,
-        // if it is in one, says which run the commit is for.
+        // if it is in one, says which run the commit is for, and the base that the first commit
+        // of its table in the block names.
+        val base =
+          CommitContext.currentBase.filter(base => !base.spent && isOf(base, log, hadoopConf))
         protocol.commit(
-          tableLog(file.getParent, fs, storage),
+          log,
           version,
           file,
           actions.asScala,
           CommitContext.current,
-          CommitContext.currentBase
+          base.map(_.version)
         )
+        base.foreach(_.spend())
       case None =>
         writeWhole(storage, file, actions.asScala, overwrite)
     }
@@ -173,6 +178,12 @@ object PostgresLogStore {
   /** The table whose log is `directory`, a `_delta_log`. */
   private def tableLog(directory: Path, fs: FileSystem, storage: LogStorage): TableLog =
     new TableLog(TableIdentity.of(directory.getParent, fs), directory, fs, storage)
+
+  /** Whether a base is of the table of `log`, its path told as the path of a log is. */
+  private def isOf(base: CommitContext.Base, log: TableLog, hadoopConf: Configuration): Boolean = {
+    val table = new Path(base.table)
+    TableIdentity.of(table, table.getFileSystem(hadoopConf)) == log.table
+  }
 
   /**
    * Writes a file that is not a commit: whole, and without a coordination entry. Its temporary
