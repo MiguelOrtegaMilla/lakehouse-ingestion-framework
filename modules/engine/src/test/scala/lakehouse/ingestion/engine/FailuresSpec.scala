@@ -15,6 +15,11 @@ import io.delta.exceptions.{
 }
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.logstore.coordination.CoordinationSchemaException.State.{
+  Behind,
+  Missing,
+  Newer
+}
 import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, TableUri}
 import lakehouse.ingestion.logstore.{
   CommitMissingException,
@@ -74,7 +79,7 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       new UncoordinatedWriteException(table, 4L, "a commit that this protocol did not make"),
       new CommitMissingException(table, 2L),
       new UnpublishableCommitException(table, 5L, "/lake/_delta_log/_tmp/5.json.x"),
-      new CoordinationSchemaException("the coordination schema is at version 2, not 4")
+      new CoordinationSchemaException(Behind, "the coordination schema is at version 2, not 4")
     ).foreach { refusal =>
       withClue(refusal.getClass.getSimpleName) {
         Seq(refusal, inAJob(refusal)).foreach { error =>
@@ -94,9 +99,39 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       .value
       .getMessage should include("tainted by it")
     Failures
-      .classify(new CoordinationSchemaException("the schema is missing"))
+      .classify(new CoordinationSchemaException(Missing, "the schema is missing"))
       .value
       .getMessage should include("the command migrate")
+  }
+
+  test("migrate is the way on for a coordination schema missing or behind, and not for a newer") {
+    def said(state: CoordinationSchemaException.State, message: String): String =
+      Failures.classify(new CoordinationSchemaException(state, message)).value.getMessage
+    val refused = "the LogStore refused a table of the run, and running again does not mend it: "
+    // One period between what the LogStore says and what follows it, which each ends with.
+    said(
+      Missing,
+      "the coordination schema is missing or ingest_coordination cannot read it. Apply the " +
+        "migrations of delta-pg-logstore, as the migrator role."
+    ) shouldBe refused + "the coordination schema is missing or ingest_coordination cannot " +
+      "read it. Apply the migrations of delta-pg-logstore, as the migrator role. The schema is " +
+      "brought to its version by the command migrate. Nothing was committed to it"
+    said(
+      Behind,
+      "the coordination schema is at version 5, and this LogStore needs version 6. Apply the " +
+        "migrations of delta-pg-logstore."
+    ) shouldBe refused + "the coordination schema is at version 5, and this LogStore needs " +
+      "version 6. Apply the migrations of delta-pg-logstore. The schema is brought to its " +
+      "version by the command migrate. Nothing was committed to it"
+    // A migration changes nothing of a schema that is newer, and the LogStore says what does.
+    said(
+      Newer,
+      "the coordination schema is at version 7, and this LogStore was built for version 6: it " +
+        "is older than the database. Run the version of the application that the schema was " +
+        "migrated for."
+    ) shouldBe refused + "the coordination schema is at version 7, and this LogStore was built " +
+      "for version 6: it is older than the database. Run the version of the application that " +
+      "the schema was migrated for. Nothing was committed to it"
   }
 
   test("what the LogStore says passes once the transaction starts again, passes") {
@@ -127,6 +162,7 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
 
   test("the LogStore is looked at before the failure of SQL that it wraps") {
     val wrapped = new CoordinationSchemaException(
+      Missing,
       "the coordination schema cannot be read",
       new SQLException("connection refused", "08001")
     )

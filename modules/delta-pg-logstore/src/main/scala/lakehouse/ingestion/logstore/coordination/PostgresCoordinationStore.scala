@@ -14,10 +14,34 @@ import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 /**
  * The coordination schema is missing, cannot be read, or is not the version this LogStore was
  * built for (ADR-0004, deviation 10). Nothing was read or written. It is a deployment error:
- * retrying does not help, applying the migrations does.
+ * retrying does not help. Applying the migrations does, unless the schema is newer than the
+ * LogStore, and the process is what is behind.
+ *
+ * @param state which of those it is, for a caller to say what mends it
  */
-final class CoordinationSchemaException(message: String, cause: Throwable = null)
-    extends IOException(message, cause)
+final class CoordinationSchemaException(
+    val state: CoordinationSchemaException.State,
+    message: String,
+    cause: Throwable = null
+) extends IOException(message, cause)
+
+object CoordinationSchemaException {
+
+  /** What the schema is to the LogStore. */
+  sealed trait State
+
+  object State {
+
+    /** Missing, or not readable by the role of the LogStore: the migrations make it, and grant it. */
+    case object Missing extends State
+
+    /** At a version before the one that the LogStore was built for: the migrations bring it to it. */
+    case object Behind extends State
+
+    /** At a version after it: a migration changes nothing, and the application is to be newer. */
+    case object Newer extends State
+  }
+}
 
 /**
  * The `CoordinationStore` in PostgreSQL, on schema `delta_coordination` (ADR-0004 §3.1).
@@ -264,6 +288,7 @@ final class PostgresCoordinationStore(
         catch {
           case e: SQLException if SchemaNotReadable.contains(e.getSQLState) =>
             throw new CoordinationSchemaException(
+              CoordinationSchemaException.State.Missing,
               s"the coordination schema is missing or ${settings.user} cannot read it. " +
                 "Apply the migrations of delta-pg-logstore, as the migrator role.",
               e
@@ -275,12 +300,14 @@ final class PostgresCoordinationStore(
         // migration would change nothing.
         case Some(newer) if newer > SchemaVersion =>
           throw new CoordinationSchemaException(
+            CoordinationSchemaException.State.Newer,
             s"the coordination schema is at version $newer, and this LogStore was built for " +
               s"version $SchemaVersion: it is older than the database. Run the version of the " +
               "application that the schema was migrated for."
           )
         case _ =>
           throw new CoordinationSchemaException(
+            CoordinationSchemaException.State.Behind,
             s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
               s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
           )
