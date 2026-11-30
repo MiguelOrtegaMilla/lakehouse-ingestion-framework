@@ -64,15 +64,15 @@ import org.slf4j.LoggerFactory
  *
  *  - '''CSV and JSON as text''' (ADR-0008): every column is a string, as it was written, and
  *    `_rescued_data` is there for what does not fit the columns, which the policy of a
- *    source's schema fills (P9). The columns of CSV are those of the header, which every file
- *    of the batch must have: Spark reads a record by the place of its values, and a file with
- *    other columns would put values under another column's name. The dialect is the plan's
+ *    source's schema fills (P9). The columns of CSV are those of the headers: the files of each
+ *    header are read together, each with its header checked, since Spark reads a record by the
+ *    place of its values, and the groups are joined by name (`csvOf`). The dialect is the plan's
  *    (below), RFC 4180's in UTF-8 unless the source says its own (`connector.csv`): a value is
  *    quoted if it has the delimiter, the quote or the end of a line in it, and a quote inside
  *    it is written twice, or after the escape of the source. Values over several lines are
  *    always read. The columns of JSON are those of the first level of the records of the
- *    batch, each under its name as it was written; a value that is an object or a list is kept
- *    as the JSON it was written as.
+ *    batch, one for each name, case aside, under its first spelling (`jsonOf`); a value that is
+ *    an object or a list is kept as the JSON it was written as.
  *  - '''JSON is one record to a line''', read as text, and each line read by Jackson as
  *    Spark's reader of files reads a record, each value as it was written (`JsonLines`, P8.8):
  *    a record is one whole object, each field of its first level once, and nothing after it
@@ -83,8 +83,9 @@ import org.slf4j.LoggerFactory
  *    that is no whole object is set apart as one that cannot be parsed: a line of a record
  *    written over several lines, and a list, of which Spark's reader made rows up to P8.8.
  *  - '''Parquet with its own types''', and the columns of every file of the batch: a column
- *    that only some files have is null in the rows of the others. Two files with one column
- *    of two types fail the read.
+ *    that only some files have is null in the rows of the others. A column of two types has the
+ *    wider where one is a widening of the other, and fails the read where neither is
+ *    (`ofOneType`); a file with no row is not of the batch.
  *  - '''A record that cannot be parsed''' is set apart, with its text as it was (`unparsed`):
  *    a line that is not a record of JSON, a record of CSV with more values or fewer than the
  *    header has. A
@@ -111,13 +112,13 @@ import org.slf4j.LoggerFactory
  * them would lose what a source sent, without a word:
  *
  *  - ''fields of JSON that differ only in their case'', as `id` in one record and `ID` in
- *    another, would be read as one column, with the values under one of the two names left
- *    out. They fail the batch, as permanent, naming both: which of the two a column is to be
- *    is the policy of a schema (P9). A record with a field twice is set apart (above). Inside
- *    an object nothing is told apart: it is kept as its text;
+ *    another, would be read by Spark as one column, with the values under one of the two names
+ *    left out. They are one column, under the first spelling, with the value of whichever
+ *    spelling a record has; a record with both is set apart, as one with a field twice is
+ *    (above). Inside an object nothing is told apart: it is kept as its text;
  *  - ''a header of CSV with a name twice, case aside, or with an empty name'' is read by Spark
  *    under names of its own making, which no file then has: the batch fails, as permanent, and
- *    says so, as it does for files whose headers differ;
+ *    says so;
  *  - ''a column named `_metadata`'' is a column of the source like any other. It is the name
  *    under which Spark gives the file of a row, which is asked for in the way that a column of
  *    the source does not hide (`Dataset.metadataColumn`).
