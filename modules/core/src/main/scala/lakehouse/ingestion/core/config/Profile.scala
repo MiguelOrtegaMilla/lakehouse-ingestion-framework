@@ -306,6 +306,16 @@ object Profile {
      * the shape of their table, as nothing classified.
      */
     val CaseSensitive = "spark.sql.caseSensitive"
+
+    /**
+     * Whether a hook that Delta runs after the commit of a write fails the write
+     * (`DeltaSQLConf.DELTA_POST_COMMIT_HOOK_THROW_ON_ERROR`): a checkpoint, a checksum, a
+     * compaction that a table or a session turns on. It is off in every session of the engine,
+     * as it is by default (`DeltaAppendContractSpec`): a write whose commit is written has its
+     * batch in its table, and the run that wrote it is not to end failed for what Delta does
+     * to the table after it. Delta logs a hook that fails.
+     */
+    val PostCommitHookThrows = "spark.databricks.delta.postCommitHook.throwOnError"
   }
 
   /**
@@ -366,6 +376,12 @@ object Profile {
         "is set by the engine: every session of a run tells names apart case aside, as Delta " +
           "tells the columns of a table apart and as the policy of a schema matches them " +
           "(ADR-0025)"
+      )
+    else if (is(EngineSpark.PostCommitHookThrows))
+      Some(
+        "is set by the engine: a hook that Delta runs after the commit of a write, a checkpoint " +
+          "or a compaction among them, fails no write whose commit is written, as its batch is " +
+          "in its table"
       )
     else if (is(EngineSpark.FilesInChecksum))
       Some(

@@ -993,6 +993,7 @@ final class MainSpec
     engine("spark.sql.legacy.javaCharsets") shouldBe "true"
     engine("spark.databricks.delta.allFilesInCrc.enabled") shouldBe "false"
     engine("spark.sql.caseSensitive") shouldBe "false"
+    engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     engine(StartupGuard.logStoreKey("file")) shouldBe classOf[PostgresLogStore].getName
     engine(s"spark.hadoop.${CoordinationSettings.User}") shouldBe "ingest_coordination"
     engine(s"spark.hadoop.${CoordinationSettings.PasswordRef}") shouldBe
