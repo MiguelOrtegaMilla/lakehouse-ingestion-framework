@@ -39,6 +39,10 @@ import org.apache.spark.sql.types._
  *   - '''One row.''' Names that differ only in their case are one column for Delta. In a part
  *     whose rows have every one of its columns, two such are two columns of one row, and are
  *     refused; and so are two names of one rename.
+ *   - '''A part with no record''' (`Part.Whole.rows`), as a header alone or a file of Parquet of
+ *     no row, is no part of the decision: its columns, their names and their types are not the
+ *     batch's, and it is held to no column. A part says of its schema by its rows: one that gives
+ *     Bronze none changes nothing of its table, whatever it is read with.
  *   - '''The batch.''' Its columns are those of its parts, by name and case aside, in the order in
  *     which they are first met, under the first spelling met. A column of two types has the wider,
  *     where one is a widening of the other (§3); two that are not refuse the batch (§7).
@@ -54,14 +58,12 @@ import org.apache.spark.sql.types._
  *     not have. Each part whose rows each have every column of it (`Part.Whole`) is to have every
  *     column of the table as its commit leaves it: those of the table, those that the batch adds,
  *     and, with no table, those that the batch makes it with. So whether a file is refused does
- *     not depend on the files that it is read with. A part with no record (`Part.Whole.rows`),
- *     as a header alone, gives no row nothing, and is held to no column. The records of JSON
- *     (`Part.Sparse`) each have some of their columns, and are held as one: a column is refused
- *     that none of them has.
+ *     not depend on the files that it is read with. The records of JSON (`Part.Sparse`) each
+ *     have some of their columns, and are held as one: a column is refused that none of them has.
  *
  * The columns of the engine are not compared: a read gives those of the source alone, and those
- * of the table are the engine's. Whether the batch has rows is not looked at either. A batch with
- * none writes nothing (ADR-0025 §11).
+ * of the table are the engine's. A batch with no row writes nothing (ADR-0025 §11), and is never
+ * decided: a read to decide has a part with a record at least.
  */
 object SchemaDecision {
 
@@ -353,7 +355,7 @@ object SchemaDecision {
   import Reason._
 
   /**
-   * @param parts the parts of the read, in the order of its plan: one at least
+   * @param parts the parts of the read, in the order of its plan: one with a record at least
    * @param table the schema of the table, with the columns of the engine; none, if there is no
    *   table yet
    * @param declared what the configuration of the source says of single columns, by their name
@@ -366,15 +368,20 @@ object SchemaDecision {
       policy: SchemaPolicy,
       declared: Map[String, ColumnSpec]
   ): Either[Refusal, Adjustment] = {
-    require(parts.nonEmpty, "a read has a part at least")
+    val decided = withRecords(parts)
+    require(
+      decided.nonEmpty,
+      "a read to decide has a part with a record at least: the engine writes a batch with rows " +
+        "alone, and a row is of a part with a record"
+    )
     val reasons = Vector.newBuilder[Reason]
-    val (ofTheNames, usable) = names(parts, policy)
+    val (ofTheNames, usable) = names(decided, policy)
     reasons ++= ofTheNames
     val (batch, mixed) = unified(usable)
     reasons ++= mixed
     val held = Unpadded(
       policy,
-      wholesOf(parts.toVector, usable),
+      wholesOf(decided, usable),
       batch.map(_.key).toSet,
       batch.map(c => c.key -> c.parts).toMap
     )
@@ -395,11 +402,18 @@ object SchemaDecision {
    * batch, as the decision asks it at each write: one rule, in one place.
    */
   def namesOf(parts: Seq[Part], policy: SchemaPolicy): Vector[Reason] =
-    names(parts, policy)._1
+    names(withRecords(parts), policy)._1
+
+  /** The parts of a read that the decision is of: each with a record (`Part.Whole.rows`). */
+  private def withRecords(parts: Seq[Part]): Vector[Part] =
+    parts.toVector.filter {
+      case whole: Part.Whole => whole.rows
+      case _: Part.Sparse => true
+    }
 
   /** The reasons of `namesOf`, and the columns of the read that are compared after them. */
-  private def names(parts: Seq[Part], policy: SchemaPolicy): (Vector[Reason], Vector[Read]) = {
-    val reads = named(parts.toVector, policy)
+  private def names(parts: Vector[Part], policy: SchemaPolicy): (Vector[Reason], Vector[Read]) = {
+    val reads = named(parts, policy)
     val refusedNames = namesRefused(reads)
     // A column whose name is refused is said once, and not compared again as a column.
     val usable = reads.filterNot(read => refusedNames.exists(_.column == read.name))
@@ -466,7 +480,6 @@ object SchemaDecision {
    * A column of a part of the read, with its name in Bronze.
    *
    * @param whole whether each row of its part has every column of it
-   * @param rows whether its part has a record: one that has none is held to no column
    * @param renamed whether a rename gave it its name in Bronze
    * @param by the old names of the renames that gave it its name; or, for one that renames would
    *   give more than one name, which are left undone, of those renames
@@ -475,7 +488,6 @@ object SchemaDecision {
       part: Int,
       label: String,
       whole: Boolean,
-      rows: Boolean,
       name: String,
       spelling: String,
       dataType: DataType,
@@ -493,8 +505,7 @@ object SchemaDecision {
    *
    * @param dataType its type over the parts: their union (ADR-0027 §4)
    * @param parts each part that has it, in the order of the plan: what it is, the type that it
-   *   has the column of, and whether it is held to every column of it: each of its rows has
-   *   them, and it has a record
+   *   has the column of, and whether it is held to every column of it: each of its rows has them
    */
   final private case class Unified(
       spelling: String,
@@ -552,10 +563,6 @@ object SchemaDecision {
         index,
         part.label,
         part.isInstanceOf[Part.Whole],
-        part match {
-          case whole: Part.Whole => whole.rows
-          case _: Part.Sparse => true
-        },
         field.name,
         spelling,
         field.dataType,
@@ -602,7 +609,7 @@ object SchemaDecision {
     val mixed = Vector.newBuilder[Reason]
     val columns = inOrder(reads)(_.key).map { case (_, same) =>
       val first = same.head
-      val parts = same.map(read => (read.label, read.dataType, read.whole && read.rows))
+      val parts = same.map(read => (read.label, read.dataType, read.whole))
       val dataType = joined(first.spelling, parts).fold(
         { case (twoTypes, before) => mixed += twoTypes; before },
         identity
@@ -726,12 +733,11 @@ object SchemaDecision {
       case _ => Vector.empty
     }
 
-  /** Each part whose rows each have every column of it and that has a record, with its keys. */
+  /** Each part whose rows each have every column of it, with its keys. */
   private def wholesOf(parts: Vector[Part], reads: Vector[Read]): Vector[(String, Set[String])] = {
     val keys = reads.groupBy(_.part).map { case (part, of) => part -> of.map(_.key).toSet }
-    parts.zipWithIndex.collect {
-      case (part: Part.Whole, index) if part.rows =>
-        part.label -> keys.getOrElse(index, Set.empty[String])
+    parts.zipWithIndex.collect { case (part: Part.Whole, index) =>
+      part.label -> keys.getOrElse(index, Set.empty[String])
     }
   }
 
@@ -739,8 +745,8 @@ object SchemaDecision {
    * What `on_missing_column: fail` holds the parts of a read to: every column of the table as
    * the commit of the rows leaves it, and every field within it (ADR-0027 §2).
    *
-   * @param wholes each part whose rows each have every column of it, and that has a record, with
-   *   the keys of its columns, in the order of the plan
+   * @param wholes each part whose rows each have every column of it, with the keys of its
+   *   columns, in the order of the plan
    * @param inTheBatch the keys of the columns that some part of the read has
    * @param ofEachColumn the parts of each column of the batch, by its key (`Unified.parts`)
    */

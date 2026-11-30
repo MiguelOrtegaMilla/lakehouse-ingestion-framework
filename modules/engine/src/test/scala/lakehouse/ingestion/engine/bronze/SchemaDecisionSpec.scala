@@ -186,6 +186,17 @@ final class SchemaDecisionSpec extends AnyFunSuite with Matchers {
     castsByPlace(IntegerType, ddl("STRUCT<a: INT>")) shouldBe false
   }
 
+  test("a read none of whose parts has a record is not decided: its connector broke its contract") {
+    // The engine writes a batch that has rows alone, and a row is of a part with a record.
+    val failure = the[IllegalArgumentException] thrownBy decide(
+      Seq(rowless(A, "id" -> StringType), rowless(B, "id" -> StringType)),
+      None,
+      SchemaPolicy.Default,
+      Map.empty
+    )
+    failure.getMessage should include("a part with a record")
+  }
+
   test("a column of personal data that would be rescued is refused, with the ways on") {
     val refusal = decide(
       Seq(Part.Whole(Orders, schema("id" -> IntegerType, "email" -> StringType))),
@@ -686,11 +697,11 @@ object SchemaDecisionSpec {
       unchanged(column("id", StringType, "id"), column("total", StringType, "total"))
     ),
     Case(
-      "under fail, a part with no record that has a column more holds the others to it",
+      "under fail, a part with no record that has a column more holds no other part to it",
       Seq(whole(A, "id" -> StringType), rowless(B, "id" -> StringType, "note" -> StringType)),
       Some(table("id" -> StringType)),
       Fail,
-      Left(Vector(MissingColumn("note", Vector(A), Some(B))))
+      unchanged(column("id", StringType, "id"))
     ),
     Case(
       "under fail, a part with no record is held to no field within a column that it lacks",
@@ -701,6 +712,89 @@ object SchemaDecisionSpec {
       Some(table("s" -> ddl("STRUCT<a: INT, b: STRING>"))),
       Fail,
       unchanged(column("s", ddl("STRUCT<a: INT, b: STRING>"), "s"))
+    ),
+    // --- A part with no record: what it has is no part of the decision ------------------------
+    Case(
+      "under add, a column that only a part with no record has is not added",
+      Seq(whole(A, "id" -> StringType), rowless(B, "id" -> StringType, "note" -> StringType)),
+      Some(table("id" -> StringType)),
+      SchemaPolicy.Default,
+      unchanged(column("id", StringType, "id"))
+    ),
+    Case(
+      "under fail, a new column that only a part with no record has is not refused",
+      Seq(whole(A, "id" -> StringType), rowless(B, "id" -> StringType, "note" -> StringType)),
+      Some(table("id" -> StringType)),
+      policy(onNewColumn = OnNewColumn.Fail),
+      unchanged(column("id", StringType, "id"))
+    ),
+    Case(
+      "under rescue, a column only a part with no record has is not rescued, nor _rescued_data made",
+      Seq(whole(A, "id" -> IntegerType), rowless(B, "id" -> IntegerType, "note" -> StringType)),
+      Some(table("id" -> IntegerType)),
+      Rescue,
+      unchanged(column("id", IntegerType, "id"))
+    ),
+    Case(
+      "a field within a column that only a part with no record has is not added",
+      Seq(
+        whole(A, "s" -> ddl("STRUCT<a: INT>")),
+        rowless(B, "s" -> ddl("STRUCT<a: INT, b: STRING>"))
+      ),
+      Some(table("s" -> ddl("STRUCT<a: INT>"))),
+      SchemaPolicy.Default,
+      unchanged(column("s", ddl("STRUCT<a: INT>"), "s"))
+    ),
+    Case(
+      "under null, a column of the table that only a part with no record has is missing",
+      Seq(whole(A, "id" -> StringType), rowless(B, "id" -> StringType, "total" -> StringType)),
+      Some(table("id" -> StringType, "total" -> StringType)),
+      SchemaPolicy.Default,
+      Right(
+        Adjustment(
+          Vector(column("id", StringType, "id"), column("total", StringType)),
+          Vector.empty,
+          SchemaChange.Unchanged.copy(missing = Vector("total"))
+        )
+      )
+    ),
+    Case(
+      "a type of a part with no record that neither widens to the other is not of the batch",
+      Seq(whole(A, "v" -> IntegerType), rowless(B, "v" -> StringType)),
+      Some(table("v" -> IntegerType)),
+      Widen,
+      unchanged(column("v", IntegerType, "v"))
+    ),
+    Case(
+      "under widen, a wider type of a part with no record widens nothing",
+      Seq(whole(A, "v" -> IntegerType), rowless(B, "v" -> LongType)),
+      Some(table("v" -> IntegerType)),
+      Widen,
+      unchanged(column("v", IntegerType, "v"))
+    ),
+    Case(
+      "names that Bronze cannot have, of a part with no record, refuse nothing",
+      Seq(
+        whole(A, "id" -> StringType),
+        rowless(B, "id" -> StringType, "a b" -> StringType, "_run_id" -> StringType)
+      ),
+      Some(table("id" -> StringType)),
+      SchemaPolicy.Default,
+      unchanged(column("id", StringType, "id"))
+    ),
+    Case(
+      "under fail, a batch makes its table without a column that only a part with no record has",
+      Seq(rowless(A, "id" -> StringType, "note" -> StringType), whole(B, "id" -> StringType)),
+      None,
+      Fail,
+      unchanged(column("id", StringType, "id"))
+    ),
+    Case(
+      "with no table, a column has the spelling of the first part with a record",
+      Seq(rowless(A, "ID" -> StringType), whole(B, "id" -> StringType)),
+      None,
+      SchemaPolicy.Default,
+      unchanged(column("id", StringType, "id"))
     ),
     Case(
       "under fail, the records of JSON are held as one: a column that one of them has is there",

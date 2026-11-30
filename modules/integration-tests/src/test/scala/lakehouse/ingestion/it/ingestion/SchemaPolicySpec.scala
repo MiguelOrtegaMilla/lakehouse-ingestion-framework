@@ -6,7 +6,9 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.delta.SchemaChange
+import lakehouse.ingestion.engine.delta.TableShape.{TypeWideningProperty => TypeWidening}
 import lakehouse.ingestion.it.support.Died
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -297,6 +299,76 @@ final class SchemaPolicySpec
         message should include("d.parquet")
       case other => fail(s"a file without the column was let through: $other")
     }
+    assertLedger(orders)
+  }
+
+  test("a header alone with a column more is nothing to the table: not refused, nor added") {
+    // Under on_new_column: fail, and under add with on_missing_column: fail. The column of a
+    // file with no record is not the table's, and no file is held to it.
+    Seq("on_new_column: fail", "on_missing_column: fail").foreach { schema =>
+      withClue(s"$schema: ") {
+        val orders = fileSource(schema = Some(schema))
+        drop(orders, "a.csv", "id,name\n1,ann\n")
+        ingested(launch(orders))
+
+        drop(orders, "b.csv", "id,name,extra\n")
+        drop(orders, "c.csv", "id,name\n2,bea\n")
+        val done = ingested(launch(orders))
+        done.batch shouldBe batchId(orders, 2)
+        done.changed shouldBe Outcome.TableChanged.Nothing
+        columnsOf(orders).filterNot(_.startsWith("_")) shouldBe Seq("id", "name")
+        bronzeOf(orders, "id", "name") shouldBe Seq(Seq("1", "ann"), Seq("2", "bea"))
+        lastCommitSays(orders) should not include "schema"
+        takenOf(orders).map(_._1) shouldBe Seq("a.csv", "b.csv", "c.csv")
+        assertLedger(orders)
+      }
+    }
+  }
+
+  /** What the table of a source says of type widening: none, if it says nothing. */
+  private def typeWideningOf(of: Source): Option[String] =
+    DeltaLog.forTable(spark, bronze(of).uri).update().metadata.configuration.get(TypeWidening)
+
+  /** The ids of the table of a source, of int, in their order. */
+  private def idsOf(of: Source): Seq[Int] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .select("id")
+      .collect()
+      .map(_.getInt(0))
+      .toSeq
+      .sorted
+
+  test("a file of Parquet with no row, of a wider type, widens nothing and turns nothing on") {
+    val orders = fileSource(format = "parquet", schema = Some("on_type_change: widen"))
+    dropParquet(orders, "a.parquet", spark.sql("SELECT CAST(1 AS INT) AS id"))
+    ingested(launch(orders))
+
+    dropParquet(orders, "b.parquet", spark.sql("SELECT CAST(9 AS BIGINT) AS id WHERE false"))
+    dropParquet(orders, "c.parquet", spark.sql("SELECT CAST(2 AS INT) AS id"))
+    val done = ingested(launch(orders))
+    done.batch shouldBe batchId(orders, 2)
+    done.changed shouldBe Outcome.TableChanged.Nothing
+    // The commit of the rows alone: no change of the table before it.
+    tableVersion(orders) shouldBe 1L
+    typeWideningOf(orders) shouldBe None
+    spark.read.format("delta").load(bronze(orders).uri).schema("id").dataType shouldBe IntegerType
+    idsOf(orders) shouldBe Seq(1, 2)
+    assertLedger(orders)
+  }
+
+  test("a file of Parquet with no row, of a type that is not the others', stops nothing") {
+    val orders = fileSource(format = "parquet")
+    dropParquet(orders, "a.parquet", spark.sql("SELECT CAST(1 AS INT) AS id"))
+    ingested(launch(orders))
+
+    // A string and an int, which no read joins: the file of no row is not of the batch.
+    dropParquet(orders, "b.parquet", spark.sql("SELECT 'x' AS id WHERE false"))
+    dropParquet(orders, "c.parquet", spark.sql("SELECT CAST(2 AS INT) AS id"))
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    idsOf(orders) shouldBe Seq(1, 2)
+    takenOf(orders).map(_._1) shouldBe Seq("a.parquet", "b.parquet", "c.parquet")
     assertLedger(orders)
   }
 

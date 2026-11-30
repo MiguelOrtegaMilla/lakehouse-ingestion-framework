@@ -364,11 +364,12 @@ object ReadResult {
      * Each row has every column of it: a table of a database, a file of Parquet, the files of
      * CSV under one header.
      *
-     * @param rows whether its files have a record, as a connector knows it from what it reads
-     *   of them before their rows: files of CSV with a header alone, or of Parquet with no row,
-     *   have none. A part with no record gives no row nothing in a column, and is held to no
-     *   column that it lacks (`on_missing_column: fail`). A connector that does not know says
-     *   that it has.
+     * @param rows whether a row of its files goes to Bronze, as the connector counted it on what
+     *   it read of them: a header alone, blank lines, records that the read set apart, and a file
+     *   of Parquet with no row are none. A part with no record is no part of the decision of the
+     *   schema policy (`SchemaDecision`): it adds no column, holds no other part to one, and its
+     *   types are not the batch's. A connector that does not count says that it has: the part of
+     *   a table of a database is its whole read, and a read with no row writes nothing.
      */
     final case class Whole(label: String, schema: StructType, rows: Boolean = true) extends Part
 

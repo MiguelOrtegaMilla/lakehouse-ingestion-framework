@@ -554,9 +554,7 @@ final class FileSourceConnectorSpec
     heard.tagged(tag) should have size 1
 
     files.zip(headers).init.foreach { case (file, found) =>
-      withClue(file)(CsvHeaders.names(spark, found.value.header, options) shouldBe bySpark(file))
-      // Each has a record after its header.
-      withClue(file)(found.value.records shouldBe true)
+      withClue(file)(CsvHeaders.names(spark, found.value, options) shouldBe bySpark(file))
     }
     headers.last shouldBe None
 
@@ -565,46 +563,91 @@ final class FileSourceConnectorSpec
     val theirs =
       options ++ Map("sep" -> ";", "quote" -> "'", "escape" -> "'", "encoding" -> "windows-1252")
     val found = CsvHeaders.of(spark, Vector(s"file:$other"), theirs).head.value
-    CsvHeaders.names(spark, found.header, theirs) shouldBe
+    CsvHeaders.names(spark, found, theirs) shouldBe
       spark.read.options(theirs).csv(s"file:$other").schema.fieldNames.toSeq
-    found shouldBe CsvHeaders.Found(Vector("id", "a;b", "été"), records = true)
+    found shouldBe Vector("id", "a;b", "été")
   }
 
-  test("a header says whether a record follows it, as Spark's reader reads one or none") {
-    // A header alone, with blank lines after it, with a record of one value too many, with a
-    // record that is a quote never closed, and in gzip with no record.
-    val root = landingZone()
-    val alone = drop(root, "alone.csv", "id,name\n")
-    val blank = drop(root, "blank.csv", "id,name\n\n\n")
-    val more = drop(root, "more.csv", "id,name\n1,a,b\n")
-    val open = drop(root, "open.csv", "id,name\n\"1,a\n")
-    val one = drop(root, "one.csv", "id,name\n1,a")
-    val files = Seq(alone, blank, more, open, one).map(p => s"file:$p")
-    val options = Map(
-      "header" -> "true",
-      "multiLine" -> "true",
-      "sep" -> ",",
-      "quote" -> "\"",
-      "escape" -> "\"",
-      "encoding" -> "UTF-8",
-      "maxCharsPerColumn" -> FileSourceConnector.MaxValueLength.toString
-    )
-    // What Spark's reader gives of each, set apart or not.
-    def bySpark(file: String): Long =
-      spark.read
-        .options(options + ("mode" -> "PERMISSIVE", "columnNameOfCorruptRecord" -> "_corrupt"))
-        .schema("id STRING, name STRING, _corrupt STRING")
-        .csv(file)
-        .count()
+  /** Each part of a read: what it is, its columns with their types, and whether it has a record. */
+  private def partsOf(result: ReadResult.Kept): Seq[(String, Seq[(String, String)], Boolean)] =
+    result.parts.map {
+      case part: Part.Whole =>
+        (part.label, part.schema.map(f => f.name -> f.dataType.sql), part.rows)
+      case part => fail(s"$part is not a part whose rows each have every column of it")
+    }
 
-    val found = CsvHeaders.of(spark, files.toVector, options)
-    files.zip(found).foreach { case (file, header) =>
-      withClue(file) {
-        header.value.header shouldBe Vector("id", "name")
-        header.value.records shouldBe (bySpark(file) > 0)
+  test("a part of CSV has a record where a row of its files goes to Bronze, as it was read") {
+    // Each file beside one with a row under another header, so that it is a part of its own: a
+    // header alone, with blank lines after it, and in gzip; a record of one value too many, and a
+    // quote never closed, each set apart; a record with no end of line; a record set apart beside
+    // one that is not; and records in gzip.
+    Seq(
+      ("alone.csv", "id,name\n", false, false),
+      ("blank.csv", "id,name\n\n\n", false, false),
+      ("alone.csv.gz", "id,name\n", true, false),
+      ("more.csv", "id,name\n1,a,b\n", false, false),
+      ("open.csv", "id,name\n\"1,a\n", false, false),
+      ("one.csv", "id,name\n1,a", false, true),
+      ("both.csv", "id,name\n1,a,b\n2,b\n", false, true),
+      ("rows.csv.gz", "id,name\n1,a\n", true, true)
+    ).foreach { case (name, text, gzip, record) =>
+      withClue(s"$name: ") {
+        val root = landingZone()
+        drop(root, "a.csv", "id\n1\n")
+        dropBytes(root, name, text.getBytes(UTF_8), gzip)
+
+        val result = ingest(root, source("csv"))
+        partsOf(result) shouldBe Seq(
+          ("the file shop/orders/a.csv", Seq("id" -> "STRING"), true),
+          (s"the file shop/orders/$name", Seq("id" -> "STRING", "name" -> "STRING"), record)
+        )
+        // What a part says is what the read gives Bronze of its files.
+        result.rows.filter(col("_source_file") === s"shop/orders/$name").isEmpty shouldBe !record
       }
     }
-    found.map(_.value.records) shouldBe Seq(false, false, true, true, true)
+  }
+
+  test("a file of CSV alone, a header with no record, is a part with no record, as with others") {
+    val root = landingZone()
+    drop(root, "a.csv", "id,name\n")
+
+    val result = ingest(root, source("csv"))
+    partsOf(result) shouldBe
+      Seq(("the file shop/orders/a.csv", Seq("id" -> "STRING", "name" -> "STRING"), false))
+    result.rows.count() shouldBe 0
+  }
+
+  test("a file of Parquet with no row is a part with no record, whose types are not the batch's") {
+    // Its id is of a type that the other's does not widen to, nor it to the other's.
+    val root = landingZone()
+    val session = spark
+    import session.implicits._
+    dropParquet(root, "a.parquet", Seq((1L, "ann")).toDF("id", "name"))
+    dropParquet(root, "b.parquet", spark.sql("SELECT 'x' AS id, 'y' AS note WHERE false"))
+
+    val result = ingest(root, source("parquet"))
+    result.rows.schema("id").dataType shouldBe LongType
+    rows(result.rows.select("id", "name", "_source_file")) shouldBe
+      Seq(Row(1L, "ann", "shop/orders/a.parquet"))
+    partsOf(result) shouldBe Seq(
+      ("the file shop/orders/a.parquet", Seq("id" -> "BIGINT", "name" -> "STRING"), true),
+      ("the file shop/orders/b.parquet", Seq("id" -> "STRING", "note" -> "STRING"), false)
+    )
+
+    // Files of no row alone, whatever their types: a batch with no row.
+    val none = landingZone()
+    dropParquet(none, "c.parquet", spark.sql("SELECT CAST(1 AS INT) AS id WHERE false"))
+    dropParquet(none, "d.parquet", spark.sql("SELECT 'x' AS id WHERE false"))
+    val nothing = ingest(none, source("parquet"))
+    nothing.rows.count() shouldBe 0
+    partsOf(nothing).map(_._3) shouldBe Seq(false, false)
+
+    // And one file alone, as with others.
+    val alone = landingZone()
+    dropParquet(alone, "e.parquet", spark.sql("SELECT CAST(1 AS INT) AS id WHERE false"))
+    val one = ingest(alone, source("parquet"))
+    one.rows.count() shouldBe 0
+    partsOf(one) shouldBe Seq(("the file shop/orders/e.parquet", Seq("id" -> "INT"), false))
   }
 
   test("an empty file of CSV has no rows, and no header to differ") {
@@ -1232,6 +1275,94 @@ final class FileSourceConnectorSpec
     rows(result.unparsed.value.select(ReadResult.Record)) shouldBe Seq(Row("2"))
   }
 
+  test("each group of CSV of a batch is read, and kept, before its files are looked at again") {
+    // Three headers, one of them alone, and a file of no bytes. While the files are looked at,
+    // each is changed in its place, with its size and time put back, which the look after the
+    // read cannot see: a group read after it would have other values, or not the header that it
+    // is read by. The rows, the records set apart and their counts are of the read before it.
+    val root = landingZone()
+    val orders = source("csv")
+    val files = Seq(
+      drop(root, "a.csv", "id,name\n1,ann\n2,b,x\n"),
+      drop(root, "b.csv", ""),
+      drop(root, "c.csv", "id,note\n3,late\n4\n"),
+      drop(root, "d.csv", "id,extra\n")
+    )
+    val planned = plan(root, orders).value
+    val unseen = connector(
+      root,
+      afterRead = () =>
+        files.foreach { file =>
+          val text = new String(Files.readAllBytes(file), UTF_8)
+          val other = text.map(c => if (c == ',') ';' else if (c.isDigit) '9' else c)
+          Files.write(file, other.getBytes(UTF_8))
+          Files.setLastModifiedTime(file, FileTime.from(anHourAgo))
+        }
+    )
+
+    val result = unseen.read(orders, configOf(orders), planned, ReadContext(spark))
+    rows(result.rows.select("id", "name", "note", "_source_file")) shouldBe Seq(
+      Row("1", "ann", null, "shop/orders/a.csv"),
+      Row("3", null, "late", "shop/orders/c.csv")
+    )
+    rows(result.unparsed.value.select(ReadResult.Record)) shouldBe Seq(Row("2,b,x"), Row("4"))
+    result.rows.count() shouldBe 2
+    result.unparsed.value.count() shouldBe 2
+  }
+
+  test("each group of Parquet of a batch is read, and kept, before its files are looked at again") {
+    // A group of int, one of bigint that the other is cast to, and one of no row. While the
+    // files are looked at, each is written over in its place with as many bytes of zero, with
+    // its time put back: a group read after it would not be read at all.
+    val root = landingZone()
+    val orders = source("parquet")
+    val files = Seq(
+      dropParquet(root, "a.parquet", spark.sql("SELECT CAST(1 AS INT) AS id")),
+      dropParquet(root, "b.parquet", spark.sql("SELECT CAST(9000000000 AS BIGINT) AS id")),
+      dropParquet(root, "c.parquet", spark.sql("SELECT CAST(2 AS INT) AS id, 'x' AS n WHERE false"))
+    )
+    val planned = plan(root, orders).value
+    val zeroed = connector(
+      root,
+      afterRead = () =>
+        files.foreach { file =>
+          Files.write(file, new Array[Byte](Files.size(file).toInt))
+          Files.setLastModifiedTime(file, FileTime.from(anHourAgo))
+        }
+    )
+
+    val result = zeroed.read(orders, configOf(orders), planned, ReadContext(spark))
+    result.rows.schema("id").dataType shouldBe LongType
+    rows(result.rows.select("id", "_source_file")) shouldBe Seq(
+      Row(1L, "shop/orders/a.parquet"),
+      Row(9000000000L, "shop/orders/b.parquet")
+    )
+    result.rows.count() shouldBe 2
+  }
+
+  test("the bytes of the files of a batch are looked at once Spark has read each group of it") {
+    // A byte that is not of UTF-8 put in the file of the second header while the files are
+    // looked at, in its place, with its size and time put back: Spark read the file as it was,
+    // and the look at the bytes, after the read of every group, finds the byte.
+    val root = landingZone()
+    val orders = source("csv")
+    drop(root, "a.csv", "id,name\n1,ann\n")
+    val b = drop(root, "b.csv", "id,note\n2,late\n")
+    val planned = plan(root, orders).value
+    val later = connector(
+      root,
+      afterRead = () => {
+        Files.write(b, bytesOf("id,note\n2,lat", 0xf1, "\n"))
+        Files.setLastModifiedTime(b, FileTime.from(anHourAgo))
+        ()
+      }
+    )
+
+    refused(later.read(orders, configOf(orders), planned, ReadContext(spark))) should include(
+      "'b.csv' not_of_its_encoding: the byte at offset 13 of the file, in line 2, is not of UTF-8"
+    )
+  }
+
   test("what the checks cannot see: a file changed in its place with its size and time put back") {
     // The limit of a check by size, time and inode (FileSourceConnector): telling this needs
     // what the file holds, read twice. It takes a producer that means to hide the change.
@@ -1484,7 +1615,6 @@ final class FileSourceConnectorSpec
     heard.settle()
     heard.tagged(tag) should have size 1
     footers.distinct should have size 3
-    footers.map(_.rows) shouldBe Seq(1L, 1L, 1L)
 
     val result = ingest(root, source("parquet"))
     result.rows.schema("id").dataType shouldBe LongType
