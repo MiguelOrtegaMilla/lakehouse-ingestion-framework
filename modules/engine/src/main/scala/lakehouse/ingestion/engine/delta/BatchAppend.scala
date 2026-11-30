@@ -454,9 +454,14 @@ object BatchAppend {
   private val MaxCauses = 64
 
   /**
-   * How many times a write is made again on a table whose schema or protocol changed under it.
-   * Once is what two sources that make one table at the same moment need (ADR-0010 §1); the
-   * conflicts that are retried within the budget of a run are the classifier's (ADR-0022).
+   * How many times a write is made again, within itself, on a table whose schema or protocol
+   * changed under it. Once is what two sources that make one table at the same moment need
+   * (ADR-0010 §1). One other writer may still change the table twice in a row: the first
+   * widening that it makes is two commits that change the metadata, the `ALTER` that turns type
+   * widening on and the commit of its rows (ADR-0026 §6), and a write shaped before both may lose
+   * to each, one after the other. The second refusal leaves the write as a conflict, which the
+   * classifier has the run try again within its budget (ADR-0022), and which ends the run in 3
+   * once the budget runs out (ADR-0026 §5).
    */
   val Retries = 1
 
