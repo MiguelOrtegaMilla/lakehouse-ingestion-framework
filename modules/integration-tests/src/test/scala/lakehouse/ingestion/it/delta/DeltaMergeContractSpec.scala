@@ -1,0 +1,436 @@
+package lakehouse.ingestion.it.delta
+
+import scala.util.Try
+
+import io.delta.exceptions.ConcurrentTransactionException
+import io.delta.tables.DeltaTable
+import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
+import lakehouse.ingestion.it.support.LocalSparkSuite
+import org.apache.spark.SparkThrowable
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * What Delta 4.4.1 does with a `MERGE`: what it records of one whose session names a
+ * transaction, and when it takes it for written. The facts that the write of Silver is built on
+ * (ADR-0005 §6, ADR-0010 §5; discovery §17, P10; §20).
+ *
+ * A `MERGE` has no option of its own, as a write of a `DataFrame` has `txnAppId` and
+ * `txnVersion`: its transaction is named by two settings of its session, which are internal to
+ * Delta. What recovers a batch asks its table for the last transaction of its sequence
+ * (`DeltaTableTransactions`), so a `MERGE` that left none in the log of its table, or the one
+ * of another session, would leave nothing to ask.
+ *
+ * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are: they test
+ * Delta, and no code of the engine is in them. Each table is one of rows of two sources, by
+ * `_source_id`, which it is partitioned by, as a table of Silver that several sources write
+ * (ADR-0010 §3). An upgrade that changes one of these facts fails here, with the name of the
+ * assumption that it breaks (ADR-0014, upgrade procedure).
+ *
+ * A write that another commits under is held at the commit of its file by `HeldCommit`.
+ */
+final class DeltaMergeContractSpec
+    extends AnyFunSuite
+    with Matchers
+    with LocalSparkSuite
+    with BeforeAndAfterEach {
+
+  import DeltaMergeContractSpec._
+
+  override protected def sparkConf: Map[String, String] = Map(
+    "spark.delta.logStore.file.impl" -> classOf[RecordingLogStore].getName
+  )
+
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    RecordingLogStore.reset()
+  }
+
+  override def afterEach(): Unit =
+    try RecordingLogStore.reset()
+    finally super.afterEach()
+
+  // ---------------------------------------------------------------------------------------------
+  // The transaction of a MERGE
+  // ---------------------------------------------------------------------------------------------
+
+  test("the transaction of a MERGE is named by two settings of its session, which has none") {
+    // Settings internal to Delta: one that named them otherwise would leave the engine setting
+    // what nothing reads, and every MERGE of it written again by the run that recovers it.
+    DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID.key shouldBe TxnAppId
+    DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION.key shouldBe TxnVersion
+    DeltaSQLConf.DELTA_IDEMPOTENT_DML_AUTO_RESET_ENABLED.key shouldBe AutoReset
+    DeltaSQLConf.DELTA_IDEMPOTENT_DML_AUTO_RESET_ENABLED.defaultValue shouldBe Some(false)
+
+    val session = spark.newSession()
+    session.conf.getOption(TxnAppId) shouldBe None
+    session.conf.getOption(TxnVersion) shouldBe None
+  }
+
+  test("a MERGE in a session that names a transaction has it recorded in the commit of its rows") {
+    val path = made("recorded", (Orders, 1, "a"), (Orders, 2, "b"))
+    val session = sessionOf(OrdersSilver -> 1L)
+
+    upsert(session, path, Seq((Orders, 2, "b2"), (Orders, 3, "c")))
+
+    // One commit, which is the one that takes the old rows away and adds the new ones.
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.operation shouldBe Some("MERGE")
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    commit.added should not be empty
+    commit.removed should not be empty
+    rowsAt(path, 0) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b"))
+    rowsOf(path) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 3, "c"))
+    // And the table knows it as it knows the one of a write, which is where it is asked.
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 1L)
+
+    // A session that names none records none.
+    upsert(spark.newSession(), path, Seq((Orders, 4, "d")))
+    lastCommit(path).version shouldBe 2L
+    lastCommit(path).transactions shouldBe empty
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 1L)
+  }
+
+  test("a MERGE whose transaction the table has is not committed, and changes no row") {
+    val path = made("skipped", (Orders, 1, "a"))
+    upsert(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 1, "a1")))
+    upsert(sessionOf(OrdersSilver -> 2L), path, Seq((Orders, 1, "a2")))
+    upsert(sessionOf(ReturnsSilver -> 1L), path, Seq((Returns, 1, "r")))
+    snapshot(path).version shouldBe 3L
+    val written = Seq((Orders, 1, "a2"), (Returns, 1, "r"))
+    rowsOf(path) shouldBe written
+
+    // The last of a sequence, one before it, and the last of another: in a session of its own
+    // each, as the run that writes a batch again has.
+    Seq(OrdersSilver -> 2L, OrdersSilver -> 1L, ReturnsSilver -> 1L).foreach { transaction =>
+      withClue(s"$transaction: ") {
+        upsert(sessionOf(transaction), path, Seq((Orders, 1, "again"), (Orders, 9, "new")))
+        snapshot(path).version shouldBe 3L
+        rowsOf(path) shouldBe written
+      }
+    }
+    // The next of a sequence is.
+    upsert(sessionOf(OrdersSilver -> 3L), path, Seq((Orders, 1, "a3")))
+    snapshot(path).version shouldBe 4L
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 3L, ReturnsSilver -> 1L)
+  }
+
+  test("a MERGE that changes no row commits its transaction all the same, with no file") {
+    val path = made("nothing", (Orders, 1, "a"))
+
+    // With no row to merge.
+    upsert(sessionOf(OrdersSilver -> 1L), path, Nil)
+    val empty = lastCommit(path)
+    empty.version shouldBe 1L
+    empty.transactions shouldBe Seq(OrdersSilver -> 1L)
+    (empty.added, empty.removed) shouldBe ((Nil, Nil))
+
+    // And with rows that its conditions let none of through.
+    val session = sessionOf(OrdersSilver -> 2L)
+    import session.implicits._
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(Seq((Orders, 1, "a1")).toDF(Columns: _*).as("s"), Key)
+      .whenMatched("s.v < t.v")
+      .updateAll()
+      .execute(): Unit
+    val guarded = lastCommit(path)
+    guarded.version shouldBe 2L
+    guarded.transactions shouldBe Seq(OrdersSilver -> 2L)
+    (guarded.added, guarded.removed) shouldBe ((Nil, Nil))
+
+    rowsOf(path) shouldBe Seq((Orders, 1, "a"))
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 2L)
+  }
+
+  test("a session that names a sequence and no version of it, or the other way, merges nothing") {
+    val path = made("half", (Orders, 1, "a"))
+    Seq(TxnAppId -> OrdersSilver, TxnVersion -> "1").foreach { case (setting, value) =>
+      withClue(s"$setting alone: ") {
+        val session = spark.newSession()
+        session.conf.set(setting, value)
+        val refusal = intercept[Exception](upsert(session, path, Seq((Orders, 1, "a1"))))
+        conditionOf(refusal) shouldBe Some("DELTA_INVALID_IDEMPOTENT_WRITES_OPTIONS")
+        snapshot(path).version shouldBe 0L
+      }
+    }
+  }
+
+  test("the transaction stays named in its session after a MERGE, unless it is told to reset") {
+    val path = made("stays", (Orders, 1, "a"))
+    val session = sessionOf(OrdersSilver -> 1L)
+    upsert(session, path, Seq((Orders, 1, "a1")))
+    session.conf.getOption(TxnAppId) shouldBe Some(OrdersSilver)
+    session.conf.getOption(TxnVersion) shouldBe Some("1")
+    // So the next MERGE of the session is the same transaction, and is not written.
+    upsert(session, path, Seq((Orders, 2, "b")))
+    snapshot(path).version shouldBe 1L
+    rowsOf(path) shouldBe Seq((Orders, 1, "a1"))
+
+    // Told to, Delta takes the version off the session, and leaves the sequence: after a MERGE
+    // that it committed, and after one that it did not.
+    val resetting = sessionOf(OrdersSilver -> 2L)
+    resetting.conf.set(AutoReset, "true")
+    upsert(resetting, path, Seq((Orders, 1, "a2")))
+    snapshot(path).version shouldBe 2L
+    resetting.conf.getOption(TxnVersion) shouldBe None
+    resetting.conf.getOption(TxnAppId) shouldBe Some(OrdersSilver)
+
+    resetting.conf.set(TxnVersion, "2")
+    upsert(resetting, path, Seq((Orders, 1, "again")))
+    snapshot(path).version shouldBe 2L
+    resetting.conf.getOption(TxnVersion) shouldBe None
+    // What is left names half a transaction, which merges nothing.
+    conditionOf(intercept[Exception](upsert(resetting, path, Seq((Orders, 1, "a3"))))) shouldBe
+      Some("DELTA_INVALID_IDEMPOTENT_WRITES_OPTIONS")
+    rowsOf(path) shouldBe Seq((Orders, 1, "a2"))
+  }
+
+  test("the transaction of a MERGE is that of the session of its table, whichever is active") {
+    val path = made("of-its-session", (Orders, 1, "a"))
+    val ours = sessionOf(OrdersSilver -> 1L)
+    val other = sessionOf(ReturnsSilver -> 7L)
+
+    SparkSession.setActiveSession(other)
+    try upsert(ours, path, Seq((Orders, 1, "a1")))
+    finally SparkSession.setActiveSession(spark)
+
+    lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 1L)
+    // And the sessions are as they were: neither took anything of the other.
+    other.conf.getOption(TxnAppId) shouldBe Some(ReturnsSilver)
+    other.conf.getOption(TxnVersion) shouldBe Some("7")
+    spark.conf.getOption(TxnAppId) shouldBe None
+  }
+
+  test("two sessions that merge at once record each its own transaction") {
+    val orders = made("at-once-orders", (Orders, 1, "a"))
+    val returns = made("at-once-returns", (Returns, 1, "r"))
+
+    // Five times over, each with the next of both sequences: the MERGE of one is held at its
+    // commit, with its rows written, while the other is run from its first line to its last.
+    (1L to 5L).foreach { version =>
+      val ours = sessionOf(OrdersSilver -> version)
+      val theirs = sessionOf(ReturnsSilver -> (version + 100))
+      val outcome = HeldCommit.under(snapshot(orders).version + 1) {
+        upsert(ours, orders, Seq((Orders, 1, s"a$version")))
+      } {
+        upsert(theirs, returns, Seq((Returns, 1, s"r$version")))
+      }
+      outcome.isSuccess shouldBe true
+    }
+
+    commits(orders).drop(1).map(_.transactions) shouldBe (1L to 5L).map(v => Seq(OrdersSilver -> v))
+    commits(returns).drop(1).map(_.transactions) shouldBe
+      (1L to 5L).map(v => Seq(ReturnsSilver -> (v + 100)))
+    rowsOf(orders) shouldBe Seq((Orders, 1, "a5"))
+    rowsOf(returns) shouldBe Seq((Returns, 1, "r5"))
+  }
+
+  test("a MERGE whose transaction another commits under it fails, and writes nothing") {
+    // Another writer under the name of the sequence: a run that lost its lease and went on, or
+    // this one, if it is the one that lost it (ADR-0010).
+    val theirs = Seq[(String, String => Unit)](
+      // The same batch, merged by the other from its first line to its last.
+      "the same MERGE" -> { path =>
+        upsert(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 1, "merged")), OfOrders)
+      },
+      // And rows that by themselves are in the way of no MERGE of this source: of another one,
+      // which the condition of ours leaves out.
+      "an append of another source" -> { path =>
+        append(spark, path, Seq((Returns, 1, "appended")), Some(OrdersSilver -> 1L))
+      }
+    )
+    theirs.foreach { case (kind, write) =>
+      withClue(s"under $kind: ") {
+        val path = made("same-transaction", (Orders, 1, "a"))
+        val outcome = under(path) {
+          upsert(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 1, "merged")), OfOrders)
+        }(write(path))
+
+        // Delta checks the transactions of a commit before its files: it is this failure also
+        // where the rows of the other are in the way of ours.
+        failureOf(outcome) shouldBe a[ConcurrentTransactionException]
+        snapshot(path).version shouldBe 1L
+        commits(path).flatMap(_.transactions) shouldBe Seq(OrdersSilver -> 1L)
+      }
+    }
+
+    // Under another name, the append fails none.
+    val path = made("another-transaction", (Orders, 1, "a"))
+    under(path) {
+      upsert(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 1, "merged")), OfOrders)
+    } {
+      append(spark, path, Seq((Returns, 1, "appended")), Some(ReturnsSilver -> 1L))
+    }.isSuccess shouldBe true
+    commits(path).map(_.transactions) shouldBe
+      Seq(Nil, Seq(ReturnsSilver -> 1L), Seq(OrdersSilver -> 1L))
+    rowsOf(path) shouldBe Seq((Orders, 1, "merged"), (Returns, 1, "appended"))
+  }
+
+  test("every write of a session that names a transaction takes it, unless it names its own") {
+    val path = made("every-write", (Orders, 1, "a"))
+    val session = sessionOf(OrdersSilver -> 1L)
+
+    // An append by a writer with no option, as the MERGE of the session would be.
+    append(session, path, Seq((Orders, 2, "b")), None)
+    lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+    // So the MERGE that comes after it in the session finds its transaction there.
+    upsert(session, path, Seq((Orders, 3, "c")))
+    snapshot(path).version shouldBe 1L
+
+    // A writer that names its own is recorded under it, whatever the session names.
+    append(session, path, Seq((Orders, 4, "d")), Some(ReturnsSilver -> 1L))
+    lastCommit(path).version shouldBe 2L
+    lastCommit(path).transactions shouldBe Seq(ReturnsSilver -> 1L)
+
+    // And a statement that changes the table, and no row of it, takes none: the MERGE that
+    // comes after it in the session is written.
+    val altering = sessionOf(OrdersSilver -> 2L)
+    altering.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('lakehouse.x' = 'y')").collect()
+    lastCommit(path).version shouldBe 3L
+    lastCommit(path).transactions shouldBe empty
+    upsert(altering, path, Seq((Orders, 5, "e")))
+    lastCommit(path).version shouldBe 4L
+    lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 2L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------------------------
+
+  private var count = 0
+
+  /** A table of its own with the rows given, partitioned by the source of each. */
+  private def made(name: String, rows: Image*): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    val session = spark
+    import session.implicits._
+    rows.toDF(Columns: _*).write.format("delta").partitionBy(Source).save(path)
+    path
+  }
+
+  /** A session of its own that names a transaction, as the run that writes a batch has. */
+  private def sessionOf(transaction: (String, Long)): SparkSession = {
+    val session = spark.newSession()
+    session.conf.set(TxnAppId, transaction._1)
+    session.conf.set(TxnVersion, transaction._2)
+    session
+  }
+
+  /**
+   * A `MERGE` of rows into a table, in a session: a row that the table has, by its source and
+   * its `id`, is the one given from then on, and one that it does not have is added.
+   *
+   * @param on what the condition says of a row of the table and one of the rows given
+   */
+  private def upsert(
+      session: SparkSession,
+      path: String,
+      rows: Seq[Image],
+      on: String = Key
+  ): Unit = {
+    import session.implicits._
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(rows.toDF(Columns: _*).as("s"), on)
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+  }
+
+  /** An append of rows by a writer, in a session, under a transaction if it names one. */
+  private def append(
+      session: SparkSession,
+      path: String,
+      rows: Seq[Image],
+      transaction: Option[(String, Long)]
+  ): Unit = {
+    import session.implicits._
+    val writer = rows.toDF(Columns: _*).write.format("delta").mode("append")
+    transaction
+      .fold(writer) { case (app, version) =>
+        writer.option("txnAppId", app).option("txnVersion", version)
+      }
+      .save(path)
+  }
+
+  /** `ours`, held at the commit of the next version of a table while `theirs` commits. */
+  private def under(path: String)(ours: => Unit)(theirs: => Unit): Try[Unit] =
+    HeldCommit.under(snapshot(path).version + 1)(ours)(theirs)
+
+  /** What a write that was to fail raised. */
+  private def failureOf(outcome: Try[Unit]): Throwable =
+    outcome.fold(identity, _ => fail("the write was taken"))
+
+  private def snapshot(path: String): Snapshot = DeltaLog.forTable(spark, path).update()
+
+  private def rowsOf(path: String): Seq[Image] = imagesOf(spark.read.format("delta").load(path))
+
+  private def rowsAt(path: String, version: Long): Seq[Image] =
+    imagesOf(spark.read.format("delta").option("versionAsOf", version).load(path))
+
+  private def commits(path: String): Seq[Commit] =
+    DeltaLog.forTable(spark, path).getChanges(0L).toSeq.map { case (v, actions) =>
+      Commit(v, actions)
+    }
+
+  private def lastCommit(path: String): Commit = commits(path).last
+}
+
+object DeltaMergeContractSpec {
+
+  private val TxnAppId = "spark.databricks.delta.write.txnAppId"
+  private val TxnVersion = "spark.databricks.delta.write.txnVersion"
+  private val AutoReset = "spark.databricks.delta.write.txnVersion.autoReset.enabled"
+
+  /** Two sources that write one table, and the sequences of their batches of Silver. */
+  private val Orders = "shop.orders"
+  private val Returns = "shop.returns"
+  private val OrdersSilver = "shop.orders/silver"
+  private val ReturnsSilver = "shop.returns/silver"
+
+  /** A row of a table of these tests: its source, its key within it, and a value. */
+  private type Image = (String, Int, String)
+
+  private val Source = "_source_id"
+  private val Columns = Seq(Source, "id", "v")
+
+  /** A row of the table is the one given of its source and its `id`. */
+  private val Key = s"t.$Source = s.$Source AND t.id = s.id"
+
+  /** And the same, of a table of which only the rows of one source are looked at. */
+  private val OfOrders = s"$Key AND t.$Source = '$Orders'"
+
+  private def imagesOf(rows: org.apache.spark.sql.DataFrame): Seq[Image] =
+    rows
+      .select(Source, "id", "v")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getInt(1), row.getString(2)))
+      .sorted
+
+  private def conditionOf(error: Throwable): Option[String] = error match {
+    case spark: SparkThrowable => Option(spark.getCondition)
+    case _ => None
+  }
+
+  final private case class Commit(version: Long, actions: Seq[Action]) {
+    def transactions: Seq[(String, Long)] =
+      actions.collect { case SetTransaction(app, version, _) => app -> version }
+    def added: Seq[String] = actions.collect { case a: AddFile => a.path }
+    def removed: Seq[String] = actions.collect { case r: RemoveFile => r.path }
+    def operation: Option[String] = actions.collectFirst { case c: CommitInfo => c.operation }
+  }
+}
