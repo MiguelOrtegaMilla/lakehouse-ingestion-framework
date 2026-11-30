@@ -1,0 +1,464 @@
+package lakehouse.ingestion.it.delta
+
+import scala.util.Try
+
+import io.delta.exceptions.ConcurrentAppendException
+import io.delta.tables.DeltaTable
+import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
+import lakehouse.ingestion.it.support.LocalSparkSuite
+import org.apache.spark.SparkThrowable
+import org.apache.spark.sql.delta.actions.{
+  Action,
+  AddFile,
+  CommitInfo,
+  Metadata,
+  RemoveFile,
+  SetTransaction
+}
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * What Delta 4.4.1 does with an overwrite of part of a table, the rows that a condition says
+ * (`replaceWhere`), under a transaction: what its commit holds, when it is taken for written,
+ * what it changes of the schema of the table, and what another writer at once makes of it. The
+ * facts that the write of Silver that makes the rows of a source again is built on (discovery
+ * §17, P10; §20).
+ *
+ * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
+ * and no code of the engine is in them. Each table is one of rows of two sources, by
+ * `_source_id`, which it is partitioned by, as a table of Silver that several sources write
+ * (ADR-0010 §3), and the part overwritten is the partition of one. An upgrade that changes one
+ * of these facts fails here, with the name of the assumption that it breaks (ADR-0014, upgrade
+ * procedure).
+ *
+ * A write that another commits under is held at the commit of its file by `HeldCommit`.
+ */
+final class DeltaReplaceWhereContractSpec
+    extends AnyFunSuite
+    with Matchers
+    with LocalSparkSuite
+    with BeforeAndAfterEach {
+
+  import DeltaReplaceWhereContractSpec._
+
+  override protected def sparkConf: Map[String, String] = Map(
+    "spark.delta.logStore.file.impl" -> classOf[RecordingLogStore].getName
+  )
+
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    RecordingLogStore.reset()
+  }
+
+  override def afterEach(): Unit =
+    try RecordingLogStore.reset()
+    finally super.afterEach()
+
+  // ---------------------------------------------------------------------------------------------
+  // The commit of an overwrite of the rows of a source
+  // ---------------------------------------------------------------------------------------------
+
+  test("an overwrite of the rows of a source is one commit, with its transaction") {
+    val path = made("one-commit")((Orders, 1, 10), (Orders, 2, 20), (Returns, 1, 30))
+    val before = filesOf(path, Orders)
+
+    replace(path, Orders, ints((Orders, 1, 11), (Orders, 3, 33)), Some(OrdersSilver -> 1L))
+
+    // It takes away every file of the source, adds the new ones, and names the transaction.
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.operation shouldBe Some("WRITE")
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    commit.removed.sorted shouldBe before
+    commit.added should not be empty
+    (commit.added ++ commit.removed).filterNot(_.startsWith(s"$Source=$Orders/")) shouldBe empty
+    rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Orders, 3, 33L), (Returns, 1, 30L))
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 1L)
+    rowsAt(path, 0) shouldBe Seq((Orders, 1, 10L), (Orders, 2, 20L), (Returns, 1, 30L))
+  }
+
+  test("an overwrite whose transaction the table has is not committed, and changes no row") {
+    val path = made("skipped")((Orders, 1, 10), (Returns, 1, 30))
+    replace(path, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+    replace(path, Orders, ints((Orders, 1, 12)), Some(OrdersSilver -> 2L))
+    val written = Seq((Orders, 1, 12L), (Returns, 1, 30L))
+    rowsOf(path) shouldBe written
+
+    Seq(OrdersSilver -> 2L, OrdersSilver -> 1L).foreach { transaction =>
+      withClue(s"$transaction: ") {
+        replace(path, Orders, ints((Orders, 9, 99)), Some(transaction))
+        snapshot(path).version shouldBe 2L
+        rowsOf(path) shouldBe written
+      }
+    }
+    // The next of its sequence is, and so is one of another, of the same rows.
+    replace(path, Orders, ints((Orders, 1, 13)), Some(OrdersSilver -> 3L))
+    replace(path, Orders, ints((Orders, 1, 14)), Some(ReturnsSilver -> 1L))
+    snapshot(path).version shouldBe 4L
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 3L, ReturnsSilver -> 1L)
+  }
+
+  test("an overwrite of no rows takes the rows of the source away, under its transaction") {
+    val path = made("no-rows")((Orders, 1, 10), (Returns, 1, 30))
+    val before = filesOf(path, Orders)
+
+    replace(path, Orders, ints(), Some(OrdersSilver -> 1L))
+    val emptied = lastCommit(path)
+    emptied.version shouldBe 1L
+    emptied.transactions shouldBe Seq(OrdersSilver -> 1L)
+    (emptied.added, emptied.removed.sorted) shouldBe ((Nil, before))
+    rowsOf(path) shouldBe Seq((Returns, 1, 30L))
+
+    // Of a source of which the table has no row, it is a commit of the transaction alone.
+    replace(path, Orders, ints(), Some(OrdersSilver -> 2L))
+    val nothing = lastCommit(path)
+    nothing.version shouldBe 2L
+    nothing.transactions shouldBe Seq(OrdersSilver -> 2L)
+    (nothing.added, nothing.removed) shouldBe ((Nil, Nil))
+  }
+
+  test("an overwrite of the rows of a source takes no row of another") {
+    val path = made("of-another")((Orders, 1, 10), (Returns, 1, 30))
+
+    val refusal = intercept[Exception] {
+      replace(path, Orders, ints((Orders, 1, 11), (Returns, 2, 31)), Some(OrdersSilver -> 1L))
+    }
+    conditionOf(refusal) shouldBe Some("DELTA_REPLACE_WHERE_MISMATCH")
+    snapshot(path).version shouldBe 0L
+    snapshot(path).transactions shouldBe empty
+  }
+
+  test("an overwrite of the rows of a source makes the table that is not there") {
+    val path = tablePath("made-by-it")
+    replace(path, Orders, ints((Orders, 1, 10)), Some(OrdersSilver -> 1L))
+
+    val commit = lastCommit(path)
+    commit.version shouldBe 0L
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    snapshot(path).metadata.partitionColumns shouldBe Seq(Source)
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L))
+
+    // And the rows of another source are added to it by the same kind of write.
+    replace(path, Returns, ints((Returns, 1, 30)), Some(ReturnsSilver -> 1L))
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L), (Returns, 1, 30L))
+    lastCommit(path).removed shouldBe empty
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What an overwrite of the rows of a source changes of the schema of its table
+  // ---------------------------------------------------------------------------------------------
+
+  test("with mergeSchema, it widens a column of a table with type widening, in its commit") {
+    val path = made("widened", TypeWidening -> "true")((Orders, 1, 10), (Returns, 1, 30))
+
+    replace(
+      path,
+      Orders,
+      longs((Orders, 1, Long.MaxValue)),
+      Some(OrdersSilver -> 1L),
+      "mergeSchema" -> "true"
+    )
+
+    // One commit: of the schema, of the rows, and of the transaction.
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.metadata should have size 1
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    typeOf(path) shouldBe "BIGINT"
+    // The rows of the other source are in the files that they were in, and are read as wider.
+    (commit.added ++ commit.removed).filterNot(_.startsWith(s"$Source=$Orders/")) shouldBe empty
+    rowsOf(path) shouldBe Seq((Orders, 1, Long.MaxValue), (Returns, 1, 30L))
+
+    // Written again, it is not committed.
+    replace(
+      path,
+      Orders,
+      longs((Orders, 1, 1L)),
+      Some(OrdersSilver -> 1L),
+      "mergeSchema" -> "true"
+    )
+    snapshot(path).version shouldBe 1L
+  }
+
+  test("a wider type is refused of a table without type widening, and without mergeSchema") {
+    val without = made("not-widened")((Orders, 1, 10), (Returns, 1, 30))
+    val unwidened = intercept[Exception] {
+      replace(without, Orders, longs((Orders, 1, 1L)), None, "mergeSchema" -> "true")
+    }
+    unwidened shouldBe an[AnalysisException]
+    conditionOf(unwidened) shouldBe Some("DELTA_FAILED_TO_MERGE_FIELDS")
+    conditionOf(unwidened.getCause) shouldBe Some("DELTA_MERGE_INCOMPATIBLE_DATATYPE")
+
+    val unmerged = made("not-merged", TypeWidening -> "true")((Orders, 1, 10), (Returns, 1, 30))
+    val refusal = intercept[Exception](replace(unmerged, Orders, longs((Orders, 1, 1L)), None))
+    refusal shouldBe an[AnalysisException]
+    conditionOf(refusal) shouldBe Some("DELTA_METADATA_MISMATCH")
+
+    Seq(without, unmerged).foreach { path =>
+      snapshot(path).version shouldBe 0L
+      typeOf(path) shouldBe "INT"
+    }
+  }
+
+  test("with mergeSchema, it adds the columns of its rows, with nothing in the rows of others") {
+    val path = made("column-added")((Orders, 1, 10), (Returns, 1, 30))
+    val rows = spark.sql(s"SELECT '$Orders' AS $Source, 1 AS id, 11 AS n, 'x' AS extra")
+
+    replace(path, Orders, rows, Some(OrdersSilver -> 1L), "mergeSchema" -> "true")
+
+    lastCommit(path).metadata should have size 1
+    spark.read.format("delta").load(path).columns.toSeq shouldBe Seq(Source, "id", "n", "extra")
+    spark.read
+      .format("delta")
+      .load(path)
+      .select(Source, "extra")
+      .collect()
+      .toSeq
+      .map(row => row.getString(0) -> Option(row.getString(1)))
+      .sorted shouldBe Seq(Orders -> Some("x"), Returns -> None)
+  }
+
+  test("no overwrite of the rows of a source gives its table another schema") {
+    // A column of another type than the one of the table, which no widening gives: only an
+    // overwrite of the whole table writes it, and that of the rows of a source is not one.
+    val path = made("another-schema")((Orders, 1, 10), (Returns, 1, 30))
+    val rows = spark.sql(s"SELECT '$Orders' AS $Source, 1 AS id, 'eleven' AS n")
+
+    val refusal = intercept[Exception] {
+      replace(path, Orders, rows, Some(OrdersSilver -> 1L), "overwriteSchema" -> "true")
+    }
+    // Told to overwrite the schema, it is refused as it is without being told: for the type.
+    refusal shouldBe an[AnalysisException]
+    conditionOf(refusal) shouldBe Some("DELTA_FAILED_TO_MERGE_FIELDS")
+    conditionOf(refusal.getCause) shouldBe Some("DELTA_MERGE_INCOMPATIBLE_DATATYPE")
+    snapshot(path).version shouldBe 0L
+
+    // The table whole is, in one commit, under its transaction.
+    rows.write
+      .format("delta")
+      .mode("overwrite")
+      .partitionBy(Source)
+      .option("overwriteSchema", "true")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 1L)
+      .save(path)
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.metadata should have size 1
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    typeOf(path) shouldBe "STRING"
+    spark.read.format("delta").load(path).count() shouldBe 1L
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Two writers of one table at once
+  // ---------------------------------------------------------------------------------------------
+
+  test("an overwrite of the rows of a source is failed by no write to those of another") {
+    val theirs = Seq[(String, String => Unit)](
+      "an overwrite of the rows of the other" -> { path =>
+        replace(path, Returns, ints((Returns, 2, 31)), Some(ReturnsSilver -> 1L))
+      },
+      "an append" -> { path =>
+        ints((Returns, 2, 31)).write.format("delta").mode("append").save(path)
+      },
+      "a MERGE" -> (path => merge(path, Returns, (Returns, 2, 31)))
+    )
+    theirs.foreach { case (kind, write) =>
+      withClue(s"under $kind: ") {
+        val path = made("beside")((Orders, 1, 10), (Returns, 1, 30))
+        val outcome = under(path) {
+          replace(path, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+        }(write(path))
+
+        outcome.isSuccess shouldBe true
+        snapshot(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, 11L))
+        rowsOf(path) should contain((Returns, 2, 31L))
+      }
+    }
+  }
+
+  test("and fails no MERGE of another source that it commits under") {
+    val path = made("under-it")((Orders, 1, 10), (Returns, 1, 30))
+    val outcome = under(path)(merge(path, Returns, (Returns, 1, 31))) {
+      replace(path, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+    }
+
+    outcome.isSuccess shouldBe true
+    rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 31L))
+  }
+
+  test("a write to the rows of its source fails it") {
+    val theirs = Seq[(String, String => Unit)](
+      "an overwrite of them" -> { path =>
+        replace(path, Orders, ints((Orders, 2, 22)), Some(ReturnsSilver -> 1L))
+      },
+      "an append" -> { path =>
+        ints((Orders, 2, 22)).write.format("delta").mode("append").save(path)
+      },
+      "a MERGE" -> (path => merge(path, Orders, (Orders, 2, 22)))
+    )
+    theirs.foreach { case (kind, write) =>
+      withClue(s"under $kind: ") {
+        val path = made("same-source")((Orders, 1, 10), (Returns, 1, 30))
+        def ours(): Unit = replace(path, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+        val outcome = under(path)(ours())(write(path))
+
+        // By the file that the other added, also where it took away the ones that ours does.
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(OrdersSilver) shouldBe None
+
+        // Written again, it is over what the other wrote.
+        ours()
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 30L))
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------------------------
+
+  private var count = 0
+
+  /** A table of its own with the rows given, partitioned by the source of each. */
+  private def made(name: String, properties: (String, String)*)(rows: (String, Int, Int)*) = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    ints(rows: _*).write.format("delta").partitionBy(Source).options(properties.toMap).save(path)
+    path
+  }
+
+  /** Rows of a source, its key and a number, of 32 bits and of 64. */
+  private def ints(rows: (String, Int, Int)*): DataFrame = {
+    val session = spark
+    import session.implicits._
+    rows.toDF(Source, "id", "n")
+  }
+
+  private def longs(rows: (String, Int, Long)*): DataFrame = {
+    val session = spark
+    import session.implicits._
+    rows.toDF(Source, "id", "n")
+  }
+
+  /**
+   * An overwrite of the rows of a source by the ones given, as a write that would make the
+   * table too: with its partitioning, and under a transaction if it names one.
+   */
+  private def replace(
+      path: String,
+      source: String,
+      rows: DataFrame,
+      transaction: Option[(String, Long)],
+      options: (String, String)*
+  ): Unit = {
+    val writer = rows.write
+      .format("delta")
+      .mode("overwrite")
+      .partitionBy(Source)
+      .option("replaceWhere", s"$Source = '$source'")
+      .options(options.toMap)
+    transaction
+      .fold(writer) { case (app, version) =>
+        writer.option("txnAppId", app).option("txnVersion", version)
+      }
+      .save(path)
+  }
+
+  /** A `MERGE` of a row of a source, which names its partition in its condition. */
+  private def merge(path: String, source: String, row: (String, Int, Int)): Unit = {
+    val session = spark.newSession()
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(
+        ints(row).as("s"),
+        s"t.$Source = s.$Source AND t.id = s.id AND t.$Source = '$source'"
+      )
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+  }
+
+  /** `ours`, held at the commit of the next version of a table while `theirs` commits. */
+  private def under(path: String)(ours: => Unit)(theirs: => Unit): Try[Unit] =
+    HeldCommit.under(snapshot(path).version + 1)(ours)(theirs)
+
+  /** What a write that was to fail raised. */
+  private def failureOf(outcome: Try[Unit]): Throwable =
+    outcome.fold(identity, _ => fail("the write was taken"))
+
+  private def snapshot(path: String): Snapshot = DeltaLog.forTable(spark, path).update()
+
+  private def typeOf(path: String): String =
+    spark.read.format("delta").load(path).schema("n").dataType.sql
+
+  private def rowsOf(path: String): Seq[(String, Int, Long)] =
+    numbersOf(spark.read.format("delta").load(path))
+
+  private def rowsAt(path: String, version: Long): Seq[(String, Int, Long)] =
+    numbersOf(spark.read.format("delta").option("versionAsOf", version).load(path))
+
+  /** The files of the rows of a source that a table has now. */
+  private def filesOf(path: String, source: String): Seq[String] =
+    snapshot(path).allFiles
+      .collect()
+      .toSeq
+      .map(_.path)
+      .filter(_.startsWith(s"$Source=$source/"))
+      .sorted
+
+  private def lastCommit(path: String): Commit =
+    DeltaLog
+      .forTable(spark, path)
+      .getChanges(0L)
+      .toSeq
+      .map { case (v, actions) => Commit(v, actions) }
+      .last
+}
+
+object DeltaReplaceWhereContractSpec {
+
+  private val TypeWidening = "delta.enableTypeWidening"
+
+  /** Two sources that write one table, and the sequences of their batches of Silver. */
+  private val Orders = "shop.orders"
+  private val Returns = "shop.returns"
+  private val OrdersSilver = "shop.orders/silver"
+  private val ReturnsSilver = "shop.returns/silver"
+
+  private val Source = "_source_id"
+
+  private def numbersOf(rows: DataFrame): Seq[(String, Int, Long)] =
+    rows
+      .select(Source, "id", "n")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getInt(1), row.getAs[Number](2).longValue))
+      .sorted
+
+  private def conditionOf(error: Throwable): Option[String] = error match {
+    case spark: SparkThrowable => Option(spark.getCondition)
+    case _ => None
+  }
+
+  final private case class Commit(version: Long, actions: Seq[Action]) {
+    def transactions: Seq[(String, Long)] =
+      actions.collect { case SetTransaction(app, version, _) => app -> version }
+    def added: Seq[String] = actions.collect { case a: AddFile => a.path }
+    def removed: Seq[String] = actions.collect { case r: RemoveFile => r.path }
+    def metadata: Seq[Metadata] = actions.collect { case m: Metadata => m }
+    def operation: Option[String] = actions.collectFirst { case c: CommitInfo => c.operation }
+  }
+}
