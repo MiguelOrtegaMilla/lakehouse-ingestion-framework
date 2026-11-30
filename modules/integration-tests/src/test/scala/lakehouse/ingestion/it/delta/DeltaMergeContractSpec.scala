@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.delta
 import scala.util.Try
 
 import io.delta.exceptions.{ConcurrentAppendException, ConcurrentTransactionException}
-import io.delta.tables.DeltaTable
+import io.delta.tables.{DeltaMergeBuilder, DeltaTable}
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.SparkThrowable
@@ -11,6 +11,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.functions.{col, lit}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -401,6 +402,156 @@ final class DeltaMergeContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // The rows of a table that are not among the rows given
+  // ---------------------------------------------------------------------------------------------
+
+  /** A table of two rows of each source, and all the rows that there are of orders after it. */
+  private def ofTwoEach(name: String): String =
+    made(name, (Orders, 1, "a"), (Orders, 2, "b"), (Returns, 1, "r"), (Returns, 2, "s"))
+  private val allOfOrders = Seq((Orders, 1, "a1"), (Orders, 3, "c"))
+  private val ordersMarked = Seq((Orders, 1, "a1"), (Orders, 2, Gone), (Orders, 3, "c"))
+
+  test("a MERGE marks the rows that are not among the rows given, of the partition that it says") {
+    val bounded = ofTwoEach("bounded")
+    whole(sessionOf(OrdersSilver -> 1L), bounded, allOfOrders, Some(s"t.$Source = '$Orders'"))
+    rowsOf(bounded) shouldBe ordersMarked ++ Seq((Returns, 1, "r"), (Returns, 2, "s"))
+    lastCommit(bounded).version shouldBe 1L
+    lastCommit(bounded).transactions shouldBe Seq(OrdersSilver -> 1L)
+
+    // The partition that the condition of the MERGE names does not bound it: a row of another
+    // is not among the rows given either.
+    val unbounded = ofTwoEach("unbounded")
+    whole(sessionOf(OrdersSilver -> 1L), unbounded, allOfOrders, None)
+    rowsOf(unbounded) shouldBe ordersMarked ++ Seq((Returns, 1, Gone), (Returns, 2, Gone))
+  }
+
+  test("a MERGE that marks such rows writes the files of every partition again, as they were") {
+    val path = ofTwoEach("written-again")
+    val before = filesOf(path, Returns)
+    before should not be empty
+
+    whole(sessionOf(OrdersSilver -> 1L), path, allOfOrders, Some(s"t.$Source = '$Orders'"))
+
+    // Every file with a row that is not among the rows given is taken away and written again,
+    // whatever the MERGE says of which of them it marks: those of the other source too, whose
+    // rows are as they were.
+    val commit = lastCommit(path)
+    commit.removed.filter(_.startsWith(s"$Source=$Returns/")).sorted shouldBe before
+    filesOf(path, Returns) should not be empty
+    filesOf(path, Returns).intersect(before) shouldBe empty
+    rowsOf(path).filter(_._1 == Returns) shouldBe Seq((Returns, 1, "r"), (Returns, 2, "s"))
+  }
+
+  test("a MERGE that marks such rows is failed by any write to its table, and fails any MERGE") {
+    // It reads every partition, whatever its conditions name.
+    toAnother.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("marking")
+        val session = sessionOf(OrdersSilver -> 1L)
+        def ours(): Unit =
+          whole(session, path, Seq((Orders, 2, "ours")), Some(s"t.$Source = '$Orders'"))
+        val outcome = under(path)(ours())(theirs(path))
+
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(OrdersSilver) shouldBe None
+
+        ours()
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, Gone), (Orders, 2, "ours"))
+        rowsOf(path).count(_._3 == "theirs") shouldBe 1
+      }
+    }
+
+    // And it writes to every partition: the MERGE of another source, which names its own, is
+    // failed by one that marks the rows of orders.
+    val path = ofBoth("marked-under")
+    val outcome = under(path) {
+      upsert(sessionOf(ReturnsSilver -> 1L), path, Seq((Returns, 1, "ours")), OfReturns)
+    } {
+      whole(spark.newSession(), path, Seq((Orders, 2, "theirs")), Some(s"t.$Source = '$Orders'"))
+    }
+    failureOf(outcome) shouldBe a[ConcurrentAppendException]
+    snapshot(path).transactions.get(ReturnsSilver) shouldBe None
+  }
+
+  test("a MERGE given the rows of its partition that are missing, read by it, reads no other") {
+    // The same rows marked, with no clause for them: the rows of orders of the table that are
+    // not among the rows given are read from the table by what the MERGE is given, marked.
+    val path = ofTwoEach("given-missing")
+    wholeByItsRows(sessionOf(OrdersSilver -> 1L), path, allOfOrders).execute(): Unit
+    rowsOf(path) shouldBe ordersMarked ++ Seq((Returns, 1, "r"), (Returns, 2, "s"))
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    (commit.added ++ commit.removed).filterNot(_.startsWith(s"$Source=$Orders/")) shouldBe empty
+
+    // The table is read when the MERGE is run, as the MERGE reads it, and not when it is said
+    // what to read: a row committed between the two is one of the table.
+    val late = ofTwoEach("given-missing-late")
+    val merge = wholeByItsRows(sessionOf(OrdersSilver -> 1L), late, allOfOrders)
+    append(spark, late, Seq((Orders, 9, "late")), None)
+    merge.execute(): Unit
+    rowsOf(late).filter(_._1 == Orders) shouldBe ordersMarked :+ ((Orders, 9, Gone))
+
+    // No write to another partition fails it.
+    toAnother.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("given-missing-under")
+        val session = sessionOf(OrdersSilver -> 1L)
+        val outcome = under(path) {
+          wholeByItsRows(session, path, Seq((Orders, 2, "ours"))).execute(): Unit
+        }(theirs(path))
+
+        outcome.isSuccess shouldBe true
+        snapshot(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, Gone), (Orders, 2, "ours"))
+        rowsOf(path).count(_._3 == "theirs") shouldBe 1
+      }
+    }
+    // And one to its own does, as it fails any MERGE: the row that the other added is not
+    // left out of the rows that are missing.
+    toTheSame.foreach { case (kind, theirs) =>
+      withClue(s"under $kind, to its partition: ") {
+        val path = ofBoth("given-missing-same")
+        val outcome = under(path) {
+          wholeByItsRows(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 3, "ours")))
+            .execute(): Unit
+        }(theirs(path))
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+      }
+    }
+  }
+
+  test("what a MERGE is given that is read from its table is read as the MERGE reads the table") {
+    // Rows of orders made of those of returns, which the condition of the MERGE leaves out: a
+    // write to returns fails it, as one to a partition that the MERGE itself read does.
+    val path = ofBoth("given-read")
+    val session = sessionOf(OrdersSilver -> 1L)
+    val outcome = under(path) {
+      val ofReturns = session.read
+        .format("delta")
+        .load(path)
+        .where(col(Source) === Returns)
+        .select(lit(Orders).as(Source), col("id"), col("v"))
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(ofReturns.as("s"), OfOrders)
+        .whenMatched()
+        .updateAll()
+        .execute(): Unit
+    } {
+      append(spark, path, Seq((Returns, 2, "theirs")), None)
+    }
+
+    failureOf(outcome) shouldBe a[ConcurrentAppendException]
+    snapshot(path).version shouldBe 1L
+    snapshot(path).transactions.get(OrdersSilver) shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -447,6 +598,72 @@ final class DeltaMergeContractSpec
       .insertAll()
       .execute(): Unit
   }
+
+  /**
+   * A `MERGE` of all the rows that there are of orders, as an `upsert` of them: and a row of
+   * the table that is not among them is marked, by its value.
+   *
+   * @param marked which rows of the table that are not among the rows given are marked, as a
+   *   condition on one; every one, if it gives none
+   */
+  private def whole(
+      session: SparkSession,
+      path: String,
+      rows: Seq[Image],
+      marked: Option[String]
+  ): Unit = {
+    import session.implicits._
+    val merge = DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(rows.toDF(Columns: _*).as("s"), OfOrders)
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+    marked
+      .fold(merge.whenNotMatchedBySource())(merge.whenNotMatchedBySource(_))
+      .updateExpr(Map("v" -> s"'$Gone'"))
+      .execute(): Unit
+  }
+
+  /**
+   * What `whole` does, bounded to the rows of orders, by a `MERGE` with no clause for the rows
+   * that it is not given: they are read from the table, and given with the others, marked.
+   *
+   * @return the `MERGE`, to be run
+   */
+  private def wholeByItsRows(
+      session: SparkSession,
+      path: String,
+      rows: Seq[Image]
+  ): DeltaMergeBuilder = {
+    import session.implicits._
+    val all = rows.toDF(Columns: _*)
+    val missing = session.read
+      .format("delta")
+      .load(path)
+      .where(col(Source) === Orders)
+      .join(all, Seq(Source, "id"), "left_anti")
+      .select(col(Source), col("id"), lit(Gone).as("v"))
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(all.unionByName(missing).as("s"), OfOrders)
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+  }
+
+  /** The files of the rows of a source that a table has now. */
+  private def filesOf(path: String, source: String): Seq[String] =
+    snapshot(path).allFiles
+      .collect()
+      .toSeq
+      .map(_.path)
+      .filter(_.startsWith(s"$Source=$source/"))
+      .sorted
 
   /** An append of rows by a writer, in a session, under a transaction if it names one. */
   private def append(
@@ -511,6 +728,9 @@ object DeltaMergeContractSpec {
   /** And the same, of a table of which only the rows of one source are looked at. */
   private val OfOrders = s"$Key AND t.$Source = '$Orders'"
   private val OfReturns = s"$Key AND t.$Source = '$Returns'"
+
+  /** The value of a row that a MERGE marked as not among the rows that it was given. */
+  private val Gone = "gone"
 
   private def imagesOf(rows: org.apache.spark.sql.DataFrame): Seq[Image] =
     rows
