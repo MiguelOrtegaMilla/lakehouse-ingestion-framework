@@ -143,8 +143,9 @@ final class PostgresRegistryMaintenanceSpec
     detailOf(table, "adopt") shouldBe
       Json.obj("version" -> Json.fromLong(1L), "delta_table_id" -> Json.fromString("its-id"))
 
-    // A taint, a version above the log and one that is not complete.
-    val above = claim(table, 2L)
+    // A taint, a version above the log and one that is not complete: one with a base and no
+    // change of the table, and one with no base that may change it.
+    val above = claim(table, 2L).copy(base = Some(1L), changesMetadata = false)
     store.take(above) shouldBe TakeResult.Taken
     store.complete(table, 2L, above.tempPath) shouldBe true
     val unfinished = claim(table, 3L)
@@ -156,7 +157,10 @@ final class PostgresRegistryMaintenanceSpec
         "temp_path" -> Json.fromString(of.tempPath),
         "complete" -> Json.fromBoolean(complete),
         "writer_instance" -> Json.fromString(of.writerInstance),
-        "run_id" -> of.runId.fold(Json.Null)(id => Json.fromString(id.toString))
+        "run_id" -> of.runId.fold(Json.Null)(id => Json.fromString(id.toString)),
+        // What ADR-0026 audits a commit by, from outside the LogStore.
+        "changes_metadata" -> Json.fromBoolean(of.changesMetadata),
+        "based_on" -> of.base.fold(Json.Null)(Json.fromLong)
       )
 
     maintenance.readopt(table, 1L, None, maintenance.contradicted(table, 1L), asked) shouldBe a[
@@ -174,7 +178,7 @@ final class PostgresRegistryMaintenanceSpec
     val complete = claim(table, 2L)
     store.take(complete) shouldBe TakeResult.Taken
     store.complete(table, 2L, complete.tempPath) shouldBe true
-    val left = claim(table, 3L)
+    val left = claim(table, 3L).copy(base = Some(2L), changesMetadata = false)
     store.take(left) shouldBe TakeResult.Taken
     maintenance.forget(table, maintenance.unfinished(table), asked) shouldBe RegistryChange
       .Applied(())

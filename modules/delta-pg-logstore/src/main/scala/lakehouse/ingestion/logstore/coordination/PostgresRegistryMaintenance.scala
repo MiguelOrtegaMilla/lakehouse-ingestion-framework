@@ -233,10 +233,13 @@ object PostgresRegistryMaintenance {
 
   // The rows of the maintenance log (V5). Each takes who asked, why and the table first (`asked`),
   // and says what it found as the database reads it from the rows of the table, in the
-  // transaction of the change, before anything of them is removed.
+  // transaction of the change, before anything of them is removed. An entry that is removed
+  // keeps in the log what a commit is audited by from outside the LogStore (ADR-0026 §8):
+  // whether it may change the table, and the base that it named.
   private val EntryAsJson =
     """jsonb_build_object('version', e.version, 'temp_path', e.temp_path,
-      |  'complete', e.complete, 'writer_instance', e.writer_instance, 'run_id', e.run_id)""".stripMargin
+      |  'complete', e.complete, 'writer_instance', e.writer_instance, 'run_id', e.run_id,
+      |  'changes_metadata', e.changes_metadata, 'based_on', e.based_on)""".stripMargin
 
   private val TaintOf =
     """(SELECT t.reason FROM delta_coordination.table_taint t WHERE t.table_uri = c.table_uri)"""
