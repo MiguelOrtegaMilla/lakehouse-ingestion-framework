@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | Accepted (2026-09-25) |
 | **Related** | [ADR-0003](0003-control-plane-in-postgresql.md), [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0006](0006-source-leases-with-epoch-fencing.md), [ADR-0010](0010-concurrent-write-conflict-handling.md) |
-| **Amended by** | [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md) (2026-11-19): a planned batch has a second way out. The run that holds the lease gives it up when its source no longer has what the plan names and nothing of it is in its tables, and the next run plans anew (§3). The protocol below keeps its original text and points to it. [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md) (2026-11-19): a run that lost its lease commits to no table, since every commit names the epoch of its lease and the LogStore refuses one that is not in force (§4). |
+| **Amended by** | [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md) (2026-11-19): a planned batch has a second way out. The run that holds the lease gives it up when its source no longer has what the plan names and nothing of it is in its tables, and the next run plans anew (§3). The protocol below keeps its original text and points to it. [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md) (2026-11-19): a run that lost its lease commits to no table, since every commit names the epoch of its lease and the LogStore refuses one that is not in force (§4). [ADR-0028](0028-the-silver-of-a-source.md) (P10.2, 2026-12-01): the settings that name the transaction of a `MERGE` are set just before it and always taken off after it, and every batch of Silver is one commit of its table (its §5 and §6). §5 and §6 below keep their original text and point to it. |
 
 ## Context
 
@@ -60,9 +60,13 @@ Why per (source, layer):
 
 With concurrent writers, `batch_seq` order is **not** commit order: seq 10 can commit after seq 11. A "max applied batch_seq" cursor would silently skip seq 10. The **Bronze Delta version** is the only total order of commits, so Silver's cursor is `last_applied_bronze_version`, and it reads new Bronze data by version range (Change Data Feed on the append-only Bronze table; cost verified in P10). Detail in ADR-0010.
 
+> **Built by [ADR-0028](0028-the-silver-of-a-source.md)** (P10.2, 2026-12-01): the cursor is the state of the sequence `<source_id>/silver`. A batch reads a range of versions as change data, or all that Bronze has of its source at a version where there is no cursor or the range cannot be read (§2). The cost was verified in P10.1: an append writes nothing more for it, and a read of a range opens the files and reads the commits of that range alone (`DeltaChangeDataContractSpec`).
+
 ### 6. Idempotent `MERGE`
 
 Silver `MERGE` uses Delta's session-level `spark.databricks.delta.write.txnAppId` / `txnVersion` (internal confs, present in 4.4). They are **session-scoped**, so every concurrent task uses its own `SparkSession` (`spark.newSession()`); otherwise parallel tasks in one JVM would overwrite each other's settings. To be verified in P10.
+
+> **Verified in P10.1, and amended by [ADR-0028](0028-the-silver-of-a-source.md)** (P10.2, 2026-12-01): a `MERGE` in a session that names a transaction has it recorded in the commit of its rows, and one whose transaction the table has is not committed (`DeltaMergeContractSpec`). The settings stay in the session, and every write after them takes them, so they are set just before the `MERGE` and always taken off after it, whatever became of it (ADR-0028 §5). A `MERGE` that changes nothing commits its transaction all the same, and every batch of Silver is one commit of its table (ADR-0028 §6).
 
 *As built (P4.1, P4.4 and P4.6, reviewed in P4.7, 2026-11-18):* the model in `core` (`RunId`, `TxnAppId`, `BatchSeq`, `Recovery`), and `Runs`, `Batches`, `SourceStates` and `LeasedRun` in `engine`. The side of Delta is P5's: what is here is tested against a Delta that is simulated.
 

@@ -3,6 +3,7 @@
 | | |
 |---|---|
 | **Status** | Accepted (2026-09-25) |
+| **Amended by** | [ADR-0028](0028-the-silver-of-a-source.md) (P10.2, 2026-12-01): what a run into Silver is refused for. The part of a configuration that Silver is made by, the key, the kind of the load, the deletes, the type, the format and the mask of a column, the columns that it takes, its table and its partitioning, and the table of Bronze, is compared with that of the run that last moved the state of Silver (§13). The decision below keeps its original text. |
 
 ## Context
 

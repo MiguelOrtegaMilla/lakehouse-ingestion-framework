@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | Accepted (consequence of D3, 2026-09-25) |
 | **Related** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0005](0005-batch-wal-and-idempotent-writes.md), [ADR-0008](0008-layer-responsibilities.md) |
-| **Superseded in part** | [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md) (P8.1, 2026-11-26) replaces §2, the retry policy: a budget of time from the profile, in place of a count of attempts. §2 keeps its original text and points to it. [ADR-0025](0025-the-schema-policy-of-a-source.md) (P9.2, 2026-11-28) has a conflict that asks for a re-plan retried within that budget, where the policy of the schema takes the table as it is now, in place of the "retry once" of `ProtocolChangedException` in §1, which keeps its original text and points to it. |
+| **Superseded in part** | [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md) (P8.1, 2026-11-26) replaces §2, the retry policy: a budget of time from the profile, in place of a count of attempts. §2 keeps its original text and points to it. [ADR-0025](0025-the-schema-policy-of-a-source.md) (P9.2, 2026-11-28) has a conflict that asks for a re-plan retried within that budget, where the policy of the schema takes the table as it is now, in place of the "retry once" of `ProtocolChangedException` in §1, which keeps its original text and points to it. [ADR-0028](0028-the-silver-of-a-source.md) (P10.2, 2026-12-01) has the engine put the partition of the writers of a table in the condition of a `MERGE` where it is `_source_id`, and no other (§7), in place of whatever column of §3, which keeps its original text and points to it; and amends §5, the settings of a session, which are set just before a `MERGE` and always taken off after it (§5). |
 
 ## Context
 
@@ -20,7 +20,9 @@ Conflicts happen at two levels, and they must not be confused:
 | **Physical**: two writers try to create the same version N | The LogStore's `INSERT` for `(table, N)` fails for the loser → `FileAlreadyExistsException` | **Delta internally**: `OptimisticTransaction` checks the winning commits for logical conflicts; if there are none, it retries at N+1 transparently. Counted as `commit_contention`. |
 | **Logical**: a concurrent commit invalidates what our transaction read or deleted | Delta raises a `DeltaConcurrentModificationException` subclass | **The engine**, per the classification below. Counted as `write_conflicts`. |
 
-Blind appends (Bronze) have no read set, so under Delta's default `WriteSerializable` isolation they **never** conflict logically with each other. Fan-in to Bronze only produces physical contention, which Delta absorbs.
+Blind appends (Bronze) have no read set, so they **never** conflict logically with each other.¹ Fan-in to Bronze only produces physical contention, which Delta absorbs.
+
+¹ *Corrected in P10.2 (2026-12-01).* This said "so under Delta's default `WriteSerializable` isolation they never conflict". Delta 4.4.1 checks a commit as serializable: an append by another fails a `MERGE` that read the partition it is written to, and one that names no partition (`DeltaMergeContractSpec`, P10.1). Two appends have nothing that either can invalidate, under one level or the other. The decision is unchanged.
 
 ## Decision
 
@@ -52,6 +54,7 @@ Blind appends (Bronze) have no read set, so under Delta's default `WriteSerializ
 
 - A fan-in Silver table is **partitioned by the column that separates its writers** (typically `_source_id`, or a business partition the sources already own, such as region).
 - The engine puts that partition **literally in the `MERGE` condition** (`t._source_id = 'crm_es' AND t.<key> = s.<key>`). Delta's conflict detection then sees disjoint read sets, so writers on different partitions do not conflict. Without the literal predicate, a `MERGE` is treated as reading the whole table, and any concurrent append conflicts.
+  > **Pinned in P10.1, and superseded in part by [ADR-0028](0028-the-silver-of-a-source.md)** (P10.2, 2026-12-01). With the partition as a literal in its condition, a `MERGE` is failed by no write to another partition; without it, by any write to its table, an append too; and a condition that ties the partition of the table to that of the rows given names no partition (`DeltaMergeContractSpec`). The literal that the engine can write before it reads a row is `_source_id`: a table partitioned by it has sources that write at once without meeting. A table of several sources that is partitioned by a key alone has no literal, since the values of a key are known only from the rows, and its `MERGE`s meet as conflicts that are retried (ADR-0028 §7). Such a table stays valid, as the rule below has it.
 - **Config validation rule (generic, not business logic):** for a table written by more than one source, the key must include the partition column. Overlapping key spaces across sources would be a business-level merge rule, which is out of scope for the framework.
   - *As built (P3.5, 2026-11-17):* `Configuration` in `core`. Such a table must be partitioned, and the same way by every source that writes it. `_source_id` is the engine's own column and counts as part of every key without being listed in one; any other partition column must be among the keys of each source. A table that one source writes is partitioned as that source likes.
 - **Maintenance:** `OPTIMIZE` is scoped by partition (`WHERE`) and scheduled away from active partitions where possible. Its conflicts with `MERGE` are classified as *retry*.
@@ -63,6 +66,8 @@ With several writers, `batch_seq` order ≠ commit order. Silver therefore track
 ### 5. Session isolation
 
 Delta's DML idempotence confs are session-scoped. Every concurrent task (the in-JVM parallel runner, P11) runs in its own `SparkSession` from `spark.newSession()`.
+
+> **Amended by [ADR-0028](0028-the-silver-of-a-source.md)** (P10.2, 2026-12-01): pinned in P10.1, two sessions that merge at once record each its own transaction, and the one that counts is the session of the table of the `MERGE`. The settings stay in a session after a `MERGE`, where every write takes them: they are set just before the `MERGE` and always taken off after it (ADR-0028 §5).
 
 ## Consequences
 
