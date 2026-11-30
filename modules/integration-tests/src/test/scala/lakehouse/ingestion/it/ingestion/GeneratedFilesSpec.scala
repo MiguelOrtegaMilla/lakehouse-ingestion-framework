@@ -25,9 +25,9 @@ import org.scalatest.matchers.should.Matchers
  * written and with the name of its file; every record that does not is in the quarantine of
  * the source, as it was written; and the control plane counts both.
  *
- * The first batch of a source makes its table, with the columns of all its files, whatever the
- * policy of its schema says; a file that lacks a column of its table is taken, with nothing in
- * it. A later delivery with a column more meets the policy (ADR-0025): under `add` the column is
+ * The first batch of a source makes its table, with the columns of all its files that have a
+ * record, whatever the policy of its schema says; a file that lacks a column of its table is
+ * taken, with nothing in it. A later delivery with a column more meets the policy (ADR-0025): under `add` the column is
  * added, under `rescue` its values are in `_rescued_data`, and under `fail` the batch waits
  * planned until the policy takes it. What is set apart is the same under each, and set apart
  * once.

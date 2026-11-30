@@ -213,6 +213,28 @@ It is a run of its own under the lease of the source, and records who asked (the
 | 64 | The command line is not one: `--reason` and `--batch` are required |
 | 70 | A mistake of the application, which nothing classified: the log has it whole. Alert |
 
+### When a source's schema policy stops it
+
+A batch whose rows its table does not take under the schema policy of its source (`schema`, [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md)) is refused before anything of it is written. The run ends in 4, the batch stays planned, and every run after it is refused the same way until something changes. The error says each reason, with the column (or the field within one, by its path), the file or the table that has it, and the setting that refuses it, and then the ways on:
+
+```text
+error: The run <run> of sales.returns failed (permanent): the table at file:/…/bronze/sales/returns does not take the rows of sales.returns/bronze#4 under the schema policy of sales.returns, and nothing was written: the column note (STRING) of the file sales_returns/b.csv is not in the table, and the policy of the source takes no new column (schema.on_new_column: fail). The batch stays planned, and is written once the policy of the source takes it (schema), a rename gives a column another name (schema.renames), or, for a source of files, the file is taken out of its landing zone, which gives the batch up
+```
+
+There are three ways on, and nothing to give up by hand:
+
+- **The policy takes it.** Change `schema` in the configuration of the source: `on_new_column: add` or `rescue`, `on_missing_column: "null"`, `on_type_change: widen` ([the reference](../configuration/reference.md)). The policy is the run's, and not the plan's: the next run writes the batch that waited, under the policy it reads then, and its line says what it changed of the table.
+- **A rename.** A column that the source renamed, or one under a name that Bronze cannot have, is given its column of Bronze by `schema.renames`, from its name in the source to its name in Bronze. The next run writes the batch that waited.
+- **The file out of the landing zone**, for a source of files. A file that is removed, or written again, makes the planned batch one whose files changed: the next run gives it up ([ADR-0018](../adr/0018-a-run-gives-up-a-batch-whose-source-changed.md)) and plans the files as they are, a file written again as a new one.
+
+**A widening that the table does not take.** Under `widen`, the first widening of a table turns type widening on, in a commit of its own (`delta.enableTypeWidening`), and from then on every reader and writer of the table must support the feature. Where an operator set the property to `false`, the table is not widened and the engine does not set it on again: the run ends in 4, saying that the table `has type widening set off (delta.enableTypeWidening is not true), as an operator sets it`. Either set it on again, in a Spark session with Delta while no run of the source is going on, and the next run widens the column:
+
+```sql
+ALTER TABLE delta.`/…/lake/bronze/sales/returns` SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')
+```
+
+or give the column of the source a column of Bronze of its own with a rename. Taking the feature off a table (`ALTER TABLE … DROP FEATURE typeWidening`) rewrites the files of the columns that were widened and takes the property away: the table is then as one that never widened, and the next widening turns the feature on again, unless the property is set to `false` or the policy says `fail`.
+
 ### When the dialect or the encoding of a source of CSV was wrong
 
 A source whose `connector.csv` was wrong has values under the wrong columns, records in the quarantine that were right, or a batch stopped by more of them than it allows (5). Correct the configuration; the next plan reads its files as it says. What was planned or ingested before is read as it was, and is mended so ([ADR-0024](../adr/0024-the-dialect-and-the-encoding-of-a-source-of-csv.md) §3):
