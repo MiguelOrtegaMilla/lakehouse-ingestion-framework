@@ -29,7 +29,7 @@ Each ADR records one decision: its context, the decision, the alternatives consi
 | [0023](0023-a-file-that-cannot-be-read.md) | A file that cannot be read stops its source, or is skipped and recorded, as the source says | Accepted · a third kind of file that cannot be read added by ADR-0024, and two more by the bounds of P8.11 |
 | [0024](0024-the-dialect-and-the-encoding-of-a-source-of-csv.md) | A source of CSV says its dialect and its encoding, a plan says how its files are read, and a file that is not in its encoding cannot be read | Accepted · a value of CSV bounded in P8.11 |
 | [0025](0025-the-schema-policy-of-a-source.md) | A read is held to its table by the schema policy of its source, and a change is made in the commit of its rows | Accepted · built in P9.3 to P9.12 · the table that its §1 compares a read with, held by ADR-0026 · its §3 on a field within a struct superseded by ADR-0027 |
-| [0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md) | A commit names the version of the table that its rows were shaped against, and the LogStore refuses it where the metadata or the protocol changed after that version | Accepted · built in P9.10 |
+| [0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md) | A commit names the version of the table that its rows were shaped against, and the LogStore refuses it where the metadata or the protocol changed after that version | Accepted · built in P9.10 and P9.12 · its point 1 corrected in place in P9.12j, before it reached `main`: the base is of the table of the write, and of its first commit |
 | [0027](0027-a-field-within-a-struct-follows-the-policy-as-a-column-does.md) | A field within a struct, the elements of an array and the values of a map follow the schema policy of their source as a column does | Accepted · built in P9.11 |
 
 Superseded decisions:
@@ -55,7 +55,7 @@ Amended decisions:
 - *ADR-0025 §2, §7 and §11, what is rescued, a batch read as one schema, and the record of a commit*: ADR-0027 (P9.11f) has a value rescued within a column kept by its path, the parts of a batch joined by the same rule within a struct, and a change within a column recorded by its path, under `within`, with what the record says of the first level as it was.
 - *ADR-0008, Bronze renames nothing*: ADR-0025 (P9.2) lets a source give a column of its own another name in Bronze, by `schema.renames`: an alias of a name at read, which changes no value and no table.
 
-Schema evolution (P9) has ADR-0025, written once P9.1 had pinned what Delta 4.4.1 does with a change of a schema (`DeltaSchemaContractSpec`), ADR-0026, written once P9.10a had pinned what Delta gives the LogStore in each kind of commit (`DeltaLogStoreContractSpec`), and ADR-0027, written once P9.11e had pinned what Delta and Spark do with a field within a struct (`DeltaSchemaContractSpec`, `SparkNestedTypesContractSpec`).
+Schema evolution (P9) has ADR-0025, written once P9.1 had pinned what Delta 4.4.1 does with a change of a schema (`DeltaSchemaContractSpec`), ADR-0026, written once P9.10a had pinned what Delta gives the LogStore in each kind of commit (`DeltaLogStoreContractSpec`), and ADR-0027, written once P9.11e had pinned what Delta and Spark do with a field within a struct (`DeltaSchemaContractSpec`, `SparkNestedTypesContractSpec`). P9 closed on 2026-11-30, with what its review found built into ADR-0025 and ADR-0026 as built P9.12.
 
 ## Template
 
