@@ -21,25 +21,20 @@ import org.apache.spark.util.SerializableConfiguration
  * Spark alone, which says it with its own condition (`FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER`):
  * one file is no group, and is not looked at here.
  *
- * With its schema, how many rows a footer says that its file has, over its row groups.
+ * The schema alone: whether a file has a row is what the read of its group counts, on what it
+ * kept of the files (`Part.Whole.rows`), and not what its footer says.
  */
 object ParquetFooters {
-
-  /**
-   * What the footer of a file says.
-   *
-   * @param schema a text, the same for two files whose rows Spark reads under one schema
-   */
-  final case class Footer(schema: String, rows: Long)
 
   /** Where a writer of Spark keeps its schema among the metadata of a footer. */
   private val SparkSchema = "org.apache.spark.sql.parquet.row.metadata"
 
   /**
    * @param locations each file, as Spark is given it to read
-   * @return what the footer of each says, in their order
+   * @return the schema of each as a text, the same for two files whose rows Spark reads under one
+   *   schema, in their order
    */
-  def of(spark: SparkSession, locations: Vector[String]): Vector[Footer] =
+  def of(spark: SparkSession, locations: Vector[String]): Vector[String] =
     if (locations.isEmpty) Vector.empty
     else {
       val hadoop = new SerializableConfiguration(spark.sessionState.newHadoopConf())
@@ -51,13 +46,13 @@ object ParquetFooters {
       locations.indices.toVector.map(found)
     }
 
-  private def footerOf(location: String, hadoop: Configuration): Footer = {
+  private def footerOf(location: String, hadoop: Configuration): String = {
     val reader =
       ParquetFileReader.open(HadoopInputFile.fromPath(new HadoopPath(location), hadoop))
     try {
       val metadata = reader.getFooter.getFileMetaData
       val ofSpark = Option(metadata.getKeyValueMetaData.get(SparkSchema)).getOrElse("")
-      Footer(s"${metadata.getSchema}\n$ofSpark", reader.getRecordCount)
+      s"${metadata.getSchema}\n$ofSpark"
     } finally reader.close()
   }
 }
