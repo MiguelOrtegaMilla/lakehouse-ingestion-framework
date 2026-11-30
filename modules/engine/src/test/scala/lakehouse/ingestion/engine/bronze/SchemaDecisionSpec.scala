@@ -463,6 +463,19 @@ object SchemaDecisionSpec {
       )
     ),
     Case(
+      // A limit (discovery §20): a field within a struct is matched case aside, and the key of a
+      // map is compared whole, by its names as written.
+      "the key of a map that is a struct with a field in another case is refused, under widen too",
+      Seq(whole(A, "m" -> ddl("MAP<STRUCT<A: INT>, STRING>"))),
+      Some(table("m" -> ddl("MAP<STRUCT<a: INT>, STRING>"))),
+      Widen,
+      Left(
+        Vector(
+          Incompatible("m", ddl("STRUCT<a: INT>"), ddl("STRUCT<A: INT>"), A, path("{key}"))
+        )
+      )
+    ),
+    Case(
       "under widen, the nulls that the table takes inside a column are kept, and those of the read",
       Seq(
         whole(
