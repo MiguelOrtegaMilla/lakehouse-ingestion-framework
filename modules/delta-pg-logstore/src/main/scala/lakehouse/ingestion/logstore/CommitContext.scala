@@ -39,13 +39,18 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * know it yet, is kept from committing anything more. A context that names no epoch, and a
  * commit outside any context, are held to none.
  *
- * '''Nor is the base''' (ADR-0026). A write that shapes what it commits against a version of
- * the table enters the context with that version, `basedOn(version)`, on the thread that writes.
- * Each commit made in it is then refused where a commit after that version may have changed the
- * metadata or the protocol of the table (`TableChangedSinceBaseException`). The base is of the
- * thread and of the block, and not of the context: one context is entered on several threads,
- * and each write has a shape of its own. A commit entered with `attribute` names no base, and
- * is held to none.
+ * '''Nor is the base''' (ADR-0026). A write that shapes what it commits against a version of a
+ * table enters the context with the table and that version, `basedOn(table, version)`, on the
+ * thread that writes. The first commit of that table that the block writes names the version,
+ * and is refused where a commit after it may have changed the metadata or the protocol of the
+ * table (`TableChangedSinceBaseException`). A version that the commit loses to another writer
+ * does not spend the base: Delta tries the same commit at the next version, which names it. A
+ * commit of the table after the one written names none: Delta makes it in the operation of the
+ * write, after its commit, as a compaction is, of the table as that commit left it. Nor does a
+ * commit of another table. Both are the run's, under its epoch, all the same. The base is of
+ * the thread and of the block, and not of the context: one context is entered on several
+ * threads, and each write has a shape of its own. A commit entered with `attribute` names no
+ * base, and is held to none.
  *
  * One context may be entered on several threads at once, and any number of times.
  *
@@ -63,14 +68,18 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
   def attribute[A](body: => A): A = CommitContext.entered(this, base = None)(body)
 
   /**
-   * Runs `body` as `attribute` does, and has each commit that it makes on this thread name
-   * `base` (ADR-0026): the version of the table that what it commits was shaped against, or -1
-   * where there was no table. A commit is refused where a commit after `base` may have changed
-   * the metadata or the protocol of the table.
+   * Runs `body` as `attribute` does, and has the first commit of `table` that it writes on this
+   * thread name `base` (ADR-0026): the version of the table that what it commits was shaped
+   * against, or -1 where there was no table. A commit is refused where a commit after `base` may
+   * have changed the metadata or the protocol of the table.
+   *
+   * @param table where the table is, as Delta is given it: the table of a commit is told by the
+   *   LogStore as it tells the table of its log (`TableIdentity`), so the path of the table
+   *   through a link, or without a scheme, is the table
    */
-  def basedOn[A](base: Long)(body: => A): A = {
+  def basedOn[A](table: String, base: Long)(body: => A): A = {
     require(base >= -1, s"the base of a commit is a version of its table, or -1: $base")
-    CommitContext.entered(this, Some(base))(body)
+    CommitContext.entered(this, Some(new CommitContext.Base(table, base)))(body)
   }
 
   /**
@@ -99,14 +108,32 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
 
 object CommitContext {
 
+  /**
+   * The base of a block: the table that it is of, as the block names it, and the version; and
+   * whether a commit of the table in the block was written naming it.
+   *
+   * @param table where the table is, as Delta is given it
+   */
+  final private[logstore] class Base(val table: String, val version: Long) {
+
+    // Of the thread that entered the block alone, as the block is.
+    private var named = false
+
+    /** Whether a commit of its table in its block was written naming it: one after names none. */
+    def spent: Boolean = named
+
+    /** A commit of its table was written naming it. */
+    def spend(): Unit = named = true
+  }
+
   /** A context as a thread is in it: with the base of its commits, if it names one. */
-  final private case class Entered(context: CommitContext, base: Option[Long])
+  final private case class Entered(context: CommitContext, base: Option[Base])
 
   // Not inheritable, on purpose: see the class.
   private val onThisThread = new ThreadLocal[Entered]
 
   /** Inside another context, or the same, the one entered applies until `body` ends. */
-  private def entered[A](context: CommitContext, base: Option[Long])(body: => A): A = {
+  private def entered[A](context: CommitContext, base: Option[Base])(body: => A): A = {
     val outer = onThisThread.get()
     onThisThread.set(Entered(context, base))
     try body
@@ -133,6 +160,6 @@ object CommitContext {
   /** The context the calling thread is in, if any. */
   private[logstore] def current: Option[CommitContext] = Option(onThisThread.get()).map(_.context)
 
-  /** The base that the commits of the calling thread name, if it is in a context with one. */
-  private[logstore] def currentBase: Option[Long] = Option(onThisThread.get()).flatMap(_.base)
+  /** The base of the block that the calling thread is in, if it is in a context with one. */
+  private[logstore] def currentBase: Option[Base] = Option(onThisThread.get()).flatMap(_.base)
 }

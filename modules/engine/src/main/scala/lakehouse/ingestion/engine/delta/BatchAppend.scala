@@ -260,7 +260,7 @@ final class BatchAppend(
       )
     case TableShape.TypeWidening.Unset =>
       try {
-        context.basedOn(shape.version) {
+        context.basedOn(table.uri, shape.version) {
           shaped.rows.sparkSession
             .sql(
               s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
@@ -296,9 +296,9 @@ final class BatchAppend(
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
 
-  /** Runs a write in the context of the run, naming its base if it has one. */
-  private def inContext[A](base: Option[Long])(write: => A): A =
-    base.fold(context.attribute(write))(context.basedOn(_)(write))
+  /** Runs a write of a table in the context of the run, naming its base if it has one. */
+  private def inContext[A](table: TableLocation, base: Option[Long])(write: => A): A =
+    base.fold(context.attribute(write))(context.basedOn(table.uri, _)(write))
 
   /**
    * One write of the batch.
@@ -317,7 +317,7 @@ final class BatchAppend(
       properties: Map[String, String]
   ): Option[Throwable] =
     try {
-      inContext(base) {
+      inContext(table, base) {
         shaped.rows.write
           .format("delta")
           .mode("append")

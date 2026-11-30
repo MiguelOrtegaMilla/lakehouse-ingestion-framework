@@ -35,6 +35,9 @@ trait LakeFixture extends ScratchDirectories { this: AnyFunSuite with Matchers =
     val log: LocalPath = Files.createDirectory(directory.resolve("_delta_log"))
     val table: TableUri = TableIdentity.of(hadoop(directory), fs)
 
+    /** Where the table is, as a write gives it to Delta, and to a base (`basedOn`). */
+    def location: String = hadoop(directory).toString
+
     /** A new process, reader or writer: it has a LogStore of its own. */
     def logStore(
         hooks: Option[FaultHooks] = None,
