@@ -2,13 +2,24 @@ package lakehouse.ingestion.it.delta
 
 import scala.util.Try
 
-import io.delta.exceptions.{ConcurrentAppendException, ConcurrentTransactionException}
+import io.delta.exceptions.{
+  ConcurrentAppendException,
+  ConcurrentTransactionException,
+  MetadataChangedException
+}
 import io.delta.tables.{DeltaMergeBuilder, DeltaTable}
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.delta.actions.{
+  Action,
+  AddFile,
+  CommitInfo,
+  Metadata,
+  RemoveFile,
+  SetTransaction
+}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.{col, lit}
@@ -552,6 +563,270 @@ final class DeltaMergeContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Rows with a column that the table does not have
+  // ---------------------------------------------------------------------------------------------
+
+  /** Rows of orders with a column more than the table has: `extra`, after the others. */
+  private def withExtra(session: SparkSession, rows: (Int, String, String)*): DataFrame = {
+    import session.implicits._
+    rows.map { case (id, v, extra) => (Orders, id, v, extra) }.toDF(Columns :+ "extra": _*)
+  }
+
+  /** The rows of a table with their `extra`, by source and `id`. */
+  private def extrasOf(path: String): Seq[(String, Int, String, Option[String])] =
+    spark.read
+      .format("delta")
+      .load(path)
+      .select(Source, "id", "v", "extra")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getInt(1), row.getString(2), Option(row.getString(3))))
+      .sorted
+
+  test("a MERGE of all the columns of its rows leaves out those that its table does not have") {
+    val path = made("left-out", (Orders, 1, "a"))
+    val session = spark.newSession()
+
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(withExtra(session, (1, "a1", "x"), (2, "b", "y")).as("s"), OfOrders)
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+
+    // The rows are written, without it, and nothing says that it was left out.
+    columnsOf(path) shouldBe Columns
+    rowsOf(path) shouldBe Seq((Orders, 1, "a1"), (Orders, 2, "b"))
+    lastCommit(path).metadata shouldBe empty
+
+    // Named by a clause, a column that the table does not have is refused, and nothing written.
+    val refusal = intercept[Exception] {
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(withExtra(session, (1, "a2", "x")).as("s"), OfOrders)
+        .whenMatched()
+        .updateExpr(Map("v" -> "s.v", "extra" -> "s.extra"))
+        .execute(): Unit
+    }
+    conditionOf(refusal) shouldBe Some("DELTA_MERGE_UNRESOLVED_EXPRESSION")
+    snapshot(path).version shouldBe 1L
+  }
+
+  test("told to evolve its schema, a MERGE adds the columns of its rows in the commit of them") {
+    val path = made("evolved", (Orders, 1, "a"), (Orders, 3, "c"))
+    val session = sessionOf(OrdersSilver -> 1L)
+
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(withExtra(session, (1, "a1", "x"), (2, "b", "y")).as("s"), OfOrders)
+      .withSchemaEvolution()
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+
+    // One commit: of the schema, of the rows, and of the transaction.
+    val commit = lastCommit(path)
+    commit.version shouldBe 1L
+    commit.metadata should have size 1
+    commit.added should not be empty
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    // The column goes after the others, with nothing in it for the rows that were not given.
+    columnsOf(path) shouldBe Columns :+ "extra"
+    extrasOf(path) shouldBe Seq(
+      (Orders, 1, "a1", Some("x")),
+      (Orders, 2, "b", Some("y")),
+      (Orders, 3, "c", None)
+    )
+
+    // With no column to add, it commits no schema.
+    val next = sessionOf(OrdersSilver -> 2L)
+    DeltaTable
+      .forPath(next, path)
+      .as("t")
+      .merge(withExtra(next, (1, "a2", "x2")).as("s"), OfOrders)
+      .withSchemaEvolution()
+      .whenMatched()
+      .updateAll()
+      .execute(): Unit
+    lastCommit(path).version shouldBe 2L
+    lastCommit(path).metadata shouldBe empty
+  }
+
+  test("told to evolve its schema, a MERGE adds a column that its clauses name one by one") {
+    val path = made("evolved-by-name", (Orders, 1, "a"))
+    val session = spark.newSession()
+
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(withExtra(session, (1, "a1", "x"), (2, "b", "y")).as("s"), OfOrders)
+      .withSchemaEvolution()
+      .whenMatched()
+      .updateExpr(Map("v" -> "s.v", "extra" -> "s.extra"))
+      .whenNotMatched()
+      .insertExpr(Map(Source -> s"s.$Source", "id" -> "s.id", "v" -> "s.v", "extra" -> "s.extra"))
+      .execute(): Unit
+
+    columnsOf(path) shouldBe Columns :+ "extra"
+    extrasOf(path) shouldBe Seq((Orders, 1, "a1", Some("x")), (Orders, 2, "b", Some("y")))
+    lastCommit(path).metadata should have size 1
+  }
+
+  test("a field that the rows of a MERGE add within a struct is taken as a column is") {
+    def struct(session: SparkSession, id: Int, fields: String): DataFrame =
+      session.sql(s"SELECT '$Orders' AS $Source, $id AS id, named_struct($fields) AS s")
+    def table(name: String): String = {
+      count += 1
+      val path = tablePath(s"$name-$count")
+      struct(spark, 1, "'a', 'one'").write.format("delta").partitionBy(Source).save(path)
+      path
+    }
+    def merge(path: String, evolving: Boolean): Unit = {
+      val session = spark.newSession()
+      val rows = struct(session, 1, "'a', 'uno', 'b', 'x'")
+        .unionByName(struct(session, 2, "'a', 'two', 'b', 'y'"))
+      val merge = DeltaTable.forPath(session, path).as("t").merge(rows.as("s"), OfOrders)
+      (if (evolving) merge.withSchemaEvolution() else merge)
+        .whenMatched()
+        .updateAll()
+        .whenNotMatched()
+        .insertAll()
+        .execute(): Unit
+    }
+    def structOf(path: String): String =
+      spark.read.format("delta").load(path).schema("s").dataType.sql
+
+    // Not told to evolve, the MERGE is refused: a field is not left out as a column is.
+    val refused = table("field-refused")
+    val refusal = intercept[Exception](merge(refused, evolving = false))
+    conditionOf(refusal) shouldBe Some("DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION")
+    snapshot(refused).version shouldBe 0L
+
+    val evolved = table("field-evolved")
+    merge(evolved, evolving = true)
+    structOf(evolved) shouldBe "STRUCT<a: STRING, b: STRING>"
+    lastCommit(evolved).metadata should have size 1
+    spark.read
+      .format("delta")
+      .load(evolved)
+      .select("id", "s.a", "s.b")
+      .collect()
+      .toSeq
+      .map(row => (row.getInt(0), row.getString(1), row.getString(2)))
+      .sortBy(_._1) shouldBe Seq((1, "uno", "x"), (2, "two", "y"))
+  }
+
+  test("rows that lack a column of the table are refused by a MERGE of all their columns") {
+    val path = made("lacking", (Orders, 1, "a"))
+    spark.sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (extra STRING)").collect()
+    spark.sql(s"UPDATE delta.`$path` SET extra = 'kept'").collect()
+    val before = snapshot(path).version
+
+    val refusal = intercept[Exception] {
+      upsert(spark.newSession(), path, Seq((Orders, 1, "a1"), (Orders, 2, "b")), OfOrders)
+    }
+    conditionOf(refusal) shouldBe Some("DELTA_MERGE_UNRESOLVED_EXPRESSION")
+    snapshot(path).version shouldBe before
+
+    // Told to evolve, it takes them: the column is left as it was in a row that the table had,
+    // and has nothing in one that it did not.
+    val session = spark.newSession()
+    import session.implicits._
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(Seq((Orders, 1, "a1"), (Orders, 2, "b")).toDF(Columns: _*).as("s"), OfOrders)
+      .withSchemaEvolution()
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+    extrasOf(path) shouldBe Seq((Orders, 1, "a1", Some("kept")), (Orders, 2, "b", None))
+    lastCommit(path).metadata shouldBe empty
+  }
+
+  test("a column added by ALTER TABLE before a MERGE is a commit of its own, of no transaction") {
+    val path = made("altered", (Orders, 1, "a"))
+    val session = sessionOf(OrdersSilver -> 1L)
+
+    session.sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (extra STRING)").collect()
+    val altered = lastCommit(path)
+    altered.version shouldBe 1L
+    altered.metadata should have size 1
+    altered.transactions shouldBe empty
+    (altered.added, altered.removed) shouldBe ((Nil, Nil))
+
+    // And the MERGE of the session, which is not told to evolve, is the next one.
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(withExtra(session, (1, "a1", "x")).as("s"), OfOrders)
+      .whenMatched()
+      .updateAll()
+      .execute(): Unit
+    val merged = lastCommit(path)
+    merged.version shouldBe 2L
+    merged.metadata shouldBe empty
+    merged.transactions shouldBe Seq(OrdersSilver -> 1L)
+    extrasOf(path) shouldBe Seq((Orders, 1, "a1", Some("x")))
+  }
+
+  test("a column added to a table fails the MERGE that it is committed under, of any partition") {
+    def evolving(session: SparkSession, path: String): Unit =
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(withExtra(session, (1, "theirs", "x")).as("s"), OfOrders)
+        .withSchemaEvolution()
+        .whenMatched()
+        .updateAll()
+        .execute(): Unit
+    val added = Seq[(String, String => Unit)](
+      "a MERGE that evolves the schema" -> (path => evolving(spark.newSession(), path)),
+      "ALTER TABLE" -> { path =>
+        spark.sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (extra STRING)").collect(): Unit
+      }
+    )
+    added.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("column-under")
+        val session = sessionOf(ReturnsSilver -> 1L)
+        def ours(): Unit = upsert(session, path, Seq((Returns, 1, "ours")), OfReturns)
+        val outcome = under(path)(ours())(theirs(path))
+
+        failureOf(outcome) shouldBe a[MetadataChangedException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(ReturnsSilver) shouldBe None
+
+        // Merged again, its rows lack a column of the table.
+        conditionOf(intercept[Exception](ours())) shouldBe Some("DELTA_MERGE_UNRESOLVED_EXPRESSION")
+      }
+    }
+
+    // The MERGE that adds the column is failed by no write to another partition.
+    toAnother.foreach { case (kind, theirs) =>
+      withClue(s"that evolves, under $kind: ") {
+        val path = ofBoth("column-over")
+        val outcome = under(path)(evolving(sessionOf(OrdersSilver -> 1L), path))(theirs(path))
+
+        outcome.isSuccess shouldBe true
+        snapshot(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        lastCommit(path).metadata should have size 1
+        columnsOf(path) shouldBe Columns :+ "extra"
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -693,6 +968,9 @@ final class DeltaMergeContractSpec
 
   private def rowsOf(path: String): Seq[Image] = imagesOf(spark.read.format("delta").load(path))
 
+  private def columnsOf(path: String): Seq[String] =
+    spark.read.format("delta").load(path).columns.toSeq
+
   private def rowsAt(path: String, version: Long): Seq[Image] =
     imagesOf(spark.read.format("delta").option("versionAsOf", version).load(path))
 
@@ -732,7 +1010,7 @@ object DeltaMergeContractSpec {
   /** The value of a row that a MERGE marked as not among the rows that it was given. */
   private val Gone = "gone"
 
-  private def imagesOf(rows: org.apache.spark.sql.DataFrame): Seq[Image] =
+  private def imagesOf(rows: DataFrame): Seq[Image] =
     rows
       .select(Source, "id", "v")
       .collect()
@@ -751,5 +1029,6 @@ object DeltaMergeContractSpec {
     def added: Seq[String] = actions.collect { case a: AddFile => a.path }
     def removed: Seq[String] = actions.collect { case r: RemoveFile => r.path }
     def operation: Option[String] = actions.collectFirst { case c: CommitInfo => c.operation }
+    def metadata: Seq[Metadata] = actions.collect { case m: Metadata => m }
   }
 }
