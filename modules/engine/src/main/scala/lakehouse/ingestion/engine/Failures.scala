@@ -101,11 +101,13 @@ object Failures {
   }
 
   private def ofTheLogStore(cause: Throwable, error: Throwable): Option[RunFailedException] = {
+    // What the LogStore says, with what is added to it after one period: a message of the
+    // LogStore may end with its own.
     def refused(more: String = ""): Option[RunFailedException] =
       Some(
         RunFailedException.permanent(
           s"the LogStore refused a table of the run, and running again does not mend it: " +
-            s"${firstLine(cause.getMessage)}$more. Nothing was committed to it",
+            s"${firstLine(cause.getMessage).stripSuffix(".")}$more. Nothing was committed to it",
           error
         )
       )
@@ -119,6 +121,11 @@ object Failures {
           ". The table is tainted by it, and refuses every commit until an operator has looked " +
             s"at its log and adopted it again (ADR-0004 §3.5)${readoptIt(foreign.table)}"
         )
+      // A schema newer than the LogStore is mended by a newer application, which the LogStore
+      // says, and by no migration.
+      case schema: CoordinationSchemaException
+          if schema.state == CoordinationSchemaException.State.Newer =>
+        refused()
       case _: CoordinationSchemaException =>
         refused(". The schema is brought to its version by the command migrate")
       // A write that names the version its rows were shaped against shapes them again when the
