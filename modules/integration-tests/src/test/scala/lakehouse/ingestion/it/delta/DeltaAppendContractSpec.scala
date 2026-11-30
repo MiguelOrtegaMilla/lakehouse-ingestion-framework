@@ -28,6 +28,14 @@ final class DeltaAppendContractSpec
 
   import DeltaAppendContractSpec._
 
+  test("a hook that Delta runs after the commit of a write fails no write, by default") {
+    // A setting internal to Delta, which every session of the engine gives its default: a Delta
+    // that named it otherwise would leave the engine setting what nothing reads.
+    DeltaSQLConf.DELTA_POST_COMMIT_HOOK_THROW_ON_ERROR.key shouldBe
+      "spark.databricks.delta.postCommitHook.throwOnError"
+    DeltaSQLConf.DELTA_POST_COMMIT_HOOK_THROW_ON_ERROR.defaultValue shouldBe Some(false)
+  }
+
   test("the commit of an append counts its rows, by default") {
     // Asked of Delta's own setting: a session knows the name only once Delta has read it.
     spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED) shouldBe true

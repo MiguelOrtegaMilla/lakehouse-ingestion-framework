@@ -386,6 +386,13 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         )
       )
     }
+    // Off in every session of the engine, as by default.
+    settings("spark.databricks.delta.postCommitHook.throwOnError") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.postCommitHook.throwOnError is set by the " +
+        "engine: a hook that Delta runs after the commit of a write, a checkpoint or a " +
+        "compaction among them, fails no write whose commit is written, as its batch is in its " +
+        "table"
+    )
     settings("spark.sql.session.timeZone") shouldBe Seq(
       s"$File: spark.settings.spark.sql.session.timeZone is set by the engine: every session " +
         "of a run is in UTC, as its JVM is, so that a time means the same to the engine, to " +
