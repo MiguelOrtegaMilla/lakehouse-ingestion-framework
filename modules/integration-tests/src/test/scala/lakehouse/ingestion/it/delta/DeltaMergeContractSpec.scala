@@ -2,7 +2,7 @@ package lakehouse.ingestion.it.delta
 
 import scala.util.Try
 
-import io.delta.exceptions.ConcurrentTransactionException
+import io.delta.exceptions.{ConcurrentAppendException, ConcurrentTransactionException}
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
@@ -303,6 +303,104 @@ final class DeltaMergeContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Two writers of one table at once
+  // ---------------------------------------------------------------------------------------------
+
+  /** A table of a row of each source. */
+  private def ofBoth(name: String): String = made(name, (Orders, 1, "a"), (Returns, 1, "r"))
+
+  /** Writes by another that change the rows of returns of such a table, and none of orders. */
+  private def toAnother: Seq[(String, String => Unit)] = Seq(
+    "an append" -> { path =>
+      append(spark, path, Seq((Returns, 2, "theirs")), None)
+    },
+    "a MERGE that changes a row" -> { path =>
+      upsert(spark.newSession(), path, Seq((Returns, 1, "theirs")), OfReturns)
+    },
+    "a MERGE that adds a row" -> { path =>
+      upsert(spark.newSession(), path, Seq((Returns, 2, "theirs")), OfReturns)
+    }
+  )
+
+  /** And writes by another that change its rows of orders. */
+  private def toTheSame: Seq[(String, String => Unit)] = Seq(
+    "an append" -> { path =>
+      append(spark, path, Seq((Orders, 2, "theirs")), None)
+    },
+    "a MERGE that changes the row" -> { path =>
+      upsert(spark.newSession(), path, Seq((Orders, 1, "theirs")), OfOrders)
+    },
+    "a MERGE that adds a row" -> { path =>
+      upsert(spark.newSession(), path, Seq((Orders, 2, "theirs")), OfOrders)
+    }
+  )
+
+  test("a MERGE that names its partition in its condition is failed by no write to another") {
+    toAnother.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("named")
+        val session = sessionOf(OrdersSilver -> 1L)
+        val outcome =
+          under(path)(upsert(session, path, Seq((Orders, 1, "ours")), OfOrders))(theirs(path))
+
+        // Theirs is the commit that ours was held at, and ours the next one, with what it had
+        // written and its transaction.
+        outcome.isSuccess shouldBe true
+        snapshot(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, "ours"))
+        rowsOf(path).count(_._3 == "theirs") shouldBe 1
+      }
+    }
+  }
+
+  test("a MERGE that names no partition in its condition is failed by any write to its table") {
+    toAnother.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("unnamed")
+        val session = sessionOf(OrdersSilver -> 1L)
+        // Every row given is of orders, and the condition says that a row of the table is of
+        // the source of the one given: Delta takes no partition from that, and reads them all.
+        val outcome =
+          under(path)(upsert(session, path, Seq((Orders, 1, "ours")), Key))(theirs(path))
+
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(OrdersSilver) shouldBe None
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, "a"))
+
+        // Merged again in its session, it is written: nothing of the one that failed is left.
+        upsert(session, path, Seq((Orders, 1, "ours")), Key)
+        lastCommit(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, "ours"))
+        rowsOf(path).count(_._3 == "theirs") shouldBe 1
+      }
+    }
+  }
+
+  test("a write to the partition of a MERGE fails it, whatever its condition names") {
+    toTheSame.foreach { case (kind, theirs) =>
+      withClue(s"under $kind: ") {
+        val path = ofBoth("same-partition")
+        val session = sessionOf(OrdersSilver -> 1L)
+        val outcome =
+          under(path)(upsert(session, path, Seq((Orders, 1, "ours")), OfOrders))(theirs(path))
+
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(OrdersSilver) shouldBe None
+
+        // Merged again, over what the other wrote.
+        upsert(session, path, Seq((Orders, 1, "ours")), OfOrders)
+        lastCommit(path).version shouldBe 2L
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path) should contain((Orders, 1, "ours"))
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -412,6 +510,7 @@ object DeltaMergeContractSpec {
 
   /** And the same, of a table of which only the rows of one source are looked at. */
   private val OfOrders = s"$Key AND t.$Source = '$Orders'"
+  private val OfReturns = s"$Key AND t.$Source = '$Returns'"
 
   private def imagesOf(rows: org.apache.spark.sql.DataFrame): Seq[Image] =
     rows
