@@ -76,7 +76,7 @@ private[cli] object QuarantineLines {
    * are null for a run that the control plane does not have.
    */
   def line(record: Record): String =
-    Seq(
+    (Seq(
       "run_id" -> string(record.run.toString),
       "backfill" -> record.taken.flatMap(_.batch.app.backfill).fold(Null)(id => string(id.value)),
       "batch_seq" -> record.batchSeq.toString,
@@ -88,7 +88,10 @@ private[cli] object QuarantineLines {
       "raw_record" -> string(record.raw),
       "raw_record_chars" -> record.chars.toString,
       "truncated" -> record.truncated.toString
-    ).map { case (name, value) => s"${string(name)}:$value" }.mkString("{", ",", "}")
+      // A record of the quarantine of Silver, which is a row of Bronze, says its version too.
+    ) ++ record.bronzeVersion.map(version => "bronze_version" -> version.toString))
+      .map { case (name, value) => s"${string(name)}:$value" }
+      .mkString("{", ",", "}")
 
   /** What is said of the records that were written, on the error output: no record is in it. */
   def written(source: SourceId, records: Seq[Record], asked: Int): String = {

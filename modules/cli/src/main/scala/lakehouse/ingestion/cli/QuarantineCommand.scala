@@ -63,6 +63,7 @@ object QuarantineCommand {
       sourcesPath: Path,
       id: SourceId,
       asking: Asking,
+      layer: Layer,
       secrets: SecretResolver,
       out: PrintStream,
       err: PrintStream
@@ -79,23 +80,29 @@ object QuarantineCommand {
       done = "read"
     ) { ready =>
       try
-        asked(ready, asking) match {
+        asked(ready, asking, layer) match {
           case Left(problem) =>
             err.println(s"error: $problem. Nothing was read.")
             Main.Exit.Permanent
           case Right(what) =>
             val reader = new QuarantineReader(ready.database, ready.spark, ready.profile.lake.uri)
-            val none = s"The source ${id.value} has no quarantine: no record of it was ever " +
-              "set apart."
+            val none = layer match {
+              case Layer.Bronze =>
+                s"The source ${id.value} has no quarantine: no record of it was ever " +
+                  "set apart."
+              case Layer.Silver =>
+                s"The source ${id.value} has no quarantine of Silver: no row of it was ever " +
+                  "set apart."
+            }
             asking.records match {
               case None =>
                 reader
-                  .counts(id, what)
+                  .counts(id, what, layer = layer)
                   .fold(Seq(none))(QuarantineLines.table(id, _))
                   .foreach(out.println)
               case Some(records) =>
                 err.println(PersonalData)
-                reader.sample(id, what, records) match {
+                reader.sample(id, what, records, layer) match {
                   case None => err.println(none)
                   case Some(shown) =>
                     shown.foreach(record => out.println(QuarantineLines.line(record)))
@@ -125,10 +132,10 @@ object QuarantineCommand {
    */
   private def asked(
       ready: SourceCommand.Ready,
-      asking: Asking
+      asking: Asking,
+      layer: Layer
   ): Either[String, QuarantineReader.Asked] = {
     val source = ready.source.id
-    val layer = Layer.Bronze
     val batch = asking.batch.map { seq =>
       BatchId(
         asking.backfill.fold(TxnAppId.of(source, layer))(TxnAppId.backfill(source, layer, _)),

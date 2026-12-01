@@ -524,6 +524,44 @@ final class MainSpec
     ).errors.head shouldBe "error: --max-batches is given twice"
   }
 
+  test(
+    "run: --layer is one of the layers of a source, given once, and nothing is run for another"
+  ) {
+    def layered(layers: String*): Ran =
+      run(
+        Seq(
+          "run",
+          "--profile",
+          "p.yaml",
+          "--sources",
+          "conf/sources",
+          "--source",
+          "sales.orders"
+        ) ++
+          layers.flatMap(layer => Seq("--layer", layer)): _*
+      )
+    Seq("gold", "Silver", "SILVER", "", "bronze,silver").foreach { layer =>
+      withClue(layer) {
+        val ran = layered(layer)
+        ran.exit shouldBe Main.Exit.Usage
+        ran.errors.head shouldBe s"error: --layer '$layer' must be one of bronze, silver"
+      }
+    }
+    layered("bronze", "silver").errors.head shouldBe "error: --layer is given twice"
+    run(
+      "run",
+      "--profile",
+      "p.yaml",
+      "--sources",
+      "conf/sources",
+      "--source",
+      "sales.orders",
+      "--layer"
+    ).errors.head shouldBe "error: --layer has no value after it"
+    // A layer that is one is a command line that is one: what it is refused for is its files.
+    Seq("bronze", "silver").foreach(layer => layered(layer).exit shouldBe Main.Exit.Permanent)
+  }
+
   test("run: a configuration that is not valid ends in 4, and nothing is run") {
     val sources =
       runSources("invalid", "sales.returns" -> (_.replace("format: csv", "format: xls")))
@@ -710,6 +748,15 @@ final class MainSpec
     refused("--type", "broken") shouldBe
       "error: --type 'broken' is not why a record is set apart: one of unparsed, " +
       "trailing_text, duplicate_field"
+    // Why a record is set apart is of its layer: a quarantine of one has none of another.
+    refused("--layer", "silver", "--type", "unparsed") shouldBe
+      "error: --type 'unparsed' is not why a record is set apart in silver: one of " +
+      "failed_cast, missing_key"
+    refused("--type", "failed_cast") should startWith(
+      "error: --type 'failed_cast' is not why a record is set apart: one of unparsed"
+    )
+    refused("--layer", "gold") shouldBe "error: --layer 'gold' must be one of bronze, silver"
+    quarantine("--layer", "silver", "--type", "missing_key").exit shouldBe Main.Exit.Permanent
     refused("--run", "the-first") should startWith("error: --run 'the-first' is not a run id")
     refused("--batch", "0") shouldBe "error: --batch '0' is not the number of a batch, from 1"
     refused("--backfill", "history") shouldBe
@@ -994,6 +1041,9 @@ final class MainSpec
     engine("spark.databricks.delta.allFilesInCrc.enabled") shouldBe "false"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
+    // What a value of Silver is typed in: as Spark has both by default.
+    engine("spark.sql.legacy.timeParserPolicy") shouldBe "CORRECTED"
+    engine("spark.sql.timestampType") shouldBe "TIMESTAMP_LTZ"
     engine(StartupGuard.logStoreKey("file")) shouldBe classOf[PostgresLogStore].getName
     engine(s"spark.hadoop.${CoordinationSettings.User}") shouldBe "ingest_coordination"
     engine(s"spark.hadoop.${CoordinationSettings.PasswordRef}") shouldBe

@@ -20,6 +20,8 @@ import org.apache.spark.sql.SparkSession
  *  1. the source, which must be in it (4). One that is disabled is a pause that somebody chose:
  *     `run` ends well with nothing opened (0), and an operator may act on it, which is how a
  *     source is mended while it is paused;
+ *  1. what the command asks before anything else, if it asks: a run into Silver, the table of
+ *     Silver of its source and the key of its masks (4, `prepared`);
  *  1. for a command that reads the source, a connector for its kind in this application (4);
  *  1. the roots that the command needs, which must be there: the engine makes none, since a root
  *     that is missing is more often a disk that is not mounted (4). The lake for every command;
@@ -66,7 +68,42 @@ private[cli] object SourceCommand {
       operator: Boolean,
       done: String,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
-  )(body: Ready => Int): Int = {
+  )(body: Ready => Int): Int =
+    prepared[Unit](
+      profilePath,
+      sourcesPath,
+      id,
+      secrets,
+      out,
+      err,
+      reads,
+      operator,
+      done,
+      waits,
+      before = (_, _) => Right(())
+    )((ready, _) => body(ready))
+
+  /**
+   * A command that asks something of its own before anything else is asked, once its
+   * configuration is valid and its source is known: before a root is looked at, the zone of the
+   * JVM is set, a database is connected to or a session is made.
+   *
+   * @param before what it asks, of the profile and the source: what the command goes on with,
+   *   or each reason why it is refused (4), with nothing opened and no run recorded
+   */
+  def prepared[P](
+      profilePath: Path,
+      sourcesPath: Path,
+      id: SourceId,
+      secrets: SecretResolver,
+      out: PrintStream,
+      err: PrintStream,
+      reads: Boolean,
+      operator: Boolean,
+      done: String,
+      waits: RunSession.LogStoreWaits,
+      before: (Profile, Source) => Either[Seq[String], P]
+  )(body: (Ready, P) => Int): Int = {
     val nothing = s"Nothing was $done."
     ConfigLoader.load(profilePath, sourcesPath) match {
       case Left(errors) =>
@@ -93,32 +130,42 @@ private[cli] object SourceCommand {
             Main.Exit.Ok
 
           case Some(source) =>
-            val refused =
-              Option
-                .when(reads)(
-                  RunCommand.withoutConnector(source, RunCommand.connectors(profile, secrets))
-                )
-                .flatten
-                .toSeq ++ RunCommand.missingRoots(profile, landing = reads) ++
-                // Before a database is connected to: a connection takes the zone of the JVM.
-                RunSession.jvmToUtc().left.toSeq
-            if (refused.nonEmpty) {
-              refused.foreach(problem => err.println(s"error: $problem"))
-              err.println(nothing)
-              Main.Exit.Permanent
-            } else
-              ControlDatabase.open(profile.databases.control, secrets) match {
-                case Left(failure) =>
-                  err.println(s"error: ${Text.printable(failure.message)}")
+            before(profile, source) match {
+              case Left(problems) =>
+                problems.foreach(problem => err.println(s"error: ${Text.printable(problem)}"))
+                err.println(nothing)
+                Main.Exit.Permanent
+              case Right(asked) =>
+                val refused =
+                  Option
+                    .when(reads)(
+                      RunCommand.withoutConnector(source, RunCommand.connectors(profile, secrets))
+                    )
+                    .flatten
+                    .toSeq ++ RunCommand.missingRoots(profile, landing = reads) ++
+                    // Before a database is connected to: a connection takes the zone of the JVM.
+                    RunSession.jvmToUtc().left.toSeq
+                if (refused.nonEmpty) {
+                  refused.foreach(problem => err.println(s"error: $problem"))
                   err.println(nothing)
-                  failure match {
-                    case _: DatabaseFailure.Unreachable => Main.Exit.Transient
-                    case _: DatabaseFailure.Refused => Main.Exit.Permanent
+                  Main.Exit.Permanent
+                } else
+                  ControlDatabase.open(profile.databases.control, secrets) match {
+                    case Left(failure) =>
+                      err.println(s"error: ${Text.printable(failure.message)}")
+                      err.println(nothing)
+                      failure match {
+                        case _: DatabaseFailure.Unreachable => Main.Exit.Transient
+                        case _: DatabaseFailure.Refused => Main.Exit.Permanent
+                      }
+                    case Right(database) =>
+                      try
+                        withSession(profile, source, database, err, nothing, waits)(
+                          body(_, asked)
+                        )
+                      finally database.close()
                   }
-                case Right(database) =>
-                  try withSession(profile, source, database, err, nothing, waits)(body)
-                  finally database.close()
-              }
+            }
         }
     }
   }

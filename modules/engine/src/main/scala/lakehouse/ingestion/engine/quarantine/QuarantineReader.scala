@@ -183,7 +183,8 @@ final class QuarantineReader(database: ControlDatabase, spark: SparkSession, lak
           Option(row.getString(4)),
           row.getTimestamp(5).toInstant,
           row.getString(6),
-          row.getLong(7)
+          row.getLong(7),
+          Option.when(row.length > 8 && !row.isNullAt(8))(row.getLong(8))
         )
       }
     }
@@ -222,16 +223,22 @@ final class QuarantineReader(database: ControlDatabase, spark: SparkSession, lak
     val runs = runsOf(asked)
     read(source, layer).map { quarantine =>
       val text = coalesce(col(Quarantine.RawRecord), lit(""))
+      // The version of Bronze of a record, where its quarantine has one: that of Silver.
+      val version = Option.when(quarantine.all.columns.contains(Quarantine.BronzeVersion))(
+        col(Quarantine.BronzeVersion).cast(LongType)
+      )
       narrowed(quarantine.counted, asked, runs)
         .select(
-          col(Quarantine.RunId),
-          col(Quarantine.BatchSeq),
-          col(Quarantine.SourceFile),
-          col(Quarantine.ErrorTypeColumn),
-          col(Quarantine.ErrorDetail),
-          col(Quarantine.QuarantinedAt),
-          substring(text, 1, MaxChars).as(Quarantine.RawRecord),
-          length(text).cast(LongType).as(Chars)
+          Seq(
+            col(Quarantine.RunId),
+            col(Quarantine.BatchSeq),
+            col(Quarantine.SourceFile),
+            col(Quarantine.ErrorTypeColumn),
+            col(Quarantine.ErrorDetail),
+            col(Quarantine.QuarantinedAt),
+            substring(text, 1, MaxChars).as(Quarantine.RawRecord),
+            length(text).cast(LongType).as(Chars)
+          ) ++ version: _*
         )
         .orderBy(
           col(Quarantine.QuarantinedAt).desc +:
@@ -373,6 +380,8 @@ object QuarantineReader {
    *
    * @param raw its text, or the first `MaxChars` characters of it
    * @param chars how many characters its text has, whole
+   * @param bronzeVersion the version of Bronze that brought it, for a record of the quarantine
+   *   of Silver, which is a row of Bronze; none, for any other
    */
   final case class Record(
       run: RunId,
@@ -383,7 +392,8 @@ object QuarantineReader {
       errorDetail: Option[String],
       quarantinedAt: Instant,
       raw: String,
-      chars: Long
+      chars: Long,
+      bronzeVersion: Option[Long] = None
   ) {
     def truncated: Boolean = chars > MaxChars
   }

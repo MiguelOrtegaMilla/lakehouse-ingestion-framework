@@ -100,6 +100,8 @@ object RunSession {
       Profile.EngineSpark.JavaCharsets -> "true",
       Profile.EngineSpark.CaseSensitive -> "false",
       Profile.EngineSpark.PostCommitHookThrows -> "false",
+      Profile.EngineSpark.TimeParserPolicy -> "CORRECTED",
+      Profile.EngineSpark.TimestampType -> "TIMESTAMP_LTZ",
       Profile.EngineSpark.FilesInChecksum -> "false",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>

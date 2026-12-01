@@ -11,6 +11,7 @@ import lakehouse.ingestion.core.control.{
   BackfillId,
   BackfillRequest,
   BatchSeq,
+  Layer,
   OperatorRequest,
   Quarantine,
   RunId
@@ -32,8 +33,8 @@ import org.slf4j.LoggerFactory
  *  - `migrate` brings the schemas of a deployment to the version of this application. It is the
  *    one command that connects as the role that owns them (ADR-0013 §3), and that role's
  *    password is in no profile: the command is told where it is;
- *  - `run` runs one source into Bronze, a batch a run, as an orchestrator starts it
- *    (`RunCommand`);
+ *  - `run` runs one source into Bronze, a batch a run, as an orchestrator starts it, or into
+ *    Silver, of what Bronze has of it (`--layer silver`, ADR-0028 §1; `RunCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -120,7 +121,7 @@ object Main {
     s"""usage: lakehouse-ingestion validate --profile <file> --sources <directory>
        |       lakehouse-ingestion migrate --profile <file> --password <reference> [--user <role>]
        |       lakehouse-ingestion run --profile <file> --sources <directory> --source <id>
-       |                               [--max-batches <n>]
+       |                               [--layer <layer>] [--max-batches <n>]
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id>]
@@ -138,9 +139,9 @@ object Main {
        |                               --profile <file> --password <reference>
        |                               --table <uri> --reason <text> [--user <role>]
        |       lakehouse-ingestion quarantine --profile <file> --sources <directory>
-       |                               --source <id> [--run <id>] [--batch <n>
-       |                               [--backfill <id>]] [--file <path>] [--type <type>]
-       |                               [--records <n>]
+       |                               --source <id> [--layer <layer>] [--run <id>]
+       |                               [--batch <n> [--backfill <id>]] [--file <path>]
+       |                               [--type <type>] [--records <n>]
        |
        |  validate    Reads the profile and every source, and says everything that is wrong in
        |              them. No connection is opened: it runs anywhere, in a moment.
@@ -151,6 +152,10 @@ object Main {
        |              the source has more than one batch takes, up to where its first plan saw.
        |              The configuration is validated whole first. SIGTERM or SIGINT lets the
        |              batch in course finish, and starts no other; a second ends it at once.
+       |              With --layer silver, it runs the source into its table of Silver, of
+       |              what its table of Bronze has: the rows of the source are made again, one
+       |              for each key, with its types and its masks. The key of the masks is read
+       |              before anything else is, and no command runs both layers.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -187,11 +192,15 @@ object Main {
        |              batches that were given up. It reads, and writes nothing: it is no run,
        |              and takes no lease. With --records, it writes records as they were
        |              received, a line of JSON each, to the standard output and nowhere else:
-       |              they may hold personal data.
+       |              they may hold personal data. With --layer silver, the rows of Bronze
+       |              that Silver could not take, each with the version that brought it.
        |
        |  --profile   the file of the profile, as conf/app/local.yaml
        |  --sources   the directory of the sources, one .yaml file for each, as conf/sources
        |  --source    the id of the source to run, as sales.returns
+       |  --layer     run, quarantine: the layer, one of ${Layer.All
+        .map(_.name)
+        .mkString(", ")}; bronze unless said
        |  --password  where the password of that role is, and never the password itself:
        |              env:NAME or file:/run/secrets/name
        |  --user      migrate: the role that owns the schemas, $Migrator unless said;
@@ -219,6 +228,8 @@ object Main {
        |              sales_returns/2026-03-01.csv
        |  --type      quarantine: why the records were set apart, one of:
        |              ${Quarantine.ErrorType.All.mkString(", ")}
+       |              and with --layer silver, one of:
+       |              ${Quarantine.ErrorType.OfSilver.mkString(", ")}
        |  --records   quarantine: how many records to write as they were received, the latest
        |              first, from 1 to ${QuarantineReader.MaxRecords}; each has its first
        |              ${QuarantineReader.MaxChars} characters at most. Without it, the counts
@@ -337,13 +348,14 @@ object Main {
         found <- parse(
           options,
           Set("--profile", "--sources", "--source"),
-          optional = Set("--max-batches")
+          optional = Set("--layer", "--max-batches")
         )
         source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+        layer <- layerOf(found.get("--layer"))
         limit <- maxBatchesOf(found.get("--max-batches"))
-      } yield (found("--profile"), found("--sources"), source, limit)
+      } yield (found("--profile"), found("--sources"), source, layer, limit)
       asked match {
-        case Right((profile, sources, source, limit)) =>
+        case Right((profile, sources, source, layer, limit)) =>
           RunCommand.run(
             Paths.get(profile),
             Paths.get(sources),
@@ -351,6 +363,7 @@ object Main {
             SecretResolver(environment),
             out,
             err,
+            layer,
             limit,
             stop,
             hooks,
@@ -512,9 +525,11 @@ object Main {
         found <- parse(
           options,
           Set("--profile", "--sources", "--source"),
-          optional = Set("--run", "--batch", "--backfill", "--file", "--type", "--records")
+          optional =
+            Set("--layer", "--run", "--batch", "--backfill", "--file", "--type", "--records")
         )
         source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+        layer <- layerOf(found.get("--layer"))
         run <- given(found.get("--run")) { text =>
           RunId.parse(text).left.map(reason => s"--run '${shown(text)}' $reason")
         }
@@ -528,11 +543,17 @@ object Main {
           "--backfill says the sequence of a batch: --batch must be given with it"
         )
         errorType <- given(found.get("--type")) { text =>
+          // Why a record is set apart is of its layer: a quarantine of one has none of another.
+          val types = layer match {
+            case Layer.Bronze => Quarantine.ErrorType.All
+            case Layer.Silver => Quarantine.ErrorType.OfSilver
+          }
           Either.cond(
-            Quarantine.ErrorType.All.contains(text),
+            types.contains(text),
             text,
-            s"--type '${shown(text)}' is not why a record is set apart: one of " +
-              Quarantine.ErrorType.All.mkString(", ")
+            s"--type '${shown(text)}' is not why a record is set apart" +
+              (if (layer == Layer.Bronze) "" else s" in ${layer.name}") + ": one of " +
+              types.mkString(", ")
           )
         }
         records <- given(found.get("--records")) { text =>
@@ -547,15 +568,17 @@ object Main {
         found("--profile"),
         found("--sources"),
         source,
+        layer,
         QuarantineCommand.Asking(run, batch, backfill, found.get("--file"), errorType, records)
       )
       asked match {
-        case Right((profile, sources, source, asking)) =>
+        case Right((profile, sources, source, layer, asking)) =>
           QuarantineCommand.run(
             Paths.get(profile),
             Paths.get(sources),
             source,
             asking,
+            layer,
             SecretResolver(environment),
             out,
             err
@@ -617,6 +640,15 @@ object Main {
       Exit.Ok
     case Nil => usage("no command", err)
     case command :: _ => usage(s"'${shown(command)}' is not a command", err)
+  }
+
+  /**
+   * The layer that a command is of. One that says none is of Bronze, which is what its command
+   * was before a source had another (ADR-0028 §1).
+   */
+  private def layerOf(option: Option[String]): Either[String, Layer] = option match {
+    case None => Right(Layer.Bronze)
+    case Some(text) => Layer.parse(text).left.map(reason => s"--layer '${shown(text)}' $reason")
   }
 
   /** How many batches an invocation commits at most, from 1: none, for no limit. */

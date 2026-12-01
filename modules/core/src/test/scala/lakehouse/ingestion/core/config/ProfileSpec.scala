@@ -400,6 +400,22 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "of a run is in UTC, as its JVM is, so that a time means the same to the engine, to " +
         "Spark and to a source"
     )
+    // How a text is read as a date or a moment, which a value of Silver is typed by: as Spark
+    // has both by default, in every session of the engine.
+    Seq("spark.sql.legacy.timeParserPolicy", "spark.sql.legacy.TimeParserPolicy").foreach { key =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine: every session of a run reads a " +
+            "text as a date or a moment as Spark 3 and later do (CORRECTED), which is how the " +
+            "formats that a source declares for Silver are read (ADR-0028)"
+        )
+      )
+    }
+    settings("spark.sql.timestampType") shouldBe Seq(
+      s"$File: spark.settings.spark.sql.timestampType is set by the engine: in every session " +
+        "of a run a timestamp is a moment (TIMESTAMP_LTZ), which is what a timestamp of Silver " +
+        "is (ADR-0028)"
+    )
     settings("spark.delta.logstore.class") shouldBe Seq(
       s"$File: spark.settings.spark.delta.logstore.class is set by the engine: which " +
         "LogStore commits to a table is not a setting of a profile (ADR-0004)"
