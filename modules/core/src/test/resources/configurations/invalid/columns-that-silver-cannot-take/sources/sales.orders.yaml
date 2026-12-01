@@ -1,0 +1,21 @@
+# Each column here asks of Silver what it cannot do, and so does the partitioning.
+id: sales.orders
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/sales"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: orders
+load: { mode: incremental, watermark: { column: updated_at } }
+keys: [order_id]
+deletes: { strategy: deleted_flag, column: removed }
+columns:
+  order_id: { silver: { mask: redact } }
+  updated_at: { silver: { mask: hmac } }
+  removed: { silver: { type: string } }
+  _isDeleted: { pii: internal }
+targets:
+  bronze: { table: bronze/sales/orders }
+  silver: { table: silver/sales/orders, partition_by: [order_day], columns: declared }

@@ -1,0 +1,5 @@
+sources/sales.orders.yaml: columns.order_id.silver.mask is redact, and order_id is a key (keys[0]): a key with nothing in it tells no row from another. A key may be under hmac, which gives the same text for the same value
+sources/sales.orders.yaml: columns.updated_at.silver.mask is hmac, and updated_at is the watermark column (load.watermark.column): its value is the order of a row in Silver, which is kept as it is
+sources/sales.orders.yaml: columns.removed.silver.type is string, and removed is the column that marks a deleted row (deletes.column): in Silver it is a boolean, which marks by true, or a date or a timestamp, which marks by having a value
+sources/sales.orders.yaml: columns._isDeleted is _isDeleted, which is _is_deleted in Silver: a column that the engine adds to every row, and not one of the source. A source that has a column of that name renames it (schema.renames)
+sources/sales.orders.yaml: targets.silver.partition_by[0] is order_day, which is neither a key nor a column under columns, and targets.silver.columns is declared: Silver would not take the column that its table is partitioned by

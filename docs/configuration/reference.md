@@ -56,6 +56,8 @@ spark:
   master: "local[2]"
   settings:
     spark.sql.shuffle.partitions: 4
+masks:
+  hmac_key: { secretRef: "env:INGEST_HMAC_KEY" }
 ```
 
 <!-- fields: profile -->
@@ -73,6 +75,7 @@ spark:
 | `leases.ttl` | For how long a run holds the lease of its source without renewing it. A run renews it every third of this, so a run that dies leaves its source taken for this long before another may have it. A [duration](#a-duration), `10s` to `1d` | `2m` |
 | `spark.master` | `local`, `local[N]`, `local[*]`, or `spark://host:port` for a Spark Standalone cluster | required |
 | `spark.settings` | Spark settings to add, by their key. A value is text, a number or a boolean | none |
+| `masks.hmac_key` | Where the key is that the mask `hmac` hashes with: a [reference to a secret](#a-reference-to-a-secret). One key for every source of the profile, so that a value has one token wherever it is, and two tables still join by it. It is to be kept: with another key every value has another token | none, and no source has a column under `hmac` |
 
 Rules about several fields of a profile:
 
@@ -135,14 +138,17 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 | `schema.on_type_change` | What is done with a column whose type is wider than the table's. `widen`: the column is widened, by the type widening of Delta, which the first widening of a table turns on, in a commit of its own (`delta.enableTypeWidening`). From then on a reader or a writer of the table must support the feature. A table where an operator set the property to `false` is not widened: the run fails as permanent (4). Taking the feature off (`DROP FEATURE typeWidening`) takes the property away too, and the next widening turns it on again, unless the property is set to `false` or the policy says `fail`. `fail`: the run fails as permanent (4). Under either, a narrower type is cast to the table's, and a change that is no widening fails | `fail` |
 | `schema.renames` | Columns of the source under another name in Bronze: from the name in the source to the name in Bronze. A column that the source renamed keeps writing to its column of Bronze; one under a name of the engine's, or one that a table of Delta cannot have, is given one. A rename cannot be told from a column that went and another that came, unless somebody says so. The old name is the column as the source writes it, in its form of Unicode, quoted where YAML needs it: any text of up to 255 characters, with a tab, a line feed or a carriage return, and no other character that is not written (a NUL, an escape, a bidi control, a space of no width). It takes as well the column under that name in another case, where the file or the table has no column under the old name as it is written; and the fields of a batch of JSON that are that name in any case, which are one column. Renames whose old names differ only in their case, and that would give a column two new names, fail its batch (4). The new name is a name of Bronze, and is no old name of another rename, case aside: a column is renamed once, and a swap is two renames to new names. Several old names may give one new name | none |
 | `columns.<name>.pii` | What kind of personal data the column holds: a word of the team's own, as `email` or `national_id`. `<name>` is the name of the column in Bronze, after `schema.renames`. Such a column, and one with a mask, is never rescued into `_rescued_data`, where a mask of a column does not reach it; and one that a rename gives a new name is declared under the new name too. `<name>` is matched case aside, as Delta tells columns apart: `columns.email` is said of a column `Email` | none |
-| `columns.<name>.silver.mask` | How Silver hides the column: `hmac` or `redact` | not masked |
+| `columns.<name>.silver.mask` | How Silver hides the column. `hmac`: the HMAC-SHA256 of the value as text, with the key of the profile (`masks.hmac_key`); the column becomes text, and the same value gives the same token, so the column still joins. `redact`: nothing is left in the column, which keeps its type | not masked |
+| `columns.<name>.silver.type` | The [type](#a-type) that Silver gives the column: `string`, `boolean`, `int`, `long`, `double`, `decimal(p,s)`, `date` or `timestamp` | the type that the column has in Bronze |
+| `columns.<name>.silver.format` | How the text of the column is written, for the types `date` and `timestamp`: a [format](#a-format-of-a-date-or-of-a-time), as `dd/MM/yyyy` | as ISO 8601 writes a date or a moment |
 | `quality.max_rejected_ratio` | The share of the records of a batch that may be [rejected](#records-that-are-rejected) before the batch is not committed. `0` to `1`; the share itself is allowed | `0` |
 | `targets.bronze.table` | The Bronze table: a [path](#a-relative-path) relative to `lake.uri` | required |
 | `targets.silver.table` | The Silver table. Without it, the source goes to Bronze alone | no Silver |
 | `targets.silver.partition_by` | The columns the Silver table is partitioned by, in their order | not partitioned |
+| `targets.silver.columns` | Which columns Silver takes. `all`: every column that Bronze has of the source, so that a column that the source adds reaches Silver, with no mask until somebody declares one. `declared`: the keys, and the columns that are named under `columns` | `all` |
 | `freshness_sla` | How old the data of the source may get before it is late. A [duration](#a-duration), `1s` at least | none |
 
-What each value of the schema policy does is in [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md): a read is held to its table, and a change is made in the commit of its rows. What each mask does is decided where it is built (discovery §17, P10).
+What each value of the schema policy does is in [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md): a read is held to its table, and a change is made in the commit of its rows. What Silver does with a mask, a type, a format and `targets.silver.columns` is in [ADR-0028](../adr/0028-the-silver-of-a-source.md) (§10, §11), and is built with Silver (discovery §17, P10). Until a run merges into Silver, they are read and validated, and the version of a configuration has them.
 
 **A change of behaviour from P8, by the default `add`.** Up to P8, a column of a source that its Bronze table did not have stopped the source: the run failed as permanent (4), and the batch waited. From P9.4 the column is added to the table, at its end, after the columns that the engine adds, in the commit of the rows that bring it, and the rows written before have nothing in it. A source that is to stop on a new column says `schema.on_new_column: fail`.
 
@@ -151,6 +157,10 @@ What each value of the schema policy does is in [ADR-0025](../adr/0025-the-schem
 **A change of behaviour from P9.11, for `schema.renames`.** A rename takes the column under its old name in another case too, as Spark and Delta compare names: `{ Email: mail }` takes `Email`, and also `email` or `EMAIL` in a file or a table that has no column `Email`. Up to P9.10 it took `Email` alone, and a file with `email` wrote to a column `email`, or added one under the default `add`. So from P9.11, in a table that already has a column under the other spelling of an old name, as `email`, that column has nothing in the rows written from then on, and the values are in the column of the new name. A table of a database with both `Email` and `email`, two columns of one row, keeps them apart: the rename takes the one written as its old name. A new name that is, case aside, the old name of another rename is refused when the configuration is read.
 
 **A change of behaviour from P9.11, within a struct.** A field within a struct, the elements of an array and the values of a map follow the schema policy as a column does ([ADR-0027](../adr/0027-a-field-within-a-struct-follows-the-policy-as-a-column-does.md)), matched by name, case aside, under the spelling of the table. Under `add` a field that the table does not have is added at the end of its struct; under `"null"` one that the rows lack has nothing; under `fail` each file is held to every field of the table; under `widen` a leaf is widened, the key of a map among them; under `rescue` the leaves that the table does not have go to `_rescued_data` by their path, as `{"s":{"x":"p"}}`, an array as a list of the same length, a map by key. Two fields of a struct that differ only in their case, a field whose name Delta refuses, and a change of the key of a map that is no widening fail the batch (4); `schema.renames` names columns, and no field within one. Up to P9.10, a field added or missing within a struct failed its batch under every policy, and files of Parquet of `struct<a>` and `struct<a,b>` could not be read in one batch. The commit of the rows says a change within a column by its path, under `within`.
+
+**A change of behaviour from P10.3: `hmac` needs its key.** A configuration with a column under `silver.mask: hmac` is valid only where its profile says where the key is (`masks.hmac_key`). Up to P10.2 the mask was a word that nothing applied, and such a configuration was valid with any profile. From P10.3 `validate` and every command that reads the configuration refuse it (4), with each such column: `columns.customer_email.silver.mask is hmac, and the profile says nothing of masks.hmac_key`. The example source `sales.orders` has such a column, so a profile copied from `conf/app/local.example.yaml` before P10.3 needs the section `masks` of the example. The profile is part of the version of a configuration, so the hash of every source of a profile that takes the section is another.
+
+**A change of behaviour from P10.3: four more names are the engine's.** `_source_order`, `_bronze_version`, `_is_deleted` and `_deleted_at`, whatever their case, are columns that the engine adds to every row of Silver, and a column of Bronze goes to Silver under its name ([ADR-0028](../adr/0028-the-silver-of-a-source.md) §10). So from P10.3 a column of a source under one of them is refused in Bronze, as one under `_run_id` is, and for a source with no Silver too. A configuration that names such a column is not valid. A run whose file or table has one fails as permanent (4), before its batch is planned, and names the column: `the column "_is_deleted" of the source is under a name of the engine's (_is_deleted, case aside), and needs another in Bronze (schema.renames)`. The way out is the rename, whose old name may be one of the four: `schema.renames: { _is_deleted: is_deleted }`. A Bronze table that has such a column from before keeps it, as a column of its source: under the rename the values go to the column of the new name, which the table takes by `schema.on_new_column`, and the column of the old name is one that the rows no longer have, by `schema.on_missing_column`.
 
 **A change of behaviour from P9.12, for a file with no record.** A file of a batch that gives Bronze no row, as a header alone, a header and blank lines, records that are all set apart, or a file of Parquet of no row, is nothing to what its batch does to the table. Its columns are not added, rescued, refused or held to; a type of it is not joined with the others' nor widened, and turns nothing on; a name of it that Bronze cannot have refuses nothing; and a column takes the spelling of the first file with a record. A column of the table that only such a file has is missing from the rows, and the commit says so under `"null"`. Whether a file has a record is counted on what was read of it, before the files are joined. Up to P9.11 a file with no record was held to no column, and was read for its columns as any other: under `add` a header alone added its columns, with nothing in them, or did not, by the files that it came with, and under `fail` it stopped the source, naming the file with rows; a file of Parquet of no row widened a column under `widen`, and one of a type that no other joins failed the read. The records that a file sets apart still go to the quarantine, and the file is still taken.
 
@@ -207,7 +217,7 @@ A table of a relational database. PostgreSQL, for now. It loads by `full` or by 
 - **A table is read in one statement, with a cursor.** The rows come a thousand at a time, and are written to Bronze as they come: the table is never held whole, and a full load is one snapshot of it. `timeouts.statement` bounds one fetch.
 - **The role needs to read the table, and nothing else.** The table is asked for its columns before a batch is planned: one that is not there, or that the role may not read, fails the run with nothing planned.
 - **A session of a read has its own settings**, whatever the database or the role has them at: `standard_conforming_strings` on, `idle_in_transaction_session_timeout` off, `default_transaction_read_only` on, and the statement timeout above. That a session is read-only is a guard against a write by mistake, and no barrier: what keeps the engine from writing to a source is a role that may only read.
-- **Three kinds of column are refused, before a batch is planned**, each with its name. Two whose names differ only in their case: a table of Delta cannot have both. One whose name holds a space, a tab, a line break or any of `,;{}()=`, which a table of Delta cannot have at all. And one under the name of a column that the engine adds to a row, whatever its case (`_run_id`, `_batch_seq`, `_ingested_at`, `_source_file`, `_source_id`, `_rescued_data`): in Bronze it would be taken for the engine's own. A rename gives such a column another name in Bronze (`schema.renames`), as a view of the table does.
+- **Three kinds of column are refused, before a batch is planned**, each with its name. Two whose names differ only in their case: a table of Delta cannot have both. One whose name holds a space, a tab, a line break or any of `,;{}()=`, which a table of Delta cannot have at all. And one under the name of a column that the engine adds to a row, whatever its case (`_run_id`, `_batch_seq`, `_ingested_at`, `_source_file`, `_source_id`, `_rescued_data`, and from P10.3 those of Silver: `_source_order`, `_bronze_version`, `_is_deleted`, `_deleted_at`): in Bronze it would be taken for the engine's own, or go to Silver under a name that is. A rename gives such a column another name in Bronze (`schema.renames`), as a view of the table does.
 - **A database that is busy is not one that said no.** A server, or a role, with no connection left to give, and a statement that waited for a lock longer than the database lets it (`lock_timeout`), as while a table is being altered, end a run in 3 as a connection that failed does: nothing of the source is to be changed, and the next run may find it free.
 
 Bronze keeps the types of the source, and changes no value without saying so. A type that Spark has no type for that holds its every value is kept as text, which is the value as the server writes it:
@@ -307,8 +317,12 @@ Rules about several fields of a source:
 - **Silver needs keys**: with `targets.silver`, `keys` is not empty.
 - **Each layer has a table of its own.** The Silver table is not the Bronze table, nor inside it, nor around it.
 - **`key_reconciliation` is for incremental loads**, and `deletes` needs `targets.silver`: deletes are marked in Silver.
-- **A mask needs `targets.silver`** to be applied in.
-- **The columns that the engine adds to every row are not the source's**: `_run_id`, `_batch_seq`, `_ingested_at`, `_source_file`, `_source_id` and `_rescued_data`, case aside, since Spark tells column names apart without it. None of them is a key, a watermark, the column of `deleted_flag`, a column under `columns`, or the new name of a rename. `targets.silver.partition_by` may have `_source_id`, written so: it is what a table that several sources merge into is partitioned by. A source whose data has a column of one of those names renames it (`schema.renames`, whose old name may be one); otherwise its run fails, and names the column.
+- **A mask, a type and a format need `targets.silver`** to be applied in, and a format needs a type that is `date` or `timestamp`.
+- **A key is not under `redact`, and the watermark column has no mask.** A key with nothing in it tells no row from another, and a key under `hmac` is a key still. The value of the watermark column is the order of a row in Silver, which is kept as it is.
+- **The column of `deleted_flag` is a `boolean`, a `date` or a `timestamp` in Silver**, where the source declares its type: a boolean marks a row by `true`, and the other two by having a value. A column that declares no type has that of Bronze, which a run sees.
+- **Silver names every column in `snake_case`**, by its name alone: `OrderId`, `orderID` and `order-id` are `order_id`, `HTTPStatus` is `http_status`, and `_id` stays `_id`. The configuration names a column as Bronze has it, everywhere. Two columns that the file names and that come to one name in Silver are refused, each with the other, and so is one that comes to a name of the engine's, as `_isDeleted`: the way out is a rename in Bronze (`schema.renames`). The columns that no file names are seen by a run.
+- **With `targets.silver.columns: declared`, a column that the table is partitioned by is a key, or is named under `columns`**: Silver would not take it otherwise. `_source_id` is always there.
+- **The columns that the engine adds to every row are not the source's**: `_run_id`, `_batch_seq`, `_ingested_at`, `_source_file`, `_source_id` and `_rescued_data`, and those that it adds to every row of Silver, `_source_order`, `_bronze_version`, `_is_deleted` and `_deleted_at`; case aside, since Spark tells column names apart without it. None of them is a key, a watermark, the column of `deleted_flag`, a column under `columns`, or the new name of a rename. `targets.silver.partition_by` may have `_source_id`, written so: it is what a table that several sources merge into is partitioned by. A source whose data has a column of one of those names renames it (`schema.renames`, whose old name may be one); otherwise its run fails, and names the column.
 
 ## How values are written
 
@@ -321,6 +335,34 @@ Of a column, a table, a schema or a role. A letter of ASCII or an underscore, th
 - Case is kept. Names are always quoted when they are used, so `Orders` and `orders` are two names.
 - A name that needs quotes to be one, with a space or a hyphen, is refused.
 - A table is a name, or a schema and a name: `orders`, `public.orders`. No more than one dot.
+
+### A type
+
+What Silver gives a column: one of `string`, `boolean`, `int` (32 bits), `long` (64 bits), `double`, `decimal(p,s)`, `date` and `timestamp`, in lower case.
+
+- `decimal(p,s)` says how many digits a value has, 1 to 38, and how many of them are after the point, no more than it has: `decimal(12,2)`.
+- In a mapping that is written between braces a comma parts two fields, so a decimal goes between quotes there: `{ type: "decimal(12,2)" }`.
+- A type is no type as Spark writes it, and no expression: what a value needs beyond a type and a format is a rule of whoever uses the data.
+
+### A format of a date or of a time
+
+How the text of a `date` or of a `timestamp` is written, 64 characters at most: `dd/MM/yyyy`, `yyyyMMdd`, `yyyy-MM-dd HH:mm:ss`, `yyyy-MM-dd'T'HH:mm:ss.SSSXXX`, `MM/dd/yyyy hh:mm:ss a`.
+
+| Letters | Read as |
+|---|---|
+| `yyyy`, `yy` | The year. One of two digits is of this century |
+| `M`, `MM` | The month, as a number |
+| `d`, `dd` | The day of the month |
+| `H`, `HH` | The hour of the day, 0 to 23 |
+| `h`, `hh`, with `a` | The hour up to 12, and `AM` or `PM` |
+| `m`, `mm` | The minute |
+| `s`, `ss` | The second |
+| `S` to `SSSSSSSSS` | The fraction of a second, by its digits |
+| `X` to `XXXXX`, `x` to `xxxxx` | The offset from UTC, as `java.time` reads each: `X` takes `Z` for none |
+
+- The letters are those of `java.time`, which Spark reads a pattern with, and fewer of them: a format is of numbers. No name of a month, and no name of a zone, which are text of a language.
+- Anything that is no letter of ASCII is read as it is written: `-`, `/`, `:`, `.`, a space. A letter that is read as it is written goes between single quotes, as `'T'`, and so do `[`, `]`, `{`, `}` and `#`. A quote is written twice.
+- A format has a year, a month and a day, each once. An hour is written one way: `H`, or `h` with `a`.
 
 ### A relative path
 
@@ -395,6 +437,8 @@ They are applied to the sources that are valid by themselves.
 - **No table is inside another.**
 - **Two file sources do not read one directory**, whatever their patterns, and disabled sources too: each would ingest its files. A directory inside another source's is allowed, since neither lists the other's.
 - **A Silver table that several sources merge into** is partitioned, the same way by all of them, and each of its partition columns is one of the keys of each source or is `_source_id`. That column is the engine's own: it is part of every key without being written in one. A table that one source writes is partitioned as that source likes, and several sources may append to one Bronze table as it is.
+- **A column of a Silver table that several sources merge into has one type.** A column is the same column by its name in Silver, and its type is what each source says of it: text under `hmac`, and otherwise its `silver.type`. Two sources that say two types are refused, each with the other: a table has one schema, and a type that is not that of the table needs another table. The format is each source's own, and two sources that write their dates in two ways give one column of dates. A column of which a source says neither a type nor `hmac` has the type of Bronze, which a run sees.
+- **A column under `hmac` needs `masks.hmac_key` in the profile.** Every source, the disabled too: the key is the profile's, and is asked for when a run of such a source starts.
 
 ## Validating
 
@@ -430,12 +474,17 @@ A change to a source that what is already ingested cannot follow is a **breaking
 | `targets.bronze.table`, `targets.silver.table` | The table is another, and what was written is in the old one |
 | `targets.silver.partition_by`, for the same table | A table is partitioned one way, and it already is |
 | `keys`, while Silver is merged into | The rows in Silver were merged by the old key. The same columns in another order are the same key |
-| `load.watermark.column` | The watermark that is stored is a value of the old column |
+| `load.mode`, while Silver is merged into | Whether a batch is the whole of its source says which rows Silver marks as deleted, and the rows in it were made the other way |
+| `deletes`, while Silver is merged into | The rows in Silver were marked the other way, or not at all |
+| `columns.<name>.silver.mask`, `.type` or `.format`, while Silver is merged into | The values in Silver were written the other way: under another mask or none, with another type, or read by another format |
+| `targets.silver.columns`, and with `declared` which columns are named, while Silver is merged into | Silver takes other columns, and the rows in it were made with those of before |
+| `load.watermark.column` | The watermark that is stored is a value of the old column, and so is the order of each row in Silver |
 | `connector.table`, the database of `connector.connection.url`, or `connector.type`, for an incremental load | The watermark that is stored is of what was read before: going on from it would skip rows without a word |
 
 - What only says how a database is reached is no breaking change: the role, the reference to the password, TLS, the timeouts.
 - Nor is `load.watermark.start`: it starts a source that has no watermark, and after that bounds only what `lookback` reads again.
-- A source that gives Silver up, or goes from a watermark to full loads, breaks nothing that was done. A full load reads from wherever it likes.
+- A source that gives Silver up breaks nothing that was done, and one that goes from a watermark to full loads breaks nothing of Bronze. A full load reads from wherever it likes.
 - **A run of a source with a breaking change is refused**, as a failure that running again does not mend (exit code 4), before anything is planned, read or written. It says each change, and the hash of the configuration that the source last ingested with, whose content is in `control.config_snapshot`: with that configuration the source runs on.
 - **A run into Bronze is refused for what Bronze cannot follow**: `lake.uri`, `targets.bronze.table`, `load.watermark.column` and, for an incremental load, where the rows come from. `keys` and the table of Silver change nothing of what was ingested, and do not stop it.
+- **A run into Silver is refused for what Silver cannot follow** ([ADR-0028](../adr/0028-the-silver-of-a-source.md) §13, built with P10.10): the rows that it has were made of Bronze by the part of the configuration that changed. That is every row of the table above from `targets.silver.table` to `load.watermark.column`, and also `lake.uri` and `targets.bronze.table`, since Silver reads Bronze by the versions of that table. What one of the two configurations says nothing of counts: a column that had no mask and has one is a change. The way on is `reset-state --layer silver`, and Silver is made again from Bronze.
 - **What lets a breaking change through is `reset-state`**, an operator's command with a reason ([ADR-0021](../adr/0021-operator-actions-and-backfills.md) §3): the watermark of the source is set (`--watermark`), forgotten (`--forget-watermark`) or kept (`--keep-watermark`), and the configuration that the command is given is the one that later runs are compared with. The refusal of a run names the command. A watermark kept across another Bronze table or another watermark column is warned of, each with its risk: the history stays in the old table until a backfill or a reprocess reads it into the new one.

@@ -52,7 +52,7 @@ object Configuration {
       unread ++
         Chain.fromSeq(readProfile.toSeq.flatMap(_.left.toSeq.flatMap(_.toChain.toList))) ++
         Chain.fromSeq(readSources.flatMap(_._2.left.toSeq.flatMap(_.toChain.toList))) ++
-        across(valid)
+        across(valid, readProfile.flatMap(_.toOption).map(_.value))
 
     (readProfile, NonEmptyChain.fromChain(errors)) match {
       case (Some(Right(loaded)), None) =>
@@ -70,14 +70,25 @@ object Configuration {
   // What is about more than one source
   // -------------------------------------------------------------------------------------------
 
+  /** The type that a source says a column has in a table of Silver: in which file, by which field. */
+  final private case class Typed(file: String, field: String, kind: SilverType)
+
   /** A table that a source writes: in which file, by which field, in which layer. */
   final private case class Written(file: String, field: String, layer: String, table: RelativePath)
 
-  /** The errors of sources that are each valid, in the order of their files. */
-  private[config] def across(sources: Vector[(String, Source)]): Chain[ConfigError] =
+  /**
+   * The errors of sources that are each valid, in the order of their files.
+   *
+   * @param profile the profile, if it is valid: what is about a source and its profile is said
+   *   of a profile that could be read
+   */
+  private[config] def across(
+      sources: Vector[(String, Source)],
+      profile: Option[Profile]
+  ): Chain[ConfigError] =
     Chain.fromSeq(
       (named(sources) ++ repeated(sources) ++ layers(sources) ++ fanIn(sources) ++
-        exclusive(sources))
+        typed(sources) ++ exclusive(sources) ++ profile.toSeq.flatMap(keyed(_, sources)))
         .sortBy(error => (error.file, error.field))
     )
 
@@ -175,6 +186,65 @@ object Configuration {
                 s"is $column, which is not one of keys, and $table: there a row is found by " +
                   "its key within its partition, so the partition is part of the key (ADR-0010)"
               )
+          }
+      }
+    }
+  }
+
+  /**
+   * The key of `hmac` is the profile's, and a source that masks by it needs the profile to say
+   * where it is (ADR-0028 §11). Said of every column that has the mask: the mistake may be the
+   * mask, and not the key that is missing.
+   */
+  private def keyed(profile: Profile, sources: Vector[(String, Source)]): Seq[ConfigError] =
+    if (profile.masks.hmacKey.nonEmpty) Nil
+    else
+      for {
+        (file, source) <- sources
+        (name, spec) <- source.columns.toSeq
+        if spec.mask.contains(ColumnSpec.Mask.Hmac)
+      } yield ConfigError(
+        file,
+        Some(s"columns.$name.silver.mask"),
+        "is hmac, and the profile says nothing of masks.hmac_key: hmac hashes with a key, " +
+          "which is in no file, and the profile says where it is"
+      )
+
+  /**
+   * A column of a Silver table that several sources merge into has one type (ADR-0028 §11): a
+   * table has one schema, and no write of the rows of one source gives it another. A column is
+   * the same column by its name in Silver (`SilverName`), and its type is what its source says
+   * of it: text under `hmac`, and otherwise the type that it declares. A column of which a
+   * source says neither has the type of Bronze, which a run sees. The format is each source's
+   * own: two that write their dates in two ways give one column of dates.
+   */
+  private def typed(sources: Vector[(String, Source)]): Seq[ConfigError] = {
+    val said = for {
+      (file, source) <- sources
+      silver <- source.targets.silver.toSeq
+      (name, spec) <- source.columns.toSeq
+      kind <- spec.inTheTable
+    } yield (silver.table, SilverName.of(name)) -> Typed(
+      file,
+      s"columns.$name.silver.${if (spec.mask.contains(ColumnSpec.Mask.Hmac)) "mask" else "type"}",
+      kind
+    )
+
+    said.groupMap(_._1)(_._2).toSeq.flatMap { case ((table, _), ofOne) =>
+      ofOne.flatMap { mine =>
+        ofOne
+          .filter(theirs => theirs.file != mine.file && theirs.kind != mine.kind)
+          .sortBy(_.file)
+          .headOption
+          .map { theirs =>
+            val mask = mine.field.endsWith(".mask")
+            ConfigError(
+              mine.file,
+              Some(mine.field),
+              s"is ${if (mask) "hmac, which makes the column text" else mine.kind.name}, and " +
+                s"$table is written by ${theirs.file} as well, where the column is " +
+                s"${theirs.kind} (${theirs.field}): a column of a table has one type"
+            )
           }
       }
     }

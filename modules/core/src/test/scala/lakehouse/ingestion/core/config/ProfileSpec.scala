@@ -77,6 +77,8 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     // Settings are passed on as text, whatever YAML read them as.
     profile.spark.settings.toMap shouldBe
       Map("spark.sql.shuffle.partitions" -> "4", "spark.ui.enabled" -> "false")
+    // Where the key of hmac is, which the example source masks a column with.
+    profile.masks shouldBe Profile.Masks(Some(SecretRef.Env("INGEST_HMAC_KEY")))
   }
 
   test("what a profile leaves out has the defaults, which are the LogStore's own") {
@@ -441,6 +443,33 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         Valid + "  settings:\n    spark.databricks.delta.properties.defaults.logRetentionDuration: \"interval 60 days\"\n"
       )
       .isRight shouldBe true
+  }
+
+  test("the key of hmac is where a secret is, and a profile that says nothing has none") {
+    def masked(masks: String): String = Valid + s"masks: $masks\n"
+
+    Profile.load(File, Valid).value.value.masks shouldBe Profile.Masks(hmacKey = None)
+    Profile.load(File, masked("{}")).value.value.masks shouldBe Profile.Masks(hmacKey = None)
+    Profile
+      .load(File, masked("""{ hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }"""))
+      .value
+      .value
+      .masks shouldBe Profile.Masks(Some(SecretRef.Env("INGEST_HMAC_KEY")))
+    Profile
+      .load(File, masked("""{ hmac_key: { secretRef: "file:/run/secrets/hmac_key" } }"""))
+      .value
+      .value
+      .masks shouldBe Profile.Masks(Some(SecretRef.File("/run/secrets/hmac_key")))
+
+    // The key itself, written where the reference goes, is refused, and nothing repeats it.
+    val written = errorsOf(masked("{ hmac_key: 5ad1c0ffee5ad1c0ffee5ad1c0ffee00 }"))
+    written shouldBe Seq(
+      s"$File: masks.hmac_key must be a reference to a secret, as { secretRef: \"env:NAME\" } " +
+        "or { secretRef: \"file:/run/secrets/name\" }, and never the secret itself"
+    )
+    written.foreach(_ should not include "5ad1c0ffee")
+    errorsOf(masked("""{ hmac: { secretRef: "env:K" } }""")).head should
+      startWith(s"$File: masks.hmac is not a field that is known here")
   }
 
   test("a profile whose databases cannot be reached is validated all the same, and at once") {

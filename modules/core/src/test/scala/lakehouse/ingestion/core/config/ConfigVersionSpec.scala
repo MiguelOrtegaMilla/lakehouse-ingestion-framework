@@ -187,6 +187,83 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       empty
   }
 
+  test("a configuration that says nothing of what Silver added to it keeps its hash") {
+    // Which columns Silver takes (P10.3): `all` is what every source did, and is not written.
+    val all =
+      changed(
+        SourceText,
+        "partition_by: [order_day] }",
+        "partition_by: [order_day], columns: all }"
+      )
+    val declared = changed(
+      SourceText,
+      "partition_by: [order_day] }",
+      "partition_by: [order_day], columns: declared }"
+    ) + "columns:\n  order_day: {}\n"
+    def taken(v: ConfigVersion): Option[Json] =
+      v.content.hcursor
+        .downField("source")
+        .downField("targets")
+        .downField("silver")
+        .downField("columns")
+        .focus
+
+    version(all).hash shouldBe version().hash
+    taken(version(all)) shouldBe None
+    taken(version(declared)) shouldBe Some(Json.fromString("declared"))
+
+    // The key of hmac: a profile with none, or with a section that says nothing, is as it was.
+    val keyed = ProfileText + "masks: { hmac_key: { secretRef: \"env:INGEST_HMAC_KEY\" } }\n"
+    version(profile = ProfileText + "masks: {}\n").hash shouldBe version().hash
+    version().text should not include "masks"
+    version(profile = keyed).hash should not be version().hash
+    version(profile = keyed).text should
+      include(""""masks":{"hmac_key":{"secretRef":"env:INGEST_HMAC_KEY"}}""")
+
+    // A column with a mask and no type is written as it was before a column had a type: the
+    // content of the configuration whose hash is held above, with the column and nothing else.
+    val masked = version(SourceText + "columns:\n  email: { pii: email, silver: { mask: hmac } }\n")
+    val unsaid = """"columns":{}"""
+    version().text.split(java.util.regex.Pattern.quote(unsaid), -1) should have length 2
+    masked.text shouldBe version().text.replace(
+      unsaid,
+      """"columns":{"email":{"pii":"email","silver":{"mask":"hmac"}}}"""
+    )
+  }
+
+  test("what a source says of its columns in Silver is in the content, and read back as it was") {
+    val text = changed(
+      SourceText,
+      "partition_by: [order_day] }",
+      "partition_by: [order_day], columns: declared }"
+    ) +
+      """columns:
+        |  order_day: { silver: { type: date, format: dd/MM/yyyy } }
+        |  amount: { silver: { type: "decimal(12, 2)" } }
+        |  placed_at: { silver: { type: timestamp, format: "yyyy-MM-dd'T'HH:mm:ss.SSSXXX" } }
+        |  email: { pii: email, silver: { mask: hmac, type: string } }
+        |  note: {}
+        |""".stripMargin
+    val keyed = ProfileText + "masks: { hmac_key: { secretRef: \"file:/run/secrets/hmac_key\" } }\n"
+    val v = version(text, keyed)
+    def part(name: String): String =
+      v.content.hcursor.downField(name).focus.map(_.noSpaces).getOrElse(fail(name))
+
+    val read = source(part("source"))
+    read shouldBe source(text)
+    profile(part("profile")) shouldBe profile(keyed)
+    ConfigVersion.of(profile(part("profile")), read).hash shouldBe v.hash
+
+    // As it is hashed, with its keys in order: a type is written one way.
+    v.text should include(""""amount":{"silver":{"type":"decimal(12,2)"}}""")
+    v.text should include(""""order_day":{"silver":{"format":"dd/MM/yyyy","type":"date"}}""")
+    v.text should include(""""email":{"pii":"email","silver":{"mask":"hmac","type":"string"}}""")
+    v.text should include(""""note":{}""")
+    v.text should include(""""columns":"declared"""")
+    // Where the key is, and nothing of the key.
+    v.text should include(""""masks":{"hmac_key":{"secretRef":"file:/run/secrets/hmac_key"}}""")
+  }
+
   test("two files that say the same have one hash, however they say it") {
     val reordered =
       """targets:
@@ -338,7 +415,10 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       )
 
     val example = profile(read(repository.resolve("conf/app/local.example.yaml")))
-    val sources = (yamlIn(repository.resolve("conf/sources")) ++ yamlIn(corpus.resolve("valid")))
+    // A case of the corpus has its sources in `sources/`, and may have a profile of its own.
+    val ofTheCorpus =
+      yamlIn(corpus.resolve("valid")).filter(_.getParent.getFileName.toString == "sources")
+    val sources = (yamlIn(repository.resolve("conf/sources")) ++ ofTheCorpus)
       .map(file => source(read(file)))
     sources.size should be >= 9
 
@@ -489,6 +569,10 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       Seq("connector.connection.url", "connector.table")
   }
 
+  /** The changes that Bronze cannot follow, which a run into Bronze is refused for. */
+  private def ofBronze(now: ConfigVersion, last: ConfigVersion = version()): Seq[String] =
+    ConfigVersion.breakingChanges(last.content, now).filter(_.breaksBronze).map(_.message)
+
   test("a source loaded in full reads another table or another database as it likes") {
     val elsewhereInFull = changed(
       changed(Full, "table: public.orders", "table: public.orders_v2"),
@@ -498,12 +582,16 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
 
     // There is no watermark to go on from: a full load takes everything, whatever it is.
     breaking(version(elsewhereInFull), last = version(Full)) shouldBe empty
-    // From a watermark to full loads, and from full loads to a watermark that starts anew.
-    breaking(version(elsewhereInFull)) shouldBe empty
-    breaking(
+    // From a watermark to full loads, and from full loads to a watermark that starts anew:
+    // nothing of Bronze is in the way. That the load is another is Silver's to refuse.
+    ofBronze(version(elsewhereInFull)) shouldBe empty
+    ofBronze(
       version(changed(SourceText, "table: public.orders", "table: public.orders_v2")),
       last = version(Full)
     ) shouldBe empty
+    ConfigVersion
+      .breakingChanges(version().content, version(elsewhereInFull))
+      .map(change => change.field -> change.breaksSilver) shouldBe Seq("load.mode" -> true)
   }
 
   test("what the origin of a source is, is its connector's to say") {
@@ -606,6 +694,15 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     )
     // What is made of Bronze afterwards.
     found.filterNot(_.breaksBronze).map(_.field) shouldBe Seq("targets.silver.table", "keys")
+    // And what Silver cannot follow: what is made of Bronze, the table that its cursor is a
+    // version of, and the column whose value is the order of a row (ADR-0028 §13).
+    found.filter(_.breaksSilver).map(_.field) shouldBe Seq(
+      "lake.uri",
+      "targets.bronze.table",
+      "targets.silver.table",
+      "keys",
+      "load.watermark.column"
+    )
 
     // The partitioning of a Silver table that stays is Silver's as well.
     ConfigVersion
@@ -613,8 +710,8 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
         version().content,
         version(changed(SourceText, "partition_by: [order_day]", "partition_by: [order_month]"))
       )
-      .map(change => change.field -> change.breaksBronze) shouldBe
-      Seq("targets.silver.partition_by" -> false)
+      .map(change => (change.field, change.breaksBronze, change.breaksSilver)) shouldBe
+      Seq(("targets.silver.partition_by", false, true))
 
     // What a reset that keeps the watermark warns of (ADR-0021 §3).
     found.filter(_.movesBronze).map(_.field) shouldBe Seq("lake.uri", "targets.bronze.table")
@@ -634,11 +731,217 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       version(changed(SourceText, "keys: [order_id]", "keys: [id]")),
       last = version(bronzeOnly)
     ) shouldBe empty
-    // From a watermark to full loads and back: the watermark is another matter of the state.
-    breaking(version(full)) shouldBe empty
-    breaking(
+    // From a watermark to full loads and back: the watermark is another matter of the state,
+    // and Bronze follows. Silver does not (ADR-0028 §13): it is said below.
+    ofBronze(version(full)) shouldBe empty
+    ofBronze(
       version(changed(SourceText, "column: updated_at", "column: modified_at")),
       last = version(full)
+    ) shouldBe empty
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // What Silver cannot follow (ADR-0028 §13)
+  // -------------------------------------------------------------------------------------------
+
+  /** A source that is merged, with what it says of its columns and of its deletes. */
+  private def merged(columns: String = "", more: String = ""): String =
+    SourceText + more + (if (columns.isEmpty) "" else s"columns:\n$columns")
+
+  private def ofSilver(now: ConfigVersion, last: ConfigVersion): Seq[String] = {
+    val found = ConfigVersion.breakingChanges(last.content, now)
+    // What is Silver's alone is nothing to Bronze.
+    found.filter(_.breaksSilver).foreach(_.breaksBronze shouldBe false)
+    found.filter(_.breaksSilver).map(_.message)
+  }
+
+  test(
+    "whether a batch is a whole snapshot, and how deletes are found, are what Silver is made by"
+  ) {
+    ofSilver(version(Full), version()) shouldBe Seq(
+      "load.mode of the source was incremental and is full: whether a batch is the whole of " +
+        "its source says which rows Silver marks as deleted, and the rows already in it were " +
+        "made the other way"
+    )
+    ofSilver(version(), version(Full)).map(_.takeWhile(_ != ':')) shouldBe
+      Seq("load.mode of the source was full and is incremental")
+
+    val marked = "how the rows that the source deleted are found says which rows Silver marks, " +
+      "and the rows already in it were marked the other way, or not at all"
+    val reconciled = merged(more = "deletes: { strategy: key_reconciliation }\n")
+    val flagged = merged(more = "deletes: { strategy: deleted_flag, column: is_deleted }\n")
+    val flaggedElsewhere = merged(more = "deletes: { strategy: deleted_flag, column: deleted }\n")
+    // What one of the two says nothing of is a value too.
+    ofSilver(version(reconciled), version()) shouldBe Seq(
+      s"""deletes of the source was not said and is {"strategy":"key_reconciliation"}: $marked"""
+    )
+    ofSilver(version(), version(reconciled)) shouldBe Seq(
+      s"""deletes of the source was {"strategy":"key_reconciliation"} and is not said: $marked"""
+    )
+    ofSilver(version(flagged), version(reconciled)) should have size 1
+    ofSilver(version(flaggedElsewhere), version(flagged)) should have size 1
+    ofSilver(version(flagged), version(flagged)) shouldBe empty
+  }
+
+  test("the mask, the type and the format of a column are what Silver is made by") {
+    val plain = version(merged("  email: { pii: email }\n  amount: {}\n  day: {}\n"))
+    def now(columns: String): ConfigVersion = version(merged(columns))
+
+    ofSilver(now("  email: { pii: email, silver: { mask: hmac } }\n"), plain) shouldBe Seq(
+      "columns.email.silver.mask of the source was not masked and is hmac: the values already " +
+        "in Silver were written the other way"
+    )
+    ofSilver(plain, now("  email: { pii: email, silver: { mask: hmac } }\n")) shouldBe Seq(
+      "columns.email.silver.mask of the source was hmac and is not masked: the values already " +
+        "in Silver were written the other way"
+    )
+    ofSilver(
+      now("  email: { silver: { mask: redact } }\n"),
+      now("  email: { silver: { mask: hmac } }\n")
+    ).map(_.take(56)) shouldBe Seq("columns.email.silver.mask of the source was hmac and is ")
+
+    ofSilver(now("  amount: { silver: { type: \"decimal(12,2)\" } }\n"), plain) shouldBe Seq(
+      "columns.amount.silver.type of the source was the type of Bronze and is decimal(12,2): " +
+        "the values already in Silver have the other type"
+    )
+    ofSilver(
+      now("  amount: { silver: { type: \"decimal(12,3)\" } }\n"),
+      now("  amount: { silver: { type: \"decimal(12,2)\" } }\n")
+    ) should have size 1
+    // Written another way, it is the same type.
+    ofSilver(
+      now("  amount: { silver: { type: \"decimal( 12, 2 )\" } }\n"),
+      now("  amount: { silver: { type: \"decimal(12,2)\" } }\n")
+    ) shouldBe empty
+
+    ofSilver(
+      now("  day: { silver: { type: date, format: yyyy-MM-dd } }\n"),
+      now("  day: { silver: { type: date, format: dd/MM/yyyy } }\n")
+    ) shouldBe Seq(
+      "columns.day.silver.format of the source was dd/MM/yyyy and is yyyy-MM-dd: the values " +
+        "already in Silver were read by the other format, and those that it could not read " +
+        "were set apart"
+    )
+    ofSilver(now("  day: { silver: { type: date, format: dd/MM/yyyy } }\n"), plain).map(
+      _.takeWhile(_ != ':')
+    ) shouldBe Seq(
+      "columns.day.silver.type of the source was the type of Bronze and is date",
+      "columns.day.silver.format of the source was not said and is dd/MM/yyyy"
+    )
+
+    // Every column, in the order of their names, each with what changed of it.
+    ConfigVersion
+      .breakingChanges(
+        plain.content,
+        now(
+          "  email: { silver: { mask: hmac } }\n  amount: { silver: { type: long } }\n  day: { silver: { mask: redact } }\n"
+        )
+      )
+      .map(_.field) shouldBe
+      Seq("columns.amount.silver.type", "columns.day.silver.mask", "columns.email.silver.mask")
+  }
+
+  test("what a source says of a column that is nothing to Silver changes as it likes") {
+    val before = version(merged("  email: { pii: email, silver: { mask: hmac } }\n"))
+
+    // What kind of personal data it is, and a column that is named and says nothing.
+    ofSilver(
+      version(
+        merged("  email: { pii: contact, silver: { mask: hmac } }\n  phone: { pii: phone }\n")
+      ),
+      before
+    ) shouldBe empty
+    // A column is told from another case aside, here as in a table.
+    ofSilver(version(merged("  Email: { pii: email, silver: { mask: hmac } }\n")), before) shouldBe
+      empty
+    ofSilver(version(merged("  Email: { pii: email }\n")), before).map(_.take(26)) shouldBe
+      Seq("columns.Email.silver.mask ")
+  }
+
+  test("which columns Silver takes is what Silver is made by") {
+    def taking(columns: String, named: String): ConfigVersion = version(
+      changed(
+        SourceText,
+        "partition_by: [order_day] }",
+        s"partition_by: [order_day], columns: $columns }"
+      ) + s"columns:\n  order_day: {}\n$named"
+    )
+    val made =
+      "Silver takes other columns, and the rows already in it were made with those of before"
+
+    ofSilver(taking("declared", ""), taking("all", "")) shouldBe
+      Seq(s"targets.silver.columns of the source was all and is declared: $made")
+    ofSilver(taking("all", ""), taking("declared", "")) shouldBe
+      Seq(s"targets.silver.columns of the source was declared and is all: $made")
+    // Said or not, `all` is `all`.
+    ofSilver(taking("all", ""), version(SourceText + "columns:\n  order_day: {}\n")) shouldBe empty
+
+    // Where Silver takes the columns that are named, another column named is another table.
+    ofSilver(taking("declared", "  Email: { pii: email }\n"), taking("declared", "")) shouldBe Seq(
+      "columns of the source was [order_day] and is [email, order_day]: Silver takes the " +
+        "columns that are named, and the rows already in it were made with those of before"
+    )
+    ofSilver(taking("declared", ""), taking("declared", "  email: {}\n")) should have size 1
+    ofSilver(
+      taking("declared", "  EMAIL: {}\n"),
+      taking("declared", "  email: {}\n")
+    ) shouldBe empty
+    // Where it takes them all, a column that is named is one that it took already.
+    ofSilver(taking("all", "  email: { pii: email }\n"), taking("all", "")) shouldBe empty
+  }
+
+  test("the lake, the Bronze table and the watermark column are of Bronze and of Silver") {
+    val bronzeOnly = SourceText.replace(
+      "  silver: { table: silver/sales/orders, partition_by: [order_day] }\n",
+      ""
+    )
+    def both(
+        source: String => String,
+        profile: String = ProfileText
+    ): Seq[(String, Boolean, Boolean)] =
+      ConfigVersion
+        .breakingChanges(version().content, version(source(SourceText), profile))
+        .map(change => (change.field, change.breaksBronze, change.breaksSilver))
+    def ofBronzeAlone(source: String => String, profile: String = ProfileText) =
+      ConfigVersion
+        .breakingChanges(version(bronzeOnly).content, version(source(bronzeOnly), profile))
+        .map(change => (change.field, change.breaksBronze, change.breaksSilver))
+
+    val moved: String => String = changed(_, "bronze/sales/orders", "bronze/sales/orders_v2")
+    val byAnother: String => String = changed(_, "column: updated_at", "column: modified_at")
+    val elsewhere = changed(ProfileText, "file:///data/lake", "file:///data/lake2")
+
+    // The cursor of Silver is a version of the Bronze table, and the value of the watermark
+    // column is the order of a row.
+    both(moved) shouldBe Seq(("targets.bronze.table", true, true))
+    both(byAnother) shouldBe Seq(("load.watermark.column", true, true))
+    both(identity, elsewhere) shouldBe Seq(("lake.uri", true, true))
+    // A source that is not merged has nothing in Silver to break.
+    ofBronzeAlone(moved) shouldBe Seq(("targets.bronze.table", true, false))
+    ofBronzeAlone(byAnother) shouldBe Seq(("load.watermark.column", true, false))
+    ofBronzeAlone(identity, elsewhere) shouldBe Seq(("lake.uri", true, false))
+    // Where the rows come from is Bronze's: Silver reads Bronze, wherever Bronze reads.
+    both(changed(_, "table: public.orders", "table: public.orders_v2")) shouldBe
+      Seq(("connector.table", true, false))
+  }
+
+  test("a source that is not merged, or was not, has nothing in Silver to break") {
+    val bronzeOnly = SourceText.replace(
+      "  silver: { table: silver/sales/orders, partition_by: [order_day] }\n",
+      ""
+    )
+    val bronzeInFull = Full.replace(
+      "  silver: { table: silver/sales/orders, partition_by: [order_day] }\n",
+      ""
+    )
+    // No Silver before and none now: the mode of the load is Bronze's to follow, and it does.
+    ConfigVersion.breakingChanges(version(bronzeOnly).content, version(bronzeInFull)) shouldBe empty
+    // Silver taken up now: there is nothing in it that another configuration made.
+    ConfigVersion.breakingChanges(
+      version(bronzeOnly).content,
+      version(
+        Full + "deletes: { strategy: deleted_flag, column: gone }\ncolumns:\n  email: { silver: { mask: hmac } }\n"
+      )
     ) shouldBe empty
   }
 

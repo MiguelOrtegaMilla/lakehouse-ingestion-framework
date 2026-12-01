@@ -1,0 +1,20 @@
+# Two sources merge into one Silver table, and say one type for each column that both type.
+# Each writes its dates its own way: the format is of a source, and the type is of the table.
+id: crm_es.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [customer_id]
+columns:
+  Balance: { silver: { type: "decimal(12,2)" } }
+  email: { pii: email, silver: { mask: hmac } }
+  signed_on: { silver: { type: date, format: dd/MM/yyyy } }
+targets:
+  bronze: { table: bronze/crm_es/customers }
+  silver: { table: silver/crm/customers, partition_by: [_source_id] }

@@ -1,0 +1,3 @@
+sources/crm.customers.yaml: columns.email.silver.mask is hmac, and the profile says nothing of masks.hmac_key: hmac hashes with a key, which is in no file, and the profile says where it is
+sources/crm.customers.yaml: columns.phone.silver.mask is hmac, and the profile says nothing of masks.hmac_key: hmac hashes with a key, which is in no file, and the profile says where it is
+sources/crm.leads.yaml: columns.email.silver.mask is hmac, and the profile says nothing of masks.hmac_key: hmac hashes with a key, which is in no file, and the profile says where it is

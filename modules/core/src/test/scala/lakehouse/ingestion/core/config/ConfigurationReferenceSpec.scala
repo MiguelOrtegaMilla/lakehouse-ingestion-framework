@@ -106,6 +106,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |spark:
       |  master: "local[2]"
       |  settings: { spark.sql.shuffle.partitions: 4 }
+      |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
       |""".stripMargin
 
   private val FullJdbcSource =
@@ -136,10 +137,11 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  renames: { cust_mail: customer_email }
       |columns:
       |  customer_email: { pii: email, silver: { mask: hmac } }
+      |  order_day: { silver: { type: date, format: dd/MM/yyyy } }
       |quality: { max_rejected_ratio: 0.01 }
       |targets:
       |  bronze: { table: bronze/sales/orders }
-      |  silver: { table: silver/sales/orders, partition_by: [order_day] }
+      |  silver: { table: silver/sales/orders, partition_by: [order_day], columns: declared }
       |freshness_sla: 2h
       |""".stripMargin
 
@@ -174,11 +176,15 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
   private val Named = Seq("spark.settings", "schema.renames")
   private val Column = """columns\.[^.]+\.(.+)""".r
 
+  /** A reference to a secret is one value, written `{ secretRef: ... }`. */
+  private val Secret = """(.+)\.secretRef""".r
+
   /** A field of the model as the reference writes it. */
   private def asDocumented(field: String): String =
     (Connections ++ Named).find(place => field.startsWith(s"$place.")).getOrElse {
       field match {
         case Column(rest) => s"columns.<name>.$rest"
+        case Secret(of) => of
         case other => other
       }
     }
@@ -197,13 +203,17 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       "spark.settings.spark.sql.shuffle.partitions"
     )
     profileFields should contain("databases.control.tls.root_certificate")
+    profileFields should contain("masks.hmac_key.secretRef")
     sourceFields should contain allOf (
       "owner",
       "load.max_batch_range",
       "deletes.column",
       "schema.renames.cust_mail",
       "columns.customer_email.silver.mask",
+      "columns.order_day.silver.type",
+      "columns.order_day.silver.format",
       "targets.silver.partition_by",
+      "targets.silver.columns",
       "freshness_sla",
       "connector.pattern",
       "connector.csv.encoding"

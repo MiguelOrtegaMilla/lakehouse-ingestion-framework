@@ -1211,6 +1211,64 @@ object SchemaDecisionSpec {
           NewColumn("note", StringType, A)
         )
       )
+    ),
+    // --- The names that the engine adds to a row of Silver (ADR-0028 §10) ------------------------
+    Case(
+      "a column under a name that the engine adds to a row of Silver is refused, however it is cased",
+      Seq(
+        whole(
+          Orders,
+          "id" -> IntegerType,
+          "_is_deleted" -> BooleanType,
+          "_Deleted_At" -> TimestampType,
+          "_source_order" -> TimestampType,
+          "_BRONZE_VERSION" -> LongType
+        )
+      ),
+      None,
+      SchemaPolicy.Default,
+      Left(
+        Vector(
+          EngineName("_is_deleted", "_is_deleted"),
+          EngineName("_Deleted_At", "_deleted_at"),
+          EngineName("_source_order", "_source_order"),
+          EngineName("_BRONZE_VERSION", "_bronze_version")
+        )
+      )
+    ),
+    Case(
+      "a table with a column under a name of Silver's, from before it was one, refuses it too",
+      Seq(whole(Orders, "id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      Some(table("id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      SchemaPolicy.Default,
+      Left(Vector(EngineName("_is_deleted", "_is_deleted")))
+    ),
+    Case(
+      "renamed, such a column goes to its new name, and the one of the table is a column that the read lacks",
+      Seq(whole(Orders, "id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      Some(table("id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      policy(renames = Seq("_is_deleted" -> "is_deleted")),
+      Right(
+        Adjustment(
+          Vector(
+            column("id", IntegerType, "id"),
+            column("_is_deleted", BooleanType),
+            column("is_deleted", BooleanType, "_is_deleted")
+          ),
+          Vector.empty,
+          SchemaChange.Unchanged.copy(
+            added = Vector(StructField("is_deleted", BooleanType)),
+            missing = Vector("_is_deleted")
+          )
+        )
+      )
+    ),
+    Case(
+      "and under fail the column of the table is held to, as any column of its source",
+      Seq(whole(Orders, "id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      Some(table("id" -> IntegerType, "_is_deleted" -> BooleanType)),
+      policy(onMissingColumn = OnMissingColumn.Fail, renames = Seq("_is_deleted" -> "is_deleted")),
+      Left(Vector(MissingColumn("_is_deleted", Vector(Orders))))
     )
   )
 

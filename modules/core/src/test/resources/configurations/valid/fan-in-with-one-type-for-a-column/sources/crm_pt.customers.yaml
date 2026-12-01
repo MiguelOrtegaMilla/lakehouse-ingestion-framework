@@ -1,0 +1,24 @@
+# The same columns under names of its own: one column in Silver is one name in snake_case.
+id: crm_pt.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [customer_id]
+columns:
+  balance:
+    silver:
+      type: decimal(12, 2)
+  # Text under hmac whatever it was: declared as text, it is the same column.
+  Email: { pii: email, silver: { mask: hmac, type: string } }
+  signedOn: { silver: { type: date, format: yyyy-MM-dd } }
+  # A column that the other source says nothing of has the type of its Bronze, which a run sees.
+  nickname: { silver: { type: string } }
+targets:
+  bronze: { table: bronze/crm_pt/customers }
+  silver: { table: silver/crm/customers, partition_by: [_source_id] }

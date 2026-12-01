@@ -23,7 +23,8 @@ final case class Profile(
     databases: Profile.Databases,
     retries: Profile.Retries,
     leases: Profile.Leases,
-    spark: Profile.Spark
+    spark: Profile.Spark,
+    masks: Profile.Masks
 )
 
 object Profile {
@@ -106,6 +107,21 @@ object Profile {
    * out, and a short one is no better than a long one. It must outlast a renewal that takes as
    * long as it may (`rules`).
    */
+  /**
+   * What the masks of Silver need that is of the place, and not of a source (ADR-0028 §11).
+   *
+   * @param hmacKey where the key of `hmac` is: one for every source of the profile, so that a
+   *   value has one token wherever it is, and two tables still join by it. It is asked for when
+   *   a run starts, if a source that it runs has such a mask, and is in no file
+   */
+  final case class Masks(hmacKey: Option[SecretRef])
+
+  object Masks {
+
+    /** No source of the profile is masked by a key, unless the profile says where one is. */
+    val Default: Masks = Masks(hmacKey = None)
+  }
+
   final case class Leases(ttl: FiniteDuration)
 
   object Leases {
@@ -166,7 +182,8 @@ object Profile {
       top.orElse("leases", Leases.Default)(
         _.obj(_.orElse("ttl", Leases.Default.ttl)(_.duration(10.seconds, 1.day)).map(Leases.apply))
       ),
-      top.required("spark")(_.obj(spark))
+      top.required("spark")(_.obj(spark)),
+      top.orElse("masks", Masks.Default)(_.obj(_.optional("hmac_key")(_.secret).map(Masks.apply)))
     ).mapN(Profile.apply)
   }
 
@@ -403,7 +420,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

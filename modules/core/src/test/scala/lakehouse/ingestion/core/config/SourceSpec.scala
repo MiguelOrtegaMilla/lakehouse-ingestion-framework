@@ -693,9 +693,16 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       .isRight shouldBe true
   }
 
-  test("a mask needs Silver to be applied in") {
+  test("a mask and a type need Silver to be applied in") {
     errorsOf(Jdbc + "columns:\n  email: { pii: email, silver: { mask: hmac } }\n") shouldBe
       Seq(s"$File: columns.email.silver.mask is set, and there is no targets.silver to mask it in")
+    errorsOf(
+      Jdbc + "columns:\n  day: { silver: { type: date, format: dd/MM/yyyy, mask: redact } }\n"
+    ) shouldBe Seq(
+      s"$File: columns.day.silver.mask is set, and there is no targets.silver to mask it in",
+      s"$File: columns.day.silver.type is set, and there is no targets.silver for the column " +
+        "to have it in"
+    )
     // Every column that is masked is said, not the first alone.
     errorsOf(
       Jdbc + "columns:\n  phone: { silver: { mask: redact } }\n  email: { pii: email, silver: { mask: hmac } }\n"
@@ -711,6 +718,184 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       .columns
       .toMap shouldBe
       Map("email" -> ColumnSpec(Some("email"), None))
+  }
+
+  private def columnsOf(text: String): Map[String, ColumnSpec] =
+    Source.load(File, text).value.value.columns.toMap
+
+  private def format(pattern: String): TemporalFormat = TemporalFormat.parse(pattern).value
+
+  test("a column has the type that its source declares for Silver, and none unless it says") {
+    columnsOf(Merged + "columns:\n  email: { pii: email }\n") shouldBe
+      Map("email" -> ColumnSpec(Some("email"), None, None))
+
+    val typed = Merged +
+      """columns:
+        |  amount: { silver: { type: "decimal(12,2)" } }
+        |  quantity: { silver: { type: int } }
+        |  ordered_on: { silver: { type: date, format: dd/MM/yyyy } }
+        |  shipped_at:
+        |    silver:
+        |      type: timestamp
+        |      format: yyyy-MM-dd'T'HH:mm:ss.SSSXXX
+        |  discount:
+        |    silver:
+        |      type: decimal(5, 4)
+        |  email: { pii: email, silver: { mask: hmac, type: string } }
+        |""".stripMargin
+    columnsOf(typed) shouldBe Map(
+      "amount" -> ColumnSpec(None, None, Some(SilverType.Decimal(12, 2))),
+      "quantity" -> ColumnSpec(None, None, Some(SilverType.Int32)),
+      "ordered_on" -> ColumnSpec(None, None, Some(SilverType.Date(Some(format("dd/MM/yyyy"))))),
+      "shipped_at" -> ColumnSpec(
+        None,
+        None,
+        Some(SilverType.Timestamp(Some(format("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"))))
+      ),
+      "discount" -> ColumnSpec(None, None, Some(SilverType.Decimal(5, 4))),
+      "email" -> ColumnSpec(Some("email"), Some(ColumnSpec.Mask.Hmac), Some(SilverType.Text))
+    )
+  }
+
+  test("a type is one of the list, and a format goes with a date or a timestamp") {
+    def amount(silver: String): String = Merged + s"columns:\n  amount: { silver: { $silver } }\n"
+    val at = s"$File: columns.amount.silver"
+
+    errorsOf(amount("type: varchar")) shouldBe Seq(
+      s"$at.type must be one of string, boolean, int, long, double, decimal(p,s), date, timestamp"
+    )
+    errorsOf(amount("type: \"decimal(40,2)\"")) shouldBe
+      Seq(s"$at.type has a precision of 40, and a decimal has 1 to 38 digits")
+    errorsOf(amount("type: int, format: yyyy-MM-dd")) shouldBe Seq(
+      s"$at.format is for the types date and timestamp alone, and columns.amount.silver.type is int"
+    )
+    errorsOf(amount("format: yyyy-MM-dd")) shouldBe Seq(
+      s"$at.format is set, and columns.amount.silver.type is not: a format says how the text " +
+        "of a date or of a timestamp is read"
+    )
+    errorsOf(amount("type: date, format: dd MMM yyyy")) shouldBe
+      Seq(s"$at.format has MMM at position 4, and the month is written M or MM")
+    // Both wrong, both said.
+    errorsOf(amount("type: datetime, format: dd MMM yyyy, mask: sha1")) should have size 3
+    // Between braces a comma parts two fields: a decimal goes between quotes there.
+    Source.load(File, amount("type: decimal(12,2)")).isLeft shouldBe true
+  }
+
+  test("a key is not redacted, and the watermark column has no mask") {
+    errorsOf(Merged + "columns:\n  order_id: { silver: { mask: redact } }\n") shouldBe Seq(
+      s"$File: columns.order_id.silver.mask is redact, and order_id is a key (keys[0]): a key " +
+        "with nothing in it tells no row from another. A key may be under hmac, which gives " +
+        "the same text for the same value"
+    )
+    // Case aside, as columns are told apart.
+    errorsOf(Merged + "columns:\n  ORDER_ID: { silver: { mask: redact } }\n").head should
+      startWith(s"$File: columns.ORDER_ID.silver.mask is redact, and order_id is a key (keys[0])")
+    Source
+      .load(File, Merged + "columns:\n  order_id: { silver: { mask: hmac } }\n")
+      .isRight shouldBe true
+
+    Seq("hmac", "redact").foreach { mask =>
+      errorsOf(Merged + s"columns:\n  updated_at: { silver: { mask: $mask } }\n") shouldBe Seq(
+        s"$File: columns.updated_at.silver.mask is $mask, and updated_at is the watermark " +
+          "column (load.watermark.column): its value is the order of a row in Silver, which " +
+          "is kept as it is"
+      )
+    }
+    // A type hides nothing: a key and the watermark column may have one.
+    Source
+      .load(
+        File,
+        Merged + "columns:\n  order_id: { silver: { type: long } }\n  updated_at: { silver: { type: timestamp } }\n"
+      )
+      .isRight shouldBe true
+  }
+
+  test("the column that marks a deleted row is a boolean, a date or a timestamp in Silver") {
+    val flagged = Merged + "deletes: { strategy: deleted_flag, column: deleted }\n"
+    def typed(silver: String): String = flagged + s"columns:\n  deleted: { silver: { $silver } }\n"
+
+    // What a source does not declare is the type of Bronze, which a run sees.
+    Source.load(File, flagged).isRight shouldBe true
+    Seq("type: boolean", "type: date", "type: timestamp", "type: date, format: dd/MM/yyyy")
+      .foreach(silver => withClue(silver)(Source.load(File, typed(silver)).isRight shouldBe true))
+    Seq("string", "int", "long", "double", "decimal(1,0)").foreach { kind =>
+      errorsOf(typed(s"type: \"$kind\"")) shouldBe Seq(
+        s"$File: columns.deleted.silver.type is $kind, and deleted is the column that marks a " +
+          "deleted row (deletes.column): in Silver it is a boolean, which marks by true, or a " +
+          "date or a timestamp, which marks by having a value"
+      )
+    }
+    // A column that marks nothing has the type that it likes.
+    Source
+      .load(File, flagged + "columns:\n  note: { silver: { type: string } }\n")
+      .isRight shouldBe true
+  }
+
+  test("two columns that a source names do not come to one name in Silver, nor to the engine's") {
+    val oneName = "two columns of one name. One of them is given another name in Bronze " +
+      "(schema.renames)"
+    errorsOf(Merged + "columns:\n  OrderId: { pii: internal }\n") shouldBe Seq(
+      s"$File: keys[0] is order_id, which is order_id in Silver, and so is OrderId " +
+        s"(columns.OrderId): $oneName",
+      s"$File: columns.OrderId is OrderId, which is order_id in Silver, and so is order_id " +
+        s"(keys[0]): $oneName"
+    )
+    // The new name of a rename is a column of Bronze like any other.
+    errorsOf(Merged + "schema: { renames: { cust: OrderID } }\n") shouldBe Seq(
+      s"$File: keys[0] is order_id, which is order_id in Silver, and so is OrderID " +
+        s"(schema.renames.cust): $oneName",
+      s"$File: schema.renames.cust is OrderID, which is order_id in Silver, and so is order_id " +
+        s"(keys[0]): $oneName"
+    )
+    // One column under another case is one column, as Spark and Delta tell columns apart.
+    Source.load(File, Merged + "columns:\n  ORDER_ID: { pii: internal }\n").isRight shouldBe true
+
+    def engines(field: String, name: String, column: String): String =
+      s"$File: $field is $name, which is $column in Silver: a column that the engine adds to " +
+        "every row, and not one of the source. A source that has a column of that name " +
+        "renames it (schema.renames)"
+    errorsOf(Merged + "columns:\n  _isDeleted: { pii: internal }\n") shouldBe
+      Seq(engines("columns._isDeleted", "_isDeleted", "_is_deleted"))
+    errorsOf(Merged.replace("keys: [order_id]", "keys: [__run_id]")) shouldBe
+      Seq(engines("keys[0]", "__run_id", "_run_id"))
+    errorsOf(Merged.replace("column: updated_at", "column: _SourceOrder")) shouldBe
+      Seq(engines("load.watermark.column", "_SourceOrder", "_source_order"))
+
+    // With no Silver, a name is Bronze's alone.
+    Source
+      .load(
+        File,
+        Incremental + "columns:\n  _isDeleted: { pii: internal }\n  OrderId: { pii: internal }\n  order_id: { pii: internal }\n"
+      )
+      .isRight shouldBe true
+  }
+
+  test("Silver takes every column of its source, or the keys and those that are declared") {
+    import Targets.Silver.Columns
+    def taken(text: String): Option[Columns] =
+      Source.load(File, text).value.value.targets.silver.map(_.columns)
+    def silver(more: String): String =
+      Merged.replace("silver/sales/orders }", s"silver/sales/orders, $more }")
+
+    taken(Merged) shouldBe Some(Columns.All)
+    taken(silver("columns: all")) shouldBe Some(Columns.All)
+    taken(silver("columns: declared")) shouldBe Some(Columns.Declared)
+    errorsOf(silver("columns: some")).head should
+      startWith(s"$File: targets.silver.columns must be one of all, declared")
+
+    // A table has the columns that it is partitioned by.
+    val byDay = silver("partition_by: [order_day], columns: declared")
+    errorsOf(byDay) shouldBe Seq(
+      s"$File: targets.silver.partition_by[0] is order_day, which is neither a key nor a " +
+        "column under columns, and targets.silver.columns is declared: Silver would not take " +
+        "the column that its table is partitioned by"
+    )
+    Source.load(File, byDay + "columns:\n  Order_Day: {}\n").isRight shouldBe true
+    Source
+      .load(File, silver("partition_by: [_source_id, order_id], columns: declared"))
+      .isRight shouldBe true
+    // With every column taken, the one that it is partitioned by is among them.
+    Source.load(File, silver("partition_by: [order_day]")).isRight shouldBe true
   }
 
   test("a connection of a source to another machine without TLS is warned of") {
@@ -1029,8 +1214,29 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
           )
       )
     }
+    // Those that the engine adds to a row of Silver, which Bronze does not have (ADR-0028 §10):
+    // a column of Bronze goes to Silver under its name, so a source has none of them either,
+    // whether it goes to Silver or not.
+    EngineColumns.OfSilver shouldBe
+      Seq("_source_order", "_bronze_version", "_is_deleted", "_deleted_at")
+    EngineColumns.OfSilver.foreach { column =>
+      withClue(column) {
+        val refused = "a column that the engine adds to every row of Silver, and not one of " +
+          "the source. A source that has a column of that name renames it (schema.renames)"
+        errorsOf(Merged.replace("keys: [order_id]", s"keys: [$column]")) shouldBe
+          Seq(s"$File: keys[0] is $column, which is $column: $refused")
+        errorsOf(Incremental + s"columns: { ${column.toUpperCase}: { pii: internal } }\n") shouldBe
+          Seq(
+            s"$File: columns.${column.toUpperCase} is ${column.toUpperCase}, which is $column, " +
+              s"case aside: $refused"
+          )
+        EngineColumns.reserved(column) shouldBe Some(column)
+        EngineColumns.ofBronze(column) shouldBe None
+      }
+    }
+    EngineColumns.All.foreach(column => EngineColumns.ofBronze(column) shouldBe Some(column))
     // A name that starts with an underscore is a source's like any other.
-    Seq("_id", "_run", "run_id", "_source_ids", "__run_id").foreach { name =>
+    Seq("_id", "_run", "run_id", "_source_ids", "_deleted", "is_deleted").foreach { name =>
       withClue(name)(
         Source.load(File, Merged.replace("keys: [order_id]", s"keys: [$name]")).isRight shouldBe
           true

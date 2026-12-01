@@ -1,0 +1,19 @@
+# Two sources merge into one Silver table, and give three of its columns two types.
+id: crm_es.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [customer_id]
+columns:
+  balance: { silver: { type: "decimal(12,2)" } }
+  Email: { pii: email, silver: { mask: hmac } }
+  signedOn: { silver: { type: date, format: dd/MM/yyyy } }
+targets:
+  bronze: { table: bronze/crm_es/customers }
+  silver: { table: silver/crm/customers, partition_by: [_source_id] }

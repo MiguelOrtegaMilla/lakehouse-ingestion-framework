@@ -826,7 +826,9 @@ object SchemaDecision {
     val missing = Vector.newBuilder[String]
     val within = Vector.newBuilder[Within]
     val rescued = Vector.newBuilder[Column]
-    val ofTheTable = table.fields.toVector.filter(f => EngineColumns.reserved(f.name).isEmpty)
+    // The columns of the source in the table: a name of Silver's that the table has from before
+    // it was the engine's is one of them, and is held to the policy as any other.
+    val ofTheTable = table.fields.toVector.filter(f => EngineColumns.ofBronze(f.name).isEmpty)
     val byKey = batch.map(c => c.key -> c).toMap
 
     val kept = ofTheTable.map { field =>
@@ -894,7 +896,7 @@ object SchemaDecision {
       val rescues = rescued.result()
       val inside = within.result()
       val hasRescuedData =
-        table.fields.exists(f => EngineColumns.reserved(f.name).contains(EngineColumns.RescuedData))
+        table.fields.exists(f => EngineColumns.ofBronze(f.name).contains(EngineColumns.RescuedData))
       Right(
         Adjustment(
           kept ++ adds,

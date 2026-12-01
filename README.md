@@ -66,8 +66,8 @@ sbt "cli/run validate --profile conf/app/local.example.yaml --sources conf/sourc
 ```text
 The configuration is valid: conf/app/local.example.yaml, and 2 sources.
 The lake is file:///home/CHANGE_ME/lakehouse-data/lake.
-  sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  5828380c988b
-  sales.returns  enabled  file  new_files    bronze/sales/returns                      2526a17a25b6
+  sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  4131f9fb8e21
+  sales.returns  enabled  file  new_files    bronze/sales/returns                      05793aa7991e
 ```
 
 The last column is the start of the hash of the configuration that each source would run with. For a profile of your own, copy the example to `conf/app/local.yaml`, which git ignores, and put the directories of your machine in it.
@@ -86,7 +86,7 @@ The last column is the start of the hash of the configuration that each source w
 About ten minutes, most of them the first download. It needs Docker, JDK 17 and `sbt` ([environment](docs/setup/dev-environment.md)).
 
 ```bash
-scripts/dev-secrets.sh                                     # a random password for each role, in docker/secrets/ (git-ignored)
+scripts/dev-secrets.sh                                     # a random password for each role, and the key of the masks, in docker/secrets/ (git-ignored)
 docker compose -f docker/docker-compose.yml up -d --wait   # PostgreSQL: the control plane, the coordination store and a demo database
 sed "s|/home/CHANGE_ME|$HOME|" conf/app/local.example.yaml > conf/app/local.yaml
 mkdir -p ~/lakehouse-data/lake ~/lakehouse-data/landing/sales/returns

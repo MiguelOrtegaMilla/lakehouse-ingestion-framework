@@ -53,7 +53,9 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
 
   /**
    * A profile of the deployment, in a file: its lake and landing zone, and both databases, each
-   * reached as its own role with its password in a file.
+   * reached as its own role with its password in a file. It says where the key of `hmac` is, as
+   * the example profile does: the example source masks a column with it, and a configuration
+   * with such a column is valid with no other profile.
    *
    * @param control the connection to the control plane, as it is written under it
    * @param coordination that to the coordination database
@@ -82,6 +84,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
           s"retries: { budget: $budget, first_backoff: 200ms, max_backoff: 1s }"
         )}
          |${leases.fold("")(ttl => s"leases: { ttl: $ttl }")}
+         |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
          |spark:
          |  master: "local[2]"
          |  settings:
