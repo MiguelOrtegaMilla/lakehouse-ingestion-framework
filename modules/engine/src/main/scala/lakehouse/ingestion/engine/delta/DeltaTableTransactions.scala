@@ -235,18 +235,24 @@ object DeltaTableTransactions {
   /** The metric of a write that counts the rows it put in the table. */
   val RowsWritten = "numOutputRows"
 
+  /** The metric of a write that counts the files it added to the table. */
+  private val FilesWritten = "numFiles"
+
   /**
    * How many rows a commit says that its write put in the table; none, if it does not say: a
    * commit of a session that records no metrics, or of a writer that goes around Delta. A count
    * that is no whole number is none as well, and is never read as another.
+   *
+   * A write that added no file put no row there, and its commit counts no rows: rows in place
+   * of those of a source, where there are none (`BatchAppend.inPlaceOfItsSource`). It says so by
+   * its files.
    */
-  private def rows(actions: Seq[Action]): Option[Long] =
-    actions
-      .collectFirst { case info: CommitInfo => info.operationMetrics }
-      .flatten
-      .flatMap(_.get(RowsWritten))
-      .flatMap(_.toLongOption)
-      .filter(_ >= 0)
+  private def rows(actions: Seq[Action]): Option[Long] = {
+    val metrics = actions.collectFirst { case info: CommitInfo => info.operationMetrics }.flatten
+    def counted(metric: String): Option[Long] =
+      metrics.flatMap(_.get(metric)).flatMap(_.toLongOption).filter(_ >= 0)
+    counted(RowsWritten).orElse(counted(FilesWritten).filter(_ == 0L))
+  }
 }
 
 /**

@@ -8,25 +8,36 @@ import io.delta.exceptions.{
   ProtocolChangedException
 }
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.{SourceId, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameWriter, Row}
 import org.slf4j.LoggerFactory
 
 /**
- * Appends the rows of a batch to a table of the lake, once (ADR-0005 §3, steps 5 and 6): what
- * every table that a batch writes is written by, its quarantine and its data alike.
+ * Writes the rows of a batch to a table of the lake, once (ADR-0005 §3, steps 5 and 6): what
+ * every table that a batch writes is written by, its quarantine and its data alike. The rows
+ * are appended, or they take the place of those that the table has of their source (ADR-0028
+ * §9).
  *
- * '''An append that Delta makes idempotent.''' The write names its transaction, the sequence
+ * '''A write that Delta makes idempotent.''' The write names its transaction, the sequence
  * of the batch as `txnAppId` and its number as `txnVersion`, and Delta records it in the commit
  * of the rows and skips a write that names one the table has. A batch that is written again,
  * by a run that recovers it or by one that should have stopped, adds nothing. The transactions
  * of a sequence are kept by each table for itself, so the quarantine of a batch and its data
  * are each written once, whichever a run got to.
+ *
+ * '''Rows in place of those of their source are one commit''', which takes the others away and
+ * adds these under the transaction of the batch, by the condition of the write (`replaceWhere`,
+ * `_source_id`). It takes no row of another source, and Delta refuses rows of another among
+ * those given. With no rows it is a commit all the same: of the rows taken away, or of the
+ * transaction alone. It makes the table that is not there, partitioned as the write says. In a
+ * table that is not partitioned by `_source_id` it reads the files of every source, and a write
+ * of another at once fails it, as a conflict that its run tries again
+ * (`DeltaReplaceWhereContractSpec`).
  *
  * '''The commit says its batch''' (`CommitMetadata`), '''inside the context of the run'''
  * (`CommitContext`), so that the LogStore records the run in the entry of each commit and
@@ -98,14 +109,40 @@ final class BatchAppend(
   ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = true)(shape)
 
   /**
+   * Writes rows in place of those that the table has of the source of the batch: all of them,
+   * whatever batch wrote them (ADR-0028 §9).
+   *
+   * @param partitionBy the columns that the table is partitioned by, if this write makes it. A
+   *   table that is there is partitioned as it is, and one that is partitioned another way
+   *   refuses the write
+   * @param shape as for `appendShaped`
+   * @throws RunFailedException as `appendShaped`
+   */
+  def inPlaceOfItsSource(
+      table: TableLocation,
+      batch: Written,
+      partitionBy: Seq[String],
+      properties: Map[String, String] = Map.empty
+  )(shape: Option[StructType] => Shaped): Result =
+    writeOf(
+      table,
+      batch,
+      properties,
+      shapedAgainstTheTable = true,
+      Way.InPlaceOfItsSource(partitionBy)
+    )(shape)
+
+  /**
    * @param shapedAgainstTheTable whether the rows are shaped against the table, and the commits
    *   of the write name the version that they were shaped against (ADR-0026)
+   * @param way how the rows come to be in the table
    */
   private def writeOf(
       table: TableLocation,
       batch: Written,
       properties: Map[String, String],
-      shapedAgainstTheTable: Boolean
+      shapedAgainstTheTable: Boolean,
+      way: Way = Way.Append
   )(shape: Option[StructType] => Shaped): Result = {
     require(
       context.runId == batch.run.uuid,
@@ -122,6 +159,7 @@ final class BatchAppend(
       shape,
       properties,
       shapedAgainstTheTable,
+      way,
       conflicts = 0,
       turnedOn = false
     )
@@ -137,6 +175,7 @@ final class BatchAppend(
       shape: Option[StructType] => Shaped,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
+      way: Way,
       conflicts: Int,
       turnedOn: Boolean
   ): Result =
@@ -167,12 +206,13 @@ final class BatchAppend(
             shape,
             properties,
             shapedAgainstTheTable,
+            way,
             conflicts,
             turnedOn = true
           )
         case _ =>
           val lost = widening.collect { case TypeWidening.Lost(conflict) => conflict }
-          lost.orElse(attempt(table, batch, shaped, against, base, properties)) match {
+          lost.orElse(attempt(table, batch, shaped, against, base, properties, way)) match {
             case None =>
               // The table is asked for the batch after the write: where it is, and how many rows
               // its commit counted. For rows that are read from their source as they are
@@ -210,6 +250,7 @@ final class BatchAppend(
                 shape,
                 properties,
                 shapedAgainstTheTable,
+                way,
                 conflicts + 1,
                 turnedOn
               )
@@ -314,13 +355,13 @@ final class BatchAppend(
       shaped: Shaped,
       against: Option[StructType],
       base: Option[Long],
-      properties: Map[String, String]
+      properties: Map[String, String],
+      way: Way
   ): Option[Throwable] =
     try {
       inContext(table, base) {
-        shaped.rows.write
-          .format("delta")
-          .mode("append")
+        way
+          .of(shaped.rows.write.format("delta"), batch.source)
           .option("txnAppId", batch.id.app.value)
           .option("txnVersion", batch.id.seq.value)
           .option(
@@ -384,6 +425,37 @@ object BatchAppend {
    * @param run the attempt that writes it, which need not be the run that planned it
    */
   final case class Written(run: RunId, source: SourceId, id: BatchId)
+
+  /** How the rows of a write come to be in its table. */
+  sealed private trait Way {
+
+    /** The write, told how: before anything else of it is said. */
+    def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row]
+  }
+
+  private object Way {
+
+    /** After the rows that the table has. */
+    case object Append extends Way {
+      override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
+        writer.mode("append")
+    }
+
+    /**
+     * In place of the rows that the table has of the source, by the column of the engine that
+     * says the source of a row. The id of a source is written as it is: its grammar has nothing
+     * that ends a text of SQL (`SourceId`).
+     *
+     * @param partitionBy what a table that this write makes is partitioned by
+     */
+    final case class InPlaceOfItsSource(partitionBy: Seq[String]) extends Way {
+      override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
+        writer
+          .mode("overwrite")
+          .partitionBy(partitionBy: _*)
+          .option("replaceWhere", s"${EngineColumns.SourceId} = '${source.value}'")
+    }
+  }
 
   /** How a batch came to be in a table. */
   sealed trait Result
