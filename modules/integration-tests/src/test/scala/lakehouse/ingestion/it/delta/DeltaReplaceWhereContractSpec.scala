@@ -31,9 +31,10 @@ import org.scalatest.matchers.should.Matchers
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
  * `_source_id`, which it is partitioned by, as a table of Silver that several sources write
- * (ADR-0010 §3), and the part overwritten is the partition of one. An upgrade that changes one
- * of these facts fails here, with the name of the assumption that it breaks (ADR-0014, upgrade
- * procedure).
+ * (ADR-0010 §3), and the part overwritten is the partition of one; and, apart, tables that are
+ * partitioned by a key alone or by nothing, where the rows of a source are in no partition of
+ * their own (ADR-0028 §7, §9). An upgrade that changes one of these facts fails here, with the
+ * name of the assumption that it breaks (ADR-0014, upgrade procedure).
  *
  * A write that another commits under is held at the commit of its file by `HeldCommit`.
  */
@@ -148,6 +149,29 @@ final class DeltaReplaceWhereContractSpec
     lastCommit(path).removed shouldBe empty
   }
 
+  test("an overwrite of no rows makes the table that is not there, with its transaction") {
+    val path = tablePath("made-of-no-rows")
+    replace(path, Orders, ints(), Some(OrdersSilver -> 1L))
+
+    // A table with the columns of the rows that were not there, and no file.
+    val commit = lastCommit(path)
+    commit.version shouldBe 0L
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    (commit.added, commit.removed) shouldBe ((Nil, Nil))
+    snapshot(path).metadata.partitionColumns shouldBe Seq(Source)
+    snapshot(path).schema.fieldNames.toSeq shouldBe Seq(Source, "id", "n")
+    rowsOf(path) shouldBe empty
+
+    // It is the table of that transaction from then on: written again it is not committed,
+    // and the next one writes its rows there.
+    replace(path, Orders, ints((Orders, 1, 10)), Some(OrdersSilver -> 1L))
+    snapshot(path).version shouldBe 0L
+    rowsOf(path) shouldBe empty
+    replace(path, Orders, ints((Orders, 1, 10)), Some(OrdersSilver -> 2L))
+    snapshot(path).version shouldBe 1L
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L))
+  }
+
   // ---------------------------------------------------------------------------------------------
   // What an overwrite of the rows of a source changes of the schema of its table
   // ---------------------------------------------------------------------------------------------
@@ -255,6 +279,110 @@ final class DeltaReplaceWhereContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A table that is not partitioned by the source of its rows: by a key alone, or by nothing
+  // ---------------------------------------------------------------------------------------------
+
+  test("in a table partitioned by no source, an overwrite of the rows of one is one commit") {
+    NotBySource.foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        // One file holds rows of both sources, where the two have a row of one key.
+        val path = madeBy("mixed", by)((Orders, 1, 10), (Returns, 1, 30), (Orders, 2, 20))
+        val before = allFilesOf(path)
+
+        replaceIn(path, by, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+
+        val commit = lastCommit(path)
+        commit.version shouldBe 1L
+        commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+        // The rows of the source are the ones given, and those of the other are as they were:
+        // a file that held rows of both is written again without those of the source.
+        rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 30L))
+        commit.removed.sorted shouldBe before
+        snapshot(path).metadata.partitionColumns shouldBe by
+
+        // Written again under its transaction, it is not committed.
+        replaceIn(path, by, Orders, ints((Orders, 1, 99)), Some(OrdersSilver -> 1L))
+        snapshot(path).version shouldBe 1L
+        rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 30L))
+      }
+    }
+  }
+
+  test("there too it takes no row of another source, and with no rows takes its own away") {
+    NotBySource.foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        val path = madeBy("held", by)((Orders, 1, 10), (Returns, 1, 30))
+
+        val refusal = intercept[Exception] {
+          replaceIn(
+            path,
+            by,
+            Orders,
+            ints((Orders, 1, 11), (Returns, 2, 31)),
+            Some(OrdersSilver -> 1L)
+          )
+        }
+        conditionOf(refusal) shouldBe Some("DELTA_REPLACE_WHERE_MISMATCH")
+        snapshot(path).version shouldBe 0L
+        snapshot(path).transactions shouldBe empty
+
+        replaceIn(path, by, Orders, ints(), Some(OrdersSilver -> 1L))
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path) shouldBe Seq((Returns, 1, 30L))
+
+        // Of a source of which the table has no row, it is a commit of the transaction alone.
+        replaceIn(path, by, Orders, ints(), Some(OrdersSilver -> 2L))
+        val nothing = lastCommit(path)
+        nothing.version shouldBe 2L
+        nothing.transactions shouldBe Seq(OrdersSilver -> 2L)
+        (nothing.added, nothing.removed) shouldBe ((Nil, Nil))
+      }
+    }
+  }
+
+  test("and makes the table that is not there, partitioned as the write says") {
+    NotBySource.foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        count += 1
+        val path = tablePath(s"made-not-by-source-$count")
+        replaceIn(path, by, Orders, ints((Orders, 1, 10)), Some(OrdersSilver -> 1L))
+
+        val commit = lastCommit(path)
+        commit.version shouldBe 0L
+        commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+        snapshot(path).metadata.partitionColumns shouldBe by
+        rowsOf(path) shouldBe Seq((Orders, 1, 10L))
+
+        replaceIn(path, by, Returns, ints((Returns, 1, 30)), Some(ReturnsSilver -> 1L))
+        rowsOf(path) shouldBe Seq((Orders, 1, 10L), (Returns, 1, 30L))
+      }
+    }
+  }
+
+  test("there a write of another source at once fails it, and it is written again over it") {
+    NotBySource.foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        val path = madeBy("met", by)((Orders, 1, 10), (Returns, 1, 30))
+        def ours(): Unit =
+          replaceIn(path, by, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L))
+        val outcome = under(path)(ours()) {
+          ints((Returns, 2, 31)).write.format("delta").mode("append").save(path)
+        }
+
+        // The rows of a source are in no partition of their own, so the overwrite read what
+        // the other wrote to: a conflict, with nothing of the overwrite committed.
+        failureOf(outcome) shouldBe a[ConcurrentAppendException]
+        snapshot(path).version shouldBe 1L
+        snapshot(path).transactions.get(OrdersSilver) shouldBe None
+
+        ours()
+        lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 30L), (Returns, 2, 31L))
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Two writers of one table at once
   // ---------------------------------------------------------------------------------------------
 
@@ -337,6 +465,17 @@ final class DeltaReplaceWhereContractSpec
     path
   }
 
+  /**
+   * A table of its own with the rows given in one file, partitioned by the columns given: so
+   * that, where it is partitioned by none or by a key, a file holds rows of several sources.
+   */
+  private def madeBy(name: String, by: Seq[String])(rows: (String, Int, Int)*): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    ints(rows: _*).coalesce(1).write.format("delta").partitionBy(by: _*).save(path)
+    path
+  }
+
   /** Rows of a source, its key and a number, of 32 bits and of 64. */
   private def ints(rows: (String, Int, Int)*): DataFrame = {
     val session = spark
@@ -367,6 +506,26 @@ final class DeltaReplaceWhereContractSpec
       .partitionBy(Source)
       .option("replaceWhere", s"$Source = '$source'")
       .options(options.toMap)
+    transaction
+      .fold(writer) { case (app, version) =>
+        writer.option("txnAppId", app).option("txnVersion", version)
+      }
+      .save(path)
+  }
+
+  /** An overwrite of the rows of a source in a table partitioned by the columns given. */
+  private def replaceIn(
+      path: String,
+      by: Seq[String],
+      source: String,
+      rows: DataFrame,
+      transaction: Option[(String, Long)]
+  ): Unit = {
+    val writer = rows.write
+      .format("delta")
+      .mode("overwrite")
+      .partitionBy(by: _*)
+      .option("replaceWhere", s"$Source = '$source'")
     transaction
       .fold(writer) { case (app, version) =>
         writer.option("txnAppId", app).option("txnVersion", version)
@@ -419,6 +578,10 @@ final class DeltaReplaceWhereContractSpec
       .filter(_.startsWith(s"$Source=$source/"))
       .sorted
 
+  /** Every file that a table has now. */
+  private def allFilesOf(path: String): Seq[String] =
+    snapshot(path).allFiles.collect().toSeq.map(_.path).sorted
+
   private def lastCommit(path: String): Commit =
     DeltaLog
       .forTable(spark, path)
@@ -439,6 +602,9 @@ object DeltaReplaceWhereContractSpec {
   private val ReturnsSilver = "shop.returns/silver"
 
   private val Source = "_source_id"
+
+  /** How a table that is not partitioned by the source of its rows is: by nothing, or by a key. */
+  private val NotBySource: Seq[Seq[String]] = Seq(Nil, Seq("id"))
 
   private def numbersOf(rows: DataFrame): Seq[(String, Int, Long)] =
     rows
