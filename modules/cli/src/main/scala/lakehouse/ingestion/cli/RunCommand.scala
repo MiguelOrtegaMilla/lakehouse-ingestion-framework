@@ -6,22 +6,31 @@ import java.nio.file.{Files, Path, Paths}
 
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
-import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming}
+import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
 import lakehouse.ingestion.engine.control.DatabaseFailure
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
+import lakehouse.ingestion.engine.silver.{MaskKey, SilverSequence}
 import lakehouse.ingestion.logstore.StartupRefusedException
 
 /**
- * The command `run`: the runs of one source into Bronze, as an orchestrator starts it (a
- * process runs one source). What it stands on, and what is refused before anything costly is
- * started, is `SourceCommand`'s, with the connector of the source and the landing zone, and with
- * nothing done for a source that is disabled (0). Then the runs: one, and the next while the
- * batch that it committed says that the source has more, up to `--max-batches` and until a
- * signal asks it to stop (`runs`). The code is that of the last run (`exitOf`, discovery §14.1).
+ * The command `run`: the runs of one source into a layer, as an orchestrator starts it (a
+ * process runs one source, into one layer). What it stands on, and what is refused before
+ * anything costly is started, is `SourceCommand`'s, with nothing done for a source that is
+ * disabled (0). Then the runs: one, and the next while the batch that it committed says that
+ * there is more, up to `--max-batches` and until a signal asks it to stop (`runs`). The code is
+ * that of the last run (`exitOf`, discovery §14.1).
+ *
+ *  - '''Into Bronze''', which is what `run` is where no layer is said: with the connector of
+ *    the source and the landing zone.
+ *  - '''Into Silver''' (`--layer silver`, ADR-0028 §1): of what Bronze has of the source, so
+ *    with no connector and no landing zone. Before anything else, the source must have a table
+ *    of Silver, and the key of its masks is read (§11): a key that cannot be read, or that is
+ *    too short, ends the command (4) by the name of its reference, with nothing opened and no
+ *    run recorded.
  *
  * A run that failed with what nothing classified ends in 70, as `internal` (ADR-0022 §3). An
  * exception that nothing classified outside a run is let through, after the session and the
@@ -46,34 +55,91 @@ object RunCommand {
       secrets: SecretResolver,
       out: PrintStream,
       err: PrintStream,
+      layer: Layer,
       maxBatches: Option[Int] = None,
       stop: Stop = Stop.Never,
       hooks: FaultHooks = FaultHooks.Off,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
-  ): Int =
-    SourceCommand(
-      profilePath,
-      sourcesPath,
-      id,
-      secrets,
-      out,
-      err,
-      reads = true,
-      operator = false,
-      done = "run",
-      waits = waits
-    ) { ready =>
-      val service = new IngestionService(
-        ready.database,
-        connectors(ready.profile, secrets),
-        ready.spark,
-        ready.profile.lake.uri,
-        LeaseTiming(ready.profile.leases.ttl),
-        ready.profile.retries,
-        hooks = hooks
-      )
-      runs(service, ready.source, ready.config, Chain.Limits(maxBatches, stop), out, err)
+  ): Int = {
+    def service(ready: SourceCommand.Ready): IngestionService = new IngestionService(
+      ready.database,
+      connectors(ready.profile, secrets),
+      ready.spark,
+      ready.profile.lake.uri,
+      LeaseTiming(ready.profile.leases.ttl),
+      ready.profile.retries,
+      hooks = hooks
+    )
+    val limits = Chain.Limits(maxBatches, stop)
+    layer match {
+      case Layer.Bronze =>
+        SourceCommand(
+          profilePath,
+          sourcesPath,
+          id,
+          secrets,
+          out,
+          err,
+          reads = true,
+          operator = false,
+          done = "run",
+          waits = waits
+        ) { ready =>
+          val runsOf = service(ready)
+          runs(ready.source.id, OfTheSource, limits, out, err) { horizon =>
+            runsOf.run(ready.source, ready.config, horizon)
+          }
+        }
+      case Layer.Silver =>
+        SourceCommand.prepared[Option[MaskKey]](
+          profilePath,
+          sourcesPath,
+          id,
+          secrets,
+          out,
+          err,
+          reads = false,
+          operator = false,
+          done = "run",
+          waits = waits,
+          before = (profile, source) => keyOf(profile, source, secrets)
+        ) { (ready, key) =>
+          val runsOf = service(ready)
+          val sequence =
+            SilverSequence.of(
+              ready.source,
+              key,
+              ready.spark,
+              ready.profile.lake.uri,
+              ready.database
+            )
+          runs(ready.source.id, OfBronze, limits, out, err) { horizon =>
+            runsOf.run(sequence, ready.config, horizon)
+          }
+        }
     }
+  }
+
+  /**
+   * What a run into Silver asks before anything else (ADR-0028 §1, §11): that its source has a
+   * table of Silver, and the key of its masks, where it has a column under `hmac`.
+   *
+   * @return the key, none for a source that masks with none; or why the command is refused,
+   *   by the name of a field and of a reference, with nothing of a secret in it
+   */
+  private def keyOf(
+      profile: Profile,
+      source: Source,
+      secrets: SecretResolver
+  ): Either[Seq[String], Option[MaskKey]] =
+    if (source.targets.silver.isEmpty)
+      Left(
+        Seq(
+          s"the source ${source.id.value} has no table of Silver (targets.silver): there is " +
+            "no Silver of it to run"
+        )
+      )
+    else MaskKey.of(source, profile.masks, secrets).left.map(Seq(_))
 
   /**
    * Why a source cannot be run by an application with these connectors, if it has none for the
@@ -117,29 +183,32 @@ object RunCommand {
    * invocation, each said as it ends.
    */
   private def runs(
-      service: IngestionService,
-      source: Source,
-      config: ConfigVersion,
+      source: SourceId,
+      has: String,
       limits: Chain.Limits,
       out: PrintStream,
       err: PrintStream
-  ): Int =
+  )(run: Option[io.circe.Json] => Outcome): Int =
     Chain(
       limits,
       Chain.Words(
-        invocation = s"The invocation of ${source.id.value}",
+        invocation = s"The invocation of ${source.value}",
         batch = "batch",
         batches = "batches",
-        more = "and the source has more.",
-        afterAnother = "after a batch that a run before this invocation left: whether the " +
-          "source has more is for the next invocation to plan."
+        more = s"and $has has more.",
+        afterAnother = "after a batch that a run before this invocation left: whether " +
+          s"$has has more is for the next invocation to plan."
       ),
       out,
       err
     ) { outcome =>
-      val (stream, line) = report(source.id, outcome)
+      val (stream, line) = report(source, outcome)
       (if (stream == Stream.Out) out else err).println(line)
-    }(horizon => service.run(source, config, horizon))
+    }(run)
+
+  // What a run reads, as its invocation says that there is more of it.
+  private val OfTheSource = "the source"
+  private val OfBronze = "Bronze"
 
   /** The code of a run, by how it ended (discovery §14.1). */
   def exitOf(outcome: Outcome): Int = outcome match {

@@ -333,6 +333,23 @@ object Profile {
      * to the table after it. Delta logs a hook that fails.
      */
     val PostCommitHookThrows = "spark.databricks.delta.postCommitHook.throwOnError"
+
+    /**
+     * How a session reads a text as a date or a moment by a format: as Spark 3 and later do
+     * (`CORRECTED`) in every session of the engine, which is what it is by default. A value of
+     * Silver is given its type by a format that is read so, and what each format reads is
+     * pinned (`SparkSilverTypesContractSpec`, ADR-0028 §10): under `LEGACY` a format reads
+     * other texts, and the same value would be another, or none.
+     */
+    val TimeParserPolicy = "spark.sql.legacy.timeParserPolicy"
+
+    /**
+     * What a timestamp is where nothing says which: a moment (`TIMESTAMP_LTZ`) in every session
+     * of the engine, which is what it is by default. A timestamp of Silver is a moment, and a
+     * text is read as one (ADR-0028 §10): with `TIMESTAMP_NTZ` it would be read as a time on a
+     * clock, of no zone.
+     */
+    val TimestampType = "spark.sql.timestampType"
   }
 
   /**
@@ -399,6 +416,17 @@ object Profile {
         "is set by the engine: a hook that Delta runs after the commit of a write, a checkpoint " +
           "or a compaction among them, fails no write whose commit is written, as its batch is " +
           "in its table"
+      )
+    else if (is(EngineSpark.TimeParserPolicy))
+      Some(
+        "is set by the engine: every session of a run reads a text as a date or a moment as " +
+          "Spark 3 and later do (CORRECTED), which is how the formats that a source declares " +
+          "for Silver are read (ADR-0028)"
+      )
+    else if (is(EngineSpark.TimestampType))
+      Some(
+        "is set by the engine: in every session of a run a timestamp is a moment " +
+          "(TIMESTAMP_LTZ), which is what a timestamp of Silver is (ADR-0028)"
       )
     else if (is(EngineSpark.FilesInChecksum))
       Some(

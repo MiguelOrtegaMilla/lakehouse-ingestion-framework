@@ -102,6 +102,33 @@ A run that runs out of memory as it reads the footers of a file of Parquet does 
 
 The whole contract is in [discovery §14.1](../architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator). `RunCommandSpec` runs the command as an orchestrator does, a process of its own among them; `JdbcRunCommandSpec`, with a table of a database, cut for real by a proxy.
 
+### A source into Silver: `run --layer silver`
+
+`run --layer silver` makes the table of Silver of a source of what its table of Bronze has ([ADR-0028](../adr/0028-the-silver-of-a-source.md)): one row for each key, the last by the order of its source and then by the version of Bronze that brought it, with the names of Silver, the types that the source declares (`columns.<name>.silver.type`) and its masks. It is run for a source that has `targets.silver`, after its runs into Bronze. `run` with no layer is the run into Bronze that it was, and no command runs both.
+
+```bash
+export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # for a source with a column under hmac (masks.hmac_key)
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+```
+
+```text
+The run 019a… of sales.orders committed the batch sales.orders/silver#1: 3 rows read, 2 written, 0 rejected, into silver/sales/orders at version 0.
+```
+
+The rows read are those of Bronze, and the rows written one for each key.
+
+- **A sequence of its own.** The runs of a source into Silver have their own lease, their own batches (`<source>/silver#n`) and their own state, beside those of Bronze: the two run at once, and a run into one is never skipped for a run into the other. The state is a cursor, the version of the table of Bronze up to which Silver has the changes of the source. A run with nothing new in Bronze ends well with no batch.
+- **Every batch makes the rows of the source again.** A batch reads all that Bronze has of the source at a version, and puts its rows in place of those that the table of Silver had of that source, in one commit, which takes no row of another source of the table. It is correct, and it reads the whole of Bronze each time: Bronze is read by ranges of versions from P10.7 on ([discovery §17](../architecture/00-architecture-discovery.md#17-revised-phase-plan)).
+- **The key of the masks is read before anything else.** For a source with a column under `hmac`, the command reads the key where the profile says that it is (`masks.hmac_key`) before it opens a database or a session. A key that cannot be read, or one of fewer than 32 bytes, ends it in 4 by the name of its reference, with nothing opened and no run recorded. Neither the key nor its value is in a log, in a plan of Spark or in what the command says.
+- **Keep the key.** The fingerprint of the key is kept with the cursor, and a run that would mask with another key is refused (4): the same value would have another text, and what joined would no longer join. Give the profile the key that it had, and run again.
+- **The rows that Silver cannot take are set apart**, into the quarantine of Silver of the source: a row with a value that is no value of the type that its column declares (`failed_cast`), and one with nothing in a column of its key (`missing_key`). `quality.max_rejected_ratio` is the share of the rows of Bronze that a batch may set apart: with more, the batch is not committed and the run ends in 5, as a run into Bronze does. `quarantine --layer silver` shows them.
+- **What a run into Silver is refused for (4)**, with nothing written:
+  - a configuration that changed in a way that Silver cannot follow, as its keys, the type or the mask of a column, or its table (the [reference](../configuration/reference.md#the-version-of-a-configuration) has them all). The one way on is the configuration that the source had, which the refusal names by its hash: no command resets what Silver has of a source yet;
+  - a table of Bronze that the configuration does not make into Silver: a key that the table does not have, a type that its column cannot be given, two columns that come to one name. The refusal says each;
+  - a table of Silver that has other columns than those of its rows, as one made before Bronze took a column: the engine adds no column to a table of Silver yet. Where Silver takes the columns that are declared (`targets.silver.columns: declared`) and the new one is not, it is left out.
+
+`SilverRunCommandSpec` runs the two commands as an orchestrator and an operator do; `SilverRebuildSpec`, a run into Silver at each point where it may die.
+
 ### Where a command logs
 
 **Every command logs to its error output, at INFO, and its standard output has what the command writes and nothing else**: the records of `quarantine --records` among them. The command line has a configuration of log4j2 of its own (`modules/cli/src/main/resources/log4j2.properties`), with the pattern of Spark's default, and a deployment may give another with `-Dlog4j2.configurationFile`. Without one, log4j2 logs errors alone, to the standard output, until Spark sets its own default the first time that it logs: what a command logs before then is lost, or written among what it prints.
@@ -186,6 +213,7 @@ jq -r .raw_record rejected.jsonl
 - **A line is safe to show.** Each character that a terminal acts on, or that ends a line, is written as its escape (`\u001b`): a control character, the separators of lines U+2028 and U+2029, and the characters that turn the direction of a text. `jq` gives the text back as it was.
 - **A long record is cut** at its first 8192 characters (`truncated`), with how many it has (`raw_record_chars`): a record may be the rest of a file, after a quote that is not closed. The whole of it is in the table. A character is four bytes at most, so a record shown is 32 KiB at most, and the thousand that may be asked for bring 32 MiB to the process of the command.
 - **The order is whole, but for one case.** The latest first, by when the run set them apart, which is one moment for the records of a batch; then by their run, their file, their type, the text shown and how many characters it has. A quarantine does not keep where in its file a record was, so two records of one run, file and type whose first 8192 characters are the same, with as many in all, come in either order.
+- **The quarantine of Silver is another** (`--layer silver`): the rows of Bronze that a run into Silver could not take, at `_quarantine/silver/<source id>`. A record is the row of Bronze as a line of JSON, with what the engine said of it (`_run_id`, `_batch_seq`), and with the version of Bronze that brought it (`bronze_version`). Why it was set apart is `failed_cast`, with each column that failed and the type that it was to be given and no value, or `missing_key`, with the columns of the key that have nothing. It holds what Bronze holds, with no mask: who may read it is who may read Bronze.
 - **It does not page.** The records are the first of their order, and less is asked for by a run, a batch, a file or a type. Whoever needs every record reads the table of Delta, at `_quarantine/bronze/<source id>` under the lake, leaving out the runs of the batches that were given up ([the reference](../configuration/reference.md#records-that-are-rejected) has the query).
 
 | Code | Meaning |
