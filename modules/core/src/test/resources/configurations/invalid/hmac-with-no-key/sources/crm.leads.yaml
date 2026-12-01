@@ -1,0 +1,18 @@
+# Not run, and held to the same: a source is enabled by a change that validation sees alone.
+id: crm.leads
+enabled: false
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: leads
+load: { mode: full }
+keys: [lead_id]
+columns:
+  email: { pii: email, silver: { mask: hmac } }
+targets:
+  bronze: { table: bronze/crm/leads }
+  silver: { table: silver/crm/leads }

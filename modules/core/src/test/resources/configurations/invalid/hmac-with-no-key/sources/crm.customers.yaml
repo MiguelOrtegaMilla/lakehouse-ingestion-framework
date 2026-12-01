@@ -1,0 +1,19 @@
+# Two columns under hmac, and the profile of the corpus, which says nothing of a key.
+id: crm.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [customer_id]
+columns:
+  email: { pii: email, silver: { mask: hmac } }
+  phone: { pii: phone, silver: { mask: hmac } }
+  address: { pii: address, silver: { mask: redact } }
+targets:
+  bronze: { table: bronze/crm/customers }
+  silver: { table: silver/crm/customers }

@@ -105,6 +105,11 @@ object ConfigVersion {
       "settings" -> Json.fromFields(profile.spark.settings.map { case (key, value) =>
         key -> text(value)
       })
+    ),
+    // Where the key is, and never the key. Nothing at all where a profile has none, so that
+    // the profiles of before masks had a key keep their hash.
+    "masks" -> some(profile.masks.hmacKey)(key =>
+      Json.obj("hmac_key" -> Json.obj("secretRef" -> text(key.toString)))
     )
   )
 
@@ -147,7 +152,15 @@ object ConfigVersion {
     "columns" -> Json.fromFields(source.columns.map { case (name, spec) =>
       name -> Json.obj(
         "pii" -> some(spec.pii)(text),
-        "silver" -> some(spec.mask)(mask => Json.obj("mask" -> text(mask.name)))
+        "silver" -> (if (spec.ofSilver)
+                       Json.obj(
+                         "mask" -> some(spec.mask)(mask => text(mask.name)),
+                         "type" -> some(spec.silverType)(kind => text(kind.name)),
+                         "format" -> some(spec.silverType.flatMap(SilverType.formatOf))(format =>
+                           text(format.pattern)
+                         )
+                       )
+                     else Json.Null)
       )
     }),
     "quality" -> Json.obj(
@@ -158,7 +171,12 @@ object ConfigVersion {
       "silver" -> some(source.targets.silver) { silver =>
         Json.obj(
           "table" -> text(silver.table.value),
-          "partition_by" -> Json.fromValues(silver.partitionBy.map(column => text(column.value)))
+          "partition_by" -> Json.fromValues(silver.partitionBy.map(column => text(column.value))),
+          // Said only where it is not the default: a source that takes every column, as every
+          // source did before it could say otherwise, keeps its hash.
+          "columns" -> some(Option(silver.columns).filter(_ != Targets.Silver.Columns.All))(
+            columns => text(columns.name)
+          )
         )
       }
     ),
@@ -180,8 +198,11 @@ object ConfigVersion {
    * @param consequence what would go wrong if the source simply ran on
    * @param breaksBronze whether it is what Bronze has of the source that cannot follow it: the
    *   state that says how far the source was read and what was taken of it, and the table that
-   *   was written. A run into Bronze is refused for these, and for no other. The rest are of
-   *   what is made of Bronze afterwards, and are for a run into Silver to refuse (P10)
+   *   was written. A run into Bronze is refused for these, and for no other
+   * @param breaksSilver whether it is what Silver has of the source that cannot follow it: the
+   *   rows that were made of Bronze by the part of the configuration that changed, and the
+   *   cursor, which is a version of the Bronze table (ADR-0028 §13). A run into Silver is
+   *   refused for these. A change may be of both
    */
   final case class BreakingChange(
       of: String,
@@ -189,7 +210,8 @@ object ConfigVersion {
       was: String,
       is: String,
       consequence: String,
-      breaksBronze: Boolean
+      breaksBronze: Boolean,
+      breaksSilver: Boolean
   ) {
     def message: String = s"$field of the $of was $was and is $is: $consequence"
 
@@ -216,9 +238,20 @@ object ConfigVersion {
    * and still is: the kind of its connector, and the fields that its connector names as its
    * origin, a database and a table for JDBC.
    *
-   * Each says whether it is Bronze that cannot follow it (`BreakingChange.breaksBronze`): the
-   * lake, the Bronze table, the watermark column and where the rows come from. A key, the
-   * Silver table and its partitioning change nothing of what was ingested.
+   * Each says which layer cannot follow it (`BreakingChange.breaksBronze`, `breaksSilver`).
+   *
+   *  - '''Bronze:''' the lake, the Bronze table, the watermark column and where the rows come
+   *    from.
+   *  - '''Silver''' (ADR-0028 §13), for a source that had a Silver table and still has one: the
+   *    part of the configuration by which Silver is made of Bronze. The key, the Silver table
+   *    and its partitioning; whether a batch is a whole snapshot (`load.mode`); how deletes are
+   *    found; the mask, the type and the format of a column; and which columns Silver takes.
+   *    And three of Bronze's: the lake and the Bronze table, since the cursor of Silver is a
+   *    version of that table, and the watermark column, whose value is the order of a row.
+   *
+   * What one of the two says nothing of is a value too for what is Silver's alone: a column
+   * that had no mask and has one is a change. Every snapshot of a run into Silver was written
+   * by an application that had those fields.
    *
    * @param last the content of the snapshot of the last run
    */
@@ -227,10 +260,16 @@ object ConfigVersion {
       path.foldLeft(content.hcursor: ACursor)(_.downField(_)).focus.filterNot(_.isNull)
     def shown(value: Json): String = value.asString.getOrElse(value.noSpaces)
 
+    val silver = Seq("source", "targets", "silver", "table")
+    val sameSilver =
+      at(last, silver: _*).nonEmpty && at(last, silver: _*) == at(now.content, silver: _*)
+    val mergedBefore = at(last, silver: _*).nonEmpty && at(now.content, silver: _*).nonEmpty
+
     /** A field that both have, with two values that are not the `same`. */
     def differs(
         same: (Json, Json) => Boolean,
-        breaksBronze: Boolean
+        breaksBronze: Boolean,
+        breaksSilver: Boolean
     )(consequence: String, path: String*): Option[BreakingChange] =
       for {
         was <- at(last, path: _*)
@@ -242,16 +281,46 @@ object ConfigVersion {
         shown(was),
         shown(is),
         consequence,
-        breaksBronze
+        breaksBronze,
+        breaksSilver
       )
 
-    /** A change that what Bronze has of the source cannot follow. */
+    /** A change that what Bronze has of the source cannot follow, and Silver can. */
     def ofBronze(consequence: String, path: String*): Option[BreakingChange] =
-      differs(_ == _, breaksBronze = true)(consequence, path: _*)
+      differs(_ == _, breaksBronze = true, breaksSilver = false)(consequence, path: _*)
+
+    /** A change that neither what Bronze has of the source can follow, nor what Silver has. */
+    def ofBoth(consequence: String, path: String*): Option[BreakingChange] =
+      differs(_ == _, breaksBronze = true, breaksSilver = mergedBefore)(consequence, path: _*)
 
     /** A change that Bronze follows, and that what is made of Bronze afterwards cannot. */
     def afterBronze(consequence: String, path: String*): Option[BreakingChange] =
-      differs(_ == _, breaksBronze = false)(consequence, path: _*)
+      differs(_ == _, breaksBronze = false, breaksSilver = true)(consequence, path: _*)
+
+    /** A change of what Silver is made by, where one of the two may say nothing of it. */
+    def ofSilver(was: Option[String], is: Option[String], unsaid: String)(
+        consequence: String,
+        field: String
+    ): Option[BreakingChange] =
+      Option.when(mergedBefore && was != is)(
+        BreakingChange(
+          "source",
+          field,
+          was.getOrElse(unsaid),
+          is.getOrElse(unsaid),
+          consequence,
+          breaksBronze = false,
+          breaksSilver = true
+        )
+      )
+
+    /** As `ofSilver`, for a field at a path. */
+    def saidOfSilver(unsaid: String)(consequence: String, path: String*): Option[BreakingChange] =
+      ofSilver(
+        at(last, "source" +: path: _*).map(shown),
+        at(now.content, "source" +: path: _*).map(shown),
+        unsaid
+      )(consequence, path.mkString("."))
 
     /** A key is its columns, in whatever order a file lists them. */
     def sameColumns(was: Json, is: Json): Boolean =
@@ -266,19 +335,66 @@ object ConfigVersion {
         "mode"
       ) == incremental
 
-    val silver = Seq("source", "targets", "silver", "table")
-    val sameSilver =
-      at(last, silver: _*).nonEmpty && at(last, silver: _*) == at(now.content, silver: _*)
-    val mergedBefore = at(last, silver: _*).nonEmpty && at(now.content, silver: _*).nonEmpty
+    /**
+     * What a content says of its columns in Silver: by the name of each, case aside, as a
+     * column is told from another, the name as it is written and what it says.
+     */
+    def columnsOf(content: Json): Map[String, (String, Json)] =
+      at(content, "source", "columns")
+        .flatMap(_.asObject)
+        .toSeq
+        .flatMap(_.toList)
+        .map { case (name, spec) => SchemaPolicy.caseAside(name) -> (name -> spec) }
+        .toMap
+    val (columnsWere, columnsAre) = (columnsOf(last), columnsOf(now.content))
+
+    // The mask, the type and the format of each column, in the order of their names.
+    val ofColumns = (columnsWere.keySet ++ columnsAre.keySet).toVector.sorted.flatMap { key =>
+      val name = columnsAre.get(key).orElse(columnsWere.get(key)).map(_._1).getOrElse(key)
+      def said(columns: Map[String, (String, Json)], what: String): Option[String] =
+        columns.get(key).flatMap { case (_, spec) => at(spec, "silver", what) }.map(shown)
+      Vector(
+        ("mask", "not masked", "the values already in Silver were written the other way"),
+        ("type", "the type of Bronze", "the values already in Silver have the other type"),
+        (
+          "format",
+          "not said",
+          "the values already in Silver were read by the other format, and those that it " +
+            "could not read were set apart"
+        )
+      ).flatMap { case (what, unsaid, consequence) =>
+        ofSilver(said(columnsWere, what), said(columnsAre, what), unsaid)(
+          consequence,
+          s"columns.$name.silver.$what"
+        )
+      }
+    }
+
+    // Which columns are named, where Silver takes those that are named, before and now.
+    val declared = Some(Json.fromString(Targets.Silver.Columns.Declared.name))
+    val taken = Seq("source", "targets", "silver", "columns")
+    val ofTheNamed = Option
+      .when(at(last, taken: _*) == declared && at(now.content, taken: _*) == declared)(
+        ofSilver(
+          Some(columnsWere.keySet.toSeq.sorted.mkString("[", ", ", "]")),
+          Some(columnsAre.keySet.toSeq.sorted.mkString("[", ", ", "]")),
+          "[]"
+        )(
+          "Silver takes the columns that are named, and the rows already in it were made with " +
+            "those of before",
+          "columns"
+        )
+      )
+      .flatten
 
     Vector(
-      ofBronze(
+      ofBoth(
         "every table of the source is in another place, and its state says what was written to the old one",
         "profile",
         "lake",
         "uri"
       ),
-      ofBronze(
+      ofBoth(
         "the Bronze table is another, and the state of the source says what was written to the old one",
         "source",
         "targets",
@@ -302,21 +418,39 @@ object ConfigVersion {
         .flatten,
       Option
         .when(mergedBefore)(
-          differs(sameColumns, breaksBronze = false)(
+          differs(sameColumns, breaksBronze = false, breaksSilver = true)(
             "the rows already in Silver were merged by the old key, and would not be found by the new one",
             "source",
             "keys"
           )
         )
         .flatten,
-      ofBronze(
+      saidOfSilver("")(
+        "whether a batch is the whole of its source says which rows Silver marks as deleted, " +
+          "and the rows already in it were made the other way",
+        "load",
+        "mode"
+      ),
+      saidOfSilver("not said")(
+        "how the rows that the source deleted are found says which rows Silver marks, and " +
+          "the rows already in it were marked the other way, or not at all",
+        "deletes"
+      ),
+      saidOfSilver(Targets.Silver.Columns.All.name)(
+        "Silver takes other columns, and the rows already in it were made with those of before",
+        "targets",
+        "silver",
+        "columns"
+      ),
+      ofTheNamed
+    ).flatten ++ ofColumns ++
+      ofBoth(
         "the watermark that is stored is a value of the old column",
         "source",
         "load",
         "watermark",
         "column"
-      )
-    ).flatten ++
+      ) ++
       // A watermark says how far one table of one database was read. Of another, it says
       // nothing, and a full load takes everything whatever it is.
       now.origin.filter(_ => byWatermark).flatMap { field =>

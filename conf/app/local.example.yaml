@@ -50,6 +50,14 @@ retries:
 leases:
   ttl: 2m
 
+# What the masks of Silver need. `hmac` hashes with a key, one for every source, so that a value
+# has one token wherever it is. It is never written in this file, only where it is:
+#   export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"
+# Keep it: with another key every value has another token, and what was masked before no longer
+# joins with what is masked after.
+masks:
+  hmac_key: { secretRef: "env:INGEST_HMAC_KEY" }
+
 spark:
   master: "local[2]"
   settings:

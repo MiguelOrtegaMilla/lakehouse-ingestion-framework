@@ -67,6 +67,19 @@ final class BronzeColumnsSpec extends AnyFunSuite with Matchers {
     refused("_source_file", "_Source_File") shouldBe Seq("_Source_File" -> "_source_file")
   }
 
+  test("a column under a name that the engine adds to a row of Silver is refused in Bronze") {
+    // A column of Bronze goes to Silver under its name (ADR-0028 §10): a source has none of
+    // them, whether it goes to Silver or not. The writer of Bronze adds none of them.
+    EngineColumns.OfSilver.foreach { name =>
+      withClue(name) {
+        refused("id", name) shouldBe Seq(name -> name)
+        refused(name.toUpperCase, "id") shouldBe Seq(name.toUpperCase -> name)
+        sourceOf("id", name) shouldBe Seq("id", name)
+      }
+    }
+    refused("_isDeleted", "is_deleted", "_deleted", "deleted_at", "_source_orders") shouldBe empty
+  }
+
   test("every name of the engine is either added by the writer or given by a read") {
     // A column that is added to the list of the engine's is refused until the writer is told
     // what to do with it.

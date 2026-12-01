@@ -273,8 +273,27 @@ object SchemaPolicy {
  * @param pii what kind of personal data the column holds, as a word of the team's own: `email`,
  *   `phone`, `national_id`
  * @param mask how Silver hides it
+ * @param silverType the type that Silver gives it, with the format of its text where it has
+ *   one; none, and the column keeps the type that it has in Bronze (ADR-0028 §10)
  */
-final case class ColumnSpec(pii: Option[String], mask: Option[ColumnSpec.Mask])
+final case class ColumnSpec(
+    pii: Option[String],
+    mask: Option[ColumnSpec.Mask],
+    silverType: Option[SilverType] = None
+) {
+
+  /** Whether it says anything of the column in Silver. */
+  def ofSilver: Boolean = mask.nonEmpty || silverType.nonEmpty
+
+  /**
+   * The type that the column has in a table of Silver, as far as its source says it: text
+   * under `hmac`, whatever it was, and otherwise the type that it declares. None says that the
+   * type is that of Bronze, which no configuration knows.
+   */
+  def inTheTable: Option[SilverType] =
+    if (mask.contains(ColumnSpec.Mask.Hmac)) Some(SilverType.Text)
+    else silverType.map(SilverType.ofTheTable)
+}
 
 object ColumnSpec {
 
@@ -329,7 +348,29 @@ object Targets {
   /** @param table relative to the profile's `lake.uri` (ADR-0011) */
   final case class Bronze(table: RelativePath)
 
-  final case class Silver(table: RelativePath, partitionBy: Vector[SqlIdentifier])
+  /** @param columns which columns of Bronze it takes */
+  final case class Silver(
+      table: RelativePath,
+      partitionBy: Vector[SqlIdentifier],
+      columns: Silver.Columns
+  )
+
+  object Silver {
+
+    /** Which columns of its source Silver takes (ADR-0028 §11). */
+    sealed abstract class Columns(val name: String)
+
+    object Columns {
+
+      /** Every column that Bronze has of the source: one that it adds reaches Silver. */
+      case object All extends Columns("all")
+
+      /** The keys, and the columns that the source names under `columns`. */
+      case object Declared extends Columns("declared")
+
+      val Values: Seq[Columns] = Seq(All, Declared)
+    }
+  }
 }
 
 object Source {
@@ -550,14 +591,37 @@ object Source {
       spec.obj { fields =>
         (
           fields.optional("pii")(_.text(ColumnSpec.tag)),
-          fields
-            .optional("silver")(
-              _.obj(_.optional("mask")(_.oneOf(ColumnSpec.Mask.All.map(m => m.name -> m): _*)))
-            )
-            .map(_.flatten)
-        ).mapN(ColumnSpec.apply)
+          fields.orElse("silver", (Option.empty[ColumnSpec.Mask], Option.empty[SilverType]))(
+            _.obj(inSilver)
+          )
+        ).mapN { case (pii, (mask, kind)) => ColumnSpec(pii, mask, kind) }
       }
     ).mapN((name, spec) => name.value -> spec)
+
+  /** What a source says of a column in Silver: its mask, and its type with its format. */
+  private def inSilver(silver: Obj): Result[(Option[ColumnSpec.Mask], Option[SilverType])] = {
+    val mask = silver.optional("mask")(_.oneOf(ColumnSpec.Mask.All.map(m => m.name -> m): _*))
+    val kind = silver.optional("type")(_.text(SilverType.parse))
+    val format = silver.optional("format")(_.text(TemporalFormat.parse))
+    (mask, kind, format).tupled.andThen {
+      case (mask, kind, None) => Read.valid(mask -> kind)
+      case (mask, Some(kind), Some(format)) =>
+        SilverType
+          .formatted(kind, format)
+          .fold[Result[(Option[ColumnSpec.Mask], Option[SilverType])]](
+            Read.invalid(
+              silver.path("format"),
+              s"is for the types date and timestamp alone, and ${silver.path("type")} is $kind"
+            )
+          )(formatted => Read.valid(mask -> Some(formatted)))
+      case (_, None, Some(_)) =>
+        Read.invalid(
+          silver.path("format"),
+          s"is set, and ${silver.path("type")} is not: a format says how the text of a date " +
+            "or of a timestamp is read"
+        )
+    }
+  }
 
   /** A key of a mapping that is the name of a column. */
   private def named(name: String, at: Node): Result[SqlIdentifier] =
@@ -573,6 +637,9 @@ object Source {
           silver.required("table")(_.text(RelativePath.parse)),
           silver.orElse("partition_by", Vector.empty[SqlIdentifier])(
             _.list(_.text(SqlIdentifier.parse))
+          ),
+          silver.orElse("columns", Targets.Silver.Columns.All: Targets.Silver.Columns)(
+            _.oneOf(Targets.Silver.Columns.Values.map(v => v.name -> v): _*)
           )
         ).mapN(Targets.Silver.apply)
       })
@@ -633,15 +700,22 @@ object Source {
         }
       ).flatten ++
         // Every column that is masked, not the first alone: a file's mistakes are all said.
-        source.columns.toSeq.collect {
-          case (name, ColumnSpec(_, Some(_))) if silver.isEmpty =>
+        source.columns.toSeq.flatMap { case (name, spec) =>
+          spec.mask.filter(_ => silver.isEmpty).map { _ =>
             Problem(
               s"columns.$name.silver.mask",
               "is set, and there is no targets.silver to mask it in"
             )
+          } ++ spec.silverType.filter(_ => silver.isEmpty).map { _ =>
+            Problem(
+              s"columns.$name.silver.type",
+              "is set, and there is no targets.silver for the column to have it in"
+            )
+          }
         } ++ repeated("keys", source.keys) ++
         silver.toSeq.flatMap(s => repeated("targets.silver.partition_by", s.partitionBy)) ++
         engineColumns(source) ++
+        silver.toSeq.flatMap(inSilver(source, _)) ++
         renamesOf(source) ++
         source.connector.rules(source.load)
     )
@@ -690,6 +764,128 @@ object Source {
       source.schema.renames.toSeq.flatMap { case (old, to) =>
         engines(Read.pathOf("schema.renames", old), to.value)
       } ++ partitions
+  }
+
+  /**
+   * What Silver needs of the columns that a source names (ADR-0028 §8, §10, §11).
+   *
+   *  - '''A key has something in it, and the watermark column is as its source wrote it.'''
+   *    `redact` leaves nothing in a column, and a key with nothing tells no row from another;
+   *    the value of the watermark column is the order of a row, which Silver keeps as it is.
+   *    A key under `hmac` is a key still.
+   *  - '''The column that marks a deleted row is a boolean, a date or a timestamp in Silver.'''
+   *    Only what a source declares is known here: a column that declares no type has that of
+   *    Bronze, which a run sees.
+   *  - '''Two columns do not come to one name, nor to a name of the engine's''' (`SilverName`).
+   *    Of the columns that the file names, as the rules above: the rest are seen by a run.
+   *  - '''A table has the columns that it is partitioned by''': where Silver takes the columns
+   *    that are declared, those are among them.
+   *
+   * A name of the configuration is matched with another case aside, as Spark and Delta tell
+   * columns apart.
+   */
+  private def inSilver(source: Source, silver: Targets.Silver): Seq[Problem] = {
+    import SchemaPolicy.caseAside
+    def is(one: String, other: SqlIdentifier): Boolean = caseAside(one) == caseAside(other.value)
+
+    val watermark = source.load match {
+      case Load.Incremental(watermark, _) => Some(watermark.column)
+      case _ => None
+    }
+    val flag = source.deletes.collect { case Deletes.DeletedFlag(column) => column }
+
+    val masks = source.columns.toSeq.flatMap { case (name, spec) =>
+      val at = s"columns.$name.silver.mask"
+      spec.mask.toSeq.flatMap { mask =>
+        source.keys.zipWithIndex.collectFirst {
+          case (key, index) if is(name, key) && mask == ColumnSpec.Mask.Redact =>
+            Problem(
+              at,
+              s"is redact, and $key is a key (keys[$index]): a key with nothing in it tells " +
+                "no row from another. A key may be under hmac, which gives the same text for " +
+                "the same value"
+            )
+        } ++ watermark.filter(is(name, _)).map { column =>
+          Problem(
+            at,
+            s"is ${mask.name}, and $column is the watermark column (load.watermark.column): " +
+              "its value is the order of a row in Silver, which is kept as it is"
+          )
+        }
+      }
+    }
+
+    val marks = for {
+      column <- flag.toSeq
+      (name, spec) <- source.columns.toSeq
+      if is(name, column)
+      kind <- spec.silverType
+      if !(kind == SilverType.Bool || SilverType.ofTheTable(kind) == SilverType.Date(None) ||
+        SilverType.ofTheTable(kind) == SilverType.Timestamp(None))
+    } yield Problem(
+      s"columns.$name.silver.type",
+      s"is $kind, and $column is the column that marks a deleted row (deletes.column): in " +
+        "Silver it is a boolean, which marks by true, or a date or a timestamp, which marks " +
+        "by having a value"
+    )
+
+    // Every column of Bronze that the file names, with where it names it.
+    val named: Seq[(String, String)] =
+      source.keys.zipWithIndex.map { case (key, index) => s"keys[$index]" -> key.value } ++
+        watermark.map(column => "load.watermark.column" -> column.value) ++
+        flag.map(column => "deletes.column" -> column.value) ++
+        source.columns.keys.map(name => s"columns.$name" -> name) ++
+        source.schema.renames.toSeq.map { case (old, to) =>
+          Read.pathOf("schema.renames", old) -> to.value
+        } ++
+        silver.partitionBy.zipWithIndex.collect {
+          case (column, index) if column.value != EngineColumns.SourceId =>
+            s"targets.silver.partition_by[$index]" -> column.value
+        }
+
+    val names = named.flatMap { case (field, name) =>
+      val inSilver = SilverName.of(name)
+      // A name that is the engine's as it is written is said already, with the columns of Bronze.
+      val engines = EngineColumns
+        .reserved(inSilver)
+        .filter(_ => EngineColumns.reserved(name).isEmpty)
+        .map { column =>
+          Problem(
+            field,
+            s"is $name, which is $column in Silver: a column that the engine adds to every " +
+              "row, and not one of the source. A source that has a column of that name " +
+              "renames it (schema.renames)"
+          )
+        }
+      val another = named.collectFirst {
+        case (where, other)
+            if caseAside(other) != caseAside(name) && SilverName.of(other) == inSilver =>
+          Problem(
+            field,
+            s"is $name, which is $inSilver in Silver, and so is $other ($where): two columns " +
+              "of one name. One of them is given another name in Bronze (schema.renames)"
+          )
+      }
+      engines.toSeq ++ another
+    }.distinct
+
+    val taken =
+      if (silver.columns != Targets.Silver.Columns.Declared) Nil
+      else
+        silver.partitionBy.zipWithIndex.collect {
+          case (column, index)
+              if column.value != EngineColumns.SourceId &&
+                !source.keys.exists(key => is(column.value, key)) &&
+                !source.columns.keys.exists(is(_, column)) =>
+            Problem(
+              s"targets.silver.partition_by[$index]",
+              s"is $column, which is neither a key nor a column under columns, and " +
+                "targets.silver.columns is declared: Silver would not take the column that " +
+                "its table is partitioned by"
+            )
+        }
+
+    masks ++ marks ++ names ++ taken
   }
 
   /**

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Generates the local development secrets used by docker/docker-compose.yml: one random
-# password per PostgreSQL role. Idempotent: existing files are kept. Never committed.
+# Generates the local development secrets: one random password per PostgreSQL role, used by
+# docker/docker-compose.yml, and the key that Silver masks with. Idempotent: existing files are
+# kept. Never committed.
 set -euo pipefail
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/docker/secrets"
@@ -26,3 +27,12 @@ for role in "${roles[@]}"; do
   # still keeps other host users out.
   chmod 644 "$file"
 done
+
+# The key of the mask `hmac` (masks.hmac_key of a profile): 256 random bits. Only the
+# application reads it. It is kept once made: with another key every value has another token.
+key="$dir/hmac_key"
+if [[ ! -s "$key" ]]; then
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$key"
+  echo "created ${key#"$dir"/}"
+fi
+chmod 600 "$key"

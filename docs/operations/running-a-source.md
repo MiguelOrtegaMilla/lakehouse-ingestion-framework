@@ -7,7 +7,7 @@ How the framework is run on one machine: the PostgreSQL that it needs, the comma
 One PostgreSQL 17 container hosts the control plane, the commit coordination store and a demo source database ([ADR-0003](../adr/0003-control-plane-in-postgresql.md)). The image is pinned by digest, and the container runs as a non-root user with no capabilities. It listens on `127.0.0.1` only.
 
 ```bash
-scripts/dev-secrets.sh                                    # once: a random password per role, in docker/secrets/ (git-ignored)
+scripts/dev-secrets.sh                                    # once: a random password per role, and the key of the masks, in docker/secrets/ (git-ignored)
 docker compose -f docker/docker-compose.yml up -d --wait  # start; waits until the bootstrap has finished
 docker compose -f docker/docker-compose.yml down          # stop; data stays in the pgdata volume
 docker compose -f docker/docker-compose.yml down -v       # stop and delete the data

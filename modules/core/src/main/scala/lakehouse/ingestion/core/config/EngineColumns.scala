@@ -35,12 +35,51 @@ object EngineColumns {
   /** What of a record of text did not fit the columns that were expected (ADR-0008). */
   val RescuedData = "_rescued_data"
 
+  /**
+   * The order that the source gives the last change of the row: the value of its watermark
+   * column, where it has one (ADR-0028 §3, §4).
+   */
+  val SourceOrder = "_source_order"
+
+  /** The version of the Bronze table at which the last change of the row was committed. */
+  val BronzeVersion = "_bronze_version"
+
+  /** Whether the source no longer has the row (ADR-0028 §8). */
+  val IsDeleted = "_is_deleted"
+
+  /** When the engine marked the row as deleted. */
+  val DeletedAt = "_deleted_at"
+
+  /** The columns that the engine adds to every row of Bronze. */
   val All: Seq[String] = Seq(RunId, BatchSeq, IngestedAt, SourceFile, SourceId, RescuedData)
 
-  private val lowerCase: Map[String, String] = All.map(name => name -> name).toMap
+  /**
+   * The columns that the engine adds to a row of Silver, and that Bronze does not have
+   * (ADR-0028 §10). A source may have none of them in Bronze either: a column of Bronze goes to
+   * Silver under its name.
+   */
+  val OfSilver: Seq[String] = Seq(SourceOrder, BronzeVersion, IsDeleted, DeletedAt)
 
-  /** The column of the engine that `name` is, case aside, if it is one. */
-  def reserved(name: String): Option[String] = lowerCase.get(name.toLowerCase(Locale.ROOT))
+  private def caseAside(names: Seq[String]): Map[String, String] =
+    names.map(name => name.toLowerCase(Locale.ROOT) -> name).toMap
+
+  private val ofBronzeCaseAside: Map[String, String] = caseAside(All)
+  private val ofSilverCaseAside: Map[String, String] = caseAside(OfSilver)
+
+  /**
+   * The column of the engine that `name` is, case aside, if it is one: of those of Bronze or of
+   * those of Silver. No column of a source has such a name.
+   */
+  def reserved(name: String): Option[String] =
+    ofBronze(name).orElse(ofSilverCaseAside.get(name.toLowerCase(Locale.ROOT)))
+
+  /**
+   * The column that the engine adds to a row of Bronze that `name` is, case aside, if it is
+   * one. A table of Bronze may have a column of its source under a name of `OfSilver`, written
+   * before those were the engine's: it is a column of the source there, and not the engine's.
+   */
+  def ofBronze(name: String): Option[String] =
+    ofBronzeCaseAside.get(name.toLowerCase(Locale.ROOT))
 
   /**
    * Why a field that names a column of a source cannot name this one, if it is a column of the
@@ -52,9 +91,10 @@ object EngineColumns {
   def refused(field: String, name: String): Option[Read.Problem] =
     reserved(name).map { column =>
       val which = if (column == name) column else s"$column, case aside"
+      val rows = if (OfSilver.contains(column)) "every row of Silver" else "every row"
       Read.Problem(
         field,
-        s"is $name, which is $which: a column that the engine adds to every row, and not one " +
+        s"is $name, which is $which: a column that the engine adds to $rows, and not one " +
           "of the source. A source that has a column of that name renames it (schema.renames)"
       )
     }

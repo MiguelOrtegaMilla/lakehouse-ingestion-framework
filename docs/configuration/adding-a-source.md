@@ -78,7 +78,9 @@ Paths are relative: a table to the lake of the profile, a directory of files to 
 | What tells one row from another? | `keys` | Silver merges by it, so a source with `targets.silver` needs it. Changing it later is a breaking change |
 | What if rows are deleted in the source? | `deletes` | A full load sees what is gone. An incremental load does not: `key_reconciliation` compares the keys in a run of its own, and `deleted_flag` reads the column in which the source marks a deleted row |
 | What if the source changes its schema? | `schema` | By default a new column is taken, a missing one is null, and a change of type fails the run |
-| Which columns hold personal data? | `columns` | Tag them (`pii: email`), and say how Silver hides them (`silver: { mask: hmac }`) |
+| Which columns hold personal data? | `columns` | Tag them (`pii: email`), and say how Silver hides them (`silver: { mask: hmac }`, or `redact`). `hmac` hashes with a key that the profile points at (`masks.hmac_key`), the same for every source, so that a value has one token and still joins. A key is not redacted, and the watermark column has no mask |
+| What type does a column have in Silver? | `columns.<name>.silver.type`, `.format` | By default the type that it has in Bronze, so a column of a file of CSV is text. Say `int`, `decimal(12,2)`, `date` and so on for another, and for a `date` or a `timestamp` that is not written as ISO 8601 writes it, how it is written (`format: dd/MM/yyyy`). Sources that merge into one table say one type for a column. Changing it later is a breaking change for Silver |
+| Which columns does Silver take? | `targets.silver.columns` | `all` by default: a column that the source adds reaches Silver, with no mask until somebody declares one. `declared` takes the keys and the columns named under `columns`, and nothing that nobody looked at |
 | How many bad rows are too many? | `quality.max_rejected_ratio` | Records that cannot be parsed go to the quarantine of the source, a table of the lake at `_quarantine/bronze/<id>`, as they were. Above this share of a batch, nothing of the batch is written to Bronze and the run ends in 5. By default no record may be rejected |
 | How fresh must it be? | `freshness_sla` | How old its data may get before it is late |
 
@@ -90,6 +92,8 @@ A password is written as where it is:
 password: { secretRef: "env:CRM_DB_PASSWORD" }            # an environment variable
 password: { secretRef: "file:/run/secrets/crm_password" } # a file, as a mounted Docker secret
 ```
+
+The key of the mask `hmac` is the profile's, and is pointed at the same way: `masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }`. A configuration with a column under `hmac` is not valid without it.
 
 A password written out is refused wherever a file could have one, a URL and a Spark setting included, and no error message repeats it. So a file of configuration can be read, reviewed and stored by anybody who may see the repository.
 
@@ -106,8 +110,8 @@ A configuration that is valid, here the examples of the repository with the exam
 ```text
 The configuration is valid: conf/app/local.example.yaml, and 2 sources.
 The lake is file:///home/CHANGE_ME/lakehouse-data/lake.
-  sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  5828380c988b
-  sales.returns  enabled  file  new_files    bronze/sales/returns                      2526a17a25b6
+  sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  4131f9fb8e21
+  sales.returns  enabled  file  new_files    bronze/sales/returns                      05793aa7991e
 ```
 
 The last column is the start of the hash of the configuration that each source would run with.
