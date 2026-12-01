@@ -1,0 +1,273 @@
+package lakehouse.ingestion.engine.silver
+
+import java.time.{ZoneId, ZoneOffset}
+import java.util.Locale
+
+import scala.util.Try
+
+import lakehouse.ingestion.core.config.{ColumnSpec, EngineColumns, SourceId}
+import lakehouse.ingestion.core.control.Quarantine
+import lakehouse.ingestion.engine.connector.ReadResult
+import lakehouse.ingestion.engine.failure.RunFailedException
+import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.functions._
+import org.apache.spark.sql.types._
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+
+/**
+ * What a batch of Silver applies to its table, made of rows of Bronze with no I/O (ADR-0028 §3,
+ * §10, §11): nothing is read here and nothing written, and nothing runs until what is given
+ * back is asked for its rows.
+ *
+ * @param changes one change for each key: the columns that Silver takes, with their names,
+ *   their types and their masks, and `_source_id`, `_source_order`, `_bronze_version` and
+ *   `_is_deleted`. What the batch that writes it adds is its own (`_run_id`, `_batch_seq`,
+ *   `_deleted_at`)
+ * @param setApart the rows of Bronze that Silver cannot take, as the quarantine of a batch is
+ *   given them (`QuarantineWriter`): why (`ReadResult.ErrorType`, one of
+ *   `Quarantine.ErrorType.OfSilver`), which columns and as what, with no value
+ *   (`ReadResult.ErrorDetail`), the file of the row, and the row of Bronze whole, as a struct
+ *   (`ReadResult.Record`), with the version of Bronze that brought it (`_bronze_version`)
+ * @param counts one row, of what a run says of its batch (`SilverChanges.Counts`)
+ */
+final case class SilverChanges(changes: DataFrame, setApart: DataFrame, counts: DataFrame)
+
+object SilverChanges {
+
+  /** The columns of `counts`, each a whole number. */
+  object Counts {
+
+    /** The rows of Bronze of the source that the batch was given. */
+    val Images = "images"
+
+    /** Those set apart for a value that is no value of its type. */
+    val FailedCast = "failed_cast"
+
+    /** Those set apart for a key with nothing in it. */
+    val MissingKey = "missing_key"
+
+    /**
+     * Those taken with nothing in the watermark column, each the oldest of its key (ADR-0028
+     * §3); none for a source that has no such column.
+     */
+    val WithNoOrder = "with_no_order"
+
+    /** The changes: the keys of the batch. */
+    val Changes = "changes"
+
+    /**
+     * The keys whose last change has the order of another change of the key: one was taken,
+     * the same at every run, and nothing says that it is the one that the source has.
+     */
+    val ChosenFor = "chosen_for"
+  }
+
+  // What a session is to say for a text to be the moment that these functions make of it.
+  private val SessionTimeZone = "spark.sql.session.timeZone"
+  private val TimeParserPolicy = "spark.sql.legacy.timeParserPolicy"
+  private val DefaultTimestamp = "spark.sql.timestampType"
+
+  /**
+   * The order of the operations is part of what they give:
+   *
+   *  1. '''The rows of the source''', by `_source_id`: a table of Bronze may hold several.
+   *  1. '''Types.''' Every column that declares one is given it (`SilverCast`), and the order
+   *     and the mark of a delete are read, from the value as Bronze has it.
+   *  1. '''The rows that cannot be taken are set apart''': one with a value that is no value of
+   *     its type (`failed_cast`, which says every such column), and then one with nothing in a
+   *     column of its key (`missing_key`). They are no change of their key, and the last change
+   *     of a key is looked for among the rest.
+   *  1. '''The order and the kind of a change''', before any mask: the order of the source is
+   *     the moment that its watermark column says, and none where it says nothing, which is
+   *     before any (ADR-0028 §3); a delete is a row that the column of its source marks.
+   *  1. '''One change for each key''': the last, by the order of the source and then by the
+   *     version of Bronze. Among changes of one order, one is taken, the same at every run: by
+   *     the file of its row and then by the row itself, as text.
+   *  1. '''Masks''', on the typed value: `hmac` of its text, so that a value has one text
+   *     whatever its source wrote it as; `redact` leaves nothing, of the type of the column.
+   *  1. '''Names''', by `SilverName`.
+   *
+   * @param images rows of the table of Bronze, with every column of it, and one column more
+   * @param version the name of that column: the version of Bronze at which each row was
+   *   committed, as whoever read the rows found it. It is no part of the row of Bronze
+   * @param key the key of `hmac`, for a source with a column under it
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException permanent, where the session
+   *   of `images` would read a text otherwise than this is tested to
+   */
+  def of(
+      images: DataFrame,
+      version: String,
+      source: SourceId,
+      schema: SilverSchema,
+      key: Option[MaskKey]
+  ): SilverChanges = {
+    inItsSession(images.sparkSession)
+    val masked = schema.columns.filter(_.mask.contains(ColumnSpec.Mask.Hmac))
+    require(
+      masked.isEmpty || key.nonEmpty,
+      s"$source has columns under hmac (${masked.map(_.bronze).mkString(", ")}) and was given no key"
+    )
+
+    val reads = schema.reads
+    def typedOf(read: SilverSchema.Read): Column = col(s"typed.c${reads.indexOf(read)}")
+
+    // Nothing of Bronze is a column from here on, so no name of a source meets one of these.
+    val typed = images
+      .where(col(EngineColumns.SourceId) === source.value)
+      .select(
+        struct(images.columns.toSeq.filterNot(_ == version).map(named): _*).as("row"),
+        named(version).cast(LongType).as("version"),
+        // Spark makes no struct of no field: one field of nothing is always there.
+        struct(
+          (lit(null).cast(BooleanType).as("none") +:
+            reads.zipWithIndex.map { case (read, index) =>
+              read.cast.of(named(read.column)).as(s"c$index")
+            }): _*
+        ).as("typed")
+      )
+
+    val failures = reads.flatMap { read =>
+      read.declared.map { declared =>
+        when(
+          SilverCast.failed(inRow(read.column), typedOf(read)),
+          lit(s"${read.column} as $declared")
+        )
+      }
+    }
+    val missing = schema.keys.map(key => when(inRow(key).isNull, lit(key)))
+    val judged = typed
+      .withColumn("failed", concat_ws("; ", failures: _*))
+      .withColumn("missing", concat_ws(", ", missing: _*))
+    val isFailed = col("failed") =!= ""
+    val isMissing = !isFailed && col("missing") =!= ""
+
+    val setApart = judged
+      .where(isFailed || isMissing)
+      .select(
+        (if (images.columns.contains(EngineColumns.SourceFile)) inRow(EngineColumns.SourceFile)
+         else lit(null).cast(StringType)).as(EngineColumns.SourceFile),
+        col("version").as(EngineColumns.BronzeVersion),
+        when(isFailed, lit(Quarantine.ErrorType.FailedCast))
+          .otherwise(lit(Quarantine.ErrorType.MissingKey))
+          .as(ReadResult.ErrorType),
+        when(isFailed, col("failed")).otherwise(col("missing")).as(ReadResult.ErrorDetail),
+        col("row").as(ReadResult.Record)
+      )
+
+    val order = schema.order.fold(lit(null).cast(TimestampType))(typedOf)
+    val deleted = schema.deleted.fold(lit(false)) { read =>
+      read.to match {
+        case BooleanType => coalesce(typedOf(read), lit(false))
+        case _ => typedOf(read).isNotNull
+      }
+    }
+    // The last first. Among those of one order, by the file and then by the row as text:
+    // two rows that this does not tell apart are the same row.
+    val lastFirst = Window
+      .partitionBy(schema.keys.map(key => typedOf(readOfKey(schema, key))): _*)
+      .orderBy(
+        col("order").desc_nulls_last,
+        col("version").desc,
+        inRow(EngineColumns.SourceFile, images).desc_nulls_last,
+        to_json(col("row")).desc
+      )
+    val ranked = judged
+      .where(!isFailed && !isMissing)
+      .withColumn("order", order)
+      .withColumn("deleted", deleted)
+      .withColumn("place", row_number().over(lastFirst))
+      .withColumn(
+        "chosen",
+        coalesce(
+          lead(col("version"), 1).over(lastFirst) === col("version") &&
+            lead(col("order"), 1).over(lastFirst) <=> col("order"),
+          lit(false)
+        )
+      )
+
+    val token = key.map { key =>
+      udf((text: String) => if (text == null) null else key.token(text)).withName("hmac")
+    }
+    val changes = ranked
+      .where(col("place") === 1)
+      .select(
+        schema.columns.map { column =>
+          val value = typedOf(column.read)
+          (column.mask match {
+            case Some(ColumnSpec.Mask.Hmac) => token.get.apply(SilverCast.asText(value))
+            case Some(ColumnSpec.Mask.Redact) => lit(null).cast(column.read.to)
+            case None => value
+          }).as(column.name)
+        } ++ Seq(
+          lit(source.value).as(EngineColumns.SourceId),
+          col("order").as(EngineColumns.SourceOrder),
+          col("version").as(EngineColumns.BronzeVersion),
+          col("deleted").as(EngineColumns.IsDeleted)
+        ): _*
+      )
+
+    def howMany(condition: Column): Column = count(when(condition, lit(1)))
+    val counts = judged
+      .agg(
+        count(lit(1)).as(Counts.Images),
+        howMany(isFailed).as(Counts.FailedCast),
+        howMany(isMissing).as(Counts.MissingKey)
+      )
+      .crossJoin(
+        ranked.agg(
+          (if (schema.order.isEmpty) lit(0L) else howMany(col("order").isNull))
+            .as(Counts.WithNoOrder),
+          howMany(col("place") === 1).as(Counts.Changes),
+          howMany(col("place") === 1 && col("chosen")).as(Counts.ChosenFor)
+        )
+      )
+
+    SilverChanges(changes, setApart, counts)
+  }
+
+  private def readOfKey(schema: SilverSchema, key: String): SilverSchema.Read =
+    schema.columns.find(_.bronze == key).map(_.read).getOrElse {
+      throw new IllegalArgumentException(s"the key $key is none of the columns that Silver takes")
+    }
+
+  /** A column by its name, whatever the name has in it: a dot is of the name. */
+  private def named(name: String): Column = col(quoted(name))
+
+  /** A column of the row of Bronze, once the row is a struct. */
+  private def inRow(name: String): Column = col(s"row.${quoted(name)}")
+
+  private def inRow(name: String, images: DataFrame): Column =
+    if (images.columns.contains(name)) inRow(name) else lit(null).cast(StringType)
+
+  private def quoted(name: String): String = s"`${name.replace("`", "``")}`"
+
+  /**
+   * A text is a moment by the zone and the parser of its session, and these functions are
+   * tested with those that the engine gives a run: UTC, the parser of Spark 3 and later, and a
+   * timestamp that is a moment (`SparkSilverTypesContractSpec`). `spark.sql.ansi.enabled`
+   * changes nothing here, and is not asked for.
+   */
+  private def inItsSession(spark: SparkSession): Unit = {
+    def said(key: String): String = spark.conf.get(key)
+    val zone = said(SessionTimeZone)
+    val elsewhere = Seq(
+      Option.when(
+        !Try(ZoneId.of(zone, ZoneId.SHORT_IDS)).toOption
+          .exists(_.getRules == ZoneOffset.UTC.getRules)
+      )(s"$SessionTimeZone is $zone, and a moment written with no zone is read as of UTC"),
+      Option.when(said(TimeParserPolicy).toUpperCase(Locale.ROOT) != "CORRECTED")(
+        s"$TimeParserPolicy is ${said(TimeParserPolicy)}, and a format is read as CORRECTED " +
+          "reads it"
+      ),
+      Option.when(said(DefaultTimestamp).toUpperCase(Locale.ROOT) != "TIMESTAMP_LTZ")(
+        s"$DefaultTimestamp is ${said(DefaultTimestamp)}, and a timestamp of Silver is a moment " +
+          "(TIMESTAMP_LTZ)"
+      )
+    ).flatten
+    if (elsewhere.nonEmpty)
+      throw RunFailedException.permanent(
+        s"The session of Spark is not one that Silver types a value in: ${elsewhere.mkString("; ")}. " +
+          "Nothing was read. Leave these settings to the engine"
+      )
+  }
+}
