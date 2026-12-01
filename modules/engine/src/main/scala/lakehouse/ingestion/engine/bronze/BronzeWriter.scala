@@ -144,9 +144,10 @@ object BronzeWriter {
    * How the values rescued are written, whatever the session says: each value as the JSON of
    * Spark has it, with a time to the microsecond and in UTC, and a value with nothing in it left
    * out. The JSON of Spark writes the numbers that are no number (`NaN`, `Infinity`) as texts,
-   * which a strict reader of JSON takes.
+   * which a strict reader of JSON takes. It is how the engine writes a row as text wherever it
+   * does: a row of Bronze that Silver sets apart is kept so too.
    */
-  private val RescuedAsJson: Map[String, String] = Map(
+  private[engine] val RescuedAsJson: Map[String, String] = Map(
     "timeZone" -> "UTC",
     "timestampFormat" -> "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX",
     "timestampNTZFormat" -> "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",

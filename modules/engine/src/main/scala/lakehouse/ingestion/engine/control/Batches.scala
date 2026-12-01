@@ -351,6 +351,55 @@ object Batches {
     }
   }
 
+  /**
+   * A batch that a run took on, and what the batch wrote if it is committed.
+   *
+   * @param outputs none, for a batch that is not committed
+   */
+  final case class Taken(run: RunId, batch: BatchId, outputs: Option[Vector[BatchOutput]])
+
+  /**
+   * The batches of every sequence of a source in a layer, each with the runs that took it on
+   * (`Runs.took`): the run that planned it, and those that recovered it. The rows of a batch say
+   * the run that wrote them, which is one of these, and what its batch recorded when it was
+   * committed says where they are (ADR-0028 §3).
+   */
+  @throws[SQLException]
+  def takenBy(connection: Connection, source: SourceId, layer: Layer): Vector[Taken] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT r.run_id, b.txn_app_id, b.batch_seq, b.outputs::text AS outputs
+          |  FROM control.ingestion_batch b
+          |  JOIN control.ingestion_run r
+          |    ON r.txn_app_id = b.txn_app_id AND r.batch_seq = b.batch_seq
+          | WHERE b.source_id = ? AND b.layer = ?
+          | ORDER BY b.txn_app_id, b.batch_seq, r.run_id""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      statement.setString(2, layer.name)
+      Using.resource(statement.executeQuery()) { row =>
+        val taken = Vector.newBuilder[Taken]
+        while (row.next()) {
+          val id = BatchId(
+            known("txn_app_id", TxnAppId.parse(row.getString("txn_app_id"))),
+            known("batch_seq", BatchSeq.of(row.getLong("batch_seq")))
+          )
+          taken += Taken(
+            RunId
+              .of(row.getObject("run_id", classOf[UUID]))
+              .fold(
+                reason => throw new IllegalStateException(s"control.ingestion_run.run_id $reason"),
+                identity
+              ),
+            id,
+            Option(row.getString("outputs")).map(outputsOf(id, _))
+          )
+        }
+        taken.result()
+      }
+    }
+
   private def stored(batch: BatchId, what: String, text: String): Json =
     StoredJson
       .parse(text)

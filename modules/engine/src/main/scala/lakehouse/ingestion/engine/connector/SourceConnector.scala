@@ -203,8 +203,12 @@ abstract class SourceConnector[C <: ConnectorConfig](implicit configClass: Class
   }
 }
 
-/** A source with the connector of its kind: what the engine plans and reads it by. */
-abstract class BoundSource private[connector] (val source: Source) {
+/**
+ * A source with what plans and reads it: the connector of its kind, for a run into Bronze. The
+ * engine has one of its own, which reads what Bronze has of the source, for a run into Silver
+ * (ADR-0028 §1).
+ */
+abstract class BoundSource private[engine] (val source: Source) {
 
   /** @see [[SourceConnector.plan]] */
   def plan(context: PlanContext): Option[Json]
@@ -395,12 +399,28 @@ object ReadResult {
    *   a connector that knows more of why, `_error_type`, one of `Quarantine.ErrorType`, and
    *   `_error_detail`, both text. Without them a record is one that could not be parsed. None for
    *   a source whose records are never text to parse, as a file of Parquet
+   * @param counts what the read counts of itself, asked once, where the engine would count the
+   *   rows and the records set apart: it runs jobs of Spark, and is asked when a run may start
+   *   one. None for a read whose rows and records set apart are the records that it read
    */
   final case class Kept(
       rows: DataFrame,
       unparsed: Option[DataFrame],
-      parts: Vector[ReadResult.Part] = Vector.empty
+      parts: Vector[ReadResult.Part] = Vector.empty,
+      counts: Option[() => ReadResult.Counted] = None
   ) extends ReadResult
+
+  /**
+   * What a read counted of itself, where its rows and the records that it set apart are not
+   * one for each record that it read: a read of Bronze into Silver, which gives one change for
+   * each key of many images.
+   *
+   * @param read the records of its source that the read is of: what a share of rejected records
+   *   is a share of
+   * @param rows how many `rows` there are
+   * @param unparsed how many records were set apart
+   */
+  final case class Counted(read: Long, rows: Long, unparsed: Long)
 
   /**
    * Rows that are read from the source each time they are gone over: a table of a database,
@@ -445,8 +465,14 @@ object ReadResult {
  *   source that has none
  * @param files the files that the batch took, for a source of files: they are recorded as
  *   taken, and no batch after it takes them again
+ * @param inputs the versions of Bronze that the batch read, for a batch of Silver
+ *   (`ingestion_batch.input_bronze_versions`, discovery §6.4); none, for any other
  */
-final case class Progress(watermark: Option[Json], files: Option[FilePlan]) {
+final case class Progress(
+    watermark: Option[Json],
+    files: Option[FilePlan],
+    inputs: Option[Json] = None
+) {
 
   /** The bytes that the batch reads, where its plan says them: the sizes of its files. */
   def bytes: Option[Long] = files.map(_.bytes)
