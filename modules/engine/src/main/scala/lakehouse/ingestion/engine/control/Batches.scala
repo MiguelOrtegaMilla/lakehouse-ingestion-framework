@@ -28,7 +28,7 @@ object Batches {
     """txn_app_id, batch_seq, source_id, layer, run_kind, plan::text AS plan, status,
       |planned_by_run, planned_at, committed_by_run, committed_at, outputs::text AS outputs,
       |abandoned_by_run, abandoned_at, abandon_reason, abandon_detail::text AS abandon_detail,
-      |target_table, reprocess_of""".stripMargin
+      |target_table, reprocess_of, input_bronze_versions::text AS input_bronze_versions""".stripMargin
 
   /**
    * The batch of a sequence that is planned and not committed. There is one at most: the next
@@ -239,21 +239,29 @@ object Batches {
       connection: Connection,
       batch: BatchId,
       run: RunId,
-      outputs: Seq[BatchOutput]
-  ): Boolean =
+      outputs: Seq[BatchOutput],
+      inputs: Option[Json] = None
+  ): Boolean = {
+    inputs.foreach(readable("input_bronze_versions", _))
     Using.resource(
       connection.prepareStatement(
         """UPDATE control.ingestion_batch
-          |   SET status = 'COMMITTED', committed_by_run = ?, committed_at = now(), outputs = ?::jsonb
+          |   SET status = 'COMMITTED', committed_by_run = ?, committed_at = now(),
+          |       outputs = ?::jsonb, input_bronze_versions = ?::jsonb
           | WHERE txn_app_id = ? AND batch_seq = ? AND status = 'PLANNED'""".stripMargin
       )
     ) { statement =>
       statement.setObject(1, run.uuid)
       statement.setString(2, written(outputs).noSpaces)
-      statement.setString(3, batch.app.value)
-      statement.setLong(4, batch.seq.value)
+      inputs match {
+        case Some(read) => statement.setString(3, read.noSpaces)
+        case None => statement.setNull(3, java.sql.Types.VARCHAR)
+      }
+      statement.setString(4, batch.app.value)
+      statement.setLong(5, batch.seq.value)
       statement.executeUpdate() == 1
     }
+  }
 
   /**
    * Marks a planned batch as given up by `run`, with why (ADR-0018). Its plan stays as it was
@@ -443,7 +451,9 @@ object Batches {
         )
       },
       reprocessOf = Option(row.getObject("reprocess_of", classOf[java.lang.Long]))
-        .map(seq => known("reprocess_of", BatchSeq.of(seq.longValue)))
+        .map(seq => known("reprocess_of", BatchSeq.of(seq.longValue))),
+      inputs = Option(row.getString("input_bronze_versions"))
+        .map(stored(id, "input_bronze_versions", _))
     )
   }
 

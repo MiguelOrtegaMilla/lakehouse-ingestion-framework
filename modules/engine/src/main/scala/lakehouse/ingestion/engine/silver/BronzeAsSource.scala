@@ -18,7 +18,7 @@ import lakehouse.ingestion.engine.delta.DeltaTableTransactions
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.spark.sql.functions.{broadcast, coalesce, col, lit, to_json}
 import org.apache.spark.sql.types.LongType
-import org.apache.spark.sql.{DataFrame, Encoders}
+import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
 import org.slf4j.LoggerFactory
 
 /**
@@ -103,12 +103,8 @@ final class BronzeAsSource(
       )
     planned match {
       case rebuild: SilverPlan.Rebuild =>
-        val images = context.spark.read
-          .format("delta")
-          .option("versionAsOf", rebuild.to)
-          .load(bronze.uri)
-        val schema =
-          SilverSchema.of(of, images.schema).fold(reasons => throw unmade(reasons), identity)
+        val images = imagesAt(rebuild.to, context.spark)
+        val schema = schemaOf(images)
         val byRun = versions.of(bronze, of.targets.bronze.table, of.id, rebuild.to)
         if (byRun.placed > 0)
           log.warn(
@@ -131,6 +127,24 @@ final class BronzeAsSource(
         )
     }
   }
+
+  /**
+   * The columns that the table of Silver is partitioned by, as Silver names them, for the batch
+   * of a plan: of the configuration of the source and of the table of Bronze at the version of
+   * the plan, as its read has them (`SilverSchema`).
+   *
+   * @throws RunFailedException as `read`, for a table that the configuration does not make
+   *   into Silver
+   */
+  def partitionBy(plan: Json, spark: SparkSession): Seq[String] =
+    schemaOf(imagesAt(planOf(plan).to, spark)).partitionBy
+
+  /** The table of Bronze as it was at a version: its rows are read when they are asked for. */
+  private def imagesAt(version: Long, spark: SparkSession): DataFrame =
+    spark.read.format("delta").option("versionAsOf", version).load(bronze.uri)
+
+  private def schemaOf(images: DataFrame): SilverSchema =
+    SilverSchema.of(of, images.schema).fold(reasons => throw unmade(reasons), identity)
 
   override def progress(plan: Json): Progress = {
     val planned = planOf(plan)

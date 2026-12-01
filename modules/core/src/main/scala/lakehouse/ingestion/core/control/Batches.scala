@@ -81,6 +81,8 @@ final case class BatchAbandonment(
  * @param abandoned who gave it up and why, for a batch that is `ABANDONED`, and for no other
  * @param target where it was planned to write its data (`PlannedBatch.target`)
  * @param reprocessOf the batch whose files it reads again (`PlannedBatch.reprocessOf`)
+ * @param inputs the versions of Bronze that it read, for a batch of Silver that is committed
+ *   (discovery §6.4, ADR-0028 §2); none, for any other
  */
 final case class BatchRecord(
     id: BatchId,
@@ -96,7 +98,8 @@ final case class BatchRecord(
     committedAt: Option[Instant],
     outputs: Option[Vector[BatchOutput]],
     abandoned: Option[BatchAbandonment],
-    reprocessOf: Option[BatchSeq] = None
+    reprocessOf: Option[BatchSeq] = None,
+    inputs: Option[Json] = None
 )
 
 /**

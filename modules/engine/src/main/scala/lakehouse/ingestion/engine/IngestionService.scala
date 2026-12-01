@@ -246,8 +246,19 @@ final class IngestionService(
    *   with no run to tell; and a fatal error of the JVM, which leaves the run as a process that
    *   died leaves it
    */
-  def run(source: Source, config: ConfigVersion, horizon: Option[Json] = None): Outcome = {
-    val sequence = LayerSequence.bronze(connectors.bind(source))
+  def run(source: Source, config: ConfigVersion, horizon: Option[Json] = None): Outcome =
+    run(LayerSequence.bronze(connectors.bind(source)), config, horizon)
+
+  /**
+   * Runs once the regular sequence of a source in the layer of `sequence`: what `run` of a
+   * source does for Bronze, for a layer that says itself. The layer is never one that is
+   * assumed.
+   *
+   * @param sequence what the run reads and how it writes, with its source
+   * @param horizon as for a run into Bronze
+   */
+  def run(sequence: LayerSequence, config: ConfigVersion, horizon: Option[Json]): Outcome = {
+    val source = sequence.source
     val start = RunStart(
       RunId.generate(),
       source.id,
@@ -847,11 +858,7 @@ final class IngestionService(
               "planned, read or written, and a batch that a run left planned is as it was. " +
               "The configuration that the state of the source was last advanced with is in " +
               s"control.config_snapshot, under the hash ${last.hash}: give the source that " +
-              "one, and run it again. To go on under the new one, an operator resets the " +
-              "state of the source with reset-state and a reason, setting its watermark " +
-              "(--watermark), forgetting it (--forget-watermark) or keeping it " +
-              "(--keep-watermark); its configuration is then the one that later runs are " +
-              "compared with"
+              s"one, and run it again${sequence.otherWayOn}"
           )
       }
 
@@ -903,7 +910,7 @@ final class IngestionService(
             s"$planned, and the configuration of ${source.id} has its table at ${table.uri} " +
             "now. A batch is finished in the table that it was planned for, where its rows " +
             "may be already: in another it would be written a second time. Nothing was read " +
-            "or written. Give the source the table that it had (targets.bronze.table, and " +
+            s"or written. Give the source the table that it had (${sequence.tableField}, and " +
             "the lake of the profile) and run it again"
         )
       }
@@ -952,7 +959,8 @@ final class IngestionService(
           outputs,
           retried.into(read),
           progress.files,
-          last
+          last,
+          progress.inputs
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}, rolled forward${completed(last)}")
@@ -1047,7 +1055,7 @@ final class IngestionService(
         val written = this.written(table, batch, counted = None) {
           overItsRows(sequence.write(rowsOf(batch, readAt, read)))
         }
-        hooks.at(FaultPoint.AfterBronzeCommit, batch)
+        hooks.at(sequence.afterItsCommit, batch)
         written
       }
 
@@ -1111,7 +1119,8 @@ final class IngestionService(
           outputs,
           retried.into(written),
           progress.files,
-          last
+          last,
+          progress.inputs
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}${completed(last)}")
@@ -1147,11 +1156,16 @@ final class IngestionService(
 
       // A run that lost its lease while it read counts nothing, and writes nothing.
       leased.verify()
-      // Of what Spark keeps of the read (`ReadResult`): the files are not read again.
-      val rows = read.rows.count()
-      val unparsed = read.unparsed.fold(0L)(_.count())
+      // Of what Spark keeps of the read (`ReadResult`): the files are not read again. A read
+      // that counts itself is asked: its rows are not one for each record that it read.
+      val ofTheRead = read.counts.fold {
+        val rows = read.rows.count()
+        val unparsed = read.unparsed.fold(0L)(_.count())
+        ReadResult.Counted(rows + unparsed, rows, unparsed)
+      }(count => count())
+      val (rows, unparsed) = (ofTheRead.rows, ofTheRead.unparsed)
       val counted = RunCounts(
-        rowsRead = Some(rows + unparsed),
+        rowsRead = Some(ofTheRead.read),
         rowsWritten = Some(0L),
         rowsRejected = Some(unparsed),
         bytesRead = progress.bytes
@@ -1171,16 +1185,17 @@ final class IngestionService(
         written
       }
 
-      if (source.quality.exceededBy(rejected = unparsed, read = rows + unparsed))
+      if (source.quality.exceededBy(rejected = unparsed, read = ofTheRead.read))
         tooManyRejected(batch, withWrites(counted, apart.toSeq))
       else {
-        // A batch with no rows writes nothing to Bronze, and its table is not touched.
-        val data = Option.when(rows > 0) {
+        // A batch with no rows writes nothing to Bronze, and its table is not touched. One of
+        // Silver is a commit of its table whatever it has (`LayerSequence.writesNoRows`).
+        val data = Option.when(rows > 0 || sequence.writesNoRows) {
           leased.verify()
           val written = this.written(table, batch, counted = Some(rows)) {
             sequence.write(rowsOf(batch, readAt, read))
           }
-          hooks.at(FaultPoint.AfterBronzeCommit, batch)
+          hooks.at(sequence.afterItsCommit, batch)
           written
         }
 
@@ -1282,11 +1297,11 @@ final class IngestionService(
         leased,
         RunEnd.Failed(
           FailureClass.Data,
-          s"$rejected of the $read records of ${batch.id} were set apart, as records that could " +
-            "not be parsed or that are not as their source writes them, which is more " +
+          s"$rejected of the $read records of ${batch.id} were set apart, " +
+            s"${sequence.setApartAs}, which is more " +
             s"than the share that ${source.id} allows, ${source.quality.maxRejectedRatio} " +
             "(quality.max_rejected_ratio). The batch is not committed, and nothing of it was " +
-            s"written to Bronze: it stays planned. The records are in quarantine, at " +
+            s"written to ${sequence.named}: it stays planned. The records are in quarantine, at " +
             quarantine.uri,
           counts
         ),
