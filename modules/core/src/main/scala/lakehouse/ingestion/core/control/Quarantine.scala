@@ -86,6 +86,23 @@ object Quarantine {
      */
     val DuplicateField = "duplicate_field"
 
+    /** Those of a record that Bronze could not take. */
     val All: Seq[String] = Seq(Unparsed, TrailingText, DuplicateField)
+
+    /**
+     * A row of Bronze with a value that is no value of the type that its source declares for
+     * its column in Silver (ADR-0028 §10). The detail says each such column with its type, and
+     * no value: the record is the row of Bronze, whole.
+     */
+    val FailedCast = "failed_cast"
+
+    /**
+     * A row of Bronze with nothing in a column of its key: Silver keeps one row for each key,
+     * and this one has none. The detail names the columns.
+     */
+    val MissingKey = "missing_key"
+
+    /** Those of a row of Bronze that Silver could not take. */
+    val OfSilver: Seq[String] = Seq(FailedCast, MissingKey)
   }
 }

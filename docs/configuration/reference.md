@@ -75,7 +75,7 @@ masks:
 | `leases.ttl` | For how long a run holds the lease of its source without renewing it. A run renews it every third of this, so a run that dies leaves its source taken for this long before another may have it. A [duration](#a-duration), `10s` to `1d` | `2m` |
 | `spark.master` | `local`, `local[N]`, `local[*]`, or `spark://host:port` for a Spark Standalone cluster | required |
 | `spark.settings` | Spark settings to add, by their key. A value is text, a number or a boolean | none |
-| `masks.hmac_key` | Where the key is that the mask `hmac` hashes with: a [reference to a secret](#a-reference-to-a-secret). One key for every source of the profile, so that a value has one token wherever it is, and two tables still join by it. It is to be kept: with another key every value has another token | none, and no source has a column under `hmac` |
+| `masks.hmac_key` | Where the key is that the mask `hmac` hashes with: a [reference to a secret](#a-reference-to-a-secret). One key for every source of the profile, so that a value has one token wherever it is, and two tables still join by it. The key is the secret as it is written, as bytes of UTF-8, and 32 of them at least, which is what RFC 2104 asks of a key of this hash. It is to be kept: with another key every value has another token | none, and no source has a column under `hmac` |
 
 Rules about several fields of a profile:
 
@@ -138,7 +138,7 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 | `schema.on_type_change` | What is done with a column whose type is wider than the table's. `widen`: the column is widened, by the type widening of Delta, which the first widening of a table turns on, in a commit of its own (`delta.enableTypeWidening`). From then on a reader or a writer of the table must support the feature. A table where an operator set the property to `false` is not widened: the run fails as permanent (4). Taking the feature off (`DROP FEATURE typeWidening`) takes the property away too, and the next widening turns it on again, unless the property is set to `false` or the policy says `fail`. `fail`: the run fails as permanent (4). Under either, a narrower type is cast to the table's, and a change that is no widening fails | `fail` |
 | `schema.renames` | Columns of the source under another name in Bronze: from the name in the source to the name in Bronze. A column that the source renamed keeps writing to its column of Bronze; one under a name of the engine's, or one that a table of Delta cannot have, is given one. A rename cannot be told from a column that went and another that came, unless somebody says so. The old name is the column as the source writes it, in its form of Unicode, quoted where YAML needs it: any text of up to 255 characters, with a tab, a line feed or a carriage return, and no other character that is not written (a NUL, an escape, a bidi control, a space of no width). It takes as well the column under that name in another case, where the file or the table has no column under the old name as it is written; and the fields of a batch of JSON that are that name in any case, which are one column. Renames whose old names differ only in their case, and that would give a column two new names, fail its batch (4). The new name is a name of Bronze, and is no old name of another rename, case aside: a column is renamed once, and a swap is two renames to new names. Several old names may give one new name | none |
 | `columns.<name>.pii` | What kind of personal data the column holds: a word of the team's own, as `email` or `national_id`. `<name>` is the name of the column in Bronze, after `schema.renames`. Such a column, and one with a mask, is never rescued into `_rescued_data`, where a mask of a column does not reach it; and one that a rename gives a new name is declared under the new name too. `<name>` is matched case aside, as Delta tells columns apart: `columns.email` is said of a column `Email` | none |
-| `columns.<name>.silver.mask` | How Silver hides the column. `hmac`: the HMAC-SHA256 of the value as text, with the key of the profile (`masks.hmac_key`); the column becomes text, and the same value gives the same token, so the column still joins. `redact`: nothing is left in the column, which keeps its type | not masked |
+| `columns.<name>.silver.mask` | How Silver hides the column. `hmac`: the HMAC-SHA256, as 64 hexadecimal digits, of the value as its [type](#a-type) writes it as text, with the key of the profile (`masks.hmac_key`); the column becomes text, and the same value gives the same token, so the column still joins. It is of a column that is a text, a whole number, a decimal, a boolean or a date in Silver, which are written one way; nothing in the column stays nothing. `redact`: nothing is left in the column, which keeps its type | not masked |
 | `columns.<name>.silver.type` | The [type](#a-type) that Silver gives the column: `string`, `boolean`, `int`, `long`, `double`, `decimal(p,s)`, `date` or `timestamp` | the type that the column has in Bronze |
 | `columns.<name>.silver.format` | How the text of the column is written, for the types `date` and `timestamp`: a [format](#a-format-of-a-date-or-of-a-time), as `dd/MM/yyyy` | as ISO 8601 writes a date or a moment |
 | `quality.max_rejected_ratio` | The share of the records of a batch that may be [rejected](#records-that-are-rejected) before the batch is not committed. `0` to `1`; the share itself is allowed | `0` |
@@ -344,6 +344,26 @@ What Silver gives a column: one of `string`, `boolean`, `int` (32 bits), `long` 
 - In a mapping that is written between braces a comma parts two fields, so a decimal goes between quotes there: `{ type: "decimal(12,2)" }`.
 - A type is no type as Spark writes it, and no expression: what a value needs beyond a type and a format is a rule of whoever uses the data.
 
+**A value is of a type where it is written as the type is** ([ADR-0028](../adr/0028-the-silver-of-a-source.md) §10). A value that is there and is no value of the type of its column sets its row apart, whole, into the quarantine of Silver of its source, with each such column and its type and with no value (`failed_cast`). Nothing in a column stays nothing, and fails no cast. From a column that is text in Bronze, with any spaces around the value left out:
+
+| Type | A text is a value of it where it is |
+|---|---|
+| `string` | Any text, kept as it is, spaces and all |
+| `int`, `long` | Digits, with a sign or none, in the range of the type: `12`, `-12`, `+5`. Not `12.0`, `1e3` nor `1,000` |
+| `double` | Digits with a point or none, and an exponent or none: `1.5`, `-.5`, `1E-3`. The nearest double that there is, and never infinity nor what is no number: a number too large for a double is no value of it |
+| `decimal(p,s)` | A number written as a double is, rounded half up to the `s` digits after its point, as a database does when it takes one: `12.345` is `12.35`. One with more digits before the point than the type has is no value of it |
+| `boolean` | `true`, `t`, `yes`, `y` or `1`; `false`, `f`, `no`, `n` or `0`; in any case |
+| `date` | `2026-03-05`, or what its format says |
+| `timestamp` | `2026-03-05T10:20:30`, or with a space in place of the `T`; with a fraction of the seconds or none, to the microsecond; and with `Z` or an offset (`+02`, `+0200`, `+02:00`) or none, which is UTC. With no seconds, `2026-03-05T10:20`, and then with no offset. Or what its format says |
+
+- The digits are those of ASCII, and a value is the whole of its text: `12,5`, `1.5d`, `2026`, `2026-03-05 and more` and an hour alone are values of no type, though a cast of Spark's takes some of them.
+- From a column that has a type in Bronze, a value is given another type only where it is the same value still:
+  - a whole number, as a whole number of another size, where it is in its range; as a `double`; and as a `decimal`, where it has no more digits than the type;
+  - a number with a point, as a whole number where nothing is after its point (`12.0`, and not `12.7`), as a `double`, and as a `decimal` rounded to its scale;
+  - a date as a `timestamp`, the first moment of its day in UTC; a timestamp as a `date`, the day that it is of in UTC; a timestamp with no zone as one of UTC;
+  - and as `string`, what is written one way: a whole number, a decimal, a boolean and a date.
+- No other pair has a value: no number is a boolean, a date or a moment, a double and a timestamp are written as text in more ways than one, and a struct, an array, a map and bytes are what they are. A source that declares such a type is refused when it is run into Silver, before a row is read (4), with both types; and so is a `format` for a column that is no text in Bronze.
+
 ### A format of a date or of a time
 
 How the text of a `date` or of a `timestamp` is written, 64 characters at most: `dd/MM/yyyy`, `yyyyMMdd`, `yyyy-MM-dd HH:mm:ss`, `yyyy-MM-dd'T'HH:mm:ss.SSSXXX`, `MM/dd/yyyy hh:mm:ss a`.
@@ -363,6 +383,8 @@ How the text of a `date` or of a `timestamp` is written, 64 characters at most: 
 - The letters are those of `java.time`, which Spark reads a pattern with, and fewer of them: a format is of numbers. No name of a month, and no name of a zone, which are text of a language.
 - Anything that is no letter of ASCII is read as it is written: `-`, `/`, `:`, `.`, a space. A letter that is read as it is written goes between single quotes, as `'T'`, and so do `[`, `]`, `{`, `}` and `#`. A quote is written twice.
 - A format has a year, a month and a day, each once. An hour is written one way: `H`, or `h` with `a`.
+- A text is read by its format and by nothing else: with a format, one written as ISO 8601 writes it is no value, unless that is what the format says. A field of one letter takes one digit or two, and one of two letters takes two; a fraction takes as many digits as it has letters, or fewer; and an offset is written as its letters say (`X` is `+02`, or `+0530` where it has minutes; `XX` is `+0200`; `XXX` is `+02:00`).
+- A text with no offset is of UTC. A `date` whose format has an hour is the day of its moment in UTC: one written at `+02:00` an hour after midnight is of the day before.
 
 ### A relative path
 

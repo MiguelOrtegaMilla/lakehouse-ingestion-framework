@@ -73,6 +73,9 @@ final class QuarantineSpec extends AnyFunSuite with Matchers with EitherValues {
       "quarantined_at"
     )
     Quarantine.ErrorType.All shouldBe Seq("unparsed", "trailing_text", "duplicate_field")
+    // And those of a row of Bronze that Silver could not take (ADR-0028 §10): no name twice.
+    Quarantine.ErrorType.OfSilver shouldBe Seq("failed_cast", "missing_key")
+    Quarantine.ErrorType.All.intersect(Quarantine.ErrorType.OfSilver) shouldBe empty
   }
 
   test("the share of a batch that may be rejected is allowed whole, and no more") {

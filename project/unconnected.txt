@@ -17,3 +17,5 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
+lakehouse.ingestion.engine.silver.SilverChanges  The changes that a batch of Silver applies, made of rows of Bronze with no I/O, with what it is given: the decision of its columns (SilverSchema) and the key of hmac (MaskKey), which a command reads when it starts (P10.4). The rebuild of P10.6 and its command, `run --layer silver`, are the first to read rows for it and to write what it gives.
+lakehouse.ingestion.engine.silver.MaskKey#fingerprint  What tells the key of hmac from another, kept with what the key masked (ADR-0028 §11, P10.4). The plan of a batch of Silver and the state of its sequence have it from P10.6, where a run with a key of another is refused.
