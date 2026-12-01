@@ -210,6 +210,23 @@ final class DeltaTableTransactionsSpec
     delta.commit(newTable("counted-nowhere"), batch(returns, 1)) shouldBe None
   }
 
+  test("a commit that added no file wrote no row, and says so by its files") {
+    val table = newTable("no-file")
+    write(table, returns, batch(returns, 1), Seq("a", "b")).value shouldBe 0
+    // Rows in place of those that the table has, where there are none: Delta takes the files
+    // away, adds none, and counts no rows in the commit.
+    frame(Nil).write
+      .format("delta")
+      .mode("overwrite")
+      .option("txnAppId", batch(returns, 2).app.value)
+      .option("txnVersion", batch(returns, 2).seq.value)
+      .save(table.uri)
+    versionOf(table.uri) shouldBe 1
+    rowsOf(table) shouldBe empty
+
+    delta.commit(table, batch(returns, 2)) shouldBe Some(BatchCommit(1, Some(0)))
+  }
+
   test("a commit of a session that records no metrics has its version, and no count") {
     val table = newTable("uncounted")
     val metrics = DeltaSQLConf.DELTA_HISTORY_METRICS_ENABLED.key

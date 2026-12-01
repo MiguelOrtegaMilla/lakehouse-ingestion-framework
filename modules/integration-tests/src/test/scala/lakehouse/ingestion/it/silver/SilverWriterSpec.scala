@@ -1,0 +1,464 @@
+package lakehouse.ingestion.it.silver
+
+import java.nio.file.{Files, Path => LocalPath}
+import java.sql.Timestamp
+import java.time.Instant
+import java.util.UUID
+
+import lakehouse.ingestion.core.config.{
+  EngineColumns,
+  PathTableLocator,
+  RelativePath,
+  RootUri,
+  SourceId,
+  TableLocation
+}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.{BatchAppend, CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
+import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.logstore.coordination.WriterEpoch
+import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.{EitherValues, OptionValues}
+
+/**
+ * The writer of Silver on real tables, through the coordinated LogStore (ADR-0028 §9): what a
+ * rebuild writes of a batch, that it puts it in place of the rows of its source and of no
+ * other, that it writes it once, and what it refuses before it writes anything.
+ */
+final class SilverWriterSpec
+    extends AnyFunSuite
+    with Matchers
+    with OptionValues
+    with EitherValues
+    with CoordinatedDeltaSuite {
+
+  import SilverWriterSpec._
+
+  private lazy val lakeDirectory: LocalPath = Files.createDirectories(workDir.resolve("lake"))
+  private lazy val root = RootUri.parse(s"file://$lakeDirectory").value
+  private lazy val locator = new PathTableLocator(root)
+  private lazy val lake = new Lake(root, spark.sessionState.newHadoopConf())
+  private lazy val delta = new DeltaTableTransactions(spark)
+
+  private val orders = SourceId.parse("shop.orders").value
+  private val returns = SourceId.parse("shop.returns").value
+  private val writtenAt = Instant.parse("2026-12-01T10:15:30.123456Z")
+
+  private def table(name: String): TableLocation = locator.locate(RelativePath.parse(name).value)
+
+  private def batch(source: SourceId, seq: Long, run: RunId = RunId.generate()): SilverBatch =
+    SilverBatch(
+      run,
+      source,
+      BatchId(TxnAppId.of(source, Layer.Silver), BatchSeq.of(seq).value),
+      writtenAt
+    )
+
+  private def writerOf(batch: SilverBatch): SilverWriter =
+    new SilverWriter(lake, delta, CommitContext.forRun(batch.run.uuid))
+
+  private def rebuild(
+      table: TableLocation,
+      batch: SilverBatch,
+      changes: DataFrame,
+      partitionBy: Seq[String] = BySource
+  ): BatchAppend.Result = writerOf(batch).rebuild(table, batch, changes, partitionBy)
+
+  /** Changes of a source as `SilverChanges` gives them: a key, a value, and what a change says. */
+  private def changes(source: SourceId, rows: Change*): DataFrame = {
+    val session = spark
+    import session.implicits._
+    rows
+      .map(row => (row.id, row.amount, source.value, row.order, row.version, row.deleted))
+      .toDF(
+        "order_id",
+        "amount",
+        EngineColumns.SourceId,
+        EngineColumns.SourceOrder,
+        EngineColumns.BronzeVersion,
+        EngineColumns.IsDeleted
+      )
+  }
+
+  private def read(table: TableLocation): DataFrame = spark.read.format("delta").load(table.uri)
+
+  /** The rows of a table, by their source and their key: the value, and the batch that wrote. */
+  private def rowsOf(table: TableLocation): Seq[(String, Long, String, Long)] =
+    read(table)
+      .select(EngineColumns.SourceId, "order_id", "amount", EngineColumns.BatchSeq)
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getLong(1), row.getString(2), row.getLong(3)))
+      .sorted
+
+  private def lastCommit(table: TableLocation): Commit = {
+    val (version, actions) = DeltaLog.forTable(spark, table.uri).getChanges(0L).toSeq.last
+    Commit(
+      version,
+      actions.collect { case SetTransaction(app, seq, _) => app -> seq },
+      actions.collect { case added: AddFile => added.path },
+      actions.collect { case removed: RemoveFile => removed.path },
+      actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
+    )
+  }
+
+  private def refusal(body: => Any): RunFailedException = intercept[RunFailedException](body)
+
+  // ---------------------------------------------------------------------------------------------
+  // What a rebuild writes
+  // ---------------------------------------------------------------------------------------------
+
+  test("a rebuild makes the table that is not there, with what the engine says of every row") {
+    val target = table("silver/shop/made")
+    val first = batch(orders, 1)
+
+    val result = rebuild(
+      target,
+      first,
+      changes(orders, Change(1, "10", Some(At), 7), Change(2, "20", None, 9, deleted = true))
+    )
+
+    result shouldBe Appended(0L, 0, Some(2L))
+    // The columns of the changes, and then those that the write adds.
+    read(target).columns.toSeq shouldBe Seq(
+      "order_id",
+      "amount",
+      EngineColumns.SourceId,
+      EngineColumns.SourceOrder,
+      EngineColumns.BronzeVersion,
+      EngineColumns.IsDeleted,
+      EngineColumns.DeletedAt,
+      EngineColumns.RunId,
+      EngineColumns.BatchSeq
+    )
+    read(target).schema(EngineColumns.DeletedAt).dataType shouldBe TimestampType
+    read(target).schema(EngineColumns.RunId).dataType shouldBe StringType
+    read(target).schema(EngineColumns.BatchSeq).dataType shouldBe LongType
+    DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe BySource
+
+    val written = read(target)
+      .select(
+        "order_id",
+        EngineColumns.SourceOrder,
+        EngineColumns.BronzeVersion,
+        EngineColumns.IsDeleted,
+        EngineColumns.DeletedAt,
+        EngineColumns.RunId,
+        EngineColumns.BatchSeq
+      )
+      .collect()
+      .toSeq
+      .sortBy(_.getLong(0))
+    // A row that is live has no moment of a delete; one that is marked has that of its batch.
+    written.map(row => (row.getLong(0), Option(row.getTimestamp(1)), row.getLong(2))) shouldBe
+      Seq((1L, Some(At), 7L), (2L, None, 9L))
+    written.map(row => (row.getBoolean(3), Option(row.getTimestamp(4)))) shouldBe
+      Seq((false, None), (true, Some(Timestamp.from(writtenAt))))
+    written.map(row => (row.getString(5), row.getLong(6))).distinct shouldBe
+      Seq((first.run.toString, 1L))
+  }
+
+  test("the commit of a rebuild names its batch, as a transaction and for whoever reads it") {
+    val target = table("silver/shop/named")
+    val first = batch(orders, 3)
+    rebuild(target, first, changes(orders, Change(1, "10", None, 7)))
+
+    val commit = lastCommit(target)
+    commit.transactions shouldBe Seq("shop.orders/silver" -> 3L)
+    // What every commit of the engine says of itself: its run, its source and its batch.
+    commit.userMetadata.value shouldBe CommitMetadata(first.run, orders, first.id).text
+    commit.userMetadata.value should include(s""""run_id":"${first.run}"""")
+    commit.userMetadata.value should include(""""txn_app_id":"shop.orders/silver","batch_seq":3""")
+    delta.lastVersion(target, first.id.app) shouldBe Some(3L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // In place of the rows of its source, and of no other
+  // ---------------------------------------------------------------------------------------------
+
+  test("a rebuild takes the place of every row of its source, whatever batch wrote it") {
+    val target = table("silver/shop/in-place")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    rebuild(target, batch(orders, 2), changes(orders, Change(2, "20", None, 2)))
+    rowsOf(target) shouldBe Seq(("shop.orders", 2L, "20", 2L))
+
+    val third = rebuild(
+      target,
+      batch(orders, 3),
+      changes(orders, Change(2, "21", None, 3), Change(3, "30", None, 3))
+    )
+
+    third shouldBe Appended(2L, 0, Some(2L))
+    rowsOf(target) shouldBe Seq(("shop.orders", 2L, "21", 3L), ("shop.orders", 3L, "30", 3L))
+    // One commit: the files of before taken away, and those of the batch added.
+    val commit = lastCommit(target)
+    commit.transactions shouldBe Seq("shop.orders/silver" -> 3L)
+    commit.removed should have size 1
+    commit.added should not be empty
+  }
+
+  test("it takes no row of another source of the table, partitioned by the source or not") {
+    Seq(BySource, Seq("order_id"), Nil).foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        val target = table(s"silver/shop/beside-${UUID.randomUUID()}")
+        rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)), by)
+        rebuild(target, batch(returns, 1), changes(returns, Change(1, "70", None, 1)), by)
+
+        rebuild(target, batch(orders, 2), changes(orders, Change(1, "11", None, 2)), by)
+
+        rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L), ("shop.returns", 1L, "70", 1L))
+        DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe by
+        // Each has its sequence in the table, under numbers of its own.
+        delta.lastVersion(target, TxnAppId.of(orders, Layer.Silver)) shouldBe Some(2L)
+        delta.lastVersion(target, TxnAppId.of(returns, Layer.Silver)) shouldBe Some(1L)
+      }
+    }
+  }
+
+  test("a rebuild with no changes is a commit: of the rows taken away, or of nothing") {
+    val target = table("silver/shop/emptied")
+    // It makes the table that is not there, with the columns that its rows would have.
+    rebuild(target, batch(orders, 1), changes(orders)) shouldBe Appended(0L, 0, Some(0L))
+    read(target).columns should contain allOf ("order_id", EngineColumns.BatchSeq)
+    delta.lastVersion(target, TxnAppId.of(orders, Layer.Silver)) shouldBe Some(1L)
+
+    rebuild(target, batch(returns, 1), changes(returns, Change(1, "70", None, 1)))
+    rebuild(target, batch(orders, 2), changes(orders, Change(1, "10", None, 1)))
+    val emptied = rebuild(target, batch(orders, 3), changes(orders))
+
+    emptied shouldBe a[Appended]
+    rowsOf(target) shouldBe Seq(("shop.returns", 1L, "70", 1L))
+    val commit = lastCommit(target)
+    commit.transactions shouldBe Seq("shop.orders/silver" -> 3L)
+    (commit.added, commit.removed.size) shouldBe ((Nil, 1))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Once
+  // ---------------------------------------------------------------------------------------------
+
+  test("a batch that the table has is not written again, whoever writes it and whatever it has") {
+    val target = table("silver/shop/once")
+    val first = batch(orders, 1)
+    rebuild(target, first, changes(orders, Change(1, "10", None, 1)))
+
+    // The run that wrote it, and one that recovers it, with other rows: the table is as it was.
+    rebuild(target, first, changes(orders, Change(1, "99", None, 1))) shouldBe
+      AlreadyThere(Some(0L))
+    rebuild(target, batch(orders, 1), changes(orders, Change(9, "99", None, 1))) shouldBe
+      AlreadyThere(Some(0L))
+
+    versionOf(target.uri) shouldBe 0L
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  test("a batch is written by the run whose context the writer has, and by no other") {
+    val target = table("silver/shop/of-its-run")
+    val first = batch(orders, 1)
+    val another = new SilverWriter(lake, delta, CommitContext.forRun(UUID.randomUUID()))
+
+    an[IllegalArgumentException] should be thrownBy
+      another.rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource)
+    delta.shapeOf(target) shouldBe None
+  }
+
+  test("a run whose epoch another replaced writes nothing") {
+    val target = table("silver/shop/out-of-turn")
+    val conf = spark.sessionState.newHadoopConf()
+    val key = s"out-of-turn.${UUID.randomUUID()}/silver"
+    val lost = WriterEpoch(key, 1L)
+    WriterEpochs.announce(conf, lost) shouldBe 1L
+    val first = batch(orders, 1)
+    val zombie = new SilverWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
+    zombie.rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource) shouldBe
+      a[Appended]
+
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    val failure = intercept[Throwable](
+      zombie.rebuild(
+        target,
+        batch(orders, 2, first.run),
+        changes(orders, Change(1, "11", None, 2)),
+        BySource
+      )
+    )
+
+    causesOf(failure).collectFirst { case e: EpochNotInForceException => e.epoch } shouldBe
+      Some(lost)
+    versionOf(target.uri) shouldBe 0L
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What is refused, with nothing written
+  // ---------------------------------------------------------------------------------------------
+
+  test("a table that has other columns than those of the rows is refused, by name and type") {
+    val target = table("silver/shop/other-columns")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    val next = batch(orders, 2)
+
+    val cases = Seq(
+      changes(orders, Change(1, "11", None, 2)).withColumn("note", lit("n")) ->
+        Seq("note (STRING) is of the rows, and the table does not have it"),
+      changes(orders, Change(1, "11", None, 2)).drop("amount") ->
+        Seq("amount (STRING) is of the table, and the rows do not have it"),
+      changes(orders, Change(1, "11", None, 2))
+        .withColumn("amount", col("amount").cast("decimal(10,2)")) ->
+        Seq("amount is STRING in the table, and DECIMAL(10,2) in the rows"),
+      changes(orders, Change(1, "11", None, 2))
+        .withColumn("note", lit(1))
+        .drop("amount") ->
+        Seq(
+          "note (INT) is of the rows, and the table does not have it",
+          "amount (STRING) is of the table, and the rows do not have it"
+        )
+    )
+    cases.foreach { case (rows, said) =>
+      val refused = refusal(rebuild(target, next, rows))
+
+      refused.failure shouldBe FailureClass.Permanent
+      refused.getMessage should include(s"does not have the columns of the rows of ${next.id}")
+      refused.getMessage should include("nothing was written")
+      said.foreach(refused.getMessage should include(_))
+      refused.getMessage should include("targets.silver.columns: declared")
+    }
+
+    versionOf(target.uri) shouldBe 0L
+    delta.lastVersion(target, next.id.app) shouldBe Some(1L)
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  test("the columns of a table are those of the rows by their names, case aside, in any order") {
+    val target = table("silver/shop/same-columns")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+
+    val reordered = changes(orders, Change(1, "11", None, 2))
+      .withColumnRenamed("amount", "AMOUNT")
+      .select(
+        EngineColumns.IsDeleted,
+        "AMOUNT",
+        EngineColumns.BronzeVersion,
+        "order_id",
+        EngineColumns.SourceOrder,
+        EngineColumns.SourceId
+      )
+    rebuild(target, batch(orders, 2), reordered) shouldBe a[Appended]
+
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
+    read(target).columns.take(2).toSeq shouldBe Seq("order_id", "amount")
+  }
+
+  test("a table that is partitioned another way than the write says is refused") {
+    val target = table("silver/shop/partitioned-otherwise")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+
+    val refused = refusal(
+      rebuild(target, batch(orders, 2), changes(orders, Change(1, "11", None, 2)), Seq("order_id"))
+    )
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("nothing was written")
+    versionOf(target.uri) shouldBe 0L
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  test("changes that say nothing of what a change says are a mistake of whoever gives them") {
+    val target = table("silver/shop/not-changes")
+    val failure = the[IllegalArgumentException] thrownBy
+      rebuild(
+        target,
+        batch(orders, 1),
+        changes(orders, Change(1, "10", None, 1)).drop(EngineColumns.BronzeVersion)
+      )
+
+    failure.getMessage should include(EngineColumns.BronzeVersion)
+    delta.shapeOf(target) shouldBe None
+  }
+
+  test("a table outside the lake is refused, and nothing is written there") {
+    val outside = Files.createDirectories(workDir.resolve("elsewhere"))
+    Files.createDirectories(lakeDirectory.resolve("silver"))
+    Files.createSymbolicLink(lakeDirectory.resolve("silver/linked-out"), outside)
+    val target = table("silver/linked-out/orders")
+
+    val refused = refusal(
+      rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    )
+
+    refused.failure shouldBe FailureClass.Permanent
+    Files.list(outside).count() shouldBe 0L
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table that changes under the write
+  // ---------------------------------------------------------------------------------------------
+
+  test("a column that another writer adds after the rows were held to the table refuses them") {
+    val target = table("silver/shop/added-after-shape")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    rebuild(target, batch(returns, 1), changes(returns, Change(1, "70", None, 1)))
+
+    var shapes = 0
+    val held = batch(orders, 2)
+    val writer = new SilverWriter(
+      lake,
+      delta,
+      CommitContext.forRun(held.run.uuid),
+      afterShape = () => {
+        shapes += 1
+        // Once the rows of the first attempt are held to the table, and before its transaction
+        // starts: the window that Delta does not look at (ADR-0026).
+        if (shapes == 1)
+          spark.sql(s"ALTER TABLE delta.`${target.uri}` ADD COLUMNS (note STRING)").collect(): Unit
+      }
+    )
+
+    val refused = refusal(
+      writer.rebuild(target, held, changes(orders, Change(1, "11", None, 2)), BySource)
+    )
+
+    // Delta would take rows without the column. The LogStore refuses the commit for its base,
+    // and the rows, held to the table again, are refused for the column that they lack: the
+    // first time they were held to it, the table had no such column.
+    shapes shouldBe 1
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("note (STRING) is of the table, and the rows do not have it")
+    delta.lastVersion(target, held.id.app) shouldBe Some(1L)
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L), ("shop.returns", 1L, "70", 1L))
+  }
+}
+
+object SilverWriterSpec {
+
+  private val BySource: Seq[String] = Seq(EngineColumns.SourceId)
+
+  private val At = Timestamp.from(Instant.parse("2026-11-30T08:00:00Z"))
+
+  /** A change of a key: its value, the order of its source, its version of Bronze, its kind. */
+  final private case class Change(
+      id: Long,
+      amount: String,
+      order: Option[Timestamp],
+      version: Long,
+      deleted: Boolean = false
+  )
+
+  final private case class Commit(
+      version: Long,
+      transactions: Seq[(String, Long)],
+      added: Seq[String],
+      removed: Seq[String],
+      userMetadata: Option[String]
+  )
+}
