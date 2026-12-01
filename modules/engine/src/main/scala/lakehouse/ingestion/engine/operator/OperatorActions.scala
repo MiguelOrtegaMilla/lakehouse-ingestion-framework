@@ -11,6 +11,7 @@ import lakehouse.ingestion.core.config.{
   ConnectorKind,
   PathTableLocator,
   Profile,
+  RelativePath,
   RootUri,
   Source,
   TableLocation
@@ -131,7 +132,7 @@ final class OperatorActions(
           retried
         )
       case Some(planned) =>
-        val table = planned.target.fold(locator.locate(source.targets.bronze.table)) { uri =>
+        val table = planned.target.fold(locator.locate(tableOf(source, start.layer))) { uri =>
           TableLocation
             .stored(uri)
             .fold(
@@ -223,7 +224,7 @@ final class OperatorActions(
                     .run(ConfigSnapshots.ofState(_, source.id, start.layer))
                     .toSeq
                     .flatMap(last => ConfigVersion.breakingChanges(last.content, config))
-                    .filter(_.breaksBronze)
+                    .filter(SourceLayer.cannotFollow(_, start.layer))
                   if (leased.reset(before, watermark, retried.into(RunCounts.Nothing))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
                       s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. Its " +
@@ -274,6 +275,21 @@ final class OperatorActions(
       }
   }
 
+  /**
+   * The table of `source` in the layer of a run, for a batch that names none.
+   *
+   * @throws IllegalArgumentException for a source that has no table there, which no run is of
+   */
+  private def tableOf(source: Source, layer: Layer): RelativePath =
+    SourceLayer.table(source, layer).getOrElse {
+      throw new IllegalArgumentException(s"${source.id} has no table of $layer")
+    }
+
+  /**
+   * The run of an action. Its layer is that of the sequence that the action is on, and all
+   * that an action asks by its layer is asked by that of its run: Bronze, which is the one
+   * that there is to act on.
+   */
   private def starting(
       source: Source,
       config: ConfigVersion,
