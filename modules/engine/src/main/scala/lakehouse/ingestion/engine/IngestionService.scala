@@ -17,9 +17,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.BackfillRange
-import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{
-  BoundSource,
   ConnectorRegistry,
   PlanContext,
   Progress,
@@ -49,9 +47,14 @@ import org.apache.spark.sql.SparkSession
 import org.slf4j.LoggerFactory
 
 /**
- * One run of a source into Bronze: the protocol of ADR-0005 §3 from its lease to its commit.
+ * One run of a source into a layer: the protocol of ADR-0005 §3 from its lease to its commit.
  * It is the one place that holds the steps to each other, so that what the control plane says
  * of a batch and what its table has are never two stories.
+ *
+ * What a run reads, and how it writes its rows, are of the sequences of its source in the
+ * layer (`LayerSequence`, ADR-0028 §1); the steps are the same for every layer, and are here.
+ * Bronze is the layer that this runs, by each of `run`, `reprocess` and `backfill`, and what
+ * follows is said of it.
  *
  *  1. The lease of the source, and the run under its epoch; or `SKIPPED_LOCKED`.
  *  1. The configuration of the run, held to the one that the state of the source was last
@@ -244,18 +247,18 @@ final class IngestionService(
    *   died leaves it
    */
   def run(source: Source, config: ConfigVersion, horizon: Option[Json] = None): Outcome = {
-    val bound = connectors.bind(source)
+    val sequence = LayerSequence.bronze(connectors.bind(source))
     val start = RunStart(
       RunId.generate(),
       source.id,
-      Layer.Bronze,
+      sequence.layer,
       RunKind.Regular,
       Application.instance,
       Application.version,
       config.hash
     )
 
-    held(start, bound, config, horizon)(_.run())
+    held(start, sequence, config, horizon)(_.run())
   }
 
   /**
@@ -280,18 +283,18 @@ final class IngestionService(
       of: BatchSeq,
       request: OperatorRequest
   ): Outcome = {
-    val bound = connectors.bind(source)
+    val sequence = LayerSequence.bronze(connectors.bind(source))
     val start = RunStart(
       RunId.generate(),
       source.id,
-      Layer.Bronze,
+      sequence.layer,
       RunKind.Reprocess,
       Application.instance,
       Application.version,
       config.hash,
       Some(request)
     )
-    held(start, bound, config, None)(_.reprocess(of))
+    held(start, sequence, config, None)(_.reprocess(of))
   }
 
   /**
@@ -319,11 +322,11 @@ final class IngestionService(
       request: BackfillRequest,
       operator: OperatorRequest
   ): Outcome = {
-    val bound = connectors.bind(source)
+    val sequence = LayerSequence.bronze(connectors.bind(source))
     val start = RunStart(
       RunId.generate(),
       source.id,
-      Layer.Bronze,
+      sequence.layer,
       RunKind.Backfill,
       Application.instance,
       Application.version,
@@ -331,23 +334,25 @@ final class IngestionService(
       Some(operator),
       Some(request.id)
     )
-    held(start, bound, config, None)(_.backfill(request))
+    held(start, sequence, config, None)(_.backfill(request))
   }
 
   /**
    * Takes the lease for `start`, and does `body` with the run that holds it; a run that does not
    * get the lease is skipped. How the run ends, whatever `body` throws, is said here, for every
    * kind of run that reads a source.
+   *
+   * @param sequence what the run reads and how it writes, which is of the layer of `start`
    */
   private def held(
       start: RunStart,
-      bound: BoundSource,
+      sequence: LayerSequence,
       config: ConfigVersion,
       horizon: Option[Json]
   )(
       body: Attempt => Outcome
   ): Outcome = {
-    val source = bound.source
+    val source = sequence.source
     val retried = new RunRetries(retries, s"the run ${start.id} of ${source.id}", draw)
     opened(start, config, retried) match {
       case Left(notOpened) => notOpened
@@ -357,7 +362,7 @@ final class IngestionService(
         leased.onLost { loss =>
           jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
         }
-        val attempt = new Attempt(leased, bound, config, horizon, retried)
+        val attempt = new Attempt(leased, sequence, config, horizon, retried)
         // Tried again where the run is durable: its body, which recovers what it planned.
         try jobs.during(retried(leased.lost.isEmpty && !leased.ending)(body(attempt)))
         catch {
@@ -565,14 +570,15 @@ final class IngestionService(
   /** The steps of one run that holds its lease. */
   final private class Attempt(
       leased: LeasedRun,
-      bound: BoundSource,
+      sequence: LayerSequence,
       config: ConfigVersion,
       horizon: Option[Json],
       retried: RunRetries
   ) {
     private val start = leased.start
+    private val bound = sequence.reads
     private val source = bound.source
-    private val table = locator.locate(source.targets.bronze.table)
+    private val table = locator.locate(sequence.table)
     private val quarantineTable = Quarantine.table(source.id, start.layer)
     private val quarantine = locator.locate(quarantineTable)
 
@@ -770,7 +776,8 @@ final class IngestionService(
      */
     private def heldToItsCreation(backfill: BackfillRecord): Unit =
       database.run(ConfigSnapshots.ofBackfill(_, start.txnAppId)).foreach { created =>
-        val broken = ConfigVersion.breakingChanges(created.content, config).filter(_.breaksBronze)
+        val broken =
+          ConfigVersion.breakingChanges(created.content, config).filter(sequence.cannotFollow)
         if (broken.nonEmpty)
           throw RunFailedException.permanent(
             s"the configuration of ${source.id} changed since the run ${backfill.createdBy} " +
@@ -831,7 +838,8 @@ final class IngestionService(
      */
     private def heldToWhatWasIngested(): Unit =
       database.run(ConfigSnapshots.ofState(_, source.id, start.layer)).foreach { last =>
-        val broken = ConfigVersion.breakingChanges(last.content, config).filter(_.breaksBronze)
+        val broken =
+          ConfigVersion.breakingChanges(last.content, config).filter(sequence.cannotFollow)
         if (broken.nonEmpty)
           throw RunFailedException.permanent(
             s"the configuration of ${source.id} changed in a way that what was ingested of " +
@@ -928,7 +936,7 @@ final class IngestionService(
         BatchOutput(quarantineTable, versionOf(quarantine, batch))
       )
       val outputs = apart.toVector :+
-        BatchOutput(source.targets.bronze.table, versionOf(table, batch))
+        BatchOutput(sequence.table, versionOf(table, batch))
       // This run read nothing, which it knows. What the batch wrote, and what of it was
       // rejected, were counted by the run that did, if it got to say so: not by this one.
       val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
@@ -1037,17 +1045,7 @@ final class IngestionService(
         leased.verify()
         // The one pass over the rows. Nothing was counted, so the commit is held to nothing.
         val written = this.written(table, batch, counted = None) {
-          overItsRows {
-            new BronzeWriter(confinement, tables, commits, () => hooks.afterShape(batch))
-              .write(
-                table,
-                BronzeBatch(start.id, source.id, batch.id, readAt),
-                read.rows,
-                source.schema,
-                source.columns,
-                read.parts
-              )
-          }
+          overItsRows(sequence.write(rowsOf(batch, readAt, read)))
         }
         hooks.at(FaultPoint.AfterBronzeCommit, batch)
         written
@@ -1065,7 +1063,7 @@ final class IngestionService(
         case Some(_) => known
       }
       val outputs =
-        data.map(write => BatchOutput(source.targets.bronze.table, write.version)).toVector
+        data.map(write => BatchOutput(sequence.table, write.version)).toVector
       // What the table has of the batch is what this run read of its source: its rows, or
       // none, where the source had no first row. Not so if another writer wrote the batch.
       commit(batch, progress, outputs, withWrites(counts, data.toSeq), data)
@@ -1180,22 +1178,14 @@ final class IngestionService(
         val data = Option.when(rows > 0) {
           leased.verify()
           val written = this.written(table, batch, counted = Some(rows)) {
-            new BronzeWriter(confinement, tables, commits, () => hooks.afterShape(batch))
-              .write(
-                table,
-                BronzeBatch(start.id, source.id, batch.id, readAt),
-                read.rows,
-                source.schema,
-                source.columns,
-                read.parts
-              )
+            sequence.write(rowsOf(batch, readAt, read))
           }
           hooks.at(FaultPoint.AfterBronzeCommit, batch)
           written
         }
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
-          data.map(write => BatchOutput(source.targets.bronze.table, write.version))
+          data.map(write => BatchOutput(sequence.table, write.version))
         val counts = withWrites(
           // What the commit of the table counted, and not what the run counted before it. If
           // another writer of this sequence wrote the batch, from the same plan, its rows are
@@ -1206,6 +1196,20 @@ final class IngestionService(
         commit(batch, progress, outputs, counts, data)
       }
     }
+
+    /** The rows of a batch as the write of its sequence is given them, with what it writes by. */
+    private def rowsOf(batch: PlannedBatch, readAt: Instant, read: ReadResult): LayerSequence.Rows =
+      LayerSequence.Rows(
+        table,
+        start.id,
+        batch,
+        readAt,
+        read,
+        confinement,
+        tables,
+        commits,
+        () => hooks.afterShape(batch)
+      )
 
     /**
      * What a write of the batch to one of its tables came to.
