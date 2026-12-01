@@ -171,6 +171,8 @@ final class LeasedRun private (
    *   that it has the retries made settling it (`Settling`)
    * @param completes whether the batch is the last chunk of a backfill, which is then complete;
    *   false for the regular sequence, which is never complete
+   * @param inputs the versions of Bronze that the batch read, for a batch of Silver: they are
+   *   recorded with the batch (`ingestion_batch.input_bronze_versions`)
    * @return false if the lease is another run's: this process was a zombie, and nothing was
    *   changed. The batch is the other run's to finish, and the data that this one wrote is
    *   in the table once all the same, by the number of the batch
@@ -187,9 +189,11 @@ final class LeasedRun private (
       outputs: Seq[BatchOutput],
       counts: => RunCounts = RunCounts.Nothing,
       files: Option[FilePlan] = None,
-      completes: Boolean = false
+      completes: Boolean = false,
+      inputs: Option[Json] = None
   ): Boolean = {
     require(batch.app == start.txnAppId, s"the batch $batch is not of ${start.txnAppId}")
+    inputs.foreach(Batches.readable("input_bronze_versions", _))
     // Before the lease stops being renewed: a watermark that cannot be stored is a mistake of
     // whoever gave it, and no reason to let the lease go.
     watermark.foreach(Batches.readable("watermark", _))
@@ -236,7 +240,10 @@ final class LeasedRun private (
               "a file of its plan was taken by a batch already"
             )
         }
-        must(Batches.commit(connection, batch, start.id, outputs), "it is not a planned batch")
+        must(
+          Batches.commit(connection, batch, start.id, outputs, inputs),
+          "it is not a planned batch"
+        )
         must(
           Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
           s"the run ${start.id} is not running"

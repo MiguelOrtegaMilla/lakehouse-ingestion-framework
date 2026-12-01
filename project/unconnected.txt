@@ -17,5 +17,4 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.silver.SilverWriter  The write of a batch of Silver: its changes in place of the rows that the table has of its source (ADR-0028 §9, P10.6). The sequences of Silver call it once the service runs them, in the same part.
-lakehouse.ingestion.engine.silver.BronzeAsSource  What the sequences of a source in Silver read: Bronze, by its plan, its read and what its commit records (ADR-0028 §2, P10.6). The sequences of Silver read by it once the service runs them, in the same part.
+lakehouse.ingestion.engine.silver.SilverSequence  The sequences of a source in Silver, with what they read and how they write (ADR-0028 §1, P10.6). The command that runs a source into Silver makes them, in the same part.

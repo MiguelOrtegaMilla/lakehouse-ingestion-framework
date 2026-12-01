@@ -43,6 +43,34 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   final def cannotFollow(change: ConfigVersion.BreakingChange): Boolean =
     SourceLayer.cannotFollow(change, layer)
 
+  /** The field of the configuration of a source that names the table, as a message says it. */
+  final def tableField: String = s"targets.${layer.name}.table"
+
+  /** The layer, as a sentence names it. */
+  final def named: String = layer.name.capitalize
+
+  /**
+   * Whether a batch with no rows is written all the same. In Bronze it is not: its table is
+   * not touched, and one that is not there is not made of no row. In Silver every batch is a
+   * commit of its table, which the cursor of its sequence moves by (ADR-0028 §6).
+   */
+  def writesNoRows: Boolean
+
+  /**
+   * The point of a run that is just after the rows of a batch are in the table, and before the
+   * control plane knows (`FaultHooks`).
+   */
+  def afterItsCommit: FaultPoint
+
+  /** Why a record of a batch is set apart, as the refusal of a batch with too many says it. */
+  def setApartAs: String
+
+  /**
+   * What the refusal of a configuration that the layer cannot follow says after the way on
+   * that every layer has, the configuration of before: the other way on, or that there is none.
+   */
+  def otherWayOn: String
+
   /**
    * Leaves the rows of a batch in the table, once: under the number of the batch in its
    * sequence, which the table takes one time (ADR-0005 §3, step 5). It is the last table that
@@ -91,6 +119,21 @@ object LayerSequence {
   def bronze(reads: BoundSource): LayerSequence = new Bronze(reads)
 
   final private class Bronze(reads: BoundSource) extends LayerSequence(Layer.Bronze, reads) {
+
+    override val writesNoRows: Boolean = false
+
+    override val afterItsCommit: FaultPoint = FaultPoint.AfterBronzeCommit
+
+    override val setApartAs: String =
+      "as records that could " +
+        "not be parsed or that are not as their source writes them"
+
+    override val otherWayOn: String =
+      ". To go on under the new one, an operator resets the " +
+        "state of the source with reset-state and a reason, setting its watermark " +
+        "(--watermark), forgetting it (--forget-watermark) or keeping it " +
+        "(--keep-watermark); its configuration is then the one that later runs are " +
+        "compared with"
 
     // A writer for each write: what a test does after the shape of its rows is of its batch.
     override def write(rows: Rows): BatchAppend.Result =

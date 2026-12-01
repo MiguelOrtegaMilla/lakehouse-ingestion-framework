@@ -60,6 +60,29 @@ final class LayerSequenceSpec extends AnyFunSuite with Matchers with EitherValue
     LayerSequence.bronze(bound).table.value shouldBe "bronze/shop/orders"
   }
 
+  test("a batch of Bronze with no rows writes nothing, and its point is after its commit") {
+    val bronze = LayerSequence.bronze(bound)
+
+    bronze.writesNoRows shouldBe false
+    bronze.afterItsCommit shouldBe FaultPoint.AfterBronzeCommit
+  }
+
+  test("what a run says of Bronze is what it said before a layer said it of itself") {
+    val bronze = LayerSequence.bronze(bound)
+
+    // The words that a refusal of a run into Bronze has, whole: they are an operator's to act
+    // on, and a run into another layer has its own in their place.
+    bronze.tableField shouldBe "targets.bronze.table"
+    bronze.named shouldBe "Bronze"
+    bronze.setApartAs shouldBe
+      "as records that could not be parsed or that are not as their source writes them"
+    bronze.otherWayOn shouldBe
+      ". To go on under the new one, an operator resets the state of the source with " +
+      "reset-state and a reason, setting its watermark (--watermark), forgetting it " +
+      "(--forget-watermark) or keeping it (--keep-watermark); its configuration is then the " +
+      "one that later runs are compared with"
+  }
+
   test("they cannot follow a change that breaks Bronze, and can follow one of Silver alone") {
     val bronze = LayerSequence.bronze(bound)
 

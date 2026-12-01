@@ -60,6 +60,12 @@ object Quarantine {
   val Columns: Seq[String] =
     Seq(RunId, BatchSeq, SourceFile, ErrorTypeColumn, ErrorDetail, RawRecord, QuarantinedAt)
 
+  /**
+   * The version of the table of Bronze that brought the record: a column of the quarantine of
+   * Silver alone, whose records are rows of Bronze (ADR-0028 §10). It follows `Columns` there.
+   */
+  val BronzeVersion = "bronze_version"
+
   /** Why a record is in quarantine. The names are those of `error_type`. */
   object ErrorType {
 

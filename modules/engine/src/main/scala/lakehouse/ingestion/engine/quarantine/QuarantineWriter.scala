@@ -10,7 +10,7 @@ import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, La
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{LongType, StringType}
 
 /**
  * The records of a batch that are to be set apart.
@@ -59,7 +59,9 @@ final class QuarantineWriter(lake: Lake, tables: DeltaTableTransactions, context
   /**
    * @param unparsed the records that a read set apart (`ReadResult.unparsed`): the file of
    *   each, and its text, and why if the read says it; a record that does not say is one that
-   *   could not be parsed
+   *   could not be parsed. Records that are rows of Bronze say the version that brought each
+   *   (`_bronze_version`), which their quarantine keeps in a column more
+   *   (`Quarantine.BronzeVersion`): that of a layer whose records say none has no such column
    * @throws lakehouse.ingestion.engine.failure.RunFailedException as `BatchAppend.append`
    */
   def write(
@@ -69,20 +71,26 @@ final class QuarantineWriter(lake: Lake, tables: DeltaTableTransactions, context
   ): BatchAppend.Result = {
     def said(column: String, otherwise: Column): Column =
       if (unparsed.columns.contains(column)) col(column).cast(StringType) else otherwise
+    val ofBronze = unparsed.columns.contains(EngineColumns.BronzeVersion)
+    val version = Option.when(ofBronze)(
+      col(EngineColumns.BronzeVersion).cast(LongType).as(Quarantine.BronzeVersion)
+    )
     appends.append(
       table,
       BatchAppend.Written(batch.run, batch.source, batch.id),
       unparsed.select(
-        lit(batch.run.toString).as(Quarantine.RunId),
-        lit(batch.id.seq.value).as(Quarantine.BatchSeq),
-        col(EngineColumns.SourceFile).cast(StringType).as(Quarantine.SourceFile),
-        said(ReadResult.ErrorType, lit(Quarantine.ErrorType.Unparsed))
-          .as(Quarantine.ErrorTypeColumn),
-        said(ReadResult.ErrorDetail, lit(null).cast(StringType)).as(Quarantine.ErrorDetail),
-        col(ReadResult.Record).cast(StringType).as(Quarantine.RawRecord),
-        lit(Timestamp.from(batch.quarantinedAt)).as(Quarantine.QuarantinedAt)
+        Seq(
+          lit(batch.run.toString).as(Quarantine.RunId),
+          lit(batch.id.seq.value).as(Quarantine.BatchSeq),
+          col(EngineColumns.SourceFile).cast(StringType).as(Quarantine.SourceFile),
+          said(ReadResult.ErrorType, lit(Quarantine.ErrorType.Unparsed))
+            .as(Quarantine.ErrorTypeColumn),
+          said(ReadResult.ErrorDetail, lit(null).cast(StringType)).as(Quarantine.ErrorDetail),
+          col(ReadResult.Record).cast(StringType).as(Quarantine.RawRecord),
+          lit(Timestamp.from(batch.quarantinedAt)).as(Quarantine.QuarantinedAt)
+        ) ++ version: _*
       ),
-      QuarantineWriter.Properties
+      if (ofBronze) QuarantineWriter.PropertiesOfBronzeRows else QuarantineWriter.Properties
     )
   }
 }
@@ -106,4 +114,8 @@ object QuarantineWriter {
 
   /** What a quarantine is made with. */
   val Properties: Map[String, String] = Map(StatsColumnsProperty -> StatsColumns.mkString(","))
+
+  /** What a quarantine whose records are rows of Bronze is made with: its version is asked by. */
+  val PropertiesOfBronzeRows: Map[String, String] =
+    Map(StatsColumnsProperty -> (StatsColumns :+ Quarantine.BronzeVersion).mkString(","))
 }

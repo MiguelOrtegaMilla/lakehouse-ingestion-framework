@@ -50,10 +50,17 @@ object FaultPoint {
    */
   case object AfterBronzeCommit extends FaultPoint("AfterBronzeCommit")
 
+  /**
+   * The changes of the batch are in its table of Silver, and the control plane does not know.
+   * It is to a run into Silver what `AfterBronzeCommit` is to one into Bronze, and every batch
+   * of Silver that is written gets here: one with no changes is a commit too (ADR-0028 §6).
+   */
+  case object AfterSilverCommit extends FaultPoint("AfterSilverCommit")
+
   /** All that the batch writes is written, and its state is about to be committed. */
   case object BeforeStateCommit extends FaultPoint("BeforeStateCommit")
 
-  /** In the order a run reaches them. */
+  /** Those of a run into Bronze, in the order that it reaches them. */
   val All: Seq[FaultPoint] =
     Seq(
       AfterPlan,
