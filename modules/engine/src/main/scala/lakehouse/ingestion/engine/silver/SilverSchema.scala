@@ -12,7 +12,8 @@ import lakehouse.ingestion.core.config.{
   SchemaPolicy,
   SilverName,
   SilverType,
-  Source
+  Source,
+  Targets
 }
 import org.apache.spark.sql.types._
 
@@ -28,12 +29,15 @@ import org.apache.spark.sql.types._
  *   moment; none for a source with no watermark, whose rows the version of Bronze orders alone
  * @param deleted the column that marks a row deleted, read as the boolean, the date or the
  *   timestamp that it is in Silver; none for a source with no such column
+ * @param partitionBy the columns that the table of Silver is partitioned by, as Silver names
+ *   them, in their order: each is one of `columns`, or `_source_id`
  */
 final case class SilverSchema(
     columns: Vector[SilverSchema.Column],
     keys: Vector[String],
     order: Option[SilverSchema.Read],
-    deleted: Option[SilverSchema.Read]
+    deleted: Option[SilverSchema.Read],
+    partitionBy: Vector[String]
 ) {
 
   /** Every read of a column that may give nothing for a value: the columns, and then the two. */
@@ -92,13 +96,15 @@ object SilverSchema {
       case None =>
         Left(Vector(s"${source.id} has no table of Silver (targets.silver)"))
       case Some(silver) =>
-        val decision = new Decision(source, silver.columns, bronze)
+        val decision = new Decision(source, silver, bronze)
         if (decision.refused.nonEmpty) Left(decision.refused)
         else Right(decision.schema)
     }
 
   /** The decision of one source against one schema. */
-  final private class Decision(source: Source, takes: Columns, bronze: StructType) {
+  final private class Decision(source: Source, silver: Targets.Silver, bronze: StructType) {
+
+    private val takes: Columns = silver.columns
 
     // The columns of the source in Bronze: those of the engine are not the source's, and
     // `_rescued_data` among them never reaches Silver (ADR-0028 §10).
@@ -282,11 +288,31 @@ object SilverSchema {
       case _ => Right(None)
     }
 
+    // ---- What the table is partitioned by -----------------------------------------------------
+
+    // The configuration names a column as Bronze has it; the table has it by its name in
+    // Silver. `_source_id` is the engine's, and is in every row.
+    private val partitions: Vector[Either[String, String]] =
+      silver.partitionBy.zipWithIndex.map {
+        case (column, _) if column.value == EngineColumns.SourceId =>
+          Right(EngineColumns.SourceId)
+        case (column, index) =>
+          taken
+            .find(field => caseAside(field.name) == caseAside(column.value))
+            .map(field => SilverName.of(field.name))
+            .toRight(
+              s"targets.silver.partition_by[$index]: ${column.value} is no column that Silver " +
+                "takes of the table of Bronze of its source, and a table is partitioned by " +
+                "columns that its rows have"
+            )
+      }
+
     val refused: Vector[String] =
       noKey.toVector ++
         keyFields.collect { case Left(reason) => reason } ++
         columns.collect { case Left(reason) => reason } ++
         names ++
+        partitions.collect { case Left(reason) => reason } ++
         order.left.toSeq ++
         // A flag whose type has no cast is said once, by its column, where Silver takes it.
         deleted.left.toSeq.filterNot(columns.collect { case Left(reason) => reason }.contains)
@@ -296,7 +322,8 @@ object SilverSchema {
       columns.collect { case Right(column) => column },
       keyFields.collect { case Right(field) => field.name },
       order.toOption.flatten,
-      deleted.toOption.flatten
+      deleted.toOption.flatten,
+      partitions.collect { case Right(name) => name }
     )
   }
 

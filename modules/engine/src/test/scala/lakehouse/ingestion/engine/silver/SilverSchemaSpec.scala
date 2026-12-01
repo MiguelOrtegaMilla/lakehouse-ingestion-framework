@@ -19,7 +19,8 @@ final class SilverSchemaSpec extends AnyFunSuite with Matchers with EitherValues
       deletes: String = "",
       columns: String = "",
       renames: String = "",
-      takes: String = ""
+      takes: String = "",
+      partitionBy: String = ""
   ): Source =
     Source
       .load(
@@ -41,7 +42,8 @@ final class SilverSchemaSpec extends AnyFunSuite with Matchers with EitherValues
            |targets:
            |  bronze: { table: bronze/shop/orders }
            |  silver: { table: silver/shop/orders${if (takes.isEmpty) ""
-          else s", columns: $takes"} }
+          else s", columns: $takes"}${if (partitionBy.isEmpty) ""
+          else s", partition_by: [$partitionBy]"} }
            |""".stripMargin
       )
       .value
@@ -527,6 +529,51 @@ final class SilverSchemaSpec extends AnyFunSuite with Matchers with EitherValues
       "order_id,",
       "load.watermark.column:",
       "deletes.column:"
+    )
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What the table is partitioned by
+  // ---------------------------------------------------------------------------------------------
+
+  test("a table is partitioned by its columns as Silver names them, in their order") {
+    val schema = SilverSchema
+      .of(
+        source(keys = "OrderId, OrderDay", partitionBy = "_source_id, OrderDay"),
+        bronze("OrderId" -> LongType, "OrderDay" -> DateType, "amount" -> StringType)
+      )
+      .value
+
+    schema.partitionBy shouldBe Vector(EngineColumns.SourceId, "order_day")
+    // A table that its source does not partition is partitioned by nothing.
+    SilverSchema
+      .of(source(), bronze("order_id" -> LongType))
+      .value
+      .partitionBy shouldBe empty
+  }
+
+  test("a column of the partitioning is found by its name in Bronze, case aside") {
+    SilverSchema
+      .of(
+        source(keys = "order_id, order_day", partitionBy = "order_day"),
+        bronze("ORDER_ID" -> LongType, "Order_Day" -> DateType)
+      )
+      .value
+      .partitionBy shouldBe Vector("order_day")
+  }
+
+  test("a table is not partitioned by a column that Silver does not take of Bronze") {
+    val refused = SilverSchema
+      .of(
+        source(keys = "order_id, order_day", partitionBy = "_source_id, order_day"),
+        bronze("order_id" -> LongType)
+      )
+      .left
+      .value
+
+    refused should contain(
+      "targets.silver.partition_by[1]: order_day is no column that Silver takes of the table " +
+        "of Bronze of its source, and a table is partitioned by columns that its rows have"
     )
   }
 }
