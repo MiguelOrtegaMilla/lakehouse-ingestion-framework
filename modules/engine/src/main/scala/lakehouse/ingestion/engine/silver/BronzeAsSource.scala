@@ -62,9 +62,6 @@ import org.slf4j.LoggerFactory
  * @param versions where the rows of each run of Bronze were committed
  * @param changeData the ranges of the table of Bronze as change data: whether one can be read,
  *   and its read
- * @param plansRanges whether a range that can be read is planned as one. Until the table of Silver is
- *   merged into (P10.7 d), the sequences of a run plan none: where a range can be read, the plan
- *   is a rebuild from the cursor, with no why, as every plan from a cursor was (P10.6)
  */
 final class BronzeAsSource(
     of: Source,
@@ -72,8 +69,7 @@ final class BronzeAsSource(
     bronze: TableLocation,
     tables: DeltaTableTransactions,
     versions: BronzeVersions,
-    changeData: BronzeRanges,
-    plansRanges: Boolean
+    changeData: BronzeRanges
 ) extends BoundSource(of) {
   import BronzeAsSource._
 
@@ -99,7 +95,7 @@ final class BronzeAsSource(
     val unreadable = (from: Long, to: Long) =>
       latest.flatMap(changeData.unreadable(bronze, from, to, _))
     SilverPlan.next(state, latest.map(_.version), fingerprint, unreadable) match {
-      case Right(next) => next.map(made).map(_.json)
+      case Right(next) => next.map(_.json)
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
         throw keyIsAnother(s"the state of $sequence", ofTheState, Some(ofTheRun), "planned, read")
       case Left(SilverPlan.Refused.BronzeIsBehind(cursor, last)) =>
@@ -173,16 +169,6 @@ final class BronzeAsSource(
       unparsed = Some(asRecords(changes.setApart)),
       counts = Some(() => counted(changes.counts))
     )
-
-  /**
-   * Until the table of Silver is merged into (P10.7 d), a range that can be read is planned as a
-   * rebuild from its cursor, with no why.
-   */
-  private def made(plan: SilverPlan): SilverPlan = plan match {
-    case range: SilverPlan.Range if !plansRanges =>
-      SilverPlan.Rebuild(range.to, Some(range.from), range.hmacKey)
-    case other => other
-  }
 
   /**
    * The changes of a range, as Delta reads them, where it reads them as the batch is run: the

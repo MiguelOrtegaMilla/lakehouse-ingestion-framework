@@ -124,28 +124,22 @@ final class BronzeRangesSpec
 
   private val widen = SchemaPolicy.Default.copy(onTypeChange = OnTypeChange.Widen)
 
-  /**
-   * What the sequences of a source in Silver read.
-   *
-   * @param ranges whether a range that can be read is planned as one, as it is from P10.7 d on,
-   *   or as a rebuild from the cursor
-   */
-  private def reader(of: Source, ranges: Boolean = true): BronzeAsSource =
+  /** What the sequences of a source in Silver read. */
+  private def reader(of: Source): BronzeAsSource =
     new BronzeAsSource(
       of,
       None,
       bronze(of),
       delta,
       new BronzeVersions(spark, database),
-      new BronzeRanges(spark),
-      ranges
+      new BronzeRanges(spark)
     )
 
   /** The plan of the next batch of a sequence whose cursor is `cursor`. */
-  private def planned(of: Source, cursor: Long, ranges: Boolean = true): SilverPlan =
+  private def planned(of: Source, cursor: Long): SilverPlan =
     SilverPlan
       .of(
-        reader(of, ranges)
+        reader(of)
           .plan(PlanContext(Now, Some(SilverCursor(cursor, None).json), NothingTaken))
           .value
       )
@@ -191,14 +185,6 @@ final class BronzeRangesSpec
 
     // The changes of its versions alone, each with the version of its commit.
     changesOf(kept(source, plan)) shouldBe Seq(("2", "21", second), ("3", "30", second))
-  }
-
-  test("until Silver merges a range, one that can be read is planned as a rebuild, with no why") {
-    val source = orders()
-    val first = toBronze(source, 1, rows("1" -> "10"))
-    val second = toBronze(source, 2, rows("2" -> "20"))
-
-    planned(source, cursor = first, ranges = false) shouldBe Rebuild(second, Some(first), None)
   }
 
   test("a range of a table of fan-in has the changes of its source alone, and may have none") {

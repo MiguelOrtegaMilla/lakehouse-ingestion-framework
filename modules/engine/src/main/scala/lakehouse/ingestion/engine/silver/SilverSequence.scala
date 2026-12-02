@@ -80,9 +80,7 @@ object SilverSequence {
         new PathTableLocator(lake).locate(source.targets.bronze.table),
         new DeltaTableTransactions(spark),
         new BronzeVersions(spark, database),
-        new BronzeRanges(spark),
-        // No range until a range is merged into the table of Silver (P10.7 d).
-        plansRanges = false
+        new BronzeRanges(spark)
       )
     )
 }
