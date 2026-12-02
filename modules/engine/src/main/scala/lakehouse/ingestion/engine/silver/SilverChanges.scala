@@ -52,6 +52,14 @@ object SilverChanges {
      */
     val WithNoOrder = "with_no_order"
 
+    /**
+     * The rows of the source that were given with no version of Bronze: those of a run that
+     * whoever read them found nowhere. Each is taken as of the version before any
+     * (`BronzeVersions.BeforeAny`), so that every other image of its key is after it; a row
+     * that is set apart is counted too.
+     */
+    val WithNoVersion = "with_no_version"
+
     /** The changes: the keys of the batch. */
     val Changes = "changes"
 
@@ -81,15 +89,17 @@ object SilverChanges {
    *     the moment that its watermark column says, and none where it says nothing, which is
    *     before any (ADR-0028 §3); a delete is a row that the column of its source marks.
    *  1. '''One change for each key''': the last, by the order of the source and then by the
-   *     version of Bronze. Among changes of one order, one is taken, the same at every run: by
-   *     the file of its row and then by the row itself, as text.
+   *     version of Bronze, where a row that was given none is before any, and is written as of
+   *     the version before any. Among changes of one order, one is taken, the same at every
+   *     run: by the file of its row and then by the row itself, as text.
    *  1. '''Masks''', on the typed value: `hmac` of its text, so that a value has one text
    *     whatever its source wrote it as; `redact` leaves nothing, of the type of the column.
    *  1. '''Names''', by `SilverName`.
    *
    * @param images rows of the table of Bronze, with every column of it, and one column more
    * @param version the name of that column: the version of Bronze at which each row was
-   *   committed, as whoever read the rows found it. It is no part of the row of Bronze
+   *   committed, as whoever read the rows found it, and nothing for a row that it found none
+   *   for (`Counts.WithNoVersion`). It is no part of the row of Bronze
    * @param key the key of `hmac`, for a source with a column under it
    * @throws lakehouse.ingestion.engine.failure.RunFailedException permanent, where the session
    *   of `images` would read a text otherwise than this is tested to
@@ -146,7 +156,7 @@ object SilverChanges {
       .select(
         (if (images.columns.contains(EngineColumns.SourceFile)) inRow(EngineColumns.SourceFile)
          else lit(null).cast(StringType)).as(EngineColumns.SourceFile),
-        col("version").as(EngineColumns.BronzeVersion),
+        written("version").as(EngineColumns.BronzeVersion),
         when(isFailed, lit(Quarantine.ErrorType.FailedCast))
           .otherwise(lit(Quarantine.ErrorType.MissingKey))
           .as(ReadResult.ErrorType),
@@ -167,7 +177,8 @@ object SilverChanges {
       .partitionBy(schema.keys.map(key => typedOf(readOfKey(schema, key))): _*)
       .orderBy(
         col("order").desc_nulls_last,
-        col("version").desc,
+        // A row with no version is before any, one of the first version among them.
+        col("version").desc_nulls_last,
         inRow(EngineColumns.SourceFile, images).desc_nulls_last,
         to_json(col("row")).desc
       )
@@ -179,7 +190,7 @@ object SilverChanges {
       .withColumn(
         "chosen",
         coalesce(
-          lead(col("version"), 1).over(lastFirst) === col("version") &&
+          lead(col("version"), 1).over(lastFirst) <=> col("version") &&
             lead(col("order"), 1).over(lastFirst) <=> col("order"),
           lit(false)
         )
@@ -201,7 +212,7 @@ object SilverChanges {
         } ++ Seq(
           lit(source.value).as(EngineColumns.SourceId),
           col("order").as(EngineColumns.SourceOrder),
-          col("version").as(EngineColumns.BronzeVersion),
+          written("version").as(EngineColumns.BronzeVersion),
           col("deleted").as(EngineColumns.IsDeleted)
         ): _*
       )
@@ -211,7 +222,8 @@ object SilverChanges {
       .agg(
         count(lit(1)).as(Counts.Images),
         howMany(isFailed).as(Counts.FailedCast),
-        howMany(isMissing).as(Counts.MissingKey)
+        howMany(isMissing).as(Counts.MissingKey),
+        howMany(col("version").isNull).as(Counts.WithNoVersion)
       )
       .crossJoin(
         ranked.agg(
@@ -229,6 +241,10 @@ object SilverChanges {
     schema.columns.find(_.bronze == key).map(_.read).getOrElse {
       throw new IllegalArgumentException(s"the key $key is none of the columns that Silver takes")
     }
+
+  /** A version as a row is written with it: that before any, for a row that has none. */
+  private def written(version: String): Column =
+    coalesce(col(version), lit(BronzeVersions.BeforeAny))
 
   /** A column by its name, whatever the name has in it: a dot is of the name. */
   private def named(name: String): Column = col(quoted(name))

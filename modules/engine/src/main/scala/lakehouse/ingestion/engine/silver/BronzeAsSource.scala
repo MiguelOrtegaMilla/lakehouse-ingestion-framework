@@ -16,7 +16,7 @@ import lakehouse.ingestion.engine.connector.{
 }
 import lakehouse.ingestion.engine.delta.DeltaTableTransactions
 import lakehouse.ingestion.engine.failure.RunFailedException
-import org.apache.spark.sql.functions.{broadcast, coalesce, col, lit, to_json}
+import org.apache.spark.sql.functions.{broadcast, col, to_json}
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
 import org.slf4j.LoggerFactory
@@ -180,7 +180,10 @@ final class BronzeAsSource(
         identity
       )
 
-  /** The images, each with the version of Bronze of its run in a column of its own. */
+  /**
+   * The images, each with the version of Bronze of its run in a column of its own, and with
+   * nothing there where its run is not known.
+   */
   private def versioned(images: DataFrame, byRun: Map[String, Long], version: String): DataFrame = {
     val run = unused(RunColumn, images.columns.toSeq :+ version)
     val known = images.sparkSession
@@ -189,8 +192,9 @@ final class BronzeAsSource(
     images
       .join(broadcast(known), images(quoted(EngineColumns.RunId)) === known(run), "left")
       .select(
+        // Nothing, for a row of a run that neither the log nor the control plane knows.
         images.columns.toSeq.map(name => images(quoted(name))) :+
-          coalesce(known(version), lit(BronzeVersions.BeforeAny)).cast(LongType).as(version): _*
+          known(version).cast(LongType).as(version): _*
       )
   }
 
@@ -215,12 +219,21 @@ final class BronzeAsSource(
     val failedCast = of(SilverChanges.Counts.FailedCast)
     val missingKey = of(SilverChanges.Counts.MissingKey)
     val changes = of(SilverChanges.Counts.Changes)
+    val withNoVersion = of(SilverChanges.Counts.WithNoVersion)
+    if (withNoVersion > 0)
+      log.warn(
+        s"$withNoVersion rows of ${source.id} in its table of Bronze were written by a run " +
+          "that neither the log of the table nor the control plane knows: they are taken as " +
+          s"of the version before any (${BronzeVersions.BeforeAny}), so every other image of " +
+          "their key is after them (ADR-0028 §3)"
+      )
     log.info(
       s"the batch of $sequence read $images rows of Bronze, which are $changes changes: " +
         s"$failedCast set apart for a value that is no value of its type, $missingKey for a " +
         s"key with nothing in it, ${of(SilverChanges.Counts.WithNoOrder)} taken with nothing " +
-        s"in the watermark column, and ${of(SilverChanges.Counts.ChosenFor)} keys whose last " +
-        "change has the order of another"
+        s"in the watermark column, $withNoVersion with no version of Bronze that is known, " +
+        s"and ${of(SilverChanges.Counts.ChosenFor)} keys whose last change has the order of " +
+        "another"
     )
     ReadResult.Counted(read = images, rows = changes, unparsed = failedCast + missingKey)
   }
