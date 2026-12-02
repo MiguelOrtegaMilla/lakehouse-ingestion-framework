@@ -2,7 +2,7 @@ package lakehouse.ingestion.engine.silver
 
 import io.circe.Json
 import lakehouse.ingestion.engine.control.StoredJson
-import lakehouse.ingestion.engine.silver.SilverPlan.{Rebuild, Refused}
+import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Refused, Unreadable}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -17,6 +17,13 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
   private val ThisKey = "a1" * 32
   private val AnotherKey = "b2" * 32
 
+  /** Every range can be read as change data. */
+  private val Readable: (Long, Long) => Option[Unreadable] = (_, _) => None
+
+  /** No range is asked about: a plan that asks fails. */
+  private val NotAsked: (Long, Long) => Option[Unreadable] =
+    (from, to) => fail(s"the range from $from to $to was asked about")
+
   // ---------------------------------------------------------------------------------------------
   // As they are written down
   // ---------------------------------------------------------------------------------------------
@@ -27,6 +34,9 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
       Rebuild(to = 12, from = None, hmacKey = Some(ThisKey)),
       Rebuild(to = 12, from = Some(7), hmacKey = None),
       Rebuild(to = 9000000000L, from = Some(0), hmacKey = Some(ThisKey))
+    ) ++ Unreadable.All.map(why => Rebuild(12, Some(7), Some(ThisKey), Some(why))) ++ Seq(
+      Range(from = 7, to = 12, hmacKey = None),
+      Range(from = 0, to = 9000000000L, hmacKey = Some(ThisKey))
     )
     plans.foreach { plan =>
       SilverPlan.of(plan.json).value shouldBe plan
@@ -43,6 +53,22 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     // What a plan has none of is not written.
     Rebuild(12, None, None).json shouldBe
       Json.obj("kind" -> Json.fromString("rebuild"), "to" -> Json.fromLong(12))
+    // A rebuild from a cursor says why its range was not read, where it was asked.
+    Rebuild(12, Some(7), None, Some(Unreadable.TypeChanged)).json shouldBe Json.obj(
+      "kind" -> Json.fromString("rebuild"),
+      "to" -> Json.fromLong(12),
+      "cursor" -> Json.fromLong(7),
+      "why" -> Json.fromString("type_changed")
+    )
+    Unreadable.All.map(_.code) shouldBe
+      Seq("named_column", "change_data_off", "change_data_not_on", "type_changed", "log_cleaned")
+    // A range, by its cursor and the last version that it reads.
+    Range(7, 12, Some(ThisKey)).json shouldBe Json.obj(
+      "kind" -> Json.fromString("range"),
+      "cursor" -> Json.fromLong(7),
+      "to" -> Json.fromLong(12),
+      "hmac_key_fingerprint" -> Json.fromString(ThisKey)
+    )
   }
 
   test("a document that is no plan of this engine is none, and says why") {
@@ -51,8 +77,8 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     val rebuild = "kind" -> Json.fromString("rebuild")
 
     of("to" -> Json.fromLong(3)).left.value should include("says no kind")
-    of("kind" -> Json.fromString("range"), "to" -> Json.fromLong(3)).left.value should
-      include("of the kind 'range', which this version of the engine does not run")
+    of("kind" -> Json.fromString("merge"), "to" -> Json.fromLong(3)).left.value should
+      include("of the kind 'merge', which this version of the engine does not run")
     of(rebuild).left.value should include("says no version of Bronze")
     // A version is a number written as one: a text that reads as one is none.
     of(rebuild, "to" -> Json.fromString("3")).left.value should include("to that is no version")
@@ -69,6 +95,24 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     of(rebuild, "to" -> Json.fromLong(3), "cursor" -> Json.fromLong(3)).isLeft shouldBe true
     of(rebuild, "to" -> Json.fromLong(-1)).isLeft shouldBe true
     SilverPlan.of(Json.fromString("rebuild")).isLeft shouldBe true
+
+    // Why a rebuild is one: a reason that this engine knows, and only where it has a cursor.
+    of(
+      rebuild,
+      "to" -> Json.fromLong(3),
+      "cursor" -> Json.fromLong(1),
+      "why" -> Json.fromString("x")
+    ).left.value should include("has a why that this version of the engine does not know")
+    of(rebuild, "to" -> Json.fromLong(3), "why" -> Json.fromString("log_cleaned")).left.value should
+      include("says why with no cursor")
+
+    // A range reads from a cursor, forwards.
+    val range = "kind" -> Json.fromString("range")
+    of(range, "to" -> Json.fromLong(3)).left.value should
+      include("says no version of Bronze that it reads from (cursor)")
+    of(range, "cursor" -> Json.fromLong(1)).left.value should include("says no version of Bronze")
+    of(range, "cursor" -> Json.fromLong(3), "to" -> Json.fromLong(3)).isLeft shouldBe true
+    of(range, "cursor" -> Json.fromLong(-1), "to" -> Json.fromLong(3)).isLeft shouldBe true
   }
 
   test("the state of a sequence is its cursor and the fingerprint of the key of its last batch") {
@@ -90,6 +134,7 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
   test("the commit of a batch leaves the cursor where its plan reads to, with its fingerprint") {
     Rebuild(12, Some(7), Some(ThisKey)).cursor shouldBe SilverCursor(12, Some(ThisKey))
     Rebuild(12, None, None).cursor shouldBe SilverCursor(12, None)
+    Range(7, 12, Some(ThisKey)).cursor shouldBe SilverCursor(12, Some(ThisKey))
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -97,41 +142,57 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
   // ---------------------------------------------------------------------------------------------
 
   test("a source with no table of Bronze has nothing to make Silver of, and no batch") {
-    SilverPlan.next(state = None, head = None, hmacKey = None).value shouldBe None
+    SilverPlan.next(state = None, head = None, hmacKey = None, NotAsked).value shouldBe None
     SilverPlan
-      .next(Some(SilverCursor(3, None)), head = None, hmacKey = Some(ThisKey))
+      .next(Some(SilverCursor(3, None)), head = None, hmacKey = Some(ThisKey), NotAsked)
       .value shouldBe
       None
   }
 
   test("the first plan of a sequence, and the one after a reset, is a rebuild with no cursor") {
-    SilverPlan.next(None, Some(0), None).value.value shouldBe Rebuild(0, None, None)
-    SilverPlan.next(None, Some(12), Some(ThisKey)).value.value shouldBe
+    SilverPlan.next(None, Some(0), None, NotAsked).value.value shouldBe Rebuild(0, None, None)
+    SilverPlan.next(None, Some(12), Some(ThisKey), NotAsked).value.value shouldBe
       Rebuild(12, None, Some(ThisKey))
   }
 
   test("a sequence whose cursor is at the last version of Bronze has nothing new, and no batch") {
-    SilverPlan.next(Some(SilverCursor(12, None)), Some(12), None).value shouldBe None
+    SilverPlan.next(Some(SilverCursor(12, None)), Some(12), None, NotAsked).value shouldBe None
     // Where nothing is planned nothing is masked: a key that is another is not asked about.
     SilverPlan
-      .next(Some(SilverCursor(12, Some(ThisKey))), Some(12), Some(AnotherKey))
+      .next(Some(SilverCursor(12, Some(ThisKey))), Some(12), Some(AnotherKey), NotAsked)
       .value shouldBe
       None
   }
 
-  test("a sequence behind Bronze plans a rebuild from its cursor to the last version") {
-    SilverPlan.next(Some(SilverCursor(7, None)), Some(12), None).value.value shouldBe
-      Rebuild(12, Some(7), None)
+  test("a sequence behind Bronze plans the range from its cursor to the last version") {
+    SilverPlan.next(Some(SilverCursor(7, None)), Some(12), None, Readable).value.value shouldBe
+      Range(7, 12, None)
     SilverPlan
-      .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), Some(ThisKey))
+      .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), Some(ThisKey), Readable)
       .value
       .value shouldBe
-      Rebuild(12, Some(7), Some(ThisKey))
+      Range(7, 12, Some(ThisKey))
+  }
+
+  test("a range that cannot be read is a rebuild from the cursor, which says why") {
+    Unreadable.All.foreach { why =>
+      withClue(s"${why.code}: ") {
+        var asked = Seq.empty[(Long, Long)]
+        val unreadable = (from: Long, to: Long) => { asked :+= (from -> to); Some(why) }
+        SilverPlan
+          .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), Some(ThisKey), unreadable)
+          .value
+          .value shouldBe
+          Rebuild(12, Some(7), Some(ThisKey), Some(why))
+        // The range from the cursor to the last version, once.
+        asked shouldBe Seq(7L -> 12L)
+      }
+    }
   }
 
   test("a batch is not planned with a key that is not the one of the state of its sequence") {
     SilverPlan
-      .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), Some(AnotherKey))
+      .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), Some(AnotherKey), NotAsked)
       .left
       .value shouldBe
       Refused.KeyIsAnother(ofTheState = ThisKey, ofTheRun = AnotherKey)
@@ -139,15 +200,19 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
 
   test("a state or a run that has no fingerprint has none to be another") {
     // A source that masks from now on: the state takes the fingerprint of its next batch.
-    SilverPlan.next(Some(SilverCursor(7, None)), Some(12), Some(ThisKey)).value.value shouldBe
-      Rebuild(12, Some(7), Some(ThisKey))
+    SilverPlan
+      .next(Some(SilverCursor(7, None)), Some(12), Some(ThisKey), Readable)
+      .value
+      .value shouldBe Range(7, 12, Some(ThisKey))
     // And one that masks no more.
-    SilverPlan.next(Some(SilverCursor(7, Some(ThisKey))), Some(12), None).value.value shouldBe
-      Rebuild(12, Some(7), None)
+    SilverPlan
+      .next(Some(SilverCursor(7, Some(ThisKey))), Some(12), None, Readable)
+      .value
+      .value shouldBe Range(7, 12, None)
   }
 
   test("a cursor past the last version of Bronze is of another table, and plans nothing") {
-    SilverPlan.next(Some(SilverCursor(12, None)), Some(7), None).left.value shouldBe
+    SilverPlan.next(Some(SilverCursor(12, None)), Some(7), None, NotAsked).left.value shouldBe
       Refused.BronzeIsBehind(cursor = 12, head = 7)
   }
 }

@@ -6,18 +6,20 @@ import io.circe.Json
 import lakehouse.ingestion.core.config.{EngineColumns, Source, TableLocation}
 import lakehouse.ingestion.core.control.{Layer, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
+import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
   BoundSource,
   PlanContext,
   Progress,
   RangePlanner,
   ReadContext,
-  ReadResult
+  ReadResult,
+  SourceChangedException
 }
-import lakehouse.ingestion.engine.delta.DeltaTableTransactions
+import lakehouse.ingestion.engine.delta.{DeltaTableTransactions, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.spark.sql.functions.{broadcast, col, to_json}
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
 import org.slf4j.LoggerFactory
 
@@ -26,15 +28,25 @@ import org.slf4j.LoggerFactory
  * §2). It is to a run into Silver what the connector of a source is to a run into Bronze: it
  * plans a batch, reads it, and says what its commit records.
  *
- * '''A plan is a version of the table of Bronze''' (`SilverPlan`): the last that the table has
- * when the batch is planned, which is where the commit of the batch leaves the cursor of its
- * sequence. A sequence whose cursor is there has nothing new, and no batch.
+ * '''A plan reads up to a version of the table of Bronze''' (`SilverPlan`): the last that the
+ * table has when the batch is planned, which is where the commit of the batch leaves the cursor
+ * of its sequence. A sequence whose cursor is there has nothing new, and no batch. One behind it
+ * plans the range of the versions after its cursor, read as change data (`BronzeRanges`), where
+ * the range can be read so; where it cannot, and for the first plan of a sequence, the plan is a
+ * rebuild, which reads the table whole, and one from a cursor says why it is one.
  *
- * '''A read is the changes of the batch''' (`SilverChanges`): the rows of the source in Bronze
- * at the version of the plan, each with the version of its commit (`BronzeVersions`), made
- * into one change for each key, with the rows that Silver cannot take set apart. The rows are
- * read at the version of the plan whatever the table has by then, so a batch that is run again
- * reads what it read.
+ * '''A read is the changes of the batch''' (`SilverChanges`): the rows of the source that the
+ * plan reads, each with the version of its commit, made into one change for each key, with the
+ * rows that Silver cannot take set apart. A rebuild reads the table at the version of its plan,
+ * and has the version of each row from its run (`BronzeVersions`); a range reads the rows that
+ * its versions added, which the change data gives the version of. Either reads what it was
+ * planned to read whatever the table has by then, so a batch that is run again reads what it
+ * read. A range that can no longer be read, as Delta reads it, is given up with nothing of it
+ * written, and the next plan is a rebuild (ADR-0018, ADR-0028 §2).
+ *
+ * '''A table that has every batch rebuilt is warned of''' at every read: one whose change data
+ * an operator set off, or with a column under a name that change data takes. The engine changes
+ * neither, and Silver reads Bronze whole while the table stays so.
  *
  * '''What is refused, for good and before a row is read''' (4): a table of Bronze whose
  * columns the configuration of the source does not make into Silver (`SilverSchema`), and a
@@ -48,13 +60,20 @@ import org.slf4j.LoggerFactory
  * @param bronze the table of Bronze of the source
  * @param tables what is asked of the table of Bronze when a batch is planned: its last version
  * @param versions where the rows of each run of Bronze were committed
+ * @param changeData the ranges of the table of Bronze as change data: whether one can be read,
+ *   and its read
+ * @param plansRanges whether a range that can be read is planned as one. Until the table of Silver is
+ *   merged into (P10.7 d), the sequences of a run plan none: where a range can be read, the plan
+ *   is a rebuild from the cursor, with no why, as every plan from a cursor was (P10.6)
  */
 final class BronzeAsSource(
     of: Source,
     key: Option[MaskKey],
     bronze: TableLocation,
     tables: DeltaTableTransactions,
-    versions: BronzeVersions
+    versions: BronzeVersions,
+    changeData: BronzeRanges,
+    plansRanges: Boolean
 ) extends BoundSource(of) {
   import BronzeAsSource._
 
@@ -76,9 +95,11 @@ final class BronzeAsSource(
           identity
         )
     }
-    val head = tables.shapeOf(bronze).map(_.version)
-    SilverPlan.next(state, head, fingerprint) match {
-      case Right(next) => next.map(_.json)
+    val latest = tables.shapeOf(bronze)
+    val unreadable = (from: Long, to: Long) =>
+      latest.flatMap(changeData.unreadable(bronze, from, to, _))
+    SilverPlan.next(state, latest.map(_.version), fingerprint, unreadable) match {
+      case Right(next) => next.map(made).map(_.json)
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
         throw keyIsAnother(s"the state of $sequence", ofTheState, Some(ofTheRun), "planned, read")
       case Left(SilverPlan.Refused.BronzeIsBehind(cursor, last)) =>
@@ -104,6 +125,7 @@ final class BronzeAsSource(
     planned match {
       case rebuild: SilverPlan.Rebuild =>
         val images = imagesAt(rebuild.to, context.spark)
+        rebuild.why.foreach(told(rebuild, _, images.schema))
         val schema = schemaOf(images)
         val byRun = versions.of(bronze, of.targets.bronze.table, of.id, rebuild.to)
         if (byRun.placed > 0)
@@ -120,11 +142,103 @@ final class BronzeAsSource(
           schema,
           key
         )
-        ReadResult.Kept(
-          rows = changes.changes,
-          unparsed = Some(asRecords(changes.setApart)),
-          counts = Some(() => counted(changes.counts))
+        kept(changes)
+
+      case range: SilverPlan.Range =>
+        val read = changesOf(range)
+        val columns = read.columns.toSeq.filterNot(TableShape.ChangeDataColumns.contains)
+        val version = unused(VersionColumn, columns)
+        // The rows that the commits of the range added: the engine appends to Bronze, and takes
+        // nothing of it away.
+        val added = read.where(col(TableShape.ChangeTypeColumn) === Inserted)
+        val images = added.select(columns.map(name => added(quoted(name))): _*)
+        kept(
+          SilverChanges.of(
+            added.select(
+              columns.map(name => added(quoted(name))) :+
+                added(TableShape.CommitVersionColumn).as(version): _*
+            ),
+            version,
+            of.id,
+            schemaOf(images),
+            key
+          )
         )
+    }
+  }
+
+  private def kept(changes: SilverChanges): ReadResult.Kept =
+    ReadResult.Kept(
+      rows = changes.changes,
+      unparsed = Some(asRecords(changes.setApart)),
+      counts = Some(() => counted(changes.counts))
+    )
+
+  /**
+   * Until the table of Silver is merged into (P10.7 d), a range that can be read is planned as a
+   * rebuild from its cursor, with no why.
+   */
+  private def made(plan: SilverPlan): SilverPlan = plan match {
+    case range: SilverPlan.Range if !plansRanges =>
+      SilverPlan.Rebuild(range.to, Some(range.from), range.hmacKey)
+    case other => other
+  }
+
+  /**
+   * The changes of a range, as Delta reads them, where it reads them as the batch is run: the
+   * table may have changed since the batch was planned.
+   *
+   * @throws SourceChangedException for a range that can no longer be read
+   */
+  private def changesOf(range: SilverPlan.Range): DataFrame = {
+    val versions = s"the versions ${range.from + 1} to ${range.to}"
+    def changed(why: String): SourceChangedException =
+      new SourceChangedException(
+        s"the batch of $sequence was planned to read $versions of the table of Bronze at " +
+          s"${bronze.uri} as change data, and they can no longer be read so: $why. Nothing of " +
+          "the batch was read, and the next plan reads the table whole",
+        Seq(SourceChangedException.Changed(s"$versions of ${bronze.uri}", why))
+      )
+    val latest = tables.shapeOf(bronze).getOrElse(throw changed("the table is not there"))
+    changeData
+      .unreadable(bronze, range.from, range.to, latest)
+      .foreach(why => throw changed(why.text))
+    try changeData.changesOf(bronze, range.from, range.to)
+    catch {
+      case e: Exception if BronzeRanges.refused(e) => throw changed(firstLine(e.getMessage))
+    }
+  }
+
+  /**
+   * Says why a rebuild from a cursor reads the table whole: warned of where every batch of the
+   * sequence will, until an operator changes the table.
+   *
+   * @param schema the schema of the table as the rebuild reads it
+   */
+  private def told(
+      rebuild: SilverPlan.Rebuild,
+      why: SilverPlan.Unreadable,
+      schema: StructType
+  ): Unit = {
+    val range =
+      rebuild.from.fold("")(from => s" in place of the versions ${from + 1} to ${rebuild.to}")
+    val what =
+      s"the batch of $sequence reads the table of Bronze of ${of.id} at ${bronze.uri} whole, up " +
+        s"to its version ${rebuild.to},$range as change data: ${why.text}"
+    why match {
+      case SilverPlan.Unreadable.NamedColumn =>
+        val named = TableShape.changeDataColumnsIn(schema).map(Text.printable)
+        log.warn(
+          s"$what (${if (named.size == 1) "the column " else "the columns "}" +
+            s"${named.mkString(", ")}). Every batch of Silver of the source reads the table " +
+            "whole while it has such a column"
+        )
+      case SilverPlan.Unreadable.ChangeDataOff =>
+        log.warn(
+          s"$what. Every batch of Silver of the source reads the table whole until change data " +
+            s"is set on for it ('${TableShape.ChangeDataProperty}' = 'true')"
+        )
+      case _ => log.info(s"$what. The batches after it read ranges")
     }
   }
 
@@ -151,6 +265,8 @@ final class BronzeAsSource(
     val first = planned match {
       // A rebuild reads the table whole, as it is at its last version.
       case _: SilverPlan.Rebuild => 0L
+      // A range, the versions after its cursor.
+      case range: SilverPlan.Range => range.from + 1
     }
     Progress(
       watermark = Some(planned.cursor.json),
@@ -167,7 +283,21 @@ final class BronzeAsSource(
   /** A table of Bronze may have a version more by the time a batch of another run is run. */
   override def wholeWhenRead(plan: Json): Boolean = false
 
-  override def failure(error: Throwable): Option[RunFailedException] = None
+  /**
+   * What Delta says of a range that it no longer reads as change data, where it says it as the
+   * rows are written: the table of Bronze was changed after the read looked at it. It is a
+   * conflict, which the run tries again within its budget, from the batch, whose read then gives
+   * it up (ADR-0022 §4).
+   */
+  override def failure(error: Throwable): Option[RunFailedException] =
+    Option.when(BronzeRanges.changedUnderTheRead(error))(
+      RunFailedException.conflict(
+        s"the table of Bronze at ${bronze.uri} was changed while a batch of $sequence read a " +
+          s"range of its versions as change data, which can no longer be read so: " +
+          s"${firstLine(error.getMessage)}. The batch is read again, and given up",
+        error
+      )
+    )
 
   /** Silver follows Bronze by its versions: a backfill of a source is into Bronze. */
   override def ranges: Option[RangePlanner] = None
@@ -288,4 +418,12 @@ object BronzeAsSource {
   }
 
   private def quoted(name: String): String = s"`${name.replace("`", "``")}`"
+
+  /** The kind of change of a row that a commit added, as the change data has it. */
+  private val Inserted = "insert"
+
+  private def firstLine(message: String): String =
+    Option(message)
+      .flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty))
+      .fold("no message")(Text.printable)
 }

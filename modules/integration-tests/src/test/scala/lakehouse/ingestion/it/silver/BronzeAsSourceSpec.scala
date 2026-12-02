@@ -15,6 +15,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
 import lakehouse.ingestion.engine.silver.{
   BronzeAsSource,
+  BronzeRanges,
   BronzeVersions,
   MaskKey,
   SilverCursor,
@@ -76,7 +77,15 @@ final class BronzeAsSourceSpec
   private val Masked = "email: { silver: { mask: hmac } }"
 
   private def reader(of: Source, key: Option[MaskKey]): BronzeAsSource =
-    new BronzeAsSource(of, key, bronze(of), delta, new BronzeVersions(spark, database))
+    new BronzeAsSource(
+      of,
+      key,
+      bronze(of),
+      delta,
+      new BronzeVersions(spark, database),
+      new BronzeRanges(spark),
+      plansRanges = false
+    )
 
   private def planned(of: Source, state: Option[SilverCursor], key: Option[MaskKey] = None) =
     reader(of, key).plan(PlanContext(Now, state.map(_.json), NothingTaken))
