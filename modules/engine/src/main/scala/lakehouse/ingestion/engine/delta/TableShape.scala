@@ -32,6 +32,23 @@ object TableShape {
    */
   val ChangeDataProperty = "delta.enableChangeDataFeed"
 
+  /**
+   * The columns that a read of the change data of a table gives besides those of the table: the
+   * kind of change, and the version and the moment of its commit. Delta does not turn change data
+   * on for a table that has a column of one of these names, nor write rows that bring one to a
+   * table that keeps it; and a column of one of them under another case would be given twice by a
+   * read of the change data, which no reader can tell apart.
+   */
+  val ChangeDataColumns: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
+
+  /**
+   * The columns of a schema that have the name of a column of change data, with case aside. A
+   * field within a column is not one: a read of change data gives its columns beside those of the
+   * table.
+   */
+  def changeDataColumnsIn(schema: StructType): Seq[String] =
+    schema.fieldNames.toSeq.filter(name => ChangeDataColumns.exists(_.equalsIgnoreCase(name)))
+
   /** What a table says of a property that is on or off. */
   sealed trait Setting
 
