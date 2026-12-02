@@ -2,18 +2,15 @@ package lakehouse.ingestion.engine.silver
 
 import java.sql.Timestamp
 import java.time.Instant
-import java.util.Locale
 
-import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
-import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit, when}
-import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
+import org.apache.spark.sql.types.TimestampType
 
 /**
  * A batch that is to be written to Silver.
@@ -37,9 +34,12 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  * its change says: its source, the order of its last change, and whether it is deleted. A row
  * that is marked deleted has the moment that its batch marked it at (`_deleted_at`).
  *
- * '''A table that has other columns than those of the rows is refused''', for good and with
- * nothing written: by its names, case aside, and by its types. The engine adds no column to a
- * table of Silver, and gives none another type.
+ * '''The rows are held to the table as it is when each attempt starts''' (`SilverTableChange`,
+ * ADR-0028 §12): a column that Bronze took is added, one that the rows do not have has nothing in
+ * them, a narrower type is cast to that of the table and a wider one widens it. A column of
+ * another type, which no widening gives, is refused, for good and with nothing written. What the
+ * rows change of the table is recorded in their commit, and is the one change that the write
+ * merges into its schema.
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
@@ -64,9 +64,10 @@ final class SilverWriter(
    * @param partitionBy the columns that the table is partitioned by, as Silver names them, if
    *   this write makes it
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
-   *   forgets its transactions; a table that has other columns than those of the changes, or
-   *   that is partitioned another way; a batch that another writer of the same sequence got
-   *   ahead of without writing it. A conflict: a table that others kept changing
+   *   forgets its transactions; a table that has a column of another type than the changes,
+   *   which no widening gives, or that is partitioned another way; a batch that another writer
+   *   of the same sequence got ahead of without writing it. A conflict: a table that others kept
+   *   changing
    */
   def rebuild(
       table: TableLocation,
@@ -92,9 +93,10 @@ final class SilverWriter(
     ) {
       case None => BatchAppend.Shaped(rows)
       case Some(schema) =>
-        val differ = differences(schema, rows.schema)
-        if (differ.nonEmpty) throw refused(table, batch, differ)
-        BatchAppend.Shaped(rows)
+        SilverTableChange.decide(schema, rows.schema) match {
+          case Left(reasons) => throw refused(table, batch, reasons)
+          case Right(shape) => BatchAppend.Shaped(shape.of(rows), shape.change)
+        }
     }
   }
 }
@@ -119,46 +121,16 @@ object SilverWriter {
       lit(batch.id.seq.value).as(EngineColumns.BatchSeq)
     )
 
-  private def keyOf(name: String): String = name.toLowerCase(Locale.ROOT)
-
-  /**
-   * What tells the columns of a table from those of the rows of a write, by name, case aside,
-   * and by type: names and types alone, with nothing in them that ends a line.
-   */
-  private[silver] def differences(table: StructType, rows: StructType): Vector[String] = {
-    def typed(of: DataType): String = Text.printable(of.sql)
-    val ofTheTable = table.fields.map(field => keyOf(field.name) -> field).toMap
-    val ofTheRows = rows.fields.map(field => keyOf(field.name) -> field).toMap
-    val notInTheTable = rows.fields.toVector.collect {
-      case field if !ofTheTable.contains(keyOf(field.name)) =>
-        s"${Text.printable(field.name)} (${typed(field.dataType)}) is of the rows, and the " +
-          "table does not have it"
-    }
-    val notInTheRows = table.fields.toVector.collect {
-      case field if !ofTheRows.contains(keyOf(field.name)) =>
-        s"${Text.printable(field.name)} (${typed(field.dataType)}) is of the table, and the " +
-          "rows do not have it"
-    }
-    val ofAnotherType = rows.fields.toVector.flatMap { field =>
-      ofTheTable.get(keyOf(field.name)).collect {
-        case there if !SchemaDecision.sameType(there.dataType, field.dataType) =>
-          s"${Text.printable(field.name)} is ${typed(there.dataType)} in the table, and " +
-            s"${typed(field.dataType)} in the rows"
-      }
-    }
-    notInTheTable ++ notInTheRows ++ ofAnotherType
-  }
-
   private def refused(
       table: TableLocation,
       batch: SilverBatch,
-      differ: Vector[String]
+      reasons: Vector[String]
   ): RunFailedException =
     RunFailedException.permanent(
-      s"the table at ${table.uri} does not have the columns of the rows of ${batch.id}, and " +
-        s"nothing was written: ${differ.mkString("; ")}. The batch stays planned. The engine " +
-        "adds no column to a table of Silver, and gives none another type. A column that " +
-        "Bronze took after the table was made is left out where Silver takes the columns " +
-        "that are declared, and that one is not (targets.silver.columns: declared)"
+      s"the table at ${table.uri} does not take the rows of ${batch.id}, and nothing was " +
+        s"written: ${reasons.mkString("; ")}. The batch stays planned. The engine gives a column " +
+        "of Silver no type that is no widening of the one it has. A column that Bronze took " +
+        "under another type is left out where Silver takes the columns that are declared, and " +
+        "that one is not (targets.silver.columns: declared)"
     )
 }

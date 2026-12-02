@@ -126,7 +126,8 @@ The rows read are those of Bronze, and the rows written one for each key.
 - **What a run into Silver is refused for (4)**, with nothing written:
   - a configuration that changed in a way that Silver cannot follow, as its keys, the type or the mask of a column, or its table (the [reference](../configuration/reference.md#the-version-of-a-configuration) has them all). The one way on is the configuration that the source had, which the refusal names by its hash: no command resets what Silver has of a source yet;
   - a table of Bronze that the configuration does not make into Silver: a key that the table does not have, a type that its column cannot be given, two columns that come to one name. The refusal says each;
-  - a table of Silver that has other columns than those of its rows, as one made before Bronze took a column: the engine adds no column to a table of Silver yet. Where Silver takes the columns that are declared (`targets.silver.columns: declared`) and the new one is not, it is left out.
+  - a column of the table of Silver that its rows have under another type, which no widening gives, as a text that Bronze has as a number, or a struct that Bronze gave a field more. Where Silver takes the columns that are declared (`targets.silver.columns: declared`) and that one is not, it is left out.
+- **Silver follows what Bronze took** (from P10.7): a column that Bronze takes after the table of Silver was made is added to it by the next run, in the commit of its rows, with nothing in the rows of before and in those of the other sources of the table; a column that the rows of a source do not have has nothing in them; a narrower type is cast to the one of the table; and a wider one widens it, with type widening turned on first, as in Bronze.
 
 `SilverRunCommandSpec` runs the two commands as an orchestrator and an operator do; `SilverRebuildSpec`, a run into Silver at each point where it may die.
 

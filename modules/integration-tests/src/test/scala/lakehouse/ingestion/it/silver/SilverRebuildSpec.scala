@@ -220,6 +220,23 @@ final class SilverRebuildSpec
       Json.obj("from" -> Json.fromLong(0), "to" -> Json.fromLong(second))
   }
 
+  test("a column that Bronze takes after Silver was made is added to Silver by its next run") {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    spark.read.format("delta").load(silver(source).uri).columns should not contain "note"
+
+    // A file of the source with a column more: Bronze takes it, under its policy (add).
+    val second = toBronze(source, "b.csv", "id,amount,note\n2,20,n\n", anHourAgo.plusSeconds(60))
+    ingested(toSilver(source))
+
+    silverRows(source, "note").map { case (id, note, version, _) =>
+      (id, Option(note), version)
+    } shouldBe
+      Seq(("1", None, first), ("2", Some("n"), second))
+    silverRows(source) shouldBe Seq(("1", "10", first, 2L), ("2", "20", second, 2L))
+  }
+
   test("a batch with no changes is a commit of its table, which its cursor moves by") {
     // A table of Bronze that another source wrote, and that has no row of this one.
     val shared = s"bronze/shared/${newSourceId().value.replace('.', '_')}"
