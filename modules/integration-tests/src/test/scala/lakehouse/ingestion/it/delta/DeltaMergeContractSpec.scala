@@ -38,6 +38,12 @@ import org.scalatest.matchers.should.Matchers
  * (`DeltaTableTransactions`), so a `MERGE` that left none in the log of its table, or the one
  * of another session, would leave nothing to ask.
  *
+ * Nor has it an option for what its commit says of itself (`userMetadata`), which is a setting
+ * of its session too, and stays in it as the transaction does. And its commit counts the rows
+ * that it added and those that it changed apart from those that it wrote again as they were,
+ * which are every row of a file with a row that it was given, where it has a clause for the
+ * rows that the table does not have.
+ *
  * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are: they test
  * Delta, and no code of the engine is in them. Each table is one of rows of two sources, by
  * `_source_id`, which it is partitioned by, as a table of Silver that several sources write
@@ -312,6 +318,122 @@ final class DeltaMergeContractSpec
     upsert(altering, path, Seq((Orders, 5, "e")))
     lastCommit(path).version shouldBe 4L
     lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 2L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What the commit of a MERGE says of itself
+  // ---------------------------------------------------------------------------------------------
+
+  test("the commit of a MERGE counts the rows that it added and those that it changed") {
+    // Three rows of a source in one file, so that what is written again of it is known.
+    val path = madeInOneFile("counted", (Orders, 1, "a"), (Orders, 2, "b"), (Orders, 3, "c"))
+
+    // One row that is changed, one that the table has and that the clause does not let through,
+    // and one that the table does not have.
+    guarded(
+      sessionOf(OrdersSilver -> 1L),
+      path,
+      Seq((Orders, 2, "b2"), (Orders, 3, Kept), (Orders, 4, "d"))
+    )
+    val commit = lastCommit(path)
+    commit.operation shouldBe Some("MERGE")
+    commit.metric("numTargetRowsInserted") shouldBe Some(1L)
+    commit.metric("numTargetRowsUpdated") shouldBe Some(1L)
+    // The file is written again whole: the two rows that are as they were are counted with
+    // those that the MERGE wrote, and apart.
+    commit.metric("numTargetRowsCopied") shouldBe Some(2L)
+    commit.metric("numOutputRows") shouldBe Some(4L)
+    rowsOf(path) shouldBe Seq(
+      (Orders, 1, "a"),
+      (Orders, 2, "b2"),
+      (Orders, 3, "c"),
+      (Orders, 4, "d")
+    )
+
+    // With no row to merge: a commit with no file, which counts none.
+    guarded(sessionOf(OrdersSilver -> 2L), path, Nil)
+    val empty = lastCommit(path)
+    empty.version shouldBe 2L
+    (empty.added, empty.removed) shouldBe ((Nil, Nil))
+    empty.metric("numTargetRowsInserted") shouldBe Some(0L)
+    empty.metric("numTargetRowsUpdated") shouldBe Some(0L)
+    empty.metric("numOutputRows") shouldBe Some(0L)
+  }
+
+  test("a MERGE that may add rows writes again the file of a row that it does not change") {
+    val path = madeInOneFile("written-again", (Orders, 1, "a"), (Orders, 2, "b"))
+    val before = filesOf(path, Orders)
+
+    // Rows that the table has, and that the clause lets none of through.
+    guarded(sessionOf(OrdersSilver -> 1L), path, Seq((Orders, 1, Kept), (Orders, 2, Kept)))
+    val commit = lastCommit(path)
+    commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+    commit.metric("numTargetRowsInserted") shouldBe Some(0L)
+    commit.metric("numTargetRowsUpdated") shouldBe Some(0L)
+    rowsOf(path) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b"))
+    // The rows are as they were, in files that are not.
+    commit.removed shouldBe before
+    commit.added should have size 1
+    commit.metric("numTargetRowsCopied") shouldBe Some(2L)
+    commit.metric("numOutputRows") shouldBe Some(2L)
+  }
+
+  test("the commit of a MERGE says what its session says, and so does every commit after it") {
+    DeltaSQLConf.DELTA_USER_METADATA.key shouldBe UserMetadata
+
+    val path = made("says", (Orders, 1, "a"))
+    val session = sessionOf(OrdersSilver -> 1L)
+    session.conf.getOption(UserMetadata) shouldBe None
+    session.conf.set(UserMetadata, "of the batch 1")
+
+    upsert(session, path, Seq((Orders, 1, "a1")))
+    lastCommit(path).version shouldBe 1L
+    lastCommit(path).userMetadata shouldBe Some("of the batch 1")
+    lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+
+    // A commit of the transaction alone says it too.
+    session.conf.set(TxnVersion, "2")
+    session.conf.set(UserMetadata, "of the batch 2")
+    upsert(session, path, Nil)
+    lastCommit(path).version shouldBe 2L
+    lastCommit(path).userMetadata shouldBe Some("of the batch 2")
+    (lastCommit(path).added, lastCommit(path).removed) shouldBe ((Nil, Nil))
+
+    // It stays in the session, and a commit of anything else there says it: of an append by a
+    // writer that says nothing of its own, and of a statement that changes the table.
+    session.conf.getOption(UserMetadata) shouldBe Some("of the batch 2")
+    append(session, path, Seq((Orders, 2, "b")), Some(ReturnsSilver -> 1L))
+    lastCommit(path).version shouldBe 3L
+    lastCommit(path).userMetadata shouldBe Some("of the batch 2")
+    session.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('lakehouse.x' = 'y')").collect()
+    lastCommit(path).version shouldBe 4L
+    lastCommit(path).userMetadata shouldBe Some("of the batch 2")
+
+    // A writer that says its own has its own in its commit.
+    import session.implicits._
+    Seq((Orders, 3, "c"))
+      .toDF(Columns: _*)
+      .write
+      .format("delta")
+      .mode("append")
+      .option("txnAppId", ReturnsSilver)
+      .option("txnVersion", 2L)
+      .option("userMetadata", "of the writer")
+      .save(path)
+    lastCommit(path).version shouldBe 5L
+    lastCommit(path).userMetadata shouldBe Some("of the writer")
+
+    // Taken off the session, the commits after it say nothing.
+    session.conf.unset(UserMetadata)
+    session.conf.set(TxnVersion, "3")
+    upsert(session, path, Seq((Orders, 1, "a3")))
+    lastCommit(path).version shouldBe 6L
+    lastCommit(path).userMetadata shouldBe None
+
+    // Nor does a MERGE of a session that was told nothing.
+    upsert(sessionOf(OrdersSilver -> 4L), path, Seq((Orders, 1, "a4")))
+    lastCommit(path).version shouldBe 7L
+    lastCommit(path).userMetadata shouldBe None
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -842,6 +964,35 @@ final class DeltaMergeContractSpec
     path
   }
 
+  /** A table of rows of one source that are all in one file. */
+  private def madeInOneFile(name: String, rows: Image*): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    val session = spark
+    import session.implicits._
+    rows.toDF(Columns: _*).coalesce(1).write.format("delta").partitionBy(Source).save(path)
+    filesOf(path, rows.head._1) should have size 1
+    path
+  }
+
+  /**
+   * A `MERGE` of rows of orders into a table, in a session, with a clause for the rows that the
+   * table has and one for those that it does not: a row that the table has is the one given
+   * from then on, unless the one given has the value `Kept`.
+   */
+  private def guarded(session: SparkSession, path: String, rows: Seq[Image]): Unit = {
+    import session.implicits._
+    DeltaTable
+      .forPath(session, path)
+      .as("t")
+      .merge(rows.toDF(Columns: _*).as("s"), OfOrders)
+      .whenMatched(s"s.v <> '$Kept'")
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+  }
+
   /** A session of its own that names a transaction, as the run that writes a batch has. */
   private def sessionOf(transaction: (String, Long)): SparkSession = {
     val session = spark.newSession()
@@ -988,6 +1139,9 @@ object DeltaMergeContractSpec {
   private val TxnVersion = "spark.databricks.delta.write.txnVersion"
   private val AutoReset = "spark.databricks.delta.write.txnVersion.autoReset.enabled"
 
+  /** The setting of a session that says what its commits say of themselves (`userMetadata`). */
+  private val UserMetadata = "spark.databricks.delta.commitInfo.userMetadata"
+
   /** Two sources that write one table, and the sequences of their batches of Silver. */
   private val Orders = "shop.orders"
   private val Returns = "shop.returns"
@@ -1010,6 +1164,9 @@ object DeltaMergeContractSpec {
   /** The value of a row that a MERGE marked as not among the rows that it was given. */
   private val Gone = "gone"
 
+  /** The value of a row given to a MERGE that its clause does not let through (`guarded`). */
+  private val Kept = "kept"
+
   private def imagesOf(rows: DataFrame): Seq[Image] =
     rows
       .select(Source, "id", "v")
@@ -1030,5 +1187,17 @@ object DeltaMergeContractSpec {
     def removed: Seq[String] = actions.collect { case r: RemoveFile => r.path }
     def operation: Option[String] = actions.collectFirst { case c: CommitInfo => c.operation }
     def metadata: Seq[Metadata] = actions.collect { case m: Metadata => m }
+
+    /** What the commit says of itself, as the session or the writer of it told it to. */
+    def userMetadata: Option[String] =
+      actions.collectFirst { case c: CommitInfo => c.userMetadata }.flatten
+
+    /** A count of what the operation of the commit did, by its name; none, if it has none. */
+    def metric(name: String): Option[Long] =
+      actions
+        .collectFirst { case c: CommitInfo => c.operationMetrics }
+        .flatten
+        .flatMap(_.get(name))
+        .flatMap(_.toLongOption)
   }
 }
