@@ -40,6 +40,13 @@ final case class SilverSchema(
     partitionBy: Vector[String]
 ) {
 
+  /** The columns of the key, as Silver names them, in the order of `keys`. */
+  def keyNames: Vector[String] = keys.map { key =>
+    columns.collectFirst { case column if column.bronze == key => column.name }.getOrElse {
+      throw new IllegalStateException(s"the key $key is none of the columns that Silver takes")
+    }
+  }
+
   /** Every read of a column that may give nothing for a value: the columns, and then the two. */
   def reads: Vector[SilverSchema.Read] =
     (columns.map(_.read) ++ order ++ deleted).distinct

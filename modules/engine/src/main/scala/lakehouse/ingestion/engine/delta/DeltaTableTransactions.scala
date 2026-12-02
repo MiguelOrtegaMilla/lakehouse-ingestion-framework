@@ -32,7 +32,10 @@ import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
  * unless the session says not to, which a session of the engine never does
  * (`Profile.EngineSpark.CommitMetrics`). It is the count of the write itself, made where the
  * rows were written: a batch that is read from its source while it is written has no other,
- * and one that was counted before has a second count to be held against the first.
+ * and one that was counted before has a second count to be held against the first. A `MERGE`
+ * counts there every row that it wrote, those of a file that it wrote again as they were among
+ * them: what it put in the table is the rows that it added and those that it changed, which its
+ * commit counts apart (`numTargetRowsInserted`, `numTargetRowsUpdated`).
  *
  * '''What is used of Delta that is not its API''' (discovery §5, R3). Delta shows neither
  * answer through a public method, so its own classes are asked, in this file and in no other:
@@ -45,7 +48,7 @@ import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
  *  - `DeltaLog.minSetTransactionRetentionInterval`, whether a table forgets its transactions.
  *
  * What is assumed of them is pinned by tests of Delta alone, with no code of the engine in
- * them (`DeltaSetTransactionContractSpec`, `DeltaAppendContractSpec`): an upgrade of Delta
+ * them (`DeltaSetTransactionContractSpec`, `DeltaAppendContractSpec`, `DeltaMergeContractSpec`): an upgrade of Delta
  * that changes one fails there, by the name of the assumption, or does not compile here.
  *
  * '''Two things that a table must keep for the answers to hold.'''
@@ -240,6 +243,15 @@ object DeltaTableTransactions {
   private val FilesWritten = "numFiles"
 
   /**
+   * The metrics of a `MERGE` that count the rows that it added to the table, and those of the
+   * table that it changed. Its `numOutputRows` counts with them the rows that it wrote again as
+   * they were: every other row of a file with a row that it was given
+   * (`DeltaMergeContractSpec`).
+   */
+  private val RowsAdded = "numTargetRowsInserted"
+  private val RowsChanged = "numTargetRowsUpdated"
+
+  /**
    * How many rows a commit says that its write put in the table; none, if it does not say: a
    * commit of a session that records no metrics, or of a writer that goes around Delta. A count
    * that is no whole number is none as well, and is never read as another.
@@ -247,12 +259,20 @@ object DeltaTableTransactions {
    * A write that added no file put no row there, and its commit counts no rows: rows in place
    * of those of a source, where there are none (`BatchAppend.inPlaceOfItsSource`). It says so by
    * its files.
+   *
+   * A commit that counts the rows that it added and those that it changed is that of a `MERGE`,
+   * and they are what it put in the table (`BatchAppend.merged`): none, for one that changed
+   * nothing.
    */
   private def rows(actions: Seq[Action]): Option[Long] = {
     val metrics = actions.collectFirst { case info: CommitInfo => info.operationMetrics }.flatten
     def counted(metric: String): Option[Long] =
       metrics.flatMap(_.get(metric)).flatMap(_.toLongOption).filter(_ >= 0)
-    counted(RowsWritten).orElse(counted(FilesWritten).filter(_ == 0L))
+    val merged = for {
+      added <- counted(RowsAdded)
+      changed <- counted(RowsChanged)
+    } yield added + changed
+    merged.orElse(counted(RowsWritten)).orElse(counted(FilesWritten).filter(_ == 0L))
   }
 }
 

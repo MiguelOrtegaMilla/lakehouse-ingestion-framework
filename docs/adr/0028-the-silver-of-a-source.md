@@ -75,22 +75,25 @@ Pinned with no code of the engine by `DeltaMergeContractSpec`, `DeltaChangeDataC
 
 ### 5. The transaction of a `MERGE` is named just before it, and always taken off after it
 
-- **The two settings are set on the session of the run just before the `MERGE` is run, and both are taken off when it returns:** committed, skipped because the table had it, or failed. Nothing else is written in the session between the two.
+- **A `MERGE` has no option of its own.** Its transaction is named by two settings of its session, and what its commit says of itself (`userMetadata`), its batch and what its rows change of the table (§12), by a third, which every commit of the session after it would say too (P10.7).
+- **The three are set on the session of the run just before the `MERGE` is run, and all are taken off when it returns:** committed, skipped because the table had it, or failed. Nothing else is written in the session between the two.
+- **A session that has one of them when a `MERGE` is to set them is not merged in.** They are always taken off, so one that is there is of another write in the session, which is of one run and of one write of it at a time (P10.7).
 - **`txnVersion.autoReset.enabled` is not used.** It leaves half a transaction in the session, which fails the next `MERGE`.
 - **Every other write of a run names its own transaction by its options**, as since P5: the quarantine, and a rebuild.
 - **A run has a session of its own** (ADR-0005 §6, ADR-0010 §5), and the table of the `MERGE` is made from it.
-- **The test:** after a `MERGE` of the engine, and after one that fails, an append with no option in the same session leaves a commit with no transaction, and a second `MERGE` of the session under the next number is written.
+- **The test:** after a `MERGE` of the engine, and after one that fails, an append with no option in the same session leaves a commit with no transaction, which says nothing of itself, and a second `MERGE` of the session under the next number is written, and says its own batch.
 
 ### 6. Every batch of Silver is one commit of its table
 
-- **A range is one `MERGE`, whatever it holds.** Where no row of it is of the source, or no change of it is after the row that the table has, the commit is of the transaction alone, with no file. The engine does not look first whether there is anything to merge. Delta commits the transaction of a `MERGE` that changed nothing in any case (P10.1), and whether a range changes anything is not known until its rows are compared with the table.
+- **A range is one `MERGE`, whatever it holds.** Where no row of it is of the source, the commit is of the transaction alone, with no file. Where it has changes and none is after the row that the table has, no row changes, and the commit counts none. The engine does not look first whether there is anything to merge. Delta commits the transaction of a `MERGE` that changed nothing in any case (P10.1), and whether a range changes anything is not known until its rows are compared with the table.
+- **A change that is not applied still costs the file of its row.** A `MERGE` with a clause for the rows that the table does not have writes again every file with a row that it was given, changed or not (P10.7, `DeltaMergeContractSpec`): the rows are as they were, in files that are not. So what a batch writes is counted by the rows that its commit says it added or changed, and not by those that it wrote (discovery §20 has the way to bound it, with E3).
 - **So the table is asked for every batch**, as recovery asks it (ADR-0005 §3, step 2), and every batch of Silver has a version of its table: the cursor moves by a commit that is made once.
 - **Bronze stays as it is:** a batch with no rows writes nothing (P5.8), but for the whole snapshot of §8.
 - A rebuild is a commit always, since it takes rows away (§9), and so is a reconciliation that finds nothing.
 
 ### 7. Several sources of one table
 
-- **The condition of a `MERGE` names the partition of its source as a literal, `_source_id`,** where the table is partitioned by it. Its sources then write at once without meeting (P10.1).
+- **The condition of a `MERGE` names its source as a literal, `_source_id`,** in every table: the source is of the key (§3), and a `MERGE` looks at no row of another. Where the table is partitioned by it, the literal is the partition of the source, and its sources then write at once without meeting (P10.1).
 - **A table that several sources write and that is partitioned by a key alone has no such literal.** The values of a key are known only once the rows are read. The `MERGE`s of its sources meet as conflicts, which are retried (ADR-0010, ADR-0022). Such a table is valid, as since P3, and the reference says what it costs.
 - **A conflict is retried from step 2 of ADR-0005**, on a fresh snapshot, within the budget of the run. A `ConcurrentTransactionException` is not: it goes to recovery (ADR-0010 §1).
 

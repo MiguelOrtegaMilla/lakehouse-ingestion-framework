@@ -253,6 +253,16 @@ final class BronzeAsSource(
   def partitionBy(plan: Json, spark: SparkSession): Seq[String] =
     schemaOf(imagesAt(planOf(plan).to, spark)).partitionBy
 
+  /**
+   * The columns of the key of the source, as Silver names them, for the batch of a plan: what
+   * says which row of the table of Silver a change is of, with its source (ADR-0028 §3).
+   *
+   * @throws RunFailedException as `read`, for a table that the configuration does not make
+   *   into Silver
+   */
+  def keys(plan: Json, spark: SparkSession): Seq[String] =
+    schemaOf(imagesAt(planOf(plan).to, spark)).keyNames
+
   /** The table of Bronze as it was at a version: its rows are read when they are asked for. */
   private def imagesAt(version: Long, spark: SparkSession): DataFrame =
     spark.read.format("delta").option("versionAsOf", version).load(bronze.uri)
