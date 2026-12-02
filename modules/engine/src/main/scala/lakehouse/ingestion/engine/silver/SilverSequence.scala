@@ -9,9 +9,10 @@ import org.apache.spark.sql.SparkSession
 
 /**
  * The sequences of a source in Silver (ADR-0028 §1): read from what Bronze has of the source
- * (`BronzeAsSource`), and written as a rebuild, the changes of a batch in place of the rows
- * that the table has of the source (`SilverWriter`, §9). The protocol that runs them is the
- * one that runs those of Bronze (`IngestionService`).
+ * (`BronzeAsSource`), and written as their plan says (`SilverWriter`). A rebuild puts the
+ * changes of a batch in place of the rows that the table has of the source (§9), and a range
+ * of the versions of Bronze merges them into those rows (§4). The protocol that runs them is
+ * the one that runs those of Bronze (`IngestionService`).
  *
  * Every batch is a commit of its table, one with no changes too (§6): the cursor of the
  * sequence moves by a commit that is made once.
@@ -32,22 +33,24 @@ final class SilverSequence private (bronze: BronzeAsSource)
     ": it is the one way on. No command resets what Silver has of a source, so a " +
       "configuration that Silver cannot follow is not gone on under"
 
-  override def write(rows: LayerSequence.Rows): BatchAppend.Result =
+  override def write(rows: LayerSequence.Rows): BatchAppend.Result = {
+    val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
+    val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
+    val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
       case Right(_: SilverPlan.Rebuild) =>
-        new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape).rebuild(
+        writer.rebuild(
           rows.to,
-          SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+          batch,
           rows.read.rows,
-          bronze.partitionBy(rows.batch.plan, rows.read.rows.sparkSession)
+          bronze.partitionBy(rows.batch.plan, session)
         )
-      // Merged into the table from P10.7 d: until then the sequences of a run plan no range
-      // (`BronzeAsSource`), and a rebuild of a range would take rows of the source away.
-      case other =>
-        throw new IllegalStateException(
-          s"${rows.batch.id} has a plan that this version of the engine does not write: $other"
-        )
+      case Right(_: SilverPlan.Range) =>
+        writer.merge(rows.to, batch, rows.read.rows, bronze.keys(rows.batch.plan, session))
+      case Left(reason) =>
+        throw new IllegalStateException(s"the plan of ${rows.batch.id} $reason")
     }
+  }
 }
 
 object SilverSequence {

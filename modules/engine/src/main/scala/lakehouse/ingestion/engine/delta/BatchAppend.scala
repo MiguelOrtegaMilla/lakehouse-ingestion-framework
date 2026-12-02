@@ -7,6 +7,7 @@ import io.delta.exceptions.{
   MetadataChangedException,
   ProtocolChangedException
 }
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
@@ -14,15 +15,16 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.DeltaTableFeatureException
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameWriter, Row}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, DataFrameWriter, Row}
 import org.slf4j.LoggerFactory
 
 /**
  * Writes the rows of a batch to a table of the lake, once (ADR-0005 §3, steps 5 and 6): what
  * every table that a batch writes is written by, its quarantine and its data alike. The rows
  * are appended, or they take the place of those that the table has of their source (ADR-0028
- * §9).
+ * §9), or they are merged into them (ADR-0028 §4).
  *
  * '''A write that Delta makes idempotent.''' The write names its transaction, the sequence
  * of the batch as `txnAppId` and its number as `txnVersion`, and Delta records it in the commit
@@ -39,6 +41,20 @@ import org.slf4j.LoggerFactory
  * table that is not partitioned by `_source_id` it reads the files of every source, and a write
  * of another at once fails it, as a conflict that its run tries again
  * (`DeltaReplaceWhereContractSpec`).
+ *
+ * '''Rows are merged into those that the table has of their source by one `MERGE`''' (ADR-0028
+ * §4, §7): a row given takes the place of the row of its key where it is after it, and one whose
+ * key the table does not have is added. Its condition names the source as a literal, so that it
+ * looks at the rows of its source alone, and no write to those of another fails it where the
+ * table is partitioned by `_source_id`. Every column is given by its name, and Delta is left
+ * nothing to decide. With no rows it is a commit all the same, of the transaction alone. It
+ * makes no table, and widens no column.
+ *
+ * '''A `MERGE` has no option of its own.''' Its transaction, and what its commit says of itself,
+ * are settings of its session, which every commit of the session after it would take (ADR-0028
+ * §5, `DeltaMergeContractSpec`). They are set just before the `MERGE` is run, and taken off when
+ * it returns, whatever it came to. A session that has one of them when a `MERGE` is to set them
+ * is not that of one run alone, and nothing is merged in it.
  *
  * '''The commit says its batch''' (`CommitMetadata`), '''inside the context of the run'''
  * (`CommitContext`), so that the LogStore records the run in the entry of each commit and
@@ -158,6 +174,33 @@ final class BatchAppend(
       shapedAgainstTheTable = true,
       Way.InPlaceOfItsSource(partitionBy)
     )(shape)
+
+  /**
+   * Merges rows into those that the table has of the source of the batch (ADR-0028 §4): each row
+   * given is of one key, and no two of one.
+   *
+   * @param how which row of the table a row given is of, and whether it is after it
+   * @param shape as for `appendShaped`. It is the caller's to refuse a table that is not there:
+   *   a merge makes none
+   * @return `Merged`, for a batch that this write committed
+   * @throws RunFailedException as `appendShaped`
+   * @throws IllegalStateException for rows that widen a column of the table, which no merge
+   *   does, and for a session that names a transaction already
+   */
+  def merged(table: TableLocation, batch: Written, how: Merge)(
+      shape: Option[StructType] => Shaped
+  ): Result =
+    writeOf(table, batch, Map.empty, shapedAgainstTheTable = true, Way.ByMerge(how)) { against =>
+      val shaped = shape(against)
+      // Type widening is turned on for rows that widen, and a `MERGE` that is not told to evolve
+      // would cast them to the type of the table, with whatever does not fit lost.
+      if (shaped.change.widens)
+        throw new IllegalStateException(
+          s"the rows of ${batch.id} widen ${widenings(shaped.change)} of the table at " +
+            s"${table.uri}, and they are merged into it: a merge widens no column"
+        )
+      shaped
+    }
 
   /**
    * @param shapedAgainstTheTable whether the rows are shaped against the table, and the commits
@@ -299,14 +342,19 @@ final class BatchAppend(
                   s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
                 )
               }
-              Appended(
-                commit.version,
-                conflicts,
-                commit.rows,
-                shaped.change,
-                turned.typeWidening,
-                turned.changeData
-              )
+              way match {
+                case _: Way.ByMerge =>
+                  Merged(commit.version, conflicts, commit.rows, shaped.change)
+                case _: Way.ByWriter =>
+                  Appended(
+                    commit.version,
+                    conflicts,
+                    commit.rows,
+                    shaped.change,
+                    turned.typeWidening,
+                    turned.changeData
+                  )
+              }
 
             // Another writer committed under the name of this sequence while the batch was
             // written: a run that lost its lease and went on, or this one, if it is the one that
@@ -512,21 +560,25 @@ final class BatchAppend(
   ): Option[Throwable] =
     try {
       inContext(table, base) {
-        way
-          .of(shaped.rows.write.format("delta"), batch.source)
-          .option("txnAppId", batch.id.app.value)
-          .option("txnVersion", batch.id.seq.value)
-          .option(
-            CommitMetadata.WriteOption,
-            CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
-          )
-          // On only where the shape changes the table: Delta merges nothing that it did not
-          // decide, a byte or a short that it would widen to an int by itself among them.
-          .option("mergeSchema", shaped.change.changesTable.toString)
-          // Delta takes an option that is a property of a table for one of the table that the
-          // write makes, and for nothing of a table that is there.
-          .options(properties)
-          .save(table.uri)
+        way match {
+          case writer: Way.ByWriter =>
+            writer
+              .of(shaped.rows.write.format("delta"), batch.source)
+              .option("txnAppId", batch.id.app.value)
+              .option("txnVersion", batch.id.seq.value)
+              .option(
+                CommitMetadata.WriteOption,
+                CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+              )
+              // On only where the shape changes the table: Delta merges nothing that it did not
+              // decide, a byte or a short that it would widen to an int by itself among them.
+              .option("mergeSchema", shaped.change.changesTable.toString)
+              // Delta takes an option that is a property of a table for one of the table that the
+              // write makes, and for nothing of a table that is there.
+              .options(properties)
+              .save(table.uri)
+          case Way.ByMerge(how) => merge(table, batch, shaped, how)
+        }
       }
       None
     } catch {
@@ -568,6 +620,63 @@ final class BatchAppend(
           e
         )
     }
+
+  /**
+   * One `MERGE` of the rows of a batch into those that the table has of its source, in the
+   * session of the rows.
+   *
+   * '''The condition''' is the source of the batch, as a literal, and the key: the `MERGE` looks
+   * at no row of another source, and where the table is partitioned by `_source_id` it reads and
+   * writes the files of its source alone (ADR-0028 §7). The id of a source is given as a value,
+   * and is no text of SQL.
+   *
+   * '''Every column of the rows is given by its name''', to a row that is changed and to one that
+   * is added, and nothing by `*`: the rows are those of their shape, which has every column of
+   * the table. The `MERGE` is told to evolve the schema only where the shape adds a column, which
+   * is then added in the commit of the rows (ADR-0028 §12): told always, Delta would decide what
+   * the shape did not.
+   *
+   * '''The transaction and what the commit says''' are set on the session just before the
+   * `MERGE` is run, and taken off when it returns: committed, skipped because the table had it,
+   * or failed (ADR-0028 §5).
+   *
+   * @throws IllegalStateException for a session that has one of the settings already
+   */
+  private def merge(table: TableLocation, batch: Written, shaped: Shaped, how: Merge): Unit = {
+    val session = shaped.rows.sparkSession
+    def ofTheTable(name: String): Column = col(s"${Merge.Table}.${quoted(name)}")
+    def ofTheRows(name: String): Column = col(s"${Merge.Given}.${quoted(name)}")
+    val on = how.keys.foldLeft(ofTheTable(EngineColumns.SourceId) === lit(batch.source.value)) {
+      (condition, key) => condition && ofTheTable(key) === ofTheRows(key)
+    }
+    val values = shaped.rows.columns.toSeq.map(name => quoted(name) -> ofTheRows(name)).toMap
+    val clauses = DeltaTable
+      .forPath(session, table.uri)
+      .as(Merge.Table)
+      .merge(shaped.rows.as(Merge.Given), on)
+      .whenMatched(how.after)
+      .update(values)
+      .whenNotMatched()
+      .insert(values)
+    val statement = if (shaped.change.added.nonEmpty) clauses.withSchemaEvolution() else clauses
+
+    val settings = Seq(
+      TransactionApp -> batch.id.app.value,
+      TransactionVersion -> batch.id.seq.value.toString,
+      SaidByCommits -> CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+    )
+    val set = settings.map(_._1).filter(session.conf.getOption(_).nonEmpty)
+    if (set.nonEmpty)
+      throw new IllegalStateException(
+        s"the session that ${batch.id} is merged in has ${set.mkString(", ")} set, and a merge " +
+          "sets them for itself alone, and takes them off: another write is in the session, " +
+          "which is of one run, and of one write of it at a time. Nothing was merged"
+      )
+    try {
+      settings.foreach { case (setting, value) => session.conf.set(setting, value) }
+      statement.execute(): Unit
+    } finally settings.foreach { case (setting, _) => session.conf.unset(setting) }
+  }
 }
 
 object BatchAppend {
@@ -584,17 +693,54 @@ object BatchAppend {
    */
   final case class Written(run: RunId, source: SourceId, id: BatchId)
 
-  /** How the rows of a write come to be in its table. */
-  sealed private trait Way {
-
-    /** The write, told how: before anything else of it is said. */
-    def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row]
+  /**
+   * How rows are merged into those that a table has of their source.
+   *
+   * @param keys the columns that, with the source, say which row of the table a row given is of
+   * @param after whether a row given is after the row that the table has of its key, and takes
+   *   its place: a condition on the two, which names a column of the row of the table under
+   *   `Merge.Table` and one of the row given under `Merge.Given`. A row given whose key the
+   *   table does not have is added, whatever this says
+   */
+  final case class Merge(keys: Seq[String], after: Column) {
+    require(keys.nonEmpty, "rows are merged by a key")
   }
+
+  object Merge {
+
+    /** What the condition of a merge names a row of the table by. */
+    val Table = "t"
+
+    /** And a row of those given. */
+    val Given = "s"
+  }
+
+  /**
+   * The settings of a session that name the transaction of a `MERGE` of it, which are internal
+   * to Delta, and the one that says what its commits say of themselves (`userMetadata`). A
+   * `MERGE` has no option for any of them (`DeltaMergeContractSpec`).
+   */
+  private val TransactionApp = "spark.databricks.delta.write.txnAppId"
+  private val TransactionVersion = "spark.databricks.delta.write.txnVersion"
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
+
+  /** How the rows of a write come to be in its table. */
+  sealed private trait Way
 
   private object Way {
 
+    /** By a writer of rows. */
+    sealed trait ByWriter extends Way {
+
+      /** The write, told how: before anything else of it is said. */
+      def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row]
+    }
+
+    /** By a `MERGE` into the rows that the table has of the source. */
+    final case class ByMerge(how: Merge) extends Way
+
     /** After the rows that the table has. */
-    case object Append extends Way {
+    case object Append extends ByWriter {
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
         writer.mode("append")
     }
@@ -606,7 +752,7 @@ object BatchAppend {
      *
      * @param partitionBy what a table that this write makes is partitioned by
      */
-    final case class InPlaceOfItsSource(partitionBy: Seq[String]) extends Way {
+    final case class InPlaceOfItsSource(partitionBy: Seq[String]) extends ByWriter {
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
         writer
           .mode("overwrite")
@@ -638,6 +784,23 @@ object BatchAppend {
       change: SchemaChange = SchemaChange.Unchanged,
       typeWideningTurnedOn: Boolean = false,
       changeDataTurnedOn: Boolean = false
+  ) extends Result
+
+  /**
+   * This write committed the batch, by a merge.
+   *
+   * @param version the version of the table at which the batch is
+   * @param conflicts how many times the write was made again because the table had changed
+   * @param rows how many rows the commit says that the merge added to the table or changed in
+   *   it: not those given, of which one that is not after the row of its key changes nothing;
+   *   none, if the commit does not say
+   * @param change what the rows of the attempt that committed changed of the table
+   */
+  final case class Merged(
+      version: Long,
+      conflicts: Int,
+      rows: Option[Long],
+      change: SchemaChange = SchemaChange.Unchanged
   ) extends Result
 
   /**

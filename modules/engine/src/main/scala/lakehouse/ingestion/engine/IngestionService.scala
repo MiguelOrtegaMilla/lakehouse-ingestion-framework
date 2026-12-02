@@ -1234,45 +1234,78 @@ final class IngestionService(
      */
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
         write: => BatchAppend.Result
-    ): Written = write match {
-      case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData) =>
-        // What the rows changed of the table, as their commit records it (ADR-0025 §11).
+    ): Written = {
+      // What the rows changed of the table, as their commit records it (ADR-0025 §11).
+      def recorded(change: SchemaChange, version: Long): Unit =
         if (!change.isEmpty)
           log.info(
             s"the commit of ${batch.id} at version $version of ${to.uri} has what its source " +
               s"changed of the table: ${change.summary}"
           )
-        rows match {
-          case None =>
-            log.warn(
-              s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
-                "many rows it wrote, and what the run wrote there is recorded as not known. " +
-                s"A session of the engine has Delta say it (${DeltaTableTransactions.RowsWritten})"
-            )
-          case Some(said) =>
-            counted.filter(_ != said).foreach { before =>
+      write match {
+        case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData) =>
+          recorded(change, version)
+          rows match {
+            case None =>
               log.warn(
-                s"the run counted $before rows of ${batch.id} before it wrote them to " +
-                  s"${to.uri}, and the commit at version $version says that $said were " +
-                  "written. The batch goes on, with both counts as they were made"
+                s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
+                  "many rows it wrote, and what the run wrote there is recorded as not known. " +
+                  s"A session of the engine has Delta say it (${DeltaTableTransactions.RowsWritten})"
               )
-            }
-        }
-        Written(
-          Some(version),
-          byThisRun = true,
-          conflicts,
-          rows,
-          Outcome.TableChanged(change, widening, changeData)
-        )
-      // A run before this one wrote it: the quarantine of a batch that is run again.
-      case BatchAppend.AlreadyThere(version) =>
-        if (version.isEmpty)
-          log.warn(
-            s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
-              "holds it: the batch is recorded with a version that is not known"
+            case Some(said) =>
+              counted.filter(_ != said).foreach { before =>
+                log.warn(
+                  s"the run counted $before rows of ${batch.id} before it wrote them to " +
+                    s"${to.uri}, and the commit at version $version says that $said were " +
+                    "written. The batch goes on, with both counts as they were made"
+                )
+              }
+          }
+          Written(
+            Some(version),
+            byThisRun = true,
+            conflicts,
+            rows,
+            Outcome.TableChanged(change, widening, changeData)
           )
-        Written(version, byThisRun = false, conflicts = 0, rows = None)
+        // The changes of a batch, merged into the rows that the table has (ADR-0028 §4): what the
+        // commit counts is the rows that it added or changed, and a change that is not after the
+        // row of its key is none of them. The run counted the changes, and the commit is not held
+        // to that count.
+        case BatchAppend.Merged(version, conflicts, rows, change) =>
+          recorded(change, version)
+          rows match {
+            case None =>
+              log.warn(
+                s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
+                  "many rows it added or changed, and what the run wrote there is recorded as " +
+                  "not known. A session of the engine has Delta say it"
+              )
+            case Some(said) =>
+              counted.filter(_ != said).foreach { changes =>
+                log.info(
+                  s"of the $changes changes of ${batch.id}, the commit at version $version of " +
+                    s"${to.uri} added or changed $said rows: the others are not after the row " +
+                    "that the table has of their key, and changed nothing"
+                )
+              }
+          }
+          Written(
+            Some(version),
+            byThisRun = true,
+            conflicts,
+            rows,
+            Outcome.TableChanged(change, typeWideningTurnedOn = false)
+          )
+        // A run before this one wrote it: the quarantine of a batch that is run again.
+        case BatchAppend.AlreadyThere(version) =>
+          if (version.isEmpty)
+            log.warn(
+              s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
+                "holds it: the batch is recorded with a version that is not known"
+            )
+          Written(version, byThisRun = false, conflicts = 0, rows = None)
+      }
     }
 
     /**
