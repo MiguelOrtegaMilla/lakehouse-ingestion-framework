@@ -33,12 +33,21 @@ final class SilverSequence private (bronze: BronzeAsSource)
       "configuration that Silver cannot follow is not gone on under"
 
   override def write(rows: LayerSequence.Rows): BatchAppend.Result =
-    new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape).rebuild(
-      rows.to,
-      SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt),
-      rows.read.rows,
-      bronze.partitionBy(rows.batch.plan, rows.read.rows.sparkSession)
-    )
+    SilverPlan.of(rows.batch.plan) match {
+      case Right(_: SilverPlan.Rebuild) =>
+        new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape).rebuild(
+          rows.to,
+          SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+          rows.read.rows,
+          bronze.partitionBy(rows.batch.plan, rows.read.rows.sparkSession)
+        )
+      // Merged into the table from P10.7 d: until then the sequences of a run plan no range
+      // (`BronzeAsSource`), and a rebuild of a range would take rows of the source away.
+      case other =>
+        throw new IllegalStateException(
+          s"${rows.batch.id} has a plan that this version of the engine does not write: $other"
+        )
+    }
 }
 
 object SilverSequence {
@@ -67,7 +76,10 @@ object SilverSequence {
         key,
         new PathTableLocator(lake).locate(source.targets.bronze.table),
         new DeltaTableTransactions(spark),
-        new BronzeVersions(spark, database)
+        new BronzeVersions(spark, database),
+        new BronzeRanges(spark),
+        // No range until a range is merged into the table of Silver (P10.7 d).
+        plansRanges = false
       )
     )
 }

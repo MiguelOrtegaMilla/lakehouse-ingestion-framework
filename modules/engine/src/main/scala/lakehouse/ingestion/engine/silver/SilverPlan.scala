@@ -34,7 +34,9 @@ object SilverPlan {
   private val Kind = "kind"
   private val To = "to"
   private val Cursor = "cursor"
+  private val Why = "why"
   private val RebuildKind = "rebuild"
+  private val RangeKind = "range"
 
   /**
    * A rebuild (ADR-0028 §9): all that Bronze has of the source at the version `to`, which takes
@@ -43,17 +45,112 @@ object SilverPlan {
    * @param from the cursor that the sequence had when the batch was planned; none, for the
    *   first plan of a source and after a reset. It says which of the two rebuilds this is, and
    *   so what it keeps of the rows that it takes the place of (§2, §9)
+   * @param why why the range from the cursor was not read as the changes of its versions; none,
+   *   for a rebuild with no cursor, and for one planned where every plan was a rebuild (P10.6)
    */
-  final case class Rebuild(to: Long, from: Option[Long], hmacKey: Option[String])
-      extends SilverPlan {
+  final case class Rebuild(
+      to: Long,
+      from: Option[Long],
+      hmacKey: Option[String],
+      why: Option[Unreadable] = None
+  ) extends SilverPlan {
     require(to >= 0, s"a table has no version $to")
     require(from.forall(_ < to), s"a batch planned from the version $from reads no further")
+    require(
+      from.nonEmpty || why.isEmpty,
+      "a rebuild with no cursor has no range that it reads in place of"
+    )
 
     override def json: Json = Json.fromFields(
       Seq(Kind -> Json.fromString(RebuildKind), To -> Json.fromLong(to)) ++
         from.map(Cursor -> Json.fromLong(_)) ++
+        why.map(w => Why -> Json.fromString(w.code)) ++
         hmacKey.map(SilverCursor.HmacKey -> Json.fromString(_))
     )
+  }
+
+  /**
+   * A range (ADR-0028 §2): the changes of the versions of Bronze after the cursor `from`, up to
+   * `to`, both of which the batch was planned with, read as the change data of the table.
+   */
+  final case class Range(from: Long, to: Long, hmacKey: Option[String]) extends SilverPlan {
+    require(from >= 0, s"a table has no version $from")
+    require(from < to, s"a batch planned from the version $from reads no further than $to")
+
+    override def json: Json = Json.fromFields(
+      Seq(
+        Kind -> Json.fromString(RangeKind),
+        Cursor -> Json.fromLong(from),
+        To -> Json.fromLong(to)
+      ) ++
+        hmacKey.map(SilverCursor.HmacKey -> Json.fromString(_))
+    )
+  }
+
+  /**
+   * Why the versions of a range of Bronze are not read as change data (ADR-0028 §2): what Delta
+   * refuses to read, and what it would read under a name twice. A plan with a cursor whose range
+   * is not read is a rebuild that says why.
+   *
+   * @param code as a plan has it
+   * @param text what it is, for a person
+   * @param lasting whether it stays until an operator does something to the table: every batch
+   *   of the sequence is a rebuild while it does, and its run warns of it. One that does not
+   *   passes with the rebuild, whose cursor is past it
+   */
+  sealed abstract class Unreadable(val code: String, val text: String, val lasting: Boolean)
+
+  object Unreadable {
+
+    /** A column under a name that change data takes, which a table that keeps it cannot have. */
+    case object NamedColumn
+        extends Unreadable(
+          "named_column",
+          "the table has a column under a name that change data takes (_change_type, " +
+            "_commit_version, _commit_timestamp, case aside), and change data is not turned " +
+            "on for it",
+          lasting = true
+        )
+
+    /** An operator set change data off, which the engine never sets on again. */
+    case object ChangeDataOff
+        extends Unreadable(
+          "change_data_off",
+          "change data is set off for the table, as an operator sets it, and the engine does " +
+            "not set it on again",
+          lasting = true
+        )
+
+    /** Change data was not on at every version of the range: turned on after its first, or off. */
+    case object ChangeDataNotOn
+        extends Unreadable(
+          "change_data_not_on",
+          "change data was not on for the table at every version of the range: it was turned " +
+            "on after the first, or set off within it",
+          lasting = false
+        )
+
+    /** A column had another type at a version of the range than it has as the range is read. */
+    case object TypeChanged
+        extends Unreadable(
+          "type_changed",
+          "a column of the table had another type at a version of the range than it has now: " +
+            "it was widened",
+          lasting = false
+        )
+
+    /** The log no longer keeps a commit of the range. */
+    case object LogCleaned
+        extends Unreadable(
+          "log_cleaned",
+          "the log of the table no longer keeps every commit of the range",
+          lasting = false
+        )
+
+    val All: Seq[Unreadable] =
+      Seq(NamedColumn, ChangeDataOff, ChangeDataNotOn, TypeChanged, LogCleaned)
+
+    def of(code: String): Option[Unreadable] = All.find(_.code == code)
   }
 
   /**
@@ -64,21 +161,40 @@ object SilverPlan {
    */
   def of(plan: Json): Either[String, SilverPlan] = {
     val at = plan.hcursor
+    def to: Either[String, Long] =
+      SilverCursor.versionOf(plan, To).flatMap(_.toRight(s"says no version of Bronze ($To)"))
     at.get[String](Kind).left.map(_ => s"says no $Kind").flatMap {
       case RebuildKind =>
         for {
-          to <- SilverCursor
-            .versionOf(plan, To)
-            .flatMap(
-              _.toRight(s"says no version of Bronze ($To)")
-            )
+          to <- to
           from <- SilverCursor.versionOf(plan, Cursor)
+          why <- whyOf(plan)
           key <- SilverCursor.hmacKeyOf(plan)
           _ <- Either.cond(to >= 0 && from.forall(_ < to), (), s"reads to $to from $from")
-        } yield Rebuild(to, from, key)
+          _ <- Either.cond(from.nonEmpty || why.isEmpty, (), s"says $Why with no $Cursor")
+        } yield Rebuild(to, from, key, why)
+      case RangeKind =>
+        for {
+          to <- to
+          from <- SilverCursor
+            .versionOf(plan, Cursor)
+            .flatMap(_.toRight(s"says no version of Bronze that it reads from ($Cursor)"))
+          key <- SilverCursor.hmacKeyOf(plan)
+          _ <- Either.cond(from >= 0 && from < to, (), s"reads to $to from $from")
+        } yield Range(from, to, key)
       case other => Left(s"is of the kind '$other', which this version of the engine does not run")
     }
   }
+
+  private def whyOf(plan: Json): Either[String, Option[Unreadable]] =
+    plan.hcursor.downField(Why).focus.filterNot(_.isNull) match {
+      case None => Right(None)
+      case Some(value) =>
+        value.asString
+          .flatMap(Unreadable.of)
+          .map(Some(_))
+          .toRight(s"has a $Why that this version of the engine does not know")
+    }
 
   /** Why a sequence has no next plan that it may run. */
   sealed trait Refused
@@ -100,23 +216,27 @@ object SilverPlan {
 
   /**
    * The next plan of a sequence, with no I/O: of where its last batch left it, of the last
-   * version that its table of Bronze has, and of the key that the run masks with.
+   * version that its table of Bronze has, of the key that the run masks with, and of whether a
+   * range of the table can be read as change data.
    *
-   * Every plan is a rebuild here. One with a cursor is the rebuild of a range that cannot be
-   * read (ADR-0028 §2): change data is not on in a table of Bronze until its writer turns it
-   * on.
+   * A sequence behind Bronze plans the range from its cursor to the last version, where the
+   * range can be read, and a rebuild from its cursor that says why where it cannot (ADR-0028
+   * §2).
    *
    * @param state the state of the sequence; none, before its first batch and after a reset
    * @param head the last version of the table of Bronze; none, where there is no table yet
    * @param hmacKey the fingerprint of the key of the run; none, for a source that masks with
    *   none
+   * @param unreadable why the versions after a cursor, up to a version, cannot be read as change
+   *   data; none, where they can. It is asked only where a batch is planned from a cursor
    * @return none, for a sequence that has nothing new to read: no table of Bronze, or one that
    *   is where its cursor is
    */
   def next(
       state: Option[SilverCursor],
       head: Option[Long],
-      hmacKey: Option[String]
+      hmacKey: Option[String],
+      unreadable: (Long, Long) => Option[Unreadable]
   ): Either[Refused, Option[SilverPlan]] = (state, head) match {
     case (_, None) => Right(None)
     case (None, Some(to)) => Right(Some(Rebuild(to, None, hmacKey)))
@@ -128,7 +248,11 @@ object SilverPlan {
       // the sequence has, or not at all.
       (cursor.hmacKey, hmacKey) match {
         case (Some(had), Some(has)) if had != has => Left(Refused.KeyIsAnother(had, has))
-        case _ => Right(Some(Rebuild(to, Some(cursor.bronzeVersion), hmacKey)))
+        case _ =>
+          val from = cursor.bronzeVersion
+          Right(Some(unreadable(from, to).fold[SilverPlan](Range(from, to, hmacKey)) { why =>
+            Rebuild(to, Some(from), hmacKey, Some(why))
+          }))
       }
   }
 }

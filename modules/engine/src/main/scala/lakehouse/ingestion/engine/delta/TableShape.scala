@@ -41,6 +41,12 @@ object TableShape {
    */
   val ChangeDataColumns: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
 
+  /** The kind of change of a row, as a read of change data gives it: `insert` for a row added. */
+  val ChangeTypeColumn: String = ChangeDataColumns.head
+
+  /** The version of the commit that changed a row, as a read of change data gives it. */
+  val CommitVersionColumn: String = ChangeDataColumns(1)
+
   /**
    * The columns of a schema that have the name of a column of change data, with case aside. A
    * field within a column is not one: a read of change data gives its columns beside those of the
