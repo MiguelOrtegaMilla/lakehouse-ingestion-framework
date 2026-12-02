@@ -15,7 +15,13 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
-import lakehouse.ingestion.engine.delta.{BatchAppend, CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{
+  BatchAppend,
+  CommitMetadata,
+  DeltaTableTransactions,
+  Lake,
+  SchemaChange
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
@@ -25,7 +31,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, TimestampType}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -303,40 +309,120 @@ final class SilverWriterSpec
   // What is refused, with nothing written
   // ---------------------------------------------------------------------------------------------
 
-  test("a table that has other columns than those of the rows is refused, by name and type") {
-    val target = table("silver/shop/other-columns")
+  test("a column of another type than the table has, which no widening gives, is refused") {
+    val target = table("silver/shop/other-type")
     rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
     val next = batch(orders, 2)
 
-    val cases = Seq(
-      changes(orders, Change(1, "11", None, 2)).withColumn("note", lit("n")) ->
-        Seq("note (STRING) is of the rows, and the table does not have it"),
-      changes(orders, Change(1, "11", None, 2)).drop("amount") ->
-        Seq("amount (STRING) is of the table, and the rows do not have it"),
-      changes(orders, Change(1, "11", None, 2))
-        .withColumn("amount", col("amount").cast("decimal(10,2)")) ->
-        Seq("amount is STRING in the table, and DECIMAL(10,2) in the rows"),
-      changes(orders, Change(1, "11", None, 2))
-        .withColumn("note", lit(1))
-        .drop("amount") ->
-        Seq(
-          "note (INT) is of the rows, and the table does not have it",
-          "amount (STRING) is of the table, and the rows do not have it"
-        )
+    val refused = refusal(
+      rebuild(
+        target,
+        next,
+        changes(orders, Change(1, "11", None, 2))
+          .withColumn("amount", col("amount").cast("decimal(10,2)"))
+          .withColumn("order_id", col("order_id").cast("string"))
+      )
     )
-    cases.foreach { case (rows, said) =>
-      val refused = refusal(rebuild(target, next, rows))
 
-      refused.failure shouldBe FailureClass.Permanent
-      refused.getMessage should include(s"does not have the columns of the rows of ${next.id}")
-      refused.getMessage should include("nothing was written")
-      said.foreach(refused.getMessage should include(_))
-      refused.getMessage should include("targets.silver.columns: declared")
-    }
-
+    // Every column said at once, with both of its types.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(
+      s"the table at ${target.uri} does not take the rows of ${next.id}"
+    )
+    refused.getMessage should include("nothing was written")
+    refused.getMessage should include(
+      "order_id is BIGINT in the table, and STRING in the rows, which is no widening of either"
+    )
+    refused.getMessage should include(
+      "amount is STRING in the table, and DECIMAL(10,2) in the rows, which is no widening of either"
+    )
+    refused.getMessage should include("targets.silver.columns: declared")
     versionOf(target.uri) shouldBe 0L
     delta.lastVersion(target, next.id.app) shouldBe Some(1L)
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What the rows change of the table (ADR-0028 §12)
+  // ---------------------------------------------------------------------------------------------
+
+  /** Where a write committed, and what it recorded that it changed of its table. */
+  private def changed(result: BatchAppend.Result): (Long, SchemaChange) = result match {
+    case done: Appended => done.version -> done.change
+    case other => fail(s"the batch was not written by this write: $other")
+  }
+
+  private def notesOf(table: TableLocation): Seq[(String, Long, Option[String])] =
+    read(table)
+      .select(EngineColumns.SourceId, "order_id", "note")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getLong(1), Option(row.getString(2))))
+      .sorted
+
+  test("a column that Bronze took is added in the commit of the rows; one they lack has nothing") {
+    val target = table("silver/shop/columns-change")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    rebuild(target, batch(returns, 1), changes(returns, Change(7, "70", None, 1)))
+
+    // The source took a column in Bronze: it is the last of the table, and the rows of the other
+    // source have nothing in it.
+    val (version, added) = changed(
+      rebuild(
+        target,
+        batch(orders, 2),
+        changes(orders, Change(1, "11", None, 2)).withColumn("note", lit("n"))
+      )
+    )
+    version shouldBe 2L
+    added.added.map(f => f.name -> f.dataType) shouldBe Vector("note" -> StringType)
+    added.changesTable shouldBe true
+    read(target).columns.last shouldBe "note"
+    notesOf(target) shouldBe Seq(("shop.orders", 1L, Some("n")), ("shop.returns", 7L, None))
+    // In one commit, which says what it changed.
+    lastCommit(target).userMetadata.value should include("\"added\":[{\"name\":\"note\"")
+
+    // The other source has no such column: its rows have nothing in it, and change nothing.
+    val (next, missing) =
+      changed(rebuild(target, batch(returns, 2), changes(returns, Change(7, "71", None, 2))))
+    next shouldBe 3L
+    missing.missing shouldBe Vector("note")
+    missing.changesTable shouldBe false
+    notesOf(target) shouldBe Seq(("shop.orders", 1L, Some("n")), ("shop.returns", 7L, None))
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L), ("shop.returns", 7L, "71", 2L))
+  }
+
+  test("a narrower type is cast to that of the table, and a wider one widens it, as Bronze does") {
+    val target = table("silver/shop/types-change")
+    def typed(source: SourceId, amount: Long, as: String, version: Long): DataFrame =
+      changes(source, Change(1, "", None, version)).withColumn("amount", lit(amount).cast(as))
+    def amounts: Seq[(String, Long)] =
+      read(target)
+        .select(EngineColumns.SourceId, "amount")
+        .collect()
+        .toSeq
+        .map(row => row.getString(0) -> row.getAs[Number](1).longValue)
+        .sorted
+    rebuild(target, batch(orders, 1), typed(orders, 10, "int", 1))
+    rebuild(target, batch(returns, 1), typed(returns, 70, "int", 1))
+
+    // A short in a column of ints: cast, with nothing of the table changed.
+    val (narrowed, cast) =
+      changed(rebuild(target, batch(returns, 2), typed(returns, 71, "smallint", 2)))
+    narrowed shouldBe 2L
+    cast.changesTable shouldBe false
+    read(target).schema("amount").dataType shouldBe IntegerType
+
+    // A long: type widening is turned on in a commit of its own, and the rows widen the column.
+    val wider = rebuild(target, batch(orders, 2), typed(orders, Long.MaxValue, "bigint", 2))
+    wider match {
+      case done: Appended =>
+        (done.version, done.typeWideningTurnedOn) shouldBe ((4L, true))
+        done.change.widened shouldBe Vector(SchemaChange.Widening("amount", IntegerType, LongType))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    read(target).schema("amount").dataType shouldBe LongType
+    amounts shouldBe Seq("shop.orders" -> Long.MaxValue, "shop.returns" -> 71L)
   }
 
   test("the columns of a table are those of the rows by their names, case aside, in any order") {
@@ -404,7 +490,9 @@ final class SilverWriterSpec
   // A table that changes under the write
   // ---------------------------------------------------------------------------------------------
 
-  test("a column that another writer adds after the rows were held to the table refuses them") {
+  test(
+    "a column that another writer adds after the rows were held to the table has nothing in them"
+  ) {
     val target = table("silver/shop/added-after-shape")
     rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
     rebuild(target, batch(returns, 1), changes(returns, Change(1, "70", None, 1)))
@@ -424,18 +512,19 @@ final class SilverWriterSpec
       }
     )
 
-    val refused = refusal(
+    val written =
       writer.rebuild(target, held, changes(orders, Change(1, "11", None, 2)), BySource)
-    )
 
-    // Delta would take rows without the column. The LogStore refuses the commit for its base,
-    // and the rows, held to the table again, are refused for the column that they lack: the
-    // first time they were held to it, the table had no such column.
-    shapes shouldBe 1
-    refused.failure shouldBe FailureClass.Permanent
-    refused.getMessage should include("note (STRING) is of the table, and the rows do not have it")
-    delta.lastVersion(target, held.id.app) shouldBe Some(1L)
-    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L), ("shop.returns", 1L, "70", 1L))
+    // The LogStore refuses the commit for its base, and the rows, held to the table again, have
+    // nothing in the column that they lack: once.
+    shapes shouldBe 2
+    written match {
+      case done: Appended =>
+        (done.version, done.conflicts, done.change.missing) shouldBe ((3L, 1, Vector("note")))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L), ("shop.returns", 1L, "70", 1L))
+    notesOf(target) shouldBe Seq(("shop.orders", 1L, None), ("shop.returns", 1L, None))
   }
 }
 

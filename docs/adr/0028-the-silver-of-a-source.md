@@ -158,7 +158,7 @@ Every delete is soft, and a later upsert of the key brings the row back (§4).
   - A column of the table that the rows do not have, as one that another source added, has nothing in them.
   - A type narrower than that of the table is cast to it.
   - A type wider, which only a rebuild meets (§2), widens the table, with type widening turned on first where the table does not have it (ADR-0025 §4).
-  - Any other type is a permanent failure (4), which names the column and the two types, but in the rebuild of a table of one source, which writes the table with the schema of its rows (§13).
+  - Any other type is a permanent failure (4), which names the column and the two types, but in the rebuild of a table of one source, which writes the table with the schema of its rows (§13). A struct that Bronze gave a field more is such a type (P10.7: the rebuild of a table of one source is P10.10's).
 - **A `MERGE` is told to evolve its schema only where the decision adds a column,** and an overwrite is given `mergeSchema`, or the schema of its rows, only where the decision changes the table. Never the setting of the session. Told always, Delta would decide what the engine did not, a type among it.
 - **The write names the version of the table that its rows were compared with** (ADR-0026). A table that changed since, by a refusal of the LogStore or a `MetadataChangedException`, is compared again: a conflict within the budget of the run (3 when it runs out), counted in `write_conflicts`.
 - **The change is recorded in the commit of the rows,** by names and types (ADR-0025 §11).
