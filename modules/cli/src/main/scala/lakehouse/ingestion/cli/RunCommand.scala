@@ -285,12 +285,17 @@ object RunCommand {
    * where its write turned it on, which changes the protocol of the table (ADR-0025 §11). Names
    * and types alone, each with nothing in it that ends the line (`SchemaChange.summary`).
    */
-  private[cli] def changedOf(changed: Outcome.TableChanged): String =
-    if (changed.isEmpty) ""
-    else
+  private[cli] def changedOf(changed: Outcome.TableChanged): String = {
+    val ofItsSource =
       (Option.when(!changed.schema.isEmpty)(changed.schema.summary) ++
-        Option.when(changed.typeWideningTurnedOn)("type widening turned on for the table"))
-        .mkString(" What its source changed of the table: ", "; ", ".")
+        Option.when(changed.typeWideningTurnedOn)("type widening turned on for the table")).toSeq
+    (if (ofItsSource.isEmpty) ""
+     else ofItsSource.mkString(" What its source changed of the table: ", "; ", ".")) +
+      // Not of what the source changed: the table is read by its versions from here on.
+      (if (changed.changeDataTurnedOn)
+         " Change data was turned on for the table, which the Silver of its source reads it by."
+       else "")
+  }
 
   /** The tables that a batch was written to, each at its version, as a line ends with them. */
   private[cli] def written(outputs: Seq[lakehouse.ingestion.core.control.BatchOutput]): String =

@@ -4,15 +4,18 @@ import org.apache.spark.sql.types.StructType
 
 /**
  * What a write is shaped against: the schema of a table, with the columns of the engine and its
- * metadata, and whether the table widens types (ADR-0025 §4), as of one snapshot.
+ * metadata, whether the table widens types (ADR-0025 §4), and whether it keeps the data of its
+ * changes (ADR-0028 §2), as of one snapshot.
  *
  * @param version the version of the snapshot: what the commit of the write names as its base,
  *   and is refused for where a commit after it may have changed the table (ADR-0026)
+ * @param changeData what the table says of `delta.enableChangeDataFeed`
  */
 final case class TableShape(
     schema: StructType,
     typeWidening: TableShape.TypeWidening,
-    version: Long
+    version: Long,
+    changeData: TableShape.Setting
 )
 
 object TableShape {
@@ -22,6 +25,35 @@ object TableShape {
 
   /** The property of a table of Delta that lets a write widen the type of a column. */
   val TypeWideningProperty = "delta.enableTypeWidening"
+
+  /**
+   * The property of a table of Delta that has a read of a range of its versions give the rows
+   * that their commits changed, each with the version of its commit (change data feed).
+   */
+  val ChangeDataProperty = "delta.enableChangeDataFeed"
+
+  /** What a table says of a property that is on or off. */
+  sealed trait Setting
+
+  object Setting {
+
+    /** Nothing: the engine turns it on where a write needs it. */
+    case object Unset extends Setting
+
+    /** On. */
+    case object On extends Setting
+
+    /** Set to anything but true, which an operator does: the engine never turns it on again. */
+    case object Off extends Setting
+
+    /** What the properties of a table say of `property`. */
+    def of(properties: Map[String, String], property: String): Setting =
+      properties.get(property) match {
+        case None => Unset
+        case Some(value) if value.trim.equalsIgnoreCase("true") => On
+        case Some(_) => Off
+      }
+  }
 
   /** What the table says of `delta.enableTypeWidening`. */
   sealed trait TypeWidening

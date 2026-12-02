@@ -53,8 +53,15 @@ import org.slf4j.LoggerFactory
  * every check of the run that may keep the rows from being written, and after their shape, which
  * may refuse them. It is never set again where it is on, nor where it is set off.
  *
+ * '''Change data is turned on for a table whose rows another layer follows''' (ADR-0028 §2):
+ * Bronze, for a source that has a table of Silver, which reads the table by the versions of its
+ * commits. The write that makes the table makes it with it. For a table that is there and says
+ * nothing of it, it is turned on as type widening is: in a commit of its own, just before that
+ * of the rows and after their shape, which may refuse them. It is never set again where it is
+ * on, and never turned on where an operator set it off; and no write turns it off.
+ *
  * '''A commit of rows shaped against the table names the version that they were shaped against'''
- * (ADR-0026), and so does the commit that turns type widening on for them: the LogStore refuses
+ * (ADR-0026), and so does the commit that turns type widening on for them, or change data: the LogStore refuses
  * either where a commit after that version may have changed the metadata or the protocol of the
  * table, which Delta does not look at where it is before the version that its own transaction
  * read. The refusal is a change of the table under the write, as a conflict of Delta is, and the
@@ -98,15 +105,24 @@ final class BatchAppend(
    * @param shape the rows of an attempt, given the schema of the table when the attempt starts
    *   (none, where there is no table yet), and what they change of it. It is asked at every
    *   attempt, and may refuse the table as it is then, with a `RunFailedException`
+   * @param changeData whether the table is to keep the data of its changes, for another layer
+   *   to read it by its versions: it is turned on where the table does not say, and a table
+   *   that this write makes is made with it
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; rows that the table does not take as they are, or that their
    *   shape refuses; a batch that another writer of the same sequence got ahead of without
    *   writing it. A conflict: a table whose schema or protocol others kept changing, into one
    *   that the shape takes each time
    */
-  def appendShaped(table: TableLocation, batch: Written, properties: Map[String, String])(
+  def appendShaped(
+      table: TableLocation,
+      batch: Written,
+      properties: Map[String, String],
+      changeData: Boolean = false
+  )(
       shape: Option[StructType] => Shaped
-  ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = true)(shape)
+  ): Result =
+    writeOf(table, batch, properties, shapedAgainstTheTable = true, changeData = changeData)(shape)
 
   /**
    * Writes rows in place of those that the table has of the source of the batch: all of them,
@@ -142,7 +158,8 @@ final class BatchAppend(
       batch: Written,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
-      way: Way = Way.Append
+      way: Way = Way.Append,
+      changeData: Boolean = false
   )(shape: Option[StructType] => Shaped): Result = {
     require(
       context.runId == batch.run.uuid,
@@ -157,11 +174,13 @@ final class BatchAppend(
       table,
       batch,
       shape,
-      properties,
+      // Delta takes the option for a table that the write makes, and for no other.
+      if (changeData) properties + (TableShape.ChangeDataProperty -> "true") else properties,
       shapedAgainstTheTable,
       way,
+      changeData,
       conflicts = 0,
-      turnedOn = false
+      turned = Turned.Nothing
     )
   }
 
@@ -176,8 +195,9 @@ final class BatchAppend(
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
       way: Way,
+      changeData: Boolean,
       conflicts: Int,
-      turnedOn: Boolean
+      turned: Turned
   ): Result =
     // Asked before every attempt: Delta skips a write that the table has without a word, and
     // what this write did is told by what the table said before it.
@@ -191,15 +211,19 @@ final class BatchAppend(
       val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
       val shaped = shape(against)
       afterShape()
-      // Type widening is turned on only for rows that widen a column, which needs a table.
-      val widening = now.filter(_ => shaped.change.widens).map {
-        typeWideningFor(table, batch, shaped, _)
-      }
-      widening match {
+      // Change data is turned on for a table that is there, where the write asks for it: one
+      // that is not there is made with it.
+      val feed = now.filter(_ => changeData).map(changeDataFor(table, batch, shaped, _))
+      // Type widening is turned on only for rows that widen a column, which needs a table. Not
+      // where turning change data on lost to another writer: the table is looked at again.
+      val widening =
+        if (feed.exists(_ != Turning.AlreadyOn)) None
+        else now.filter(_ => shaped.change.widens).map(typeWideningFor(table, batch, shaped, _))
+      (feed, widening) match {
         // Turned on by this write, in a commit of its own: the rows are shaped again against the
         // table that it left. Named against the version before it, their commit would be refused
         // for the change that this one made.
-        case Some(TypeWidening.TurnedOn) =>
+        case (Some(Turning.TurnedOn), _) =>
           attempts(
             table,
             batch,
@@ -207,11 +231,26 @@ final class BatchAppend(
             properties,
             shapedAgainstTheTable,
             way,
+            changeData,
             conflicts,
-            turnedOn = true
+            turned.copy(changeData = true)
+          )
+        case (_, Some(Turning.TurnedOn)) =>
+          attempts(
+            table,
+            batch,
+            shape,
+            properties,
+            shapedAgainstTheTable,
+            way,
+            changeData,
+            conflicts,
+            turned.copy(typeWidening = true)
           )
         case _ =>
-          val lost = widening.collect { case TypeWidening.Lost(conflict) => conflict }
+          val lost = Seq(feed, widening).flatten.collectFirst { case Turning.Lost(conflict) =>
+            conflict
+          }
           lost.orElse(attempt(table, batch, shaped, against, base, properties, way)) match {
             case None =>
               // The table is asked for the batch after the write: where it is, and how many rows
@@ -222,7 +261,14 @@ final class BatchAppend(
                   s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
                 )
               }
-              Appended(commit.version, conflicts, commit.rows, shaped.change, turnedOn)
+              Appended(
+                commit.version,
+                conflicts,
+                commit.rows,
+                shaped.change,
+                turned.typeWidening,
+                turned.changeData
+              )
 
             // Another writer committed under the name of this sequence while the batch was
             // written: a run that lost its lease and went on, or this one, if it is the one that
@@ -251,8 +297,9 @@ final class BatchAppend(
                 properties,
                 shapedAgainstTheTable,
                 way,
+                changeData,
                 conflicts + 1,
-                turnedOn
+                turned
               )
 
             // A table that keeps changing under the write, each time into one that the policy of
@@ -268,6 +315,52 @@ final class BatchAppend(
               )
           }
       }
+    }
+
+  /**
+   * Turns change data on for a table that is there, if the table does not say: by the property
+   * of the table, in a commit of its own, inside the context of the run, as type widening is
+   * turned on (`typeWideningFor`). The commit names the version of `shape` as its base
+   * (ADR-0026): where another writer turned it on, or an operator set it off, after that
+   * version, it is refused, and the table is looked at again.
+   *
+   * A table where an operator set it off is left so: the engine never sets on what an operator
+   * set off, and the layer that follows the table reads it whole (ADR-0028 §2).
+   */
+  private def changeDataFor(
+      table: TableLocation,
+      batch: Written,
+      shaped: Shaped,
+      shape: TableShape
+  ): Turning =
+    shape.changeData match {
+      case TableShape.Setting.On => Turning.AlreadyOn
+      case TableShape.Setting.Off =>
+        log.info(
+          s"the table at ${table.uri} has change data set off (${TableShape.ChangeDataProperty} " +
+            s"is not true), as an operator sets it: ${batch.id} does not set it on again"
+        )
+        Turning.AlreadyOn
+      case TableShape.Setting.Unset =>
+        try {
+          context.basedOn(table.uri, shape.version) {
+            shaped.rows.sparkSession
+              .sql(
+                s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
+                  s"('${TableShape.ChangeDataProperty}' = 'true')"
+              )
+              .collect(): Unit
+          }
+          log.info(
+            s"change data was turned on for the table at ${table.uri} by the run ${batch.run}, " +
+              s"for ${batch.id}, whose source has a layer that follows the table by its versions"
+          )
+          Turning.TurnedOn
+        } catch {
+          case e @ (_: ProtocolChangedException | _: MetadataChangedException) =>
+            Turning.Lost(e)
+          case e: Exception if changedSinceBase(e) => Turning.Lost(e)
+        }
     }
 
   /**
@@ -288,8 +381,8 @@ final class BatchAppend(
       batch: Written,
       shaped: Shaped,
       shape: TableShape
-  ): TypeWidening = shape.typeWidening match {
-    case TableShape.TypeWidening.On => TypeWidening.AlreadyOn
+  ): Turning = shape.typeWidening match {
+    case TableShape.TypeWidening.On => Turning.AlreadyOn
     case TableShape.TypeWidening.Off =>
       throw RunFailedException.permanent(
         s"the rows of ${batch.id} widen ${widenings(shaped.change)}, and the table at " +
@@ -313,11 +406,11 @@ final class BatchAppend(
           s"type widening was turned on for the table at ${table.uri} by the run ${batch.run}, " +
             s"for ${batch.id}, which widens ${widenings(shaped.change)}"
         )
-        TypeWidening.TurnedOn
+        Turning.TurnedOn
       } catch {
         case e @ (_: ProtocolChangedException | _: MetadataChangedException) =>
-          TypeWidening.Lost(e)
-        case e: Exception if changedSinceBase(e) => TypeWidening.Lost(e)
+          Turning.Lost(e)
+        case e: Exception if changedSinceBase(e) => Turning.Lost(e)
       }
   }
 
@@ -470,13 +563,16 @@ object BatchAppend {
    * @param change what the rows of the attempt that committed changed of the table
    * @param typeWideningTurnedOn whether this write turned type widening on for the table, in a
    *   commit of its own before that of its rows, which changes the protocol of the table
+   * @param changeDataTurnedOn whether this write turned change data on for a table that was
+   *   there, in a commit of its own before that of its rows, which changes its protocol too
    */
   final case class Appended(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
       change: SchemaChange = SchemaChange.Unchanged,
-      typeWideningTurnedOn: Boolean = false
+      typeWideningTurnedOn: Boolean = false,
+      changeDataTurnedOn: Boolean = false
   ) extends Result
 
   /**
@@ -496,19 +592,29 @@ object BatchAppend {
    */
   final case class AlreadyThere(version: Option[Long]) extends Result
 
-  /** What a write of rows that widen a column found of type widening, or did to it. */
-  sealed private trait TypeWidening
+  /**
+   * What a write found of a property of its table that it needs on, type widening or change
+   * data, or did to it.
+   */
+  sealed private trait Turning
 
-  private object TypeWidening {
+  private object Turning {
 
-    /** The table has it on. */
-    case object AlreadyOn extends TypeWidening
+    /** The table has it on, or is left as an operator set it: nothing is done. */
+    case object AlreadyOn extends Turning
 
     /** This write turned it on, in a commit of its own. */
-    case object TurnedOn extends TypeWidening
+    case object TurnedOn extends Turning
 
     /** Turning it on lost to a change of the table by another writer. */
-    final case class Lost(conflict: Throwable) extends TypeWidening
+    final case class Lost(conflict: Throwable) extends Turning
+  }
+
+  /** What a write turned on for its table, in commits of their own before that of its rows. */
+  final private case class Turned(typeWidening: Boolean, changeData: Boolean)
+
+  private object Turned {
+    val Nothing: Turned = Turned(typeWidening = false, changeData = false)
   }
 
   /**

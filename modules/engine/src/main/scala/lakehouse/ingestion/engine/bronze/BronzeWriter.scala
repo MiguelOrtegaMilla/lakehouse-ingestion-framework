@@ -66,6 +66,10 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * '''The write is an append that Delta makes idempotent''', inside the context of the run
  * (`BatchAppend`).
  *
+ * '''The table of a source that has a table of Silver keeps the data of its changes'''
+ * (ADR-0028 §2), turned on by the write that makes the table, or before the rows of the next
+ * batch for a table that is there and says nothing of it.
+ *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
  * @param context the context of the run that every batch given here is written by
@@ -92,6 +96,9 @@ final class BronzeWriter(
    *   one that holds personal data, or that Silver masks, is never rescued
    * @param parts what the rows were read from (`ReadResult.parts`); none, for rows that are one
    *   part, the read of the batch
+   * @param changeData whether the table is to keep the data of its changes, which it is for a
+   *   source that has a table of Silver: Silver reads Bronze by the versions of its commits
+   *   (ADR-0028 §2). A table whose source has none pays nothing, and is left as it is
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; rows that the policy of the source refuses, or that the table
    *   does not take as they are; a batch that another writer of the same sequence got ahead of
@@ -103,7 +110,8 @@ final class BronzeWriter(
       rows: DataFrame,
       policy: SchemaPolicy,
       declared: Map[String, ColumnSpec],
-      parts: Vector[Part]
+      parts: Vector[Part],
+      changeData: Boolean = false
   ): BatchAppend.Result = {
     require(
       context.runId == batch.run.uuid,
@@ -116,16 +124,20 @@ final class BronzeWriter(
         Vector(
           Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
         )
-    appends.appendShaped(table, BatchAppend.Written(batch.run, batch.source, batch.id), Map.empty) {
-      schema =>
-        SchemaDecision.decide(read, schema, policy, declared) match {
-          case Left(refusal) => throw refused(table, batch, refusal)
-          case Right(adjustment) =>
-            BatchAppend.Shaped(
-              withEngineColumns(adjusted(rows, adjustment), batch),
-              adjustment.change
-            )
-        }
+    appends.appendShaped(
+      table,
+      BatchAppend.Written(batch.run, batch.source, batch.id),
+      Map.empty,
+      changeData
+    ) { schema =>
+      SchemaDecision.decide(read, schema, policy, declared) match {
+        case Left(refusal) => throw refused(table, batch, refusal)
+        case Right(adjustment) =>
+          BatchAppend.Shaped(
+            withEngineColumns(adjusted(rows, adjustment), batch),
+            adjustment.change
+          )
+      }
     }
   }
 }

@@ -144,7 +144,9 @@ object LayerSequence {
           rows.read.rows,
           source.schema,
           source.columns,
-          rows.read.parts
+          rows.read.parts,
+          // Silver reads Bronze by the versions of its commits (ADR-0028 §2).
+          changeData = source.targets.silver.nonEmpty
         )
   }
 }

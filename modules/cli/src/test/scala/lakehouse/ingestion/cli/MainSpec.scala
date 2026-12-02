@@ -998,6 +998,25 @@ final class MainSpec
         typeWideningTurnedOn = false
       )
     ) shouldBe line + " What its source changed of the table: rescued extra; missing amount."
+    // Change data, which a batch of a source with a table of Silver turns on for a table that
+    // is there, is no change of its source's: it is said apart, after what is.
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged,
+        typeWideningTurnedOn = false,
+        changeDataTurnedOn = true
+      )
+    ) shouldBe line +
+      " Change data was turned on for the table, which the Silver of its source reads it by."
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged.copy(missing = Vector("amount")),
+        typeWideningTurnedOn = true,
+        changeDataTurnedOn = true
+      )
+    ) shouldBe line + " What its source changed of the table: missing amount; type widening " +
+      "turned on for the table. Change data was turned on for the table, which the Silver of " +
+      "its source reads it by."
   }
 
   test(

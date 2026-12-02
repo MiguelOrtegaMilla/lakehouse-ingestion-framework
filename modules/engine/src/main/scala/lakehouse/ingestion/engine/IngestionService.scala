@@ -1235,7 +1235,7 @@ final class IngestionService(
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
         write: => BatchAppend.Result
     ): Written = write match {
-      case BatchAppend.Appended(version, conflicts, rows, change, typeWideningTurnedOn) =>
+      case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData) =>
         // What the rows changed of the table, as their commit records it (ADR-0025 §11).
         if (!change.isEmpty)
           log.info(
@@ -1263,7 +1263,7 @@ final class IngestionService(
           byThisRun = true,
           conflicts,
           rows,
-          Outcome.TableChanged(change, typeWideningTurnedOn)
+          Outcome.TableChanged(change, widening, changeData)
         )
       // A run before this one wrote it: the quarantine of a batch that is run again.
       case BatchAppend.AlreadyThere(version) =>
@@ -1437,13 +1437,17 @@ object IngestionService {
     /**
      * What the write of the rows of a batch did to its table of Bronze beyond its rows: what it
      * changed of the schema, and what of the read went elsewhere, as the commit of the rows
-     * records it (`SchemaChange`); and whether it turned type widening on for the table, in a
-     * commit of its own, which changes the protocol of the table. Nothing, for a batch with no
-     * rows, and for one that another writer of its sequence wrote, whose change was that
-     * writer's to make.
+     * records it (`SchemaChange`); and whether it turned type widening on for the table, or
+     * change data, for the Silver of its source (ADR-0028 §2), each in a commit of its own,
+     * which changes the protocol of the table. Nothing, for a batch with no rows, and for one
+     * that another writer of its sequence wrote, whose change was that writer's to make.
      */
-    final case class TableChanged(schema: SchemaChange, typeWideningTurnedOn: Boolean) {
-      def isEmpty: Boolean = schema.isEmpty && !typeWideningTurnedOn
+    final case class TableChanged(
+        schema: SchemaChange,
+        typeWideningTurnedOn: Boolean,
+        changeDataTurnedOn: Boolean = false
+    ) {
+      def isEmpty: Boolean = schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn
     }
 
     object TableChanged {
