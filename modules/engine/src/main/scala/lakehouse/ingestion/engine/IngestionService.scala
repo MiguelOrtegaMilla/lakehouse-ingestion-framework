@@ -1083,6 +1083,10 @@ final class IngestionService(
      * the connector's to say (`SourceConnector.failure`): a failure that it does not know for
      * its source's is let through as it is.
      *
+     * So is a step over the rows of a read that is held apart from its source, where they are
+     * made only as the step asks for them: what a run into Silver reads of Bronze, a range of
+     * its versions that Delta may refuse then (ADR-0028 §2).
+     *
      * A failure that has its class already is left alone. One that is said here keeps what it
      * was as its cause, so that a commit that the LogStore refused for its epoch, or the loss
      * of the lease, is still found in it by whatever ends the run.
@@ -1158,11 +1162,13 @@ final class IngestionService(
       leased.verify()
       // Of what Spark keeps of the read (`ReadResult`): the files are not read again. A read
       // that counts itself is asked: its rows are not one for each record that it read.
-      val ofTheRead = read.counts.fold {
-        val rows = read.rows.count()
-        val unparsed = read.unparsed.fold(0L)(_.count())
-        ReadResult.Counted(rows + unparsed, rows, unparsed)
-      }(count => count())
+      val ofTheRead = overItsRows {
+        read.counts.fold {
+          val rows = read.rows.count()
+          val unparsed = read.unparsed.fold(0L)(_.count())
+          ReadResult.Counted(rows + unparsed, rows, unparsed)
+        }(count => count())
+      }
       val (rows, unparsed) = (ofTheRead.rows, ofTheRead.unparsed)
       val counted = RunCounts(
         rowsRead = Some(ofTheRead.read),
@@ -1178,8 +1184,10 @@ final class IngestionService(
         // The counts were jobs of Spark: a run that lost its lease in them writes no table.
         leased.verify()
         val written = this.written(quarantine, batch, counted = Some(unparsed)) {
-          new QuarantineWriter(confinement, tables, commits)
-            .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
+          overItsRows {
+            new QuarantineWriter(confinement, tables, commits)
+              .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
+          }
         }
         hooks.at(FaultPoint.AfterQuarantineWrite, batch)
         written
@@ -1193,7 +1201,7 @@ final class IngestionService(
         val data = Option.when(rows > 0 || sequence.writesNoRows) {
           leased.verify()
           val written = this.written(table, batch, counted = Some(rows)) {
-            sequence.write(rowsOf(batch, readAt, read))
+            overItsRows(sequence.write(rowsOf(batch, readAt, read)))
           }
           hooks.at(sequence.afterItsCommit, batch)
           written
