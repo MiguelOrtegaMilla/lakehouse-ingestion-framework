@@ -26,7 +26,7 @@ import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol, SetTransaction}
-import org.apache.spark.sql.functions.{col, udf}
+import org.apache.spark.sql.functions.{col, lit, struct, udf}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -400,6 +400,157 @@ final class BronzeChangeDataSpec
     changeDataOf(target) shouldBe Some("true")
     idsOf(target) shouldBe Seq("o1", "r1", "r2")
     changedIn(target, from = 1, to = 3) shouldBe Seq("o1" -> 2L, "r2" -> 3L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A column under a name that change data takes
+  // ---------------------------------------------------------------------------------------------
+
+  /** Rows with a third column, under `name`, as a file exported from change data has. */
+  private def named(name: String, values: (String, String)*): DataFrame =
+    rows(values: _*).withColumn(name, lit("insert"))
+
+  /** Where a write committed its batch, after how many conflicts, and what it turned on. */
+  private def committed(result: BatchAppend.Result): (Long, Int, Boolean) = result match {
+    case done: Appended => (done.version, done.conflicts, done.changeDataTurnedOn)
+    case other => fail(s"the batch was not written by this write: $other")
+  }
+
+  test("a table whose first rows have a column that change data names is made without it") {
+    // Each name, and one under another case: Delta would make the table with change data, and a
+    // read of it would give the column twice.
+    Seq("_change_type", "_commit_version", "_Commit_Timestamp").zipWithIndex.foreach {
+      case (name, i) =>
+        withClue(s"$name: ") {
+          val target = table(s"bronze/shop/made-named-$i")
+          committed(write(target, batch(orders, 1), named(name, "1" -> "10"), withSilver = true))
+            .shouldBe((0L, 0, false))
+          changeDataOf(target) shouldBe None
+
+          // Nor by a batch after it that does not have the column: the table has it.
+          committed(write(target, batch(orders, 2), rows("2" -> "20"), withSilver = true))
+            .shouldBe((1L, 0, false))
+          changeDataOf(target) shouldBe None
+          changesOfTheTable(target) shouldBe Seq(0L)
+          idsOf(target) shouldBe Seq("1", "2")
+        }
+    }
+  }
+
+  test("a field within a column under such a name is no column of the table: it is made with it") {
+    val target = table("bronze/shop/made-with-a-field")
+    val nested =
+      rows("1" -> "10").select(col("id"), struct(col("amount").as("_change_type")).as("at"))
+
+    write(target, batch(orders, 1), nested, withSilver = true) shouldBe
+      Appended(0, conflicts = 0, rows = Some(1))
+    changeDataOf(target) shouldBe Some("true")
+    changedIn(target, from = 0, to = 0) shouldBe Seq("1" -> 0L)
+  }
+
+  test(
+    "a table that is there is not given it where it has such a column, or the batch brings one"
+  ) {
+    // Its own column, from before its source had a table of Silver.
+    val having = table("bronze/shop/has-a-named-column")
+    write(having, batch(orders, 1), named("_commit_version", "1" -> "10"), withSilver = false)
+    committed(write(having, batch(orders, 2), rows("2" -> "20"), withSilver = true))
+      .shouldBe((1L, 0, false))
+    changeDataOf(having) shouldBe None
+
+    // A column that the batch brings, which the table takes, as it is, without change data.
+    val bringing = table("bronze/shop/brings-a-named-column")
+    write(bringing, batch(orders, 1), rows("1" -> "10"), withSilver = false)
+    committed(
+      write(bringing, batch(orders, 2), named("_change_type", "2" -> "20"), withSilver = true)
+    )
+      .shouldBe((1L, 0, false))
+    changeDataOf(bringing) shouldBe None
+    changesOfTheTable(bringing) shouldBe Seq(0L, 1L)
+    spark.read.format("delta").load(bringing.uri).columns should contain("_change_type")
+  }
+
+  test("rows that would bring such a column to a table that keeps change data are refused") {
+    val target = table("bronze/shop/keeps-it")
+    write(target, batch(orders, 1), rows("1" -> "10"), withSilver = true)
+
+    // Whatever source writes them, under the name or under another case: nothing is written.
+    Seq((returns, false, "_change_type"), (orders, true, "_Commit_Version")).foreach {
+      case (source, withSilver, name) =>
+        withClue(s"$name: ") {
+          val refused = intercept[RunFailedException] {
+            write(target, batch(source, 2), named(name, "2" -> "20"), withSilver = withSilver)
+          }
+          refused.failure shouldBe FailureClass.Permanent
+          refused.getMessage should (include(s"the column $name") and include("schema.renames"))
+        }
+    }
+    versionOf(target.uri) shouldBe 0L
+
+    // Rescued by the policy of its source, it is no column of the table, and the rows are written.
+    val rescue = SchemaPolicy.Default.copy(onNewColumn = OnNewColumn.Rescue)
+    committed(
+      write(target, batch(returns, 2), named("_change_type", "r2" -> "70"), false, rescue)
+    ) shouldBe ((1L, 0, false))
+    changedIn(target, from = 0, to = 1) shouldBe Seq("1" -> 0L, "r2" -> 1L)
+  }
+
+  test("a column that another source brings after the table was looked at leaves it without") {
+    val target = table("bronze/shop/brought-meanwhile")
+    write(target, batch(returns, 1), rows("r1" -> "70"), withSilver = false)
+
+    // The source with Silver is about to turn change data on when the other brings the column.
+    var shapes = 0
+    val turning = write(
+      target,
+      batch(orders, 1),
+      rows("o1" -> "10"),
+      withSilver = true,
+      afterShape = () => {
+        shapes += 1
+        if (shapes == 1)
+          committed(
+            write(target, batch(returns, 2), named("_change_type", "r2" -> "71"), false)
+          ) shouldBe ((1L, 0, false)): Unit
+      }
+    )
+
+    // Delta refused to turn it on for the table as it then was. The write looked again, and
+    // wrote its rows to the table as it is.
+    committed(turning) shouldBe ((2L, 1, false))
+    shapes shouldBe 2
+    changeDataOf(target) shouldBe None
+    idsOf(target) shouldBe Seq("o1", "r1", "r2")
+  }
+
+  test("change data that another source turns on after the table was looked at refuses the rows") {
+    val target = table("bronze/shop/turned-on-meanwhile")
+    write(target, batch(returns, 1), rows("r1" -> "70"), withSilver = false)
+
+    // The rows that bring the column are shaped when the source with Silver turns it on.
+    var shapes = 0
+    val refused = intercept[RunFailedException] {
+      write(
+        target,
+        batch(returns, 2),
+        named("_change_type", "r2" -> "71"),
+        withSilver = false,
+        afterShape = () => {
+          shapes += 1
+          if (shapes == 1)
+            write(target, batch(orders, 1), rows("o1" -> "10"), withSilver = true) shouldBe
+              Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
+        }
+      )
+    }
+
+    // Delta refused the rows for the table as its transaction read it. The write looked again,
+    // and refused them for good.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column _change_type")
+    shapes shouldBe 2
+    versionOf(target.uri) shouldBe 2L
+    idsOf(target) shouldBe Seq("o1", "r1")
   }
 }
 

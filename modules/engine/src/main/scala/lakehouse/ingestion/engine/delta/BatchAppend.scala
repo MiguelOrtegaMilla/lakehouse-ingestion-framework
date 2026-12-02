@@ -12,6 +12,7 @@ import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
+import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameWriter, Row}
@@ -60,6 +61,14 @@ import org.slf4j.LoggerFactory
  * of the rows and after their shape, which may refuse them. It is never set again where it is
  * on, and never turned on where an operator set it off; and no write turns it off.
  *
+ * '''Change data takes three names of columns''' (`TableShape.ChangeDataColumns`), case aside.
+ * It is not turned on for a table that has a column of one of them, nor for one whose rows bring
+ * it, the rows of the batch that makes the table among them: the rows are written to a table
+ * without it, and the layer that follows the table reads it whole. Rows that would bring a column
+ * of one of them to a table that keeps its change data, whatever writes them, are refused before
+ * the write: Delta does not write them, and a read of the change data would give the column
+ * twice.
+ *
  * '''A commit of rows shaped against the table names the version that they were shaped against'''
  * (ADR-0026), and so does the commit that turns type widening on for them, or change data: the LogStore refuses
  * either where a commit after that version may have changed the metadata or the protocol of the
@@ -107,12 +116,14 @@ final class BatchAppend(
    *   attempt, and may refuse the table as it is then, with a `RunFailedException`
    * @param changeData whether the table is to keep the data of its changes, for another layer
    *   to read it by its versions: it is turned on where the table does not say, and a table
-   *   that this write makes is made with it
+   *   that this write makes is made with it, unless the table or the rows have a column under a
+   *   name that change data takes
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; rows that the table does not take as they are, or that their
-   *   shape refuses; a batch that another writer of the same sequence got ahead of without
-   *   writing it. A conflict: a table whose schema or protocol others kept changing, into one
-   *   that the shape takes each time
+   *   shape refuses; rows that would bring a column under a name that change data takes to a
+   *   table that keeps it; a batch that another writer of the same sequence got ahead of
+   *   without writing it. A conflict: a table whose schema or protocol others kept changing, into
+   *   one that the shape takes each time
    */
   def appendShaped(
       table: TableLocation,
@@ -174,8 +185,7 @@ final class BatchAppend(
       table,
       batch,
       shape,
-      // Delta takes the option for a table that the write makes, and for no other.
-      if (changeData) properties + (TableShape.ChangeDataProperty -> "true") else properties,
+      properties,
       shapedAgainstTheTable,
       way,
       changeData,
@@ -211,13 +221,41 @@ final class BatchAppend(
       val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
       val shaped = shape(against)
       afterShape()
+      // A column of the rows under a name that change data takes, which the table does not have,
+      // case aside. A table that keeps change data has one only under another case, as an
+      // operator made it, and Delta writes to it.
+      val named = TableShape.changeDataColumnsIn(shaped.rows.schema)
+      val brought =
+        named.filterNot(name => now.exists(_.schema.fieldNames.exists(_.equalsIgnoreCase(name))))
+      if (brought.nonEmpty && now.exists(_.changeData == TableShape.Setting.On))
+        throw RunFailedException.permanent(
+          s"the rows of ${batch.id} have ${columns(brought)}, under a name that change data " +
+            s"takes (${TableShape.ChangeDataColumns.mkString(", ")}, case aside), and the " +
+            s"table at ${table.uri} keeps its change data: Delta does not write such a " +
+            "column to it, and a read of its change data would give the column twice. Nothing " +
+            "was written. The batch stays planned, and is written once a rename gives the " +
+            "column of the source another column of Bronze (schema.renames), or the policy of " +
+            "the source rescues a column that the table does not have (on_new_column: rescue)"
+        )
       // Change data is turned on for a table that is there, where the write asks for it: one
-      // that is not there is made with it.
+      // that is not there is made with it. Delta takes the option for a table that the write
+      // makes, and for no other.
       val feed = now.filter(_ => changeData).map(changeDataFor(table, batch, shaped, _))
+      val made =
+        if (!changeData || now.nonEmpty) properties
+        else if (named.isEmpty) properties + (TableShape.ChangeDataProperty -> "true")
+        else {
+          log.info(
+            s"the table at ${table.uri} is made by ${batch.id} without change data, which its " +
+              s"source has a layer for: its rows have ${columns(named)}, under a name that " +
+              "change data takes, and the layer reads the table whole"
+          )
+          properties
+        }
       // Type widening is turned on only for rows that widen a column, which needs a table. Not
       // where turning change data on lost to another writer: the table is looked at again.
       val widening =
-        if (feed.exists(_ != Turning.AlreadyOn)) None
+        if (feed.exists(_ != Turning.AsItIs)) None
         else now.filter(_ => shaped.change.widens).map(typeWideningFor(table, batch, shaped, _))
       (feed, widening) match {
         // Turned on by this write, in a commit of its own: the rows are shaped again against the
@@ -251,7 +289,7 @@ final class BatchAppend(
           val lost = Seq(feed, widening).flatten.collectFirst { case Turning.Lost(conflict) =>
             conflict
           }
-          lost.orElse(attempt(table, batch, shaped, against, base, properties, way)) match {
+          lost.orElse(attempt(table, batch, shaped, against, base, made, way)) match {
             case None =>
               // The table is asked for the batch after the write: where it is, and how many rows
               // its commit counted. For rows that are read from their source as they are
@@ -325,22 +363,33 @@ final class BatchAppend(
    * version, it is refused, and the table is looked at again.
    *
    * A table where an operator set it off is left so: the engine never sets on what an operator
-   * set off, and the layer that follows the table reads it whole (ADR-0028 §2).
+   * set off, and the layer that follows the table reads it whole (ADR-0028 §2). So is a table
+   * that has, or whose rows bring, a column under a name that change data takes, which Delta
+   * would refuse to turn it on for, or to write to it once it is on.
    */
   private def changeDataFor(
       table: TableLocation,
       batch: Written,
       shaped: Shaped,
       shape: TableShape
-  ): Turning =
+  ): Turning = {
+    val named = (TableShape.changeDataColumnsIn(shape.schema) ++
+      TableShape.changeDataColumnsIn(shaped.rows.schema)).distinct
     shape.changeData match {
-      case TableShape.Setting.On => Turning.AlreadyOn
+      case TableShape.Setting.On => Turning.AsItIs
       case TableShape.Setting.Off =>
         log.info(
           s"the table at ${table.uri} has change data set off (${TableShape.ChangeDataProperty} " +
             s"is not true), as an operator sets it: ${batch.id} does not set it on again"
         )
-        Turning.AlreadyOn
+        Turning.AsItIs
+      case TableShape.Setting.Unset if named.nonEmpty =>
+        log.info(
+          s"change data is not turned on for the table at ${table.uri} by ${batch.id}, which " +
+            s"its source has a layer for: the table or its rows have ${columns(named)}, under a " +
+            "name that change data takes, and the layer reads the table whole"
+        )
+        Turning.AsItIs
       case TableShape.Setting.Unset =>
         try {
           context.basedOn(table.uri, shape.version) {
@@ -360,8 +409,18 @@ final class BatchAppend(
           case e @ (_: ProtocolChangedException | _: MetadataChangedException) =>
             Turning.Lost(e)
           case e: Exception if changedSinceBase(e) => Turning.Lost(e)
+          // A column under a name that change data takes, which another writer brought to the
+          // table after this one looked at it: Delta says so of the table as its own transaction
+          // read it, before the commit. The table is looked at again, and left as it is.
+          case e: Exception if changeDataColumnRefused(e) => Turning.Lost(e)
         }
     }
+  }
+
+  /** Columns by their names, with nothing in them that ends a line. */
+  private def columns(names: Seq[String]): String =
+    (if (names.size == 1) "the column " else "the columns ") +
+      names.map(Text.printable).mkString(", ")
 
   /**
    * Turns type widening on for rows that widen a column of the table, if the table does not have
@@ -382,7 +441,7 @@ final class BatchAppend(
       shaped: Shaped,
       shape: TableShape
   ): Turning = shape.typeWidening match {
-    case TableShape.TypeWidening.On => Turning.AlreadyOn
+    case TableShape.TypeWidening.On => Turning.AsItIs
     case TableShape.TypeWidening.Off =>
       throw RunFailedException.permanent(
         s"the rows of ${batch.id} widen ${widenings(shaped.change)}, and the table at " +
@@ -477,6 +536,12 @@ final class BatchAppend(
       // The LogStore refused the commit: a commit after the version that the rows were shaped
       // against may have changed the table, before the version that Delta's transaction read.
       case e: Exception if changedSinceBase(e) =>
+        Some(e)
+      // What Delta says of rows that bring a column under a name that change data takes to a
+      // table that keeps it, before the commit: another writer turned it on after this one looked
+      // at the table, which is a change of the table under the write. The rows are looked at
+      // again against the table as it is, and refused.
+      case e: Exception if changeDataColumnRefused(e) =>
         Some(e)
       // What Delta says of rows before it writes one: columns that the table does not have,
       // of another type, or under names that it does not take. Where the table is not the one
@@ -600,8 +665,11 @@ object BatchAppend {
 
   private object Turning {
 
-    /** The table has it on, or is left as an operator set it: nothing is done. */
-    case object AlreadyOn extends Turning
+    /**
+     * Nothing is done: the table has it on, or is left as it is, as an operator set it or with a
+     * column that it would take the name of.
+     */
+    case object AsItIs extends Turning
 
     /** This write turned it on, in a commit of its own. */
     case object TurnedOn extends Turning
@@ -630,6 +698,26 @@ object BatchAppend {
 
   /** How far the causes of a failure are followed: further than any chain that ends. */
   private val MaxCauses = 64
+
+  /**
+   * Whether Delta refused a write for a column under a name that change data takes, in whatever
+   * Spark wrapped it: to turn change data on for a table that has one, or to write one to a table
+   * that keeps it (`TableShape.ChangeDataColumns`). Delta says it of the table as its own
+   * transaction read it, before the commit.
+   */
+  private def changeDataColumnRefused(failure: Throwable): Boolean =
+    Iterator
+      .iterate(failure)(_.getCause)
+      .takeWhile(_ != null)
+      .take(MaxCauses)
+      .exists {
+        case delta: SparkThrowable => ChangeDataColumnRefusals.contains(delta.getCondition)
+        case _ => false
+      }
+
+  /** The conditions of the refusals of Delta that `changeDataColumnRefused` looks for. */
+  private val ChangeDataColumnRefusals =
+    Set("DELTA_TABLE_ALREADY_CONTAINS_CDC_COLUMNS", "RESERVED_CDC_COLUMNS_ON_WRITE")
 
   /**
    * How many times a write is made again, within itself, on a table whose schema or protocol
