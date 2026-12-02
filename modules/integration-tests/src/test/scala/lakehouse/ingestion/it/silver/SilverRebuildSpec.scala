@@ -1,24 +1,17 @@
 package lakehouse.ingestion.it.silver
 
-import java.nio.file.Files
-import java.time.Instant
-
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, Secret, Source, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, Secret, TableLocation}
 import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
+import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
-import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan, SilverSequence}
-import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
-import lakehouse.ingestion.it.ingestion.IngestionSuite
-import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor}
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.{EitherValues, OptionValues}
 
 /**
  * A run of a source into Silver, end to end (ADR-0028 §1, §2, §6, §9, §10, §11, §13): by the
@@ -26,122 +19,12 @@ import org.scalatest.{EitherValues, OptionValues}
  * a real control plane. What it makes of Bronze, what it records, what the run after one that
  * died does, the rows that it sets apart, and what it refuses.
  */
-final class SilverRebuildSpec
-    extends AnyFunSuite
-    with Matchers
-    with OptionValues
-    with EitherValues
-    with IngestionSuite {
+final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
 
   private val thisKey = MaskKey.of(new Secret("k" * 32)).value
   private val anotherKey = MaskKey.of(new Secret("z" * 32)).value
 
-  /** A source of files with a table of Silver, of what a case says of it. */
-  private def orders(
-      id: String = newSourceId().value,
-      keys: String = "id",
-      columns: String = "",
-      rejected: String = "",
-      bronzeTable: Option[String] = None
-  ): Source = {
-    val directory = id.replace('.', '_')
-    Files.createDirectories(landingDirectory.resolve(directory))
-    Source
-      .load(
-        s"$id.yaml",
-        s"""id: $id
-           |connector: { type: file, path: $directory, format: csv }
-           |load: { mode: new_files }
-           |keys: [$keys]
-           |${if (columns.isEmpty) "" else s"columns: { $columns }"}
-           |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
-           |targets:
-           |  bronze: { table: ${bronzeTable.getOrElse(s"bronze/${id.replace('.', '/')}")} }
-           |  silver: { table: silver/${id.replace('.', '/')}, partition_by: [_source_id] }
-           |""".stripMargin
-      )
-      .value
-      .value
-  }
-
   private val Masked = "email: { silver: { mask: hmac } }"
-
-  /** A batch of Bronze of one file, and the version of the table that it is at. */
-  private def toBronze(of: Source, file: String, text: String, at: Instant = anHourAgo): Long = {
-    drop(of, file, text, at)
-    val written = ingested(launch(of, service(at = at.plusSeconds(3600))))
-    written.outputs.find(_.table == of.targets.bronze.table).value.version.value
-  }
-
-  /** One run of the source into Silver. */
-  private def toSilver(
-      of: Source,
-      key: Option[MaskKey] = None,
-      hooks: FaultHooks = FaultHooks.Off
-  ): Outcome =
-    service(hooks).run(SilverSequence.of(of, key, spark, lakeRoot, database), versionOf(of), None)
-
-  private def silver(of: Source): TableLocation = locator.locate(of.targets.silver.value.table)
-
-  private def silverQuarantine(of: Source): TableLocation =
-    locator.locate(Quarantine.table(of.id, Layer.Silver))
-
-  private def versionAt(table: TableLocation): Long =
-    DeltaLog.forTable(spark, table.uri).update().version
-
-  /** The rows of Silver of a source: the key, a value, the version of Bronze and the batch. */
-  private def silverRows(of: Source, value: String = "amount"): Seq[(String, String, Long, Long)] =
-    spark.read
-      .format("delta")
-      .load(silver(of).uri)
-      .where(s"${EngineColumns.SourceId} = '${of.id.value}'")
-      .select("id", value, EngineColumns.BronzeVersion, EngineColumns.BatchSeq)
-      .collect()
-      .toSeq
-      .map(row => (row.getString(0), row.getString(1), row.getLong(2), row.getLong(3)))
-      .sorted
-
-  private def app(of: Source): TxnAppId = TxnAppId.of(of.id, Layer.Silver)
-
-  private def cursorOf(of: Source): Option[SilverCursor] =
-    database
-      .run(SourceStates.find(_, of.id, Layer.Silver))
-      .flatMap(_.watermark)
-      .map(SilverCursor.of(_).value)
-
-  private def batch(of: Source, seq: Long): BatchRecord =
-    database.run(Batches.find(_, BatchId(app(of), BatchSeq.of(seq).value))).value
-
-  private def planOf(of: Source, seq: Long): SilverPlan = SilverPlan.of(batch(of, seq).plan).value
-
-  private def statuses(of: Source): Seq[(Long, String)] = asSuperuser { c =>
-    query(
-      c,
-      "SELECT batch_seq::text, status FROM control.ingestion_batch " +
-        "WHERE txn_app_id = ? ORDER BY batch_seq",
-      app(of).value
-    ).map(row => (row(0).toLong, row(1)))
-  }
-
-  /** A run of the source into Silver that dies at `point`, and whose lease then runs out. */
-  private def dies(of: Source, at: FaultPoint, key: Option[MaskKey] = None): Unit = {
-    intercept[Died](toSilver(of, key, hookAt(at)(_ => throw new Died)))
-    database.run(Leases.find(_, LeaseKey.of(of.id, Layer.Silver))).flatMap(_.holder) should
-      not be empty
-    asSuperuser { c =>
-      update(
-        c,
-        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
-          "WHERE lease_key = ?",
-        LeaseKey.of(of.id, Layer.Silver).value
-      ) shouldBe 1: Unit
-    }
-  }
-
-  private def failed(outcome: Outcome): Outcome.Failed = outcome match {
-    case failed: Outcome.Failed => failed
-    case other => fail(s"the run did not fail: $other")
-  }
 
   // ---------------------------------------------------------------------------------------------
   // What a run makes of Bronze, and what it records
@@ -201,40 +84,6 @@ final class SilverRebuildSpec
 
     isThere(silver(source)) shouldBe false
     cursorOf(source) shouldBe None
-  }
-
-  test("a run after Bronze has more makes the rows of its source again, from its cursor") {
-    val source = orders()
-    val first = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
-    ingested(toSilver(source))
-
-    val second = toBronze(source, "b.csv", "id,amount\n2,21\n", anHourAgo.plusSeconds(60))
-    val again = ingested(toSilver(source))
-
-    silverRows(source) shouldBe Seq(("1", "10", first, 2L), ("2", "21", second, 2L))
-    planOf(source, 2) shouldBe Rebuild(to = second, from = Some(first), hmacKey = None)
-    cursorOf(source).value shouldBe SilverCursor(second, None)
-    again.outputs shouldBe Vector(BatchOutput(source.targets.silver.value.table, Some(1L)))
-    (again.counts.rowsRead, again.counts.rowsWritten) shouldBe ((Some(3L), Some(2L)))
-    batch(source, 2).inputs.value shouldBe
-      Json.obj("from" -> Json.fromLong(0), "to" -> Json.fromLong(second))
-  }
-
-  test("a column that Bronze takes after Silver was made is added to Silver by its next run") {
-    val source = orders()
-    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
-    ingested(toSilver(source))
-    spark.read.format("delta").load(silver(source).uri).columns should not contain "note"
-
-    // A file of the source with a column more: Bronze takes it, under its policy (add).
-    val second = toBronze(source, "b.csv", "id,amount,note\n2,20,n\n", anHourAgo.plusSeconds(60))
-    ingested(toSilver(source))
-
-    silverRows(source, "note").map { case (id, note, version, _) =>
-      (id, Option(note), version)
-    } shouldBe
-      Seq(("1", None, first), ("2", Some("n"), second))
-    silverRows(source) shouldBe Seq(("1", "10", first, 2L), ("2", "20", second, 2L))
   }
 
   test("a batch with no changes is a commit of its table, which its cursor moves by") {
@@ -490,10 +339,11 @@ final class SilverRebuildSpec
     silverRows(source, "email") shouldBe Seq(("1", thisKey.token("ana@example.com"), first, 1L))
     cursorOf(source).value shouldBe SilverCursor(first, Some(thisKey.fingerprint))
 
-    // With the key of before, the run goes on.
+    // With the key of before, the run goes on: the range after its cursor, masked as the rows
+    // that the table has.
     ingested(toSilver(source, Some(thisKey)))
     silverRows(source, "email") shouldBe Seq(
-      ("1", thisKey.token("ana@example.com"), first, 2L),
+      ("1", thisKey.token("ana@example.com"), first, 1L),
       ("2", thisKey.token("luis@example.com"), second, 2L)
     )
   }

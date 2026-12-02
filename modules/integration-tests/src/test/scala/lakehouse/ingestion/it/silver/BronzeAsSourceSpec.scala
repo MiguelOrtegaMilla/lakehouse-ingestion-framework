@@ -83,8 +83,7 @@ final class BronzeAsSourceSpec
       bronze(of),
       delta,
       new BronzeVersions(spark, database),
-      new BronzeRanges(spark),
-      plansRanges = false
+      new BronzeRanges(spark)
     )
 
   private def planned(of: Source, state: Option[SilverCursor], key: Option[MaskKey] = None) =
@@ -138,8 +137,9 @@ final class BronzeAsSourceSpec
     planned(source, Some(SilverCursor(first, None))) shouldBe None
 
     val second = versionOfBatch(source, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+    // The range of the versions after its cursor (`BronzeRangesSpec` has what is read of one).
     SilverPlan.of(planned(source, Some(SilverCursor(first, None))).value).value shouldBe
-      Rebuild(to = second, from = Some(first), hmacKey = None)
+      SilverPlan.Range(from = first, to = second, hmacKey = None)
   }
 
   test("a plan has the fingerprint of the key that masks its rows, and its commit records it") {
