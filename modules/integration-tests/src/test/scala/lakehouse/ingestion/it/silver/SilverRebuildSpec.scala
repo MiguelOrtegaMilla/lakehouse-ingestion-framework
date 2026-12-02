@@ -8,6 +8,7 @@ import lakehouse.ingestion.core.config.{EngineColumns, Secret, Source, TableLoca
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
+import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
@@ -234,6 +235,64 @@ final class SilverRebuildSpec
     (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(0L), Some(0L)))
     done.outputs shouldBe Vector(BatchOutput(silent.targets.silver.value.table, Some(0L)))
     cursorOf(silent).value shouldBe SilverCursor(head, None)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What a run into Bronze does for the Silver of its source
+  // ---------------------------------------------------------------------------------------------
+
+  private def changeDataOf(table: TableLocation): Option[String] =
+    DeltaLog
+      .forTable(spark, table.uri)
+      .update()
+      .metadata
+      .configuration
+      .get("delta.enableChangeDataFeed")
+
+  test("the table of Bronze of a source with Silver has change data, and that of another none") {
+    val withSilver = orders()
+    val withNone = fileSource()
+    drop(withSilver, "a.csv", "id,amount\n1,10\n")
+    drop(withNone, "a.csv", "id,amount\n1,10\n")
+
+    val made = ingested(launch(withSilver))
+    ingested(launch(withNone))
+
+    // Made with it, in the commit of its rows: nothing was turned on for a table that was.
+    changeDataOf(bronze(withSilver)) shouldBe Some("true")
+    made.changed shouldBe Outcome.TableChanged.Nothing
+    changeDataOf(bronze(withNone)) shouldBe None
+  }
+
+  test("a source that is given a table of Silver has change data turned on by its next batch") {
+    // The same source, before it had a table of Silver and after: nothing of what Bronze has
+    // of it is broken by that.
+    val id = newSourceId().value
+    val before = fileSource(id = id)
+    drop(before, "a.csv", "id,amount\n1,10\n")
+    ingested(launch(before))
+    changeDataOf(bronze(before)) shouldBe None
+
+    val after = orders(id = id)
+    bronze(after) shouldBe bronze(before)
+    drop(after, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+    val turning = ingested(launch(after))
+
+    // In a commit of its own before that of its rows, which its run says.
+    changeDataOf(bronze(after)) shouldBe Some("true")
+    turning.changed shouldBe
+      Outcome.TableChanged(
+        SchemaChange.Unchanged,
+        typeWideningTurnedOn = false,
+        changeDataTurnedOn = true
+      )
+    turning.outputs shouldBe Vector(BatchOutput(after.targets.bronze.table, Some(2L)))
+    // Once: the batch after it is its rows alone.
+    drop(after, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
+    ingested(launch(after)).changed shouldBe Outcome.TableChanged.Nothing
+    // And Silver is made of all that Bronze has, of before and after.
+    ingested(toSilver(after))
+    silverRows(after).map(_._1) shouldBe Seq("1", "2", "3")
   }
 
   // ---------------------------------------------------------------------------------------------

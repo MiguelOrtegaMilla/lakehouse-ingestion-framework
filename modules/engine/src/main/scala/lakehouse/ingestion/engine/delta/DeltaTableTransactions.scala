@@ -141,7 +141,8 @@ final class DeltaTableTransactions(
           case Some(value) if value.trim.equalsIgnoreCase("true") => TableShape.TypeWidening.On
           case Some(_) => TableShape.TypeWidening.Off
         },
-        snapshot.version
+        snapshot.version,
+        TableShape.Setting.of(snapshot.metadata.configuration, TableShape.ChangeDataProperty)
       )
     }
 
