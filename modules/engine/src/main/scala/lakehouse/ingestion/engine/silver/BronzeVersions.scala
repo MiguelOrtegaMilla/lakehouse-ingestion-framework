@@ -30,8 +30,9 @@ import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
  *     has one. Beside a backfill it may then be put before an image committed before it, which
  *     is a limit that is written (ADR-0028, Consequences).
  *
- * A row of a run that neither knows is given the version before any: every other image of its
- * key is after it.
+ * A row of a run that neither knows is given no version here. It is taken as of the version
+ * before any, counted, and said by its run (`SilverChanges`, `BronzeAsSource`): every other
+ * image of its key is after it, one of the first version of the table among them.
  *
  * @param spark the session of the run, whose configuration names the LogStore
  */
@@ -67,7 +68,11 @@ final class BronzeVersions(spark: SparkSession, database: ControlDatabase) {
 
 object BronzeVersions {
 
-  /** The version given to a row whose run nothing knows: every other is after it. */
+  /**
+   * The version that a row is written with where nothing knows its run, and that a batch is
+   * given where no batch before it in its sequence has one: the first of a table. A row of a
+   * run that nothing knows is ordered before those of that version too.
+   */
   val BeforeAny: Long = 0L
 
   /**

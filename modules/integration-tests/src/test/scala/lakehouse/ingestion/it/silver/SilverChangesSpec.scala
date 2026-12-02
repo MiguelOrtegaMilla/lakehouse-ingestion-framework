@@ -84,6 +84,9 @@ final class SilverChangesSpec
 
   private def at(values: Any*)(version: Long): Image = Image(values, version)
 
+  /** A row that whoever read it found no version of Bronze for: of a run that nothing knows. */
+  private def unversioned(values: Any*): Image = Image(values, version = null)
+
   private def moment(text: String): Timestamp = Timestamp.from(Instant.parse(text))
 
   /** Rows of a table of Bronze, as whoever reads them gives them: with their version. */
@@ -308,6 +311,7 @@ final class SilverChangesSpec
         SilverChanges.Counts.Images -> 4,
         SilverChanges.Counts.FailedCast -> 2,
         SilverChanges.Counts.MissingKey -> 0,
+        SilverChanges.Counts.WithNoVersion -> 0,
         SilverChanges.Counts.WithNoOrder -> 0,
         SilverChanges.Counts.Changes -> 2,
         SilverChanges.Counts.ChosenFor -> 0
@@ -424,6 +428,55 @@ final class SilverChangesSpec
     )
     changes.setApart.count() shouldBe 0
     counted(changes)(SilverChanges.Counts.WithNoOrder) shouldBe 4
+  }
+
+  test("a row given no version of Bronze is before any, is written as of the first, and counted") {
+    val t1 = moment("2026-03-05T10:00:00Z")
+    val t2 = moment("2026-03-05T11:00:00Z")
+    val changes = ordered(
+      // Before an image of the first version of its table, of the same moment of its source.
+      unversioned(1L, t1, "of a run that nothing knows"),
+      at(1L, t1, "placed")(0),
+      // The order of its source comes first, as for any image.
+      unversioned(2L, t2, "later by its source"),
+      at(2L, t1, "placed")(7),
+      // A key with no other image has this one.
+      unversioned(3L, t1, "alone"),
+      // And of two of one key and one order, one is taken, the same always.
+      unversioned(4L, t1, "one"),
+      unversioned(4L, t1, "another")
+    )
+
+    // Each is written as of the version before any: a row of Silver always has one.
+    last(changes) shouldBe Seq(
+      """{"order_id":1,"status":"placed","_source_order":"2026-03-05T10:00:00.000Z","_bronze_version":0}""",
+      """{"order_id":2,"status":"later by its source","_source_order":"2026-03-05T11:00:00.000Z","_bronze_version":0}""",
+      """{"order_id":3,"status":"alone","_source_order":"2026-03-05T10:00:00.000Z","_bronze_version":0}""",
+      """{"order_id":4,"status":"one","_source_order":"2026-03-05T10:00:00.000Z","_bronze_version":0}"""
+    )
+    counted(changes)(SilverChanges.Counts.WithNoVersion) shouldBe 5
+    counted(changes)(SilverChanges.Counts.Images) shouldBe 7
+    counted(changes)(SilverChanges.Counts.ChosenFor) shouldBe 1
+    // A batch whose rows all have a version counts none.
+    counted(ordered(at(1L, t1, "placed")(0)))(SilverChanges.Counts.WithNoVersion) shouldBe 0
+  }
+
+  test("a row that is set apart with no version of Bronze is counted too, as of the first") {
+    val changes = changesOf(
+      source(columns = "amount: { silver: { type: int } }"),
+      bronze("order_id" -> LongType, "amount" -> StringType)(
+        unversioned(1L, "ten"),
+        unversioned(null, "10"),
+        at(2L, "20")(4)
+      )
+    )
+
+    json(changes.setApart.select("_error_type", "_bronze_version")) shouldBe Seq(
+      """{"_error_type":"failed_cast","_bronze_version":0}""",
+      """{"_error_type":"missing_key","_bronze_version":0}"""
+    )
+    counted(changes)(SilverChanges.Counts.WithNoVersion) shouldBe 2
+    counted(changes)(SilverChanges.Counts.Changes) shouldBe 1
   }
 
   test("a source with no watermark orders its rows by the version of Bronze alone") {
@@ -703,11 +756,12 @@ object SilverChangesSpec {
 
   /**
    * A row of Bronze of a case: the values of the columns of its source, the version of Bronze
-   * that it was committed at, the file that it was read from, and its source.
+   * that it was committed at, or nothing where nobody knows it, the file that it was read
+   * from, and its source.
    */
   final case class Image(
       values: Seq[Any],
-      version: Long,
+      version: java.lang.Long,
       file: String = null,
       of: String = "shop.orders"
   )

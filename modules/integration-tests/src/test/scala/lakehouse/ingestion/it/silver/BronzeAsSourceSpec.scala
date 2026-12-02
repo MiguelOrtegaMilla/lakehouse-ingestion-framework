@@ -7,7 +7,7 @@ import java.time.temporal.ChronoUnit
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{EngineColumns, Secret, Source}
-import lakehouse.ingestion.core.control.FailureClass
+import lakehouse.ingestion.core.control.{FailureClass, RunId}
 import lakehouse.ingestion.core.files.LandedFile
 import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.engine.connector.{FileRegistry, PlanContext, ReadContext, ReadResult}
@@ -21,7 +21,10 @@ import lakehouse.ingestion.engine.silver.{
   SilverPlan
 }
 import lakehouse.ingestion.it.ingestion.IngestionSuite
+import lakehouse.ingestion.it.support.CapturedLogs
+import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.functions.lit
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -262,6 +265,51 @@ final class BronzeAsSourceSpec
     // Every image has the version that it had: by the log where it keeps the commit, and by
     // what its batch recorded where it does not.
     changesOf(kept(source, planned(source, state = None).value)) shouldBe before
+  }
+
+  test("a row of a run that nothing knows is before any other of its key, counted, and warned of") {
+    val source = orders()
+    // The first commit of the table: its rows are of the version 0.
+    val first = versionOfBatch(source, "a.csv", "id,amount\n1,10\n2,20\n", anHourAgo)
+    first shouldBe 0L
+    // A writer that is not the engine: rows of the source that say a run of nobody's, in a
+    // commit that says nothing of a batch.
+    val ofTheEngine = spark.read.format("delta").load(bronze(source).uri).where("id = '1'")
+    val stranger = lit(RunId.generate().toString)
+    ofTheEngine
+      .withColumn("amount", lit("99"))
+      .unionByName(ofTheEngine.withColumn("id", lit("7")).withColumn("amount", lit("70")))
+      .withColumn(EngineColumns.RunId, stranger)
+      .write
+      .format("delta")
+      .mode("append")
+      .save(bronze(source).uri)
+
+    val plan = planned(source, state = None).value
+    val ((changes, counted), logged) = CapturedLogs.of(classOf[BronzeAsSource]) {
+      val read = kept(source, plan)
+      (changesOf(read), read.counts.value.apply())
+    }
+
+    // The image of the engine is the change of its key, of the first version as it is: the one
+    // of no version is before it. A key with no other image has that one, as of the first.
+    changes shouldBe Seq(("1", "10", 0L), ("2", "20", 0L), ("7", "70", 0L))
+    counted shouldBe ReadResult.Counted(read = 4, rows = 3, unparsed = 0)
+    val warned = logged.filter(_.level == Level.WARN).map(_.message)
+    warned should have size 1
+    warned.head should include(s"2 rows of ${source.id} in its table of Bronze were written by")
+    warned.head should include("neither the log of the table nor the control plane knows")
+    warned.head should include("the version before any (0)")
+
+    // A table whose rows are all of runs that are known warns of nothing.
+    val known = orders()
+    versionOfBatch(known, "a.csv", "id,amount\n1,10\n", anHourAgo)
+    CapturedLogs
+      .of(classOf[BronzeAsSource]) {
+        kept(known, planned(known, state = None).value).counts.value.apply()
+      }
+      ._2
+      .filter(_.level == Level.WARN) shouldBe empty
   }
 
   test("a value under hmac is the text that the key of the run gives it") {
