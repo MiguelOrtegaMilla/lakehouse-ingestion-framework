@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
+import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.control.DatabaseFailure
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
@@ -295,10 +296,13 @@ object RunCommand {
         "without them.")).mkString("\n")
 
   /**
-   * What the batch did to its table of Bronze beyond its rows, after the rest of its line: what
-   * its source changed of the schema, as the commit of the rows records it, and type widening,
-   * where its write turned it on, which changes the protocol of the table (ADR-0025 §11). Names
-   * and types alone, each with nothing in it that ends the line (`SchemaChange.summary`).
+   * What the batch did to its table beyond its rows, after the rest of its line: what its source
+   * changed of the schema, as the commit of the rows records it, and type widening, where its
+   * write turned it on, which changes the protocol of the table (ADR-0025 §11); change data
+   * turned on for a table of Bronze; and the partitioning that the rebuild of a table of Silver
+   * that one source writes gave it, writing every row of it again, which an operator is to see
+   * with no log opened (ADR-0028 §9). Names and types alone, each with nothing in it that ends
+   * the line (`SchemaChange.summary`).
    */
   private[cli] def changedOf(changed: Outcome.TableChanged): String = {
     val ofItsSource =
@@ -309,7 +313,12 @@ object RunCommand {
       // Not of what the source changed: the table is read by its versions from here on.
       (if (changed.changeDataTurnedOn)
          " Change data was turned on for the table, which the Silver of its source reads it by."
-       else "")
+       else "") +
+      changed.repartitioned.fold("") { by =>
+        s" The table was partitioned by ${TableShape.partitioning(by.to)} in place of " +
+          s"${TableShape.partitioning(by.from)}, in a commit of its own that wrote every row of " +
+          "it again."
+      }
   }
 
   /** The tables that a batch was written to, each at its version, as a line ends with them. */

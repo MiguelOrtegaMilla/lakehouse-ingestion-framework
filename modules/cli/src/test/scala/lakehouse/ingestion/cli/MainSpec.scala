@@ -22,7 +22,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
-import lakehouse.ingestion.engine.delta.SchemaChange
+import lakehouse.ingestion.engine.delta.{BatchAppend, SchemaChange}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.logstore.coordination.CoordinationSettings
 import lakehouse.ingestion.logstore.{
@@ -1269,6 +1269,27 @@ final class MainSpec
     ) shouldBe line + " What its source changed of the table: missing amount; type widening " +
       "turned on for the table. Change data was turned on for the table, which the Silver of " +
       "its source reads it by."
+    // The partitioning that the rebuild of a table of one source gave it, writing every row of it
+    // again, is no change of its source's either: said apart, with what it was before, and after
+    // a column given another type by the rows.
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged
+          .copy(retyped = Vector(SchemaChange.Widening("amount", IntegerType, StringType))),
+        typeWideningTurnedOn = false,
+        repartitioned = Some(BatchAppend.Repartitioned(Seq("_source_id"), Seq("order_id", "day")))
+      )
+    ) shouldBe line + " What its source changed of the table: retyped amount (INT to STRING). " +
+      "The table was partitioned by (order_id, day) in place of (_source_id), in a commit of its " +
+      "own that wrote every row of it again."
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged,
+        typeWideningTurnedOn = false,
+        repartitioned = Some(BatchAppend.Repartitioned(Nil, Seq("id")))
+      )
+    ) shouldBe line + " The table was partitioned by (id) in place of nothing, in a commit of " +
+      "its own that wrote every row of it again."
   }
 
   test(
