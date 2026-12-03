@@ -241,6 +241,45 @@ final class SilverTableChangeSpec
     )
   }
 
+  test("in the rebuild of a table of one source, a column of another type is as the rows have it") {
+    val rows =
+      schema("order_id" -> StringType, "amount" -> DecimalType(10, 2), "_source_id" -> StringType)
+    val shape = SilverTableChange.decide(Table, rows, retypes = true).value
+
+    shape.columns shouldBe rows.fields.toVector.map(f => Written(f.name, f.dataType, Some(f)))
+    shape.change.retyped shouldBe Vector(
+      SchemaChange.Widening("order_id", LongType, StringType),
+      SchemaChange.Widening("amount", IntegerType, DecimalType(10, 2))
+    )
+    shape.change.replacesSchema shouldBe true
+    shape.change.changesTable shouldBe true
+    shape.change.summary shouldBe
+      "retyped order_id (BIGINT to STRING), amount (INT to DECIMAL(10,2))"
+    shape.change.json.noSpaces should endWith(
+      """"retyped":[{"name":"order_id","from":"BIGINT","to":"STRING"},""" +
+        """{"name":"amount","from":"INT","to":"DECIMAL(10,2)"}]}"""
+    )
+    // In any other write, refused.
+    SilverTableChange.decide(Table, rows).left.value should have size 2
+  }
+
+  test("a struct with a field of another kind is given another type whole, and nothing within it") {
+    val table = schema("s" -> schema("a" -> IntegerType, "b" -> StringType))
+    val rows = schema("s" -> schema("a" -> schema("x" -> IntegerType), "c" -> StringType))
+    val shape = SilverTableChange.decide(table, rows, retypes = true).value
+
+    shape.columns.map(_.dataType) shouldBe Vector(rows("s").dataType)
+    shape.change.retyped.map(_.column) shouldBe Vector("s")
+    // The field added and the one missing are of the type of before, which is no more.
+    shape.change.within shouldBe Within.Empty
+    // A column that a widening or a field more changes is no other type: the table is merged.
+    val widened = SilverTableChange
+      .decide(nested(schema("n" -> IntegerType)), nested(schema("n" -> LongType)), retypes = true)
+      .value
+    widened.change.retyped shouldBe empty
+    widened.change.replacesSchema shouldBe false
+  }
+
   test("a column is the one of the table by its name, case aside, under the name of the table") {
     val rows = schema("AMOUNT" -> IntegerType, "Order_Id" -> LongType, "_source_id" -> StringType)
     val shape = SilverTableChange.decide(Table, rows).value

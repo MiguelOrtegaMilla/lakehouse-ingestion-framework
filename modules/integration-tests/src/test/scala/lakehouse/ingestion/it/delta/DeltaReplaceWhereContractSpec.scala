@@ -16,7 +16,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, raise_error}
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -33,7 +33,9 @@ import org.scalatest.matchers.should.Matchers
  * which may give the table another type or another partitioning: what it keeps of what the table
  * says of itself, and what another writer at once makes of it (ADR-0028 §9, §12; P10.10); and a
  * field added within a struct by either, also within the elements of an array and the values of
- * a map (ADR-0027).
+ * a map (ADR-0027). And what such an overwrite reads of its table, as the rebuild of a table that
+ * one source writes reads it to find a row of another source: by its transaction, when it is
+ * run, and not by an overwrite that gives the table another partitioning (P10.10).
  *
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -697,6 +699,112 @@ final class DeltaReplaceWhereContractSpec
     }
   }
 
+  /**
+   * Rows of orders, with what refuses their overwrite where the table has a row of another
+   * source: a read of the table, made when the overwrite is run, that raises for the first such
+   * row that it finds.
+   */
+  private def guarded(path: String, rows: DataFrame): DataFrame = {
+    val others = spark.read
+      .format("delta")
+      .load(path)
+      .where(!(col(Source) <=> lit(Orders)))
+      .limit(1)
+    rows.union(others.select(rows.schema.fields.toSeq.map { field =>
+      raise_error(lit(OfAnother)).cast(field.dataType).as(field.name)
+    }: _*))
+  }
+
+  /** What a guarded overwrite raised, as Spark says it: its condition, and its message. */
+  private def raisedIn(failure: Throwable): Option[(String, String)] =
+    Iterator
+      .iterate(failure)(_.getCause)
+      .takeWhile(_ != null)
+      .take(16)
+      .collectFirst { case raised: SparkThrowable if raised.getCondition != null => raised }
+      .map(raised => raised.getCondition -> raised.getMessageParameters.get("errorMessage"))
+
+  test("what an overwrite of the whole table reads is read by its transaction, and may refuse it") {
+    // Said what to read before a row of another source is committed, and run after it: the row
+    // is read, and refuses it, with nothing committed.
+    val late = made("guard-late")((Orders, 1, 10))
+    val said = guarded(late, ints((Orders, 1, 11)))
+    ints((Returns, 2, 31)).write.format("delta").mode("append").save(late)
+    val refusal = intercept[Exception](overwrite(late, said, Seq(Source), Some(OrdersSilver -> 1L)))
+    raisedIn(refusal) shouldBe Some("USER_RAISED_EXCEPTION" -> OfAnother)
+    snapshot(late).version shouldBe 1L
+    rowsOf(late) shouldBe Seq((Orders, 1, 10L), (Returns, 2, 31L))
+
+    // A row of another source committed under it fails it, and written again it is refused: it
+    // takes no row of the other away.
+    val met = made("guard-met")((Orders, 1, 10))
+    def ours(): Unit =
+      overwrite(met, guarded(met, ints((Orders, 1, 11))), Seq(Source), Some(OrdersSilver -> 1L))
+    val outcome = under(met)(ours()) {
+      ints((Returns, 2, 31)).write.format("delta").mode("append").save(met)
+    }
+    failureOf(outcome) shouldBe a[ConcurrentAppendException]
+    raisedIn(intercept[Exception](ours())) shouldBe Some("USER_RAISED_EXCEPTION" -> OfAnother)
+    rowsOf(met) shouldBe Seq((Orders, 1, 10L), (Returns, 2, 31L))
+
+    // A table of its source alone is overwritten, with the schema of the rows too: the read adds
+    // no row.
+    val alone = made("guard-alone")((Orders, 1, 10), (Orders, 2, 20))
+    val typed = spark.sql(s"SELECT '$Orders' AS $Source, 1 AS id, 'eleven' AS n")
+    overwrite(
+      alone,
+      guarded(alone, typed),
+      Seq(Source),
+      Some(OrdersSilver -> 1L),
+      "overwriteSchema" -> "true"
+    )
+    lastCommit(alone).transactions shouldBe Seq(OrdersSilver -> 1L)
+    typeOf(alone) shouldBe "STRING"
+    spark.read.format("delta").load(alone).count() shouldBe 1L
+  }
+
+  test(
+    "one that gives its table another partitioning cannot read it by a column of the one before"
+  ) {
+    // Partitioned by the source, and read by it while the overwrite gives it another partitioning:
+    // Delta fails it in the plan, with nothing committed.
+    val path = made("guard-repartitioned")((Orders, 1, 10))
+    val refusal = intercept[Exception] {
+      overwrite(
+        path,
+        guarded(path, ints((Orders, 1, 11))),
+        Seq("id"),
+        Some(OrdersSilver -> 1L),
+        "overwriteSchema" -> "true"
+      )
+    }
+    conditionOf(refusal) shouldBe Some("INTERNAL_ERROR")
+    Iterator
+      .iterate[Throwable](refusal)(_.getCause)
+      .takeWhile(_ != null)
+      .toSeq
+      .last
+      .getMessage should include("Only filters on partition columns [id] expected")
+    snapshot(path).version shouldBe 0L
+
+    // Read whole, by no filter, it is given the other partitioning with every row it has, of
+    // every source; and a guarded overwrite of the same partitioning then reads it, and refuses.
+    ints((Returns, 2, 31)).write.format("delta").mode("append").save(path)
+    overwrite(
+      path,
+      spark.read.format("delta").load(path),
+      Seq("id"),
+      None,
+      "overwriteSchema" -> "true"
+    )
+    snapshot(path).metadata.partitionColumns shouldBe Seq("id")
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L), (Returns, 2, 31L))
+    raisedIn(intercept[Exception] {
+      overwrite(path, guarded(path, ints((Orders, 1, 11))), Seq("id"), Some(OrdersSilver -> 1L))
+    }) shouldBe Some("USER_RAISED_EXCEPTION" -> OfAnother)
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L), (Returns, 2, 31L))
+  }
+
   // ---------------------------------------------------------------------------------------------
   // A field added within a struct
   // ---------------------------------------------------------------------------------------------
@@ -1008,6 +1116,9 @@ object DeltaReplaceWhereContractSpec {
   private val Orders = "shop.orders"
   private val Returns = "shop.returns"
   private val OrdersSilver = "shop.orders/silver"
+
+  /** What a guarded overwrite raises: no value of a row. */
+  private val OfAnother = "the table has a row of another source"
   private val ReturnsSilver = "shop.returns/silver"
 
   private val Source = "_source_id"

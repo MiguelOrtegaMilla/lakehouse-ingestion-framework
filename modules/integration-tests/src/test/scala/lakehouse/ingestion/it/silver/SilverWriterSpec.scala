@@ -73,12 +73,23 @@ final class SilverWriterSpec
   private def writerOf(batch: SilverBatch): SilverWriter =
     new SilverWriter(lake, delta, CommitContext.forRun(batch.run.uuid))
 
+  /** The other of the two sources of these tables, which share them unless a test says not. */
+  private def sharing(source: SourceId): Seq[SourceId] = Seq(orders, returns).filterNot(_ == source)
+
   private def rebuild(
       table: TableLocation,
       batch: SilverBatch,
       changes: DataFrame,
-      partitionBy: Seq[String] = BySource
-  ): BatchAppend.Result = writerOf(batch).rebuild(table, batch, changes, partitionBy)
+      partitionBy: Seq[String] = BySource,
+      others: Option[Seq[SourceId]] = None
+  ): BatchAppend.Result =
+    writerOf(batch).rebuild(
+      table,
+      batch,
+      changes,
+      partitionBy,
+      others.getOrElse(sharing(batch.source))
+    )
 
   /** Changes of a source as `SilverChanges` gives them: a key, a value, and what a change says. */
   private def changes(source: SourceId, rows: Change*): DataFrame = {
@@ -274,7 +285,13 @@ final class SilverWriterSpec
     val another = new SilverWriter(lake, delta, CommitContext.forRun(UUID.randomUUID()))
 
     an[IllegalArgumentException] should be thrownBy
-      another.rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource)
+      another.rebuild(
+        target,
+        first,
+        changes(orders, Change(1, "10", None, 1)),
+        BySource,
+        sharing(orders)
+      )
     delta.shapeOf(target) shouldBe None
   }
 
@@ -286,8 +303,13 @@ final class SilverWriterSpec
     WriterEpochs.announce(conf, lost) shouldBe 1L
     val first = batch(orders, 1)
     val zombie = new SilverWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
-    zombie.rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource) shouldBe
-      a[Appended]
+    zombie.rebuild(
+      target,
+      first,
+      changes(orders, Change(1, "10", None, 1)),
+      BySource,
+      sharing(orders)
+    ) shouldBe a[Appended]
 
     WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
     val failure = intercept[Throwable](
@@ -295,7 +317,8 @@ final class SilverWriterSpec
         target,
         batch(orders, 2, first.run),
         changes(orders, Change(1, "11", None, 2)),
-        BySource
+        BySource,
+        sharing(orders)
       )
     )
 
@@ -337,6 +360,9 @@ final class SilverWriterSpec
       "amount is STRING in the table, and DECIMAL(10,2) in the rows, which is no widening of either"
     )
     refused.getMessage should include("targets.silver.columns: declared")
+    // A table that another source writes as well: the way on is another table for them.
+    refused.getMessage should include("The table is written by shop.returns as well")
+    refused.getMessage should include("another table of Silver for these sources")
     versionOf(target.uri) shouldBe 0L
     delta.lastVersion(target, next.id.app) shouldBe Some(1L)
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
@@ -577,8 +603,167 @@ final class SilverWriterSpec
 
     refused.failure shouldBe FailureClass.Permanent
     refused.getMessage should include("nothing was written")
+    refused.getMessage should include(
+      "the table is partitioned by (_source_id), and the source says (order_id)"
+    )
+    refused.getMessage should include("another table of Silver for these sources")
     versionOf(target.uri) shouldBe 0L
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table that the configuration gives to one source (ADR-0028 §9, §12)
+  // ---------------------------------------------------------------------------------------------
+
+  /** The rebuild of a table that no other source of the configuration names. */
+  private def alone(
+      table: TableLocation,
+      batch: SilverBatch,
+      changes: DataFrame,
+      partitionBy: Seq[String] = BySource
+  ): BatchAppend.Result = rebuild(table, batch, changes, partitionBy, others = Some(Nil))
+
+  private def snapshotOf(table: TableLocation) = DeltaLog.forTable(spark, table.uri).update()
+
+  test("the rebuild of a table of one source overwrites it whole, giving a column another type") {
+    val target = table("silver/shop/alone-retyped")
+    alone(
+      target,
+      batch(orders, 1),
+      changes(orders, Change(1, "10", None, 1), Change(2, "20", None, 1))
+    )
+    spark.sql(s"ALTER TABLE delta.`${target.uri}` SET TBLPROPERTIES ('team' = 'silver')").collect()
+    val before = snapshotOf(target)
+
+    // The column was text, and is a number now, which no widening gives: the rows are written as
+    // they are, with their schema, in one commit that takes every file of the table away.
+    val next = batch(orders, 2)
+    val written = alone(
+      target,
+      next,
+      changes(orders, Change(1, "11", None, 2)).withColumn("amount", col("amount").cast("int"))
+    )
+    written match {
+      case done: Appended =>
+        (done.version, done.repartitioned, done.typeWideningTurnedOn) shouldBe ((2L, false, false))
+        done.change.retyped shouldBe Vector(
+          SchemaChange.Widening("amount", StringType, IntegerType)
+        )
+        done.change.replacesSchema shouldBe true
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    read(target).schema("amount").dataType shouldBe IntegerType
+    read(target)
+      .select("order_id", "amount")
+      .collect()
+      .map(r => r.getLong(0) -> r.getInt(1))
+      .toSeq shouldBe
+      Seq(1L -> 11)
+    val commit = lastCommit(target)
+    commit.transactions shouldBe Seq(next.id.app.value -> 2L)
+    commit.removed.sorted shouldBe before.allFiles.collect().map(_.path).toSeq.sorted
+    commit.userMetadata.value should include(
+      "\"retyped\":[{\"name\":\"amount\",\"from\":\"STRING\",\"to\":\"INT\"}]"
+    )
+    // What the table says of itself is as it was.
+    snapshotOf(target).metadata.configuration shouldBe before.metadata.configuration
+    snapshotOf(target).metadata.partitionColumns shouldBe Seq(EngineColumns.SourceId)
+  }
+
+  test("a table of one source partitioned another way is given it first, in a commit of its own") {
+    val target = table("silver/shop/alone-repartitioned")
+    alone(
+      target,
+      batch(orders, 1),
+      changes(orders, Change(1, "10", None, 1), Change(2, "20", None, 1))
+    )
+
+    val next = batch(orders, 2)
+    val written =
+      alone(target, next, changes(orders, Change(1, "11", None, 2)), partitionBy = Seq("order_id"))
+
+    // A commit that writes every row again with the partitioning of the write, under no
+    // transaction, and then the rows of the batch, with the same partitioning.
+    written match {
+      case done: Appended =>
+        (done.version, done.repartitioned, done.change.isEmpty) shouldBe ((2L, true, true))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    val log = DeltaLog.forTable(spark, target.uri)
+    snapshotOf(target).metadata.partitionColumns shouldBe Seq("order_id")
+    log.getSnapshotAt(1L).metadata.partitionColumns shouldBe Seq("order_id")
+    spark.read.format("delta").option("versionAsOf", 1L).load(target.uri).count() shouldBe 2L
+    log.getChanges(1L).toSeq.head._2.collect { case t: SetTransaction => t } shouldBe empty
+    lastCommit(target).transactions shouldBe Seq(next.id.app.value -> 2L)
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
+
+    // Written again, nothing is done: the table has the batch.
+    alone(
+      target,
+      next,
+      changes(orders, Change(1, "11", None, 2)),
+      partitionBy = Seq("order_id")
+    ) shouldBe
+      AlreadyThere(Some(2L))
+  }
+
+  test("the rebuild of a table of one source is refused where the table has a row of another") {
+    val target = table("silver/shop/alone-not-alone")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    rebuild(target, batch(returns, 1), changes(returns, Change(7, "70", None, 1)))
+
+    // The configuration names the table for orders alone: overwritten whole, it would take the
+    // row of returns away.
+    val next = batch(orders, 2)
+    val refused = refusal(alone(target, next, changes(orders, Change(1, "11", None, 2))))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(
+      s"the table at ${target.uri} has a row of another source than shop.orders"
+    )
+    refused.getMessage should include("Nothing was written, and the batch stays planned")
+    refused.getMessage should include("name the table again in the configuration of the source")
+    versionOf(target.uri) shouldBe 1L
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L), ("shop.returns", 7L, "70", 1L))
+  }
+
+  test("a row of another source committed after the rows were held to the table refuses them") {
+    val target = table("silver/shop/alone-row-under")
+    alone(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+
+    var shapes = 0
+    val next = batch(orders, 2)
+    val writer = new SilverWriter(
+      lake,
+      delta,
+      CommitContext.forRun(next.run.uuid),
+      afterShape = () => {
+        shapes += 1
+        // Once the rows are held to the table, and before the overwrite starts: a row of another
+        // source, which a look at the table before the write would not have seen.
+        if (shapes == 1)
+          read(target)
+            .limit(1)
+            .withColumn(EngineColumns.SourceId, lit(returns.value))
+            .withColumn("order_id", lit(7L))
+            .write
+            .format("delta")
+            .mode("append")
+            .save(target.uri)
+      }
+    )
+
+    val refused =
+      refusal(
+        writer.rebuild(target, next, changes(orders, Change(1, "11", None, 2)), BySource, Nil)
+      )
+
+    // Read by the overwrite itself, it refuses it: the row of the other source is there.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("has a row of another source than shop.orders")
+    shapes shouldBe 1
+    versionOf(target.uri) shouldBe 1L
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L), ("shop.returns", 7L, "10", 1L))
   }
 
   test("changes that say nothing of what a change says are a mistake of whoever gives them") {
@@ -635,7 +820,13 @@ final class SilverWriterSpec
     )
 
     val written =
-      writer.rebuild(target, held, changes(orders, Change(1, "11", None, 2)), BySource)
+      writer.rebuild(
+        target,
+        held,
+        changes(orders, Change(1, "11", None, 2)),
+        BySource,
+        sharing(orders)
+      )
 
     // The LogStore refuses the commit for its base, and the rows, held to the table again, have
     // nothing in the column that they lack: once.

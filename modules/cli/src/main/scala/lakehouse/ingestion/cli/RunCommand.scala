@@ -100,6 +100,7 @@ object RunCommand {
           val sequence =
             SilverSequence.of(
               ready.source,
+              Configuration.writingTheSilverOf(ready.source, ready.sources),
               key,
               ready.spark,
               ready.profile.lake.uri,

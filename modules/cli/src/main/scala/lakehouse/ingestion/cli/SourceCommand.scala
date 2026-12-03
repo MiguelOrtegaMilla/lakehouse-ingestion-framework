@@ -38,13 +38,19 @@ import org.apache.spark.sql.SparkSession
  */
 private[cli] object SourceCommand {
 
-  /** What a command has, once nothing was refused. */
+  /**
+   * What a command has, once nothing was refused.
+   *
+   * @param sources every source of the configuration, disabled ones among them, the source of
+   *   the command too
+   */
   final case class Ready(
       profile: Profile,
       source: Source,
       config: ConfigVersion,
       database: ControlDatabase,
-      spark: SparkSession
+      spark: SparkSession,
+      sources: Vector[Source]
   )
 
   /**
@@ -160,9 +166,15 @@ private[cli] object SourceCommand {
                       }
                     case Right(database) =>
                       try
-                        withSession(profile, source, database, err, nothing, waits)(
-                          body(_, asked)
-                        )
+                        withSession(
+                          profile,
+                          source,
+                          configuration.sources,
+                          database,
+                          err,
+                          nothing,
+                          waits
+                        )(body(_, asked))
                       finally database.close()
                   }
             }
@@ -174,6 +186,7 @@ private[cli] object SourceCommand {
   private def withSession(
       profile: Profile,
       source: Source,
+      sources: Vector[Source],
       database: ControlDatabase,
       err: PrintStream,
       nothing: String,
@@ -195,7 +208,7 @@ private[cli] object SourceCommand {
         Main.Exit.Permanent
       } else
         guarded(spark, profile, err, nothing).getOrElse {
-          body(Ready(profile, source, ConfigVersion.of(profile, source), database, spark))
+          body(Ready(profile, source, ConfigVersion.of(profile, source), database, spark, sources))
         }
     } finally RunSession.close(spark)
   }

@@ -11,7 +11,8 @@ import lakehouse.ingestion.core.config.{
   Load,
   PathTableLocator,
   RootUri,
-  Source
+  Source,
+  SourceId
 }
 import lakehouse.ingestion.core.control.{Layer, RunKind}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
@@ -31,9 +32,16 @@ import org.slf4j.LoggerFactory
  *
  * Every batch is a commit of its table, one with no changes too (§6): the cursor of the
  * sequence moves by a commit that is made once.
+ *
+ * @param others the other sources of the configuration that name the table of Silver of the
+ *   source, disabled ones among them: none, for a table that the source alone writes, which a
+ *   rebuild overwrites whole (§9)
  */
-final class SilverSequence private (bronze: BronzeAsSource, override val kind: RunKind)
-    extends LayerSequence(Layer.Silver, bronze) {
+final class SilverSequence private (
+    bronze: BronzeAsSource,
+    override val kind: RunKind,
+    others: Seq[SourceId]
+) extends LayerSequence(Layer.Silver, bronze) {
   import SilverSequence._
 
   override def writesNoRows(plan: Json): Boolean = true
@@ -93,6 +101,7 @@ final class SilverSequence private (bronze: BronzeAsSource, override val kind: R
           batch,
           rows.read.rows,
           bronze.partitionBy(rows.batch.plan, session),
+          others,
           marks
         )
       case Right(_: SilverPlan.Range) =>
@@ -239,6 +248,8 @@ object SilverSequence {
   /**
    * The sequences of `source` in Silver, in a lake.
    *
+   * @param others the other sources of the configuration that name the table of Silver of
+   *   `source`, disabled ones among them (`Configuration.writingTheSilverOf`)
    * @param key the key of `hmac` of the run, read before anything else was (ADR-0028 §11): for
    *   a source with a column under it, and for no other
    * @param spark the session of the run, whose configuration names the LogStore
@@ -249,11 +260,12 @@ object SilverSequence {
    */
   def of(
       source: Source,
+      others: Seq[SourceId],
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
       database: ControlDatabase
-  ): SilverSequence = made(source, key, spark, lake, database, itself = None)
+  ): SilverSequence = made(source, others, key, spark, lake, database, itself = None)
 
   /**
    * The sequence of `source` in Silver, for the run of a reconciliation of its deletes (ADR-0028
@@ -265,15 +277,17 @@ object SilverSequence {
    */
   def reconciling(
       source: Source,
+      others: Seq[SourceId],
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
       database: ControlDatabase,
       itself: BoundSource
-  ): SilverSequence = made(source, key, spark, lake, database, Some(itself))
+  ): SilverSequence = made(source, others, key, spark, lake, database, Some(itself))
 
   private def made(
       source: Source,
+      others: Seq[SourceId],
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
@@ -290,6 +304,7 @@ object SilverSequence {
         new BronzeRanges(spark),
         itself
       ),
-      itself.fold[RunKind](RunKind.Regular)(_ => RunKind.Reconcile)
+      itself.fold[RunKind](RunKind.Regular)(_ => RunKind.Reconcile),
+      others
     )
 }
