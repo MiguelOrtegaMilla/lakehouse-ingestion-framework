@@ -405,4 +405,46 @@ final class JdbcRunCommandSpec
     // the source less the margin, which is past that of the plan that was left by now.
     runsOf(tooAsText).count(_._1 == "SUCCEEDED") shouldBe 2
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Silver: what a snapshot of a table no longer has
+  // ---------------------------------------------------------------------------------------------
+
+  test("run --layer silver marks deleted what the last snapshot of a table does not have") {
+    asOwner(() => ownerOfSales())(
+      "CREATE TABLE stores_closed (id int PRIMARY KEY, city text)",
+      "INSERT INTO stores_closed VALUES (1, 'Lugo'), (2, 'Soria'), (3, 'Teruel')"
+    )
+    val stores =
+      files.tableSource(newSourceId(), "public.stores_closed", toSales(), silver = Seq("id"))
+    def toSilver(): Ran = launch(stores, options = Seq("--layer", "silver"))
+    def silverOf(): Seq[(Int, String, Boolean)] =
+      bronze(s"silver/${stores.id.value.replace('.', '/')}")(
+        _.select("id", "city", EngineColumns.IsDeleted)
+          .collect()
+          .toSeq
+          .map(row => (row.getInt(0), row.getString(1), row.getBoolean(2)))
+          .sorted
+      )
+    launch(stores).exit shouldBe Main.Exit.Ok
+    toSilver().exit shouldBe Main.Exit.Ok
+    asOwner(() => ownerOfSales())("DELETE FROM stores_closed WHERE id = 2")
+    launch(stores).exit shouldBe Main.Exit.Ok
+
+    val ran = toSilver()
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    // The two rows of the snapshot, and the row of the table that the merge read and marked.
+    ran.out should include(s"committed the batch ${stores.id.value}/silver#2")
+    ran.out should include("2 rows read, 3 written, 0 rejected")
+    silverOf() shouldBe Seq((1, "Lugo", false), (2, "Soria", true), (3, "Teruel", false))
+
+    // The table emptied: a snapshot of no rows, which marks every row that is there.
+    asOwner(() => ownerOfSales())("DELETE FROM stores_closed")
+    launch(stores).exit shouldBe Main.Exit.Ok
+    val emptied = toSilver()
+    withClue(emptied.err)(emptied.exit shouldBe Main.Exit.Ok)
+    emptied.out should include("0 rows read, 2 written, 0 rejected")
+    silverOf() shouldBe Seq((1, "Lugo", true), (2, "Soria", true), (3, "Teruel", true))
+  }
 }

@@ -318,6 +318,168 @@ final class SilverEquivalenceSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A table read whole at every batch
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * A source of a table of `sales` with a table of Silver, read whole at every batch.
+   *
+   * @param more what else the file says, whole lines
+   */
+  private def whole(table: String, more: String = ""): Source = {
+    val id = newSourceId().value
+    val path = id.replace('.', '/')
+    Source
+      .load(
+        s"$id.yaml",
+        s"""id: $id
+           |connector:
+           |  type: jdbc
+           |  connection:
+           |    url: "${pg.jdbcUrl("sales")}"
+           |    user: sales_ro
+           |    password: { secretRef: "env:SALES_RO_PASSWORD" }
+           |    tls: { mode: disable }
+           |  table: public.$table
+           |load: { mode: full }
+           |keys: [order_id]
+           |$more
+           |targets:
+           |  bronze: { table: bronze/$path }
+           |  silver: { table: silver/$path, partition_by: [_source_id] }
+           |""".stripMargin
+      )
+      .value
+      .value
+  }
+
+  /** What Silver has of a source of a table read whole: each row, its version, and its mark. */
+  private def wholeIn(of: Source): Vector[(Image, Long, Boolean)] =
+    rowsIn(
+      of,
+      "order_id",
+      "customer_email",
+      "amount",
+      "status",
+      "updated_at",
+      EngineColumns.BronzeVersion,
+      EngineColumns.IsDeleted
+    ).map { row =>
+      (
+        Image(
+          row.getLong(0),
+          Option(row.getString(1)),
+          BigDecimal(row.getDecimal(2)),
+          row.getString(3),
+          momentOf(row.get(4))
+        ),
+        row.getLong(5),
+        row.getBoolean(6)
+      )
+    }
+
+  /**
+   * What Silver is to have of the snapshots of a full load up to the `k`th, made of its images
+   * alone (ADR-0028 §8): each key as its last snapshot had it; there, as of the `k`th, where the
+   * `k`th has it, and deleted where it does not, as of the first snapshot after the last that had
+   * it.
+   *
+   * @param versions the version of Bronze of each snapshot, by its number
+   */
+  private def snapshotsUpTo(
+      images: Vector[(Long, Image)],
+      versions: Map[Long, Long],
+      k: Long
+  ): Vector[(Image, Long, Boolean)] =
+    images
+      .filter(_._1 <= k)
+      .groupBy(_._2.orderId)
+      .values
+      .map(_.maxBy(_._1))
+      .map { case (seen, image) =>
+        if (seen == k) (image, versions(k), false) else (image, versions(seen + 1), true)
+      }
+      .toVector
+      .sortBy(_._1.orderId)
+
+  test(
+    "a full load: the ranges leave in Silver what a rebuild of Bronze leaves, to an empty table"
+  ) {
+    for (seed <- Seq(51L, 52L, 53L)) withClue(s"seed $seed: ") {
+      val name = s"silver_whole_$seed"
+      asOwner(TableGenerator.create(_, name))
+      val orders = whole(name)
+
+      // Round by round, each a snapshot of the table as it is committed when it is read, with
+      // what a transaction held then in the next; and a last round that deletes every row, whose
+      // snapshot has none. After some, a run into Silver: a rebuild, a range of one snapshot, one
+      // of two, and the one of no rows.
+      val (versions, last) =
+        (1 to Rounds + 1).foldLeft(
+          (Map.empty[Long, Long], Option.empty[(Long, Long)], Table.Empty)
+        ) { case ((versions, read, before), n) =>
+          val made =
+            if (n > Rounds) emptying(n, day(n), before)
+            else {
+              val mix = if (n == 1) Everything.copy(updates = 0, deletes = 0) else Everything
+              round(seed, n, day(n), before, mix)
+            }
+          val held = write(made, name, ownersConnection)
+          val version =
+            try {
+              val version = bronzeBatch(orders)
+              held.commit()
+              version
+            } finally held.close()
+          val after = versions + (n.toLong -> version)
+          val moved =
+            if (!SilverAfter(n)) read
+            else
+              withClue(s"the run into Silver after the snapshot $n: ") {
+                val done = ingested(toSilver(orders))
+                val images = imagesOf(orders)
+                read match {
+                  case None =>
+                    planOf(orders, done.batch.seq.value) shouldBe Rebuild(version, None, None)
+                  case Some((previous, from)) =>
+                    planOf(orders, done.batch.seq.value) shouldBe Range(from, version, None)
+                    // Every key of the snapshots of the range is a change, and the merge marks
+                    // the rows of the table whose keys none of them has.
+                    val inRange = images.filter(_._1 > previous)
+                    val changed = inRange.map(_._2.orderId).toSet
+                    val there = images.filter(_._1 == previous).map(_._2.orderId).toSet
+                    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe
+                      ((
+                        Some(inRange.size.toLong),
+                        Some((changed.size + (there -- changed).size).toLong)
+                      ))
+                }
+                wholeIn(orders) shouldBe snapshotsUpTo(images, after, n.toLong)
+                Some(n.toLong -> version)
+              }
+          (after, moved, made.afterwards(before))
+        } match { case (versions, read, _) => (versions, read.value) }
+
+      // The last snapshot has no row: every key is marked, each as of its own snapshot.
+      val images = imagesOf(orders)
+      wholeIn(orders).map(_._3).distinct shouldBe Vector(true)
+      wholeIn(orders).map(_._2).distinct.size should be > 1
+      cursorOf(orders).value shouldBe SilverCursor(last._2, None)
+
+      // A rebuild of the same Bronze leaves the same table.
+      val byRanges = silverTable(orders)
+      val head = changeDataOff(orders)
+      val rebuilt = ingested(toSilver(orders))
+      planOf(orders, rebuilt.batch.seq.value) shouldBe
+        Rebuild(head, Some(last._2), None, Some(Unreadable.ChangeDataOff))
+      (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe
+        ((Some(images.size.toLong), Some(images.map(_._2.orderId).distinct.size.toLong)))
+      silverTable(orders) shouldBe byRanges
+      wholeIn(orders) shouldBe snapshotsUpTo(images, versions, (Rounds + 1).toLong)
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // A table with a column that marks a row deleted
   // ---------------------------------------------------------------------------------------------
 
@@ -443,6 +605,88 @@ final class SilverEquivalenceSpec
     val rebuilt = ingested(toSilver(marked))
     planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
     (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(14L), Some(5L)))
+    silverTable(marked) shouldBe byRanges
+  }
+
+  /** What Silver has of a source of a marked table read whole, as its rows say it. */
+  private def wholeMarkedIn(of: Source): Vector[(Long, Int, Boolean, Long, Boolean)] =
+    rowsIn(
+      of,
+      "order_id",
+      "amount",
+      "deleted",
+      EngineColumns.BronzeVersion,
+      EngineColumns.IsDeleted
+    ).map { row =>
+      (
+        row.getLong(0),
+        BigDecimal(row.getDecimal(1)).toInt,
+        row.getBoolean(2),
+        row.getLong(3),
+        row.getBoolean(4)
+      )
+    }
+
+  private def remove(table: String, ids: Long*): Unit =
+    asOwner(execute(_, s"DELETE FROM $table WHERE order_id IN (${ids.mkString(", ")})"))
+
+  test("a full load whose rows a column marks: by the column or by the snapshot, as a rebuild") {
+    markedTable("marked_whole")
+    val marked =
+      whole("marked_whole", more = "deletes: { strategy: deleted_flag, column: deleted }")
+    // The moments say nothing to a full load: each row is stamped the same.
+    def put(id: Long, amount: Int, deleted: Boolean): Unit =
+      stamp("marked_whole", id, amount, deleted, on(1, 1))
+
+    (1L to 4L).foreach(id => put(id, id.toInt * 10, deleted = false))
+    val first = bronzeBatch(marked)
+    ingested(toSilver(marked))
+
+    // The order 2 marked by its column, the order 3 gone, and a new one.
+    put(2, 20, deleted = true)
+    remove("marked_whole", 3)
+    put(5, 50, deleted = false)
+    val second = bronzeBatch(marked)
+    val two = ingested(toSilver(marked))
+    planOf(marked, 2) shouldBe Range(first, second, None)
+    // Four images, and the row that the snapshot does not have.
+    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(5L)))
+
+    // Two snapshots for one range: the order 2 back, the order 5 marked by its column and then
+    // gone, and the order 1 changed.
+    put(2, 21, deleted = false)
+    put(5, 50, deleted = true)
+    val third = bronzeBatch(marked)
+    remove("marked_whole", 5)
+    put(1, 11, deleted = false)
+    val fourth = bronzeBatch(marked)
+    ingested(toSilver(marked))
+    planOf(marked, 3) shouldBe Range(second, fourth, None)
+
+    // The order 3 back, and the order 4 marked by its column.
+    put(3, 31, deleted = false)
+    put(4, 40, deleted = true)
+    val fifth = bronzeBatch(marked)
+    ingested(toSilver(marked))
+
+    wholeMarkedIn(marked) shouldBe Vector(
+      (1L, 11, false, fifth, false),
+      (2L, 21, false, fifth, false),
+      (3L, 31, false, fifth, false),
+      (4L, 40, true, fifth, true),
+      // Marked by its column in the third snapshot, and gone from the fourth: its last image, as
+      // of the first snapshot that does not have it.
+      (5L, 50, true, fourth, true)
+    )
+    third should be < fourth
+
+    // A rebuild of the same Bronze leaves the same table: it reads the nineteen images of the
+    // five snapshots.
+    val byRanges = silverTable(marked)
+    val head = changeDataOff(marked)
+    val rebuilt = ingested(toSilver(marked))
+    planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
+    (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(19L), Some(5L)))
     silverTable(marked) shouldBe byRanges
   }
 }
