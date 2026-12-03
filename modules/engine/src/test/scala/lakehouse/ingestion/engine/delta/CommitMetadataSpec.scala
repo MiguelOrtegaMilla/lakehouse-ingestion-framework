@@ -40,6 +40,16 @@ final class CommitMetadataSpec
       """"txn_app_id":"sales.returns/bronze","batch_seq":42,""" +
       """"source_clock":"2026-12-02T12:00:00.123456Z"}"""
     CommitMetadata(run, source, batch).text should not include "source_clock"
+
+    // Read back from the commit that holds the transaction of a batch, as it was said; and
+    // none, from one that says none, that is no line of the engine, or whose clock is no moment.
+    CommitMetadata.sourceClockOf(
+      CommitMetadata(run, source, batch, sourceClock = Some(asked)).text
+    ) shouldBe Some(asked)
+    CommitMetadata.sourceClockOf(CommitMetadata(run, source, batch).text) shouldBe None
+    CommitMetadata.sourceClockOf("the notes of an operator") shouldBe None
+    CommitMetadata.sourceClockOf("""{"source_clock":"yesterday"}""") shouldBe None
+    CommitMetadata.sourceClockOf("""{"source_clock":7}""") shouldBe None
   }
 
   test("the largest number of a batch and the longest id of a source are said whole") {

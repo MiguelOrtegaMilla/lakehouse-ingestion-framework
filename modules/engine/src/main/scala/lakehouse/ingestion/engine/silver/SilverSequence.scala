@@ -6,7 +6,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{EngineColumns, Load, PathTableLocator, RootUri, Source}
-import lakehouse.ingestion.core.control.Layer
+import lakehouse.ingestion.core.control.{Layer, RunKind}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions}
@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory
  * Every batch is a commit of its table, one with no changes too (§6): the cursor of the
  * sequence moves by a commit that is made once.
  */
-final class SilverSequence private (bronze: BronzeAsSource)
+final class SilverSequence private (bronze: BronzeAsSource, override val kind: RunKind)
     extends LayerSequence(Layer.Silver, bronze) {
   import SilverSequence._
 
@@ -73,17 +73,47 @@ final class SilverSequence private (bronze: BronzeAsSource)
           )
         )
       case Right(_: SilverPlan.Reconcile) =>
-        writer.reconcile(
-          rows.to,
-          batch,
-          rows.read.rows,
-          bronze.keys(rows.batch.plan, session),
-          asOf(rows),
-          margin(rows)
-        )
+        val keys = bronze.keys(rows.batch.plan, session)
+        val (said, within) = (asOf(rows), margin(rows))
+        writer
+          .reconciling(rows.to, batch, rows.read.rows, keys, said, within)
+          .foreach(told(rows, said, within, _))
+        writer.reconcile(rows.to, batch, rows.read.rows, keys, said, within)
       case Left(reason) =>
         throw new IllegalStateException(s"the plan of ${rows.batch.id} $reason")
     }
+  }
+
+  /**
+   * Says what a reconciliation finds before it is written, and warns where it marks more than
+   * half of the rows that the table has of the source as there: what a table of the source that
+   * was emptied by mistake looks like, or one read from another place than the load reads. There
+   * is no bound that keeps the batch from being written (discovery §20): every delete is soft,
+   * and the next reconciliation that finds a key brings its row back. Counts alone: no key is
+   * said.
+   */
+  private def told(
+      rows: LayerSequence.Rows,
+      said: Instant,
+      within: FiniteDuration,
+      found: SilverWriter.Reconciling
+  ): Unit = {
+    val before = said.minusNanos(within.toNanos)
+    log.info(
+      s"${rows.batch.id} holds the ${found.there} rows that ${rows.to.uri} has of ${source.id} " +
+        s"as there to the keys that the source had when it said that the time was $said: it " +
+        s"marks ${found.marked} deleted, as of $before, and brings back ${found.back} that " +
+        "were marked"
+    )
+    if (2 * found.marked > found.there)
+      log.warn(
+        s"the keys that ${source.id} had when it said that the time was $said do not have " +
+          s"${found.marked} of the ${found.there} rows that ${rows.to.uri} has of the source " +
+          s"as there, and ${rows.batch.id} marks them deleted: more than half, as a table of " +
+          "the source that was emptied by mistake leaves them. The batch is written. Every " +
+          "delete of Silver is soft: the next reconciliation that finds the key of a row " +
+          "brings it back"
+      )
   }
 
   /** What the source said the time was before the keys of a reconciliation were read. */
@@ -175,8 +205,6 @@ object SilverSequence {
    * @param spark the session of the run, whose configuration names the LogStore
    * @param lake the root of the lake of the profile: the tables of the source are under it
    * @param database the control plane, which knows where the batches of Bronze were committed
-   * @param itself the source itself, as its connector reads it, for the run of a reconciliation
-   *   of its deletes (ADR-0028 §8); none, for a run into Silver
    * @throws IllegalArgumentException for a source with no table of Silver, or with a column
    *   under `hmac` and no key: what a command refuses before it comes here
    */
@@ -185,8 +213,33 @@ object SilverSequence {
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
+      database: ControlDatabase
+  ): SilverSequence = made(source, key, spark, lake, database, itself = None)
+
+  /**
+   * The sequence of `source` in Silver, for the run of a reconciliation of its deletes (ADR-0028
+   * §8): it plans a batch that holds the rows that Silver has of the source to the keys that the
+   * source has, which it reads by `itself`; and it finishes a batch of the sequence that a run
+   * into Silver left, as that run would.
+   *
+   * @param itself the source itself, as its connector reads it
+   */
+  def reconciling(
+      source: Source,
+      key: Option[MaskKey],
+      spark: SparkSession,
+      lake: RootUri,
       database: ControlDatabase,
-      itself: Option[BoundSource] = None
+      itself: BoundSource
+  ): SilverSequence = made(source, key, spark, lake, database, Some(itself))
+
+  private def made(
+      source: Source,
+      key: Option[MaskKey],
+      spark: SparkSession,
+      lake: RootUri,
+      database: ControlDatabase,
+      itself: Option[BoundSource]
   ): SilverSequence =
     new SilverSequence(
       new BronzeAsSource(
@@ -197,6 +250,7 @@ object SilverSequence {
         new BronzeVersions(spark, database),
         new BronzeRanges(spark),
         itself
-      )
+      ),
+      itself.fold[RunKind](RunKind.Regular)(_ => RunKind.Reconcile)
     )
 }

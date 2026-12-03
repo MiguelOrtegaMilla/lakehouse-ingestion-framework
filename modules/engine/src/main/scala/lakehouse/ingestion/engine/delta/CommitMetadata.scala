@@ -2,9 +2,12 @@ package lakehouse.ingestion.engine.delta
 
 import java.time.Instant
 
+import scala.util.Try
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.engine.control.StoredJson
 
 /**
  * What a commit of the engine says of itself, in the `userMetadata` of the commit (ADR-0005 §3,
@@ -58,4 +61,22 @@ object CommitMetadata {
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"
+
+  /**
+   * What a commit says that its source said the time was (`sourceClock`), where it says it as
+   * the engine writes it. It is asked of the commit that holds the transaction of a batch alone,
+   * which a run of its sequence wrote under its lease: any other commit of a table says of
+   * itself what its writer likes, and is not asked.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def sourceClockOf(text: String): Option[Instant] =
+    StoredJson
+      .parse(text, Said)
+      .toOption
+      .flatMap(_.hcursor.get[String]("source_clock").toOption)
+      .flatMap(said => Try(Instant.parse(said)).toOption)
+
+  // What a commit says of itself is a line of a few fields.
+  private val Said = StoredJson.Limits.copy(maxCodePoints = 64 * 1024, maxDepth = 8)
 }

@@ -17,4 +17,4 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.silver.SilverPlan#reconciliation  The plan of a reconciliation of a sequence, with no I/O (P10.9 d1). The run of a reconciliation that plans it is the next step of the part (P10.9 d2), which takes this line away.
+lakehouse.ingestion.engine.IngestionService#reconcile  The run of a reconciliation of the deletes of a source (ADR-0028 §8; P10.9 d2). The command reconcile-deletes that calls it is the last step of the part (P10.9 f), which takes this line away.

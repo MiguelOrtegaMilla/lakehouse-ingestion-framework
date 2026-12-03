@@ -5,7 +5,7 @@ import java.util.Locale
 import scala.util.control.NonFatal
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, Load, Source, TableLocation}
+import lakehouse.ingestion.core.config.{Deletes, EngineColumns, Load, Source, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
@@ -91,6 +91,10 @@ final class BronzeAsSource(
   private val ofBronze = TxnAppId.of(of.id, Layer.Bronze)
   private val fingerprint: Option[String] = key.map(_.fingerprint)
 
+  /**
+   * The next batch of the sequence: what is new in Bronze, for a run into Silver; and for a run
+   * that is given the source itself, a reconciliation of its deletes (ADR-0028 §8).
+   */
   override def plan(context: PlanContext): Option[Json] = {
     val state = context.watermark.map { json =>
       SilverCursor
@@ -100,6 +104,57 @@ final class BronzeAsSource(
           identity
         )
     }
+    itself.fold(whatIsNew(state))(reconciliation(state, _))
+  }
+
+  /**
+   * The plan of a reconciliation of the deletes of the source, for the run that reads its keys:
+   * none, where Silver has no row that a batch of the sequence left.
+   *
+   * @throws RunFailedException a permanent failure, with nothing planned: a source whose deletes
+   *   are not found so, one whose connector reads no keys, and a key of `hmac` that is not the
+   *   one that masked the rows
+   */
+  private def reconciliation(state: Option[SilverCursor], source: BoundSource): Option[Json] = {
+    if (!of.deletes.contains(Deletes.KeyReconciliation))
+      throw RunFailedException.permanent(
+        s"the deletes of ${of.id} are not found by its keys: " +
+          of.deletes.fold(
+            s"the source says no way to find them, and its load is ${of.load.mode.name}"
+          ) {
+            case Deletes.DeletedFlag(column) =>
+              s"a column of the source marks a row, ${column.value}"
+            case Deletes.KeyReconciliation => "they are"
+          } + ". A reconciliation holds the rows of Silver to the keys of a source that says so " +
+          "(deletes.strategy: key_reconciliation), and to no other. Nothing was planned, read " +
+          "or written"
+      )
+    readerOf(source): Unit
+    SilverPlan.reconciliation(state, fingerprint) match {
+      case Right(Some(plan)) => Some(plan.json)
+      case Right(None) =>
+        log.info(
+          s"Silver has no row of ${of.id} that a batch of $sequence left, and there is nothing " +
+            "to hold to the keys of the source: a run of the source into Silver comes first"
+        )
+        None
+      case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
+        throw keyIsAnother(s"the state of $sequence", ofTheState, Some(ofTheRun), "planned, read")
+      case Left(other) =>
+        throw new IllegalStateException(s"a reconciliation of $sequence is refused as $other")
+    }
+  }
+
+  /** What reads the keys of the source, by its connector. */
+  private def readerOf(source: BoundSource): KeyReader =
+    source.keyReader.getOrElse {
+      throw RunFailedException.permanent(
+        s"the connector of ${of.id} reads no keys of a source, or the source names none " +
+          "(keys), and its deletes are not reconciled without them. Nothing was read"
+      )
+    }
+
+  private def whatIsNew(state: Option[SilverCursor]): Option[Json] = {
     val latest = tables.shapeOf(bronze)
     val unreadable = (from: Long, to: Long) =>
       latest.flatMap(changeData.unreadable(bronze, from, to, _))
@@ -203,13 +258,7 @@ final class BronzeAsSource(
           "anew (reconcile-deletes)"
       )
     }
-    val reader = source.keyReader.getOrElse {
-      throw RunFailedException.permanent(
-        s"the connector of ${of.id} reads no keys of a source, or the source names none " +
-          "(keys), and its deletes are not reconciled without them. Nothing was read"
-      )
-    }
-    val said = reader.read(context)
+    val said = readerOf(source).read(context)
     val table = context.spark.read.format("delta").load(bronze.uri)
     val keys =
       try
@@ -431,8 +480,15 @@ final class BronzeAsSource(
 
   override def again(plan: Json): Json = plan
 
-  /** A table of Bronze may have a version more by the time a batch of another run is run. */
-  override def wholeWhenRead(plan: Json): Boolean = false
+  /**
+   * A table of Bronze may have a version more by the time a batch of another run is run. A
+   * reconciliation is the keys of its source as they are when it is read: one that a run before
+   * left, and that this run has read, is all that a plan made anew would read.
+   */
+  override def wholeWhenRead(plan: Json): Boolean = planOf(plan) match {
+    case _: SilverPlan.Reconcile => true
+    case _ => false
+  }
 
   /**
    * What Delta says of a range that it no longer reads as change data, where it says it as the

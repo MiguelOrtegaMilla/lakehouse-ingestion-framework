@@ -832,6 +832,16 @@ object BatchAppend {
   )
 
   /**
+   * This write committed the batch, by the merge of a reconciliation (ADR-0028 §8).
+   *
+   * @param version the version of the table at which the batch is
+   * @param conflicts how many times the write was made again because the table had changed
+   * @param rows how many rows the commit says that the merge changed: those that it marked,
+   *   and those that it brought back; none, if the commit does not say
+   */
+  final case class Reconciled(version: Long, conflicts: Int, rows: Option[Long]) extends Result
+
+  /**
    * The table was at this batch of its sequence already, or beyond it, and nothing was written.
    *
    * @param version where the batch is; none, if no commit that the log of the table keeps

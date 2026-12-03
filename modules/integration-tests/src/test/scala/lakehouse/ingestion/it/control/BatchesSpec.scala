@@ -692,10 +692,20 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     val silver = locator.locate(RelativePath.parse(s"silver/${orders.id.value}").value)
     val delta = new SimulatedDelta
     val cursor = Some(Json.obj("bronze_version" -> Json.fromLong(4)))
-    def committed(leased: LeasedRun, batch: PlannedBatch): Boolean = {
+    def committed(
+        leased: LeasedRun,
+        batch: PlannedBatch,
+        said: Option[Instant] = None
+    ): Boolean = {
       val version = delta.write(silver, batch.id, Seq(s"of ${batch.id}")).value
-      leased.commit(batch.id, cursor, Seq(BatchOutput(orders.targets.bronze.table, version)))
+      leased.commit(
+        batch.id,
+        cursor,
+        Seq(BatchOutput(orders.targets.bronze.table, version)),
+        sourceClock = said
+      )
     }
+    val saidAt = Instant.parse("2026-12-02T12:00:00.123456Z")
 
     // After a batch of a run of the source into Silver: the next number of the same sequence,
     // under the same lease (ADR-0028 §8).
@@ -709,9 +719,12 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     database.run(Runs.find(_, first.start.id)).value.start.kind shouldBe RunKind.Reconcile
     database.run(Runs.find(_, first.start.id)).value.start.request shouldBe None
 
-    // Its commit leaves the state of the sequence where it was, with its batch as the last.
-    committed(first, reconciliation) shouldBe true
+    // Its commit leaves the state of the sequence where it was, with its batch as the last,
+    // and records what the source said the time was, which no other batch has.
+    committed(first, reconciliation, Some(saidAt)) shouldBe true
     batch(reconciliation.id).status shouldBe BatchStatus.Committed
+    batch(reconciliation.id).sourceClock shouldBe Some(saidAt)
+    batch(BatchId(regular.start.txnAppId, BatchSeq.First)).sourceClock shouldBe None
     state(orders, Layer.Silver).value.watermark shouldBe cursor
     state(orders, Layer.Silver).value.lastCommitted shouldBe reconciliation.id.seq
 

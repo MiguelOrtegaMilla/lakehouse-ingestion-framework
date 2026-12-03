@@ -21,7 +21,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.Failures
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Merged}
+import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Merged, Reconciled}
 import lakehouse.ingestion.engine.delta.{
   BatchAppend,
   CommitMetadata,
@@ -582,7 +582,7 @@ final class SilverMergeSpec
     )
     val second = batch(orders, 2)
 
-    reconcile(target, second, keysOf(1)) shouldBe Merged(1L, 0, Some(2L), rowsGiven = Some(2L))
+    reconcile(target, second, keysOf(1)) shouldBe Reconciled(1L, 0, Some(2L))
 
     val rows = keptOf(target)
     // Marked: with the moment as its order from then on, when the batch was written as when it
@@ -617,7 +617,7 @@ final class SilverMergeSpec
     // marked again.
     val third = batch(orders, 3, at = mergedAt.plusSeconds(7200))
     reconcile(target, third, keysOf(2), asOf = SaidAt.plusSeconds(7200)) shouldBe
-      Merged(2L, 0, Some(1L), rowsGiven = Some(1L))
+      Reconciled(2L, 0, Some(1L))
 
     val rows = keptOf(target)
     rows(2L) shouldBe Kept("20", Some(Marked), 2L, deleted = false, None, third.run.toString, 3L)
@@ -674,12 +674,7 @@ final class SilverMergeSpec
     val target = made("as-it-is", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 2))
     val second = batch(orders, 2)
 
-    reconcile(target, second, keysOf(1, 2, 3)) shouldBe Merged(
-      1L,
-      0,
-      Some(0L),
-      rowsGiven = Some(0L)
-    )
+    reconcile(target, second, keysOf(1, 2, 3)) shouldBe Reconciled(1L, 0, Some(0L))
 
     val commit = lastCommit(target)
     commit.transactions shouldBe Seq(OrdersSilver -> 2L)
@@ -745,7 +740,7 @@ final class SilverMergeSpec
     setInTheSession shouldBe empty
 
     // Tried again from the same keys, with the table as the other left it.
-    reconcile(target, ours, keysOf(1)) shouldBe Merged(3L, 0, Some(1L), rowsGiven = Some(1L))
+    reconcile(target, ours, keysOf(1)) shouldBe Reconciled(3L, 0, Some(1L))
     keptOf(target).map { case (id, row) => id -> row.deleted } shouldBe Map(1L -> false, 2L -> true)
     rowsOf(target) should contain(("shop.returns", 1L, "71", 2L))
   }

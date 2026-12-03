@@ -952,6 +952,46 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         ofSilver
       ) shouldBe 1
 
+      // What the source said the time was is of a reconciliation that is committed, written by
+      // the engine with its commit, and of no other batch.
+      val said = "source_clock" -> "now()"
+      val notSaid = Seq[(String, RunId, Seq[(String, String)])](
+        ("a reconciliation that is planned", run, reconciliation :+ said),
+        (
+          "a batch of another kind that is committed",
+          regular,
+          Seq(
+            silver,
+            "txn_app_id" -> text(ofSilver),
+            "status" -> "'COMMITTED'",
+            "committed_at" -> "now()",
+            "committed_by_run" -> text(regular),
+            "outputs" -> """'{"silver/t": 4}'::jsonb""",
+            said
+          )
+        )
+      )
+      notSaid.foreach { case (what, by, columns) =>
+        withClue(s"of $what: ") {
+          violated(insertBatch(c, source, 3, by)(columns: _*)) shouldBe
+            "source_clock_of_a_reconciliation_that_is_committed"
+        }
+      }
+      insertBatch(c, source, 3, run)(reconciliation: _*)
+      update(
+        c,
+        s"UPDATE control.ingestion_batch SET $Committed, committed_by_run = ?, " +
+          "source_clock = '2026-12-02T12:00:00.123456Z' WHERE txn_app_id = ? AND batch_seq = 3",
+        run.uuid,
+        ofSilver
+      ) shouldBe 1
+      query(
+        c,
+        "SELECT (source_clock AT TIME ZONE 'UTC')::text FROM control.ingestion_batch " +
+          "WHERE txn_app_id = ? AND batch_seq = 3",
+        ofSilver
+      ) shouldBe Seq(Seq("2026-12-02 12:00:00.123456"))
+
       val inBronze = runOn(c, source, ofBronze, RunKind.Regular)()
       withClue("a batch of the kind in Bronze: ") {
         violated(

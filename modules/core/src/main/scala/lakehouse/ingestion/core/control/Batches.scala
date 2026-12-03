@@ -83,6 +83,9 @@ final case class BatchAbandonment(
  * @param reprocessOf the batch whose files it reads again (`PlannedBatch.reprocessOf`)
  * @param inputs the versions of Bronze that it read, for a batch of Silver that is committed
  *   (discovery §6.4, ADR-0028 §2); none, for any other
+ * @param sourceClock what the source said the time was before its keys were read, for a
+ *   reconciliation that is committed (ADR-0028 §8); none, for any other, and for one whose
+ *   commit a run found written, in a log that no longer says it
  */
 final case class BatchRecord(
     id: BatchId,
@@ -99,7 +102,8 @@ final case class BatchRecord(
     outputs: Option[Vector[BatchOutput]],
     abandoned: Option[BatchAbandonment],
     reprocessOf: Option[BatchSeq] = None,
-    inputs: Option[Json] = None
+    inputs: Option[Json] = None,
+    sourceClock: Option[Instant] = None
 )
 
 /**
