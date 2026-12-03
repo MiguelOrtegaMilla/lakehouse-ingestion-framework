@@ -94,6 +94,9 @@ final class SilverMergeSpec
   private def writerOf(batch: SilverBatch): SilverWriter =
     new SilverWriter(lake, delta, CommitContext.forRun(batch.run.uuid))
 
+  /** The other of the two sources of these tables, which share them. */
+  private def sharing(source: SourceId): Seq[SourceId] = Seq(orders, returns).filterNot(_ == source)
+
   /** Changes of a source as `SilverChanges` gives them: a key, a value, and what a change says. */
   private def changes(source: SourceId, rows: Change*): DataFrame = changesIn(spark, source, rows)
 
@@ -119,7 +122,8 @@ final class SilverMergeSpec
       partitionBy: Seq[String] = BySource
   ): SilverBatch = {
     val first = batch(source, 1, at = madeAt)
-    writerOf(first).rebuild(target, first, rows, partitionBy) shouldBe a[BatchAppend.Appended]
+    writerOf(first).rebuild(target, first, rows, partitionBy, sharing(source)) shouldBe
+      a[BatchAppend.Appended]
     first
   }
 
@@ -771,7 +775,7 @@ final class SilverMergeSpec
       Change(8, "at it", Some(Marked), 8),
       Change(9, "new", Some(At), 9)
     )
-    writerOf(third).rebuild(target, third, ofBronze, BySource, Some(Keys)) shouldBe
+    writerOf(third).rebuild(target, third, ofBronze, BySource, sharing(orders), Some(Keys)) shouldBe
       a[BatchAppend.Appended]
 
     val kept = keptOf(target)
@@ -803,7 +807,7 @@ final class SilverMergeSpec
     // A rebuild that is told to keep nothing, as the first of a source and the one after a
     // reset, has every row as Bronze gives it.
     val fourth = batch(orders, 4)
-    writerOf(fourth).rebuild(target, fourth, ofBronze, BySource): Unit
+    writerOf(fourth).rebuild(target, fourth, ofBronze, BySource, sharing(orders)): Unit
     keptOf(target).values.count(_.deleted) shouldBe 0
   }
 

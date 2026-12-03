@@ -31,8 +31,10 @@ import org.apache.spark.sql.{Column => SparkColumn, DataFrame}
  *    Bronze within which a column was widened is not read as change data (§2).
  *  - '''Any other type is refused''', for good, with both types: a change of kind, as a struct
  *    where the table has a number, and a change of the key of a map that is no widening, a field
- *    added to a struct that is a key among them (ADR-0027 §2). The rebuild of a table of one
- *    source that writes the table with the schema of its rows is P10.10's.
+ *    added to a struct that is a key among them (ADR-0027 §2). '''But in the rebuild of a table
+ *    that one source writes''', which overwrites the table whole (§9, §13): the column is written
+ *    as the rows have it, whole, and the write gives the table the schema of its rows
+ *    (`SchemaChange.replacesSchema`).
  *
  * Columns, and the fields of a struct, are told apart by their names, case aside, and keep the
  * names that the table has them under. A value is given the type that it is written of by the
@@ -74,49 +76,74 @@ object SilverTableChange {
   /**
    * @param table the schema of the table as the write found it
    * @param rows that of the rows of the write
+   * @param retypes whether the write gives a column of the table another type, which no
+   *   widening gives: the rebuild of a table that one source writes, which overwrites it whole
+   *   with the schema of its rows (ADR-0028 §9). Such a column is then written as the rows have
+   *   it, and nothing within it is told apart
    * @return the rows as they are written; or why the table does not take them, a column or a
    *   field within one and its two types each, with nothing in them that ends a line
    */
-  def decide(table: StructType, rows: StructType): Either[Vector[String], Shape] = {
+  def decide(
+      table: StructType,
+      rows: StructType,
+      retypes: Boolean = false
+  ): Either[Vector[String], Shape] = {
     val ofTheRows = rows.fields.map(field => keyOf(field.name) -> field).toMap
     val ofTheTable = table.fields.map(field => keyOf(field.name)).toSet
 
     val compared = table.fields.toVector.map { there =>
       ofTheRows.get(keyOf(there.name)) match {
-        case None => (Written(there.name, there.dataType, None), None)
+        case None => Kept(Written(there.name, there.dataType, None))
         case Some(field) =>
           val within = new Compared(there.name)
           val dataType = within(there.dataType, field.dataType, Vector.empty)
-          (Written(there.name, dataType, Some(field)), Some(within))
+          if (retypes && within.refused.nonEmpty)
+            Kept(
+              Written(there.name, field.dataType, Some(field)),
+              retyped = Some(SchemaChange.Widening(there.name, there.dataType, field.dataType))
+            )
+          else Kept(Written(there.name, dataType, Some(field)), Some(within))
       }
     }
-    val all = compared.flatMap(_._2)
-    val refused = all.flatMap(_.refused.result())
+    val all = compared.flatMap(_.within)
+    val refused = all.flatMap(_.refused)
     if (refused.nonEmpty) Left(refused)
     else {
       val added = rows.fields.toVector.filterNot(field => ofTheTable(keyOf(field.name)))
-      val (ofTheColumns, ofTheirFields) =
-        all.flatMap(_.widened.result()).partition(_.at.path.isEmpty)
+      val (ofTheColumns, ofTheirFields) = all.flatMap(_.widened).partition(_.at.path.isEmpty)
       Right(
         Shape(
-          compared.map(_._1) ++ added.map(f => Written(f.name, f.dataType, Some(f))),
+          compared.map(_.written) ++ added.map(f => Written(f.name, f.dataType, Some(f))),
           SchemaChange(
             added = added.map(f => StructField(f.name, f.dataType)),
             widened = ofTheColumns.map(w => SchemaChange.Widening(w.at.column, w.from, w.to)),
             rescued = Vector.empty,
-            missing = compared.collect { case (Written(name, _, None), _) => name },
+            missing = compared.collect { case Kept(Written(name, _, None), _, _) => name },
             rescuedData = false,
             within = Within(
-              all.flatMap(_.added.result()),
+              all.flatMap(_.added),
               ofTheirFields,
               Vector.empty,
-              all.flatMap(_.missing.result())
-            )
+              all.flatMap(_.missing)
+            ),
+            retyped = compared.flatMap(_.retyped)
           )
         )
       )
     }
   }
+
+  /**
+   * A column of the table as the rows are written: what they have of it, and what that changes.
+   *
+   * @param within what is changed within it, or refused, field by field
+   * @param retyped the type that it is given in place of its own, which no widening gives
+   */
+  final private case class Kept(
+      written: Written,
+      within: Option[Compared] = None,
+      retyped: Option[SchemaChange.Widening] = None
+  )
 
   /**
    * A column of the rows against its column of the table, at every depth, by the rule that Bronze
@@ -126,10 +153,10 @@ object SilverTableChange {
    * @param column its name in the table
    */
   final private class Compared(column: String) {
-    val added: mutable.Builder[Within.Added, Vector[Within.Added]] = Vector.newBuilder
-    val widened: mutable.Builder[Within.Widened, Vector[Within.Widened]] = Vector.newBuilder
-    val missing: mutable.Builder[Inside, Vector[Inside]] = Vector.newBuilder
-    val refused: mutable.Builder[String, Vector[String]] = Vector.newBuilder
+    val added: mutable.ArrayBuffer[Within.Added] = mutable.ArrayBuffer.empty
+    val widened: mutable.ArrayBuffer[Within.Widened] = mutable.ArrayBuffer.empty
+    val missing: mutable.ArrayBuffer[Inside] = mutable.ArrayBuffer.empty
+    val refused: mutable.ArrayBuffer[String] = mutable.ArrayBuffer.empty
 
     /** The type of the table, widened and with the fields added, that the rows are written of. */
     def apply(table: DataType, of: DataType, path: Vector[Step]): DataType = (table, of) match {

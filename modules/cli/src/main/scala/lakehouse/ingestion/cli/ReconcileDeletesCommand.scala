@@ -3,7 +3,7 @@ package lakehouse.ingestion.cli
 import java.io.PrintStream
 import java.nio.file.Path
 
-import lakehouse.ingestion.core.config.{SecretResolver, SourceId}
+import lakehouse.ingestion.core.config.{Configuration, SecretResolver, SourceId}
 import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverSequence}
@@ -55,6 +55,7 @@ object ReconcileDeletesCommand {
       val service = RunCommand.serviceOf(ready, secrets, hooks)
       val sequence = SilverSequence.reconciling(
         ready.source,
+        Configuration.writingTheSilverOf(ready.source, ready.sources),
         key,
         ready.spark,
         ready.profile.lake.uri,

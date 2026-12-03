@@ -174,7 +174,7 @@ final class ReconcileDeletesSpec
       hooks: FaultHooks = FaultHooks.Off
   ): Outcome =
     reading(hooks).reconcile(
-      SilverSequence.reconciling(of, key, spark, lakeRoot, database, connectors.bind(of)),
+      SilverSequence.reconciling(of, Nil, key, spark, lakeRoot, database, connectors.bind(of)),
       versionOf(of)
     )
 
@@ -462,7 +462,7 @@ final class ReconcileDeletesSpec
 
     // Two hours after the reconciliation, by the clock of the engine.
     val rebuilt = service(at = Now.plusSeconds(7200))
-      .run(SilverSequence.of(source, None, spark, lakeRoot, database), versionOf(source), None)
+      .run(SilverSequence.of(source, Nil, None, spark, lakeRoot, database), versionOf(source), None)
 
     ingested(rebuilt).batch.seq.value shouldBe 3L
     planOf(source, 3) shouldBe

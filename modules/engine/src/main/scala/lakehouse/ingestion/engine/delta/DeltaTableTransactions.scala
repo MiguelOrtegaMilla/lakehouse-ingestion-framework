@@ -134,8 +134,8 @@ final class DeltaTableTransactions(
 
   /**
    * A table as it is now, as the rows of a write are shaped against it: its schema, whether it
-   * widens types, and the version of the snapshot that both are of; none, if there is no table
-   * there.
+   * widens types, how it is partitioned, and the version of the snapshot that they are of; none,
+   * if there is no table there.
    *
    * @throws RunFailedException a permanent failure, for a table that forgets its transactions
    */
@@ -149,7 +149,8 @@ final class DeltaTableTransactions(
           case Some(_) => TableShape.TypeWidening.Off
         },
         snapshot.version,
-        TableShape.Setting.of(snapshot.metadata.configuration, TableShape.ChangeDataProperty)
+        TableShape.Setting.of(snapshot.metadata.configuration, TableShape.ChangeDataProperty),
+        snapshot.metadata.partitionColumns
       )
     }
 

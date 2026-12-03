@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.silver
 import java.nio.file.Files
 import java.time.Instant
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
@@ -32,7 +32,9 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       rejected: String = "",
       bronzeTable: Option[String] = None,
       more: String = "",
-      format: String = "csv"
+      format: String = "csv",
+      partitionBy: String = "[_source_id]",
+      silverTable: Option[String] = None
   ): Source = {
     val directory = id.replace('.', '_')
     Files.createDirectories(landingDirectory.resolve(directory))
@@ -48,7 +50,9 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
            |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
            |targets:
            |  bronze: { table: ${bronzeTable.getOrElse(s"bronze/${id.replace('.', '/')}")} }
-           |  silver: { table: silver/${id.replace('.', '/')}, partition_by: [_source_id] }
+           |  silver: { table: ${silverTable.getOrElse(
+            s"silver/${id.replace('.', '/')}"
+          )}, partition_by: $partitionBy }
            |""".stripMargin
       )
       .value
@@ -62,13 +66,23 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
     written.outputs.find(_.table == of.targets.bronze.table).value.version.value
   }
 
-  /** One run of the source into Silver. */
+  /**
+   * One run of the source into Silver.
+   *
+   * @param others the other sources of the configuration that name its table of Silver: none,
+   *   unless a case says so, as for a source whose table is its own
+   */
   protected def toSilver(
       of: Source,
       key: Option[MaskKey] = None,
-      hooks: FaultHooks = FaultHooks.Off
+      hooks: FaultHooks = FaultHooks.Off,
+      others: Seq[SourceId] = Nil
   ): Outcome =
-    service(hooks).run(SilverSequence.of(of, key, spark, lakeRoot, database), versionOf(of), None)
+    service(hooks).run(
+      SilverSequence.of(of, others, key, spark, lakeRoot, database),
+      versionOf(of),
+      None
+    )
 
   protected def silver(of: Source): TableLocation = locator.locate(of.targets.silver.value.table)
 

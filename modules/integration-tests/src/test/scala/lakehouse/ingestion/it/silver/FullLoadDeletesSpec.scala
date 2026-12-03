@@ -329,12 +329,13 @@ final class FullLoadDeletesSpec
     val theirs = whole("whole_shared_b", silverTable = Some(shared))
     snapshot(ours)
     val ofTheirs = snapshot(theirs)
-    ingested(toSilver(ours))
-    ingested(toSilver(theirs))
+    // The configuration names the table for both.
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+    ingested(toSilver(theirs, others = Seq(ours.id)))
     sql("DELETE FROM whole_shared_a WHERE id = 2")
     val next = snapshot(ours)
 
-    ingested(toSilver(ours))
+    ingested(toSilver(ours, others = Seq(theirs.id)))
 
     silverOf(ours) shouldBe Seq((1, "a", next, false), (2, "b", next, true))
     // The same keys of the other source are as they were.

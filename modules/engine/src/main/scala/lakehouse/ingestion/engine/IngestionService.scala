@@ -1329,7 +1329,9 @@ final class IngestionService(
               s"changed of the table: ${change.summary}"
           )
       write match {
-        case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData) =>
+        // A table given another partitioning first, by an overwrite of the whole table, is said
+        // by the write itself (`BatchAppend`), with the run and the batch.
+        case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData, _) =>
           recorded(change, version)
           rows match {
             case None =>

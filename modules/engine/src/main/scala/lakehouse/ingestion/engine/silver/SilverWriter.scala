@@ -7,7 +7,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{coalesce, col, lit, when}
@@ -28,10 +28,17 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  * §9).
  *
  * '''A rebuild puts the changes in place of the rows that the table has of their source''',
- * under the transaction of the batch, in one commit (`BatchAppend.inPlaceOfItsSource`): what
- * the table has of the source after it is what the batch made of Bronze, and nothing of
- * before. It is a commit whatever the changes are, none among them, and it makes the table
- * that is not there, partitioned as its source says.
+ * under the transaction of the batch, in one commit: what the table has of the source after it
+ * is what the batch made of Bronze, and nothing of before. It is a commit whatever the changes
+ * are, none among them, and it makes the table that is not there, partitioned as its source
+ * says. In a table that other sources of the configuration write as well, it overwrites the
+ * rows of its source (`BatchAppend.inPlaceOfItsSource`), and a column of another type than the
+ * table has, which no widening gives, or another partitioning, is refused: the way on is another
+ * table for those sources. '''In a table that the configuration gives to its source alone, it
+ * overwrites the whole table''' (`BatchAppend.inPlaceOfTheTable`, ADR-0028 §9): a column of
+ * another type is written as the rows have it, with the schema of the rows, and another
+ * partitioning is given to the table first; and it is refused where the table has a row of
+ * another source, which it would take away.
  *
  * '''A merge applies each change to the row that the table has of its key''', under the
  * transaction of the batch, in one commit (`BatchAppend.merged`, ADR-0028 §4). A change whose
@@ -75,22 +82,26 @@ final class SilverWriter(
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns
    *   that Silver takes, and `_source_id`, `_source_order`, `_bronze_version` and `_is_deleted`.
    *   They are computed by the write, and again if the write is tried again
-   * @param partitionBy the columns that the table is partitioned by, as Silver names them, if
-   *   this write makes it
+   * @param partitionBy the columns that the table is partitioned by, as Silver names them
+   * @param others the other sources of the configuration that name the table, disabled ones
+   *   among them; none, for a table that the configuration gives to the source of the batch
+   *   alone, which the rebuild overwrites whole
    * @param marks the columns of the key of the source, as Silver names them, for a rebuild that
    *   keeps what a reconciliation marked (`keeping`); none, for one that keeps nothing of the
    *   rows that it takes the place of
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
-   *   forgets its transactions; a table that has a column of another type than the changes,
-   *   which no widening gives, or that is partitioned another way; a batch that another writer
-   *   of the same sequence got ahead of without writing it. A conflict: a table that others kept
-   *   changing
+   *   forgets its transactions; a table that other sources write and that has a column of
+   *   another type than the changes, which no widening gives, or that is partitioned another
+   *   way; a table that the source alone writes and that has a row of another source; a batch
+   *   that another writer of the same sequence got ahead of without writing it. A conflict: a
+   *   table that others kept changing
    */
   def rebuild(
       table: TableLocation,
       batch: SilverBatch,
       changes: DataFrame,
       partitionBy: Seq[String],
+      others: Seq[SourceId],
       marks: Option[Seq[String]] = None
   ): BatchAppend.Result = {
     require(
@@ -104,16 +115,28 @@ final class SilverWriter(
     )
     lake.confine(table)
     val rows = withEngineColumns(changes, batch)
-    writes.inPlaceOfItsSource(
-      table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
-      partitionBy
-    ) {
+    val written = BatchAppend.Written(batch.run, batch.source, batch.id)
+    val shape: Option[TableShape] => BatchAppend.Shaped = {
       // A table that is not there has no row that anything marked.
       case None => BatchAppend.Shaped(rows)
-      case Some(schema) =>
-        heldTo(schema, table, batch, marks.fold(rows)(keeping(table, batch, rows, _)))
+      case Some(there) =>
+        val kept = marks.fold(rows)(keeping(table, batch, rows, _))
+        if (others.isEmpty) heldTo(there.schema, table, batch, kept, retypes = true)
+        else if (!TableShape.samePartitioning(there.partitionColumns, partitionBy))
+          throw refused(
+            table,
+            batch,
+            Vector(
+              s"the table is partitioned by ${TableShape.partitioning(there.partitionColumns)}, and the " +
+                s"source says ${TableShape.partitioning(partitionBy)}"
+            ),
+            others
+          )
+        else heldTo(there.schema, table, batch, kept, shared = others)
     }
+    if (others.isEmpty)
+      writes.inPlaceOfTheTable(table, written, partitionBy, ofAnother(table, batch))(shape)
+    else writes.inPlaceOfItsSource(table, written, partitionBy)(shape)
   }
 
   /**
@@ -453,15 +476,24 @@ final class SilverWriter(
     gone.unionByName(back)
   }
 
-  /** The rows of an attempt, held to the table as it is, and what they change of it. */
+  /**
+   * The rows of an attempt, held to the table as it is, and what they change of it.
+   *
+   * @param retypes whether a column of another type is written as the rows have it: in the
+   *   rebuild of a table that the source alone writes
+   * @param shared the other sources that write the table, in a rebuild of a table that they
+   *   share, for the way on of a refusal
+   */
   private def heldTo(
       schema: StructType,
       table: TableLocation,
       batch: SilverBatch,
-      rows: DataFrame
+      rows: DataFrame,
+      retypes: Boolean = false,
+      shared: Seq[SourceId] = Nil
   ): BatchAppend.Shaped =
-    SilverTableChange.decide(schema, rows.schema) match {
-      case Left(reasons) => throw refused(table, batch, reasons)
+    SilverTableChange.decide(schema, rows.schema, retypes) match {
+      case Left(reasons) => throw refused(table, batch, reasons, shared)
       case Right(shape) => BatchAppend.Shaped(shape.of(rows), shape.change)
     }
 }
@@ -558,16 +590,46 @@ object SilverWriter {
       "source in Silver (reset-state --layer silver): the next run makes the table again from " +
       "all that Bronze has of the source"
 
+  /**
+   * @param shared the other sources that write the table, where the refusal is of the rebuild of
+   *   a table that they share: none, for a merge
+   */
   private def refused(
       table: TableLocation,
       batch: SilverBatch,
-      reasons: Vector[String]
+      reasons: Vector[String],
+      shared: Seq[SourceId]
   ): RunFailedException =
     RunFailedException.permanent(
       s"the table at ${table.uri} does not take the rows of ${batch.id}, and nothing was " +
-        s"written: ${reasons.mkString("; ")}. The batch stays planned. The engine gives a column " +
-        "of Silver no type that is no widening of the one it has. A column that Bronze took " +
-        "under another type is left out where Silver takes the columns that are declared, and " +
-        "that one is not (targets.silver.columns: declared)"
+        s"written: ${reasons.mkString("; ")}. The batch stays planned. " +
+        (if (shared.isEmpty)
+           "The engine gives a column of Silver no type that is no widening of the one it has. " +
+             "A column that Bronze took under another type is left out where Silver takes the " +
+             "columns that are declared, and that one is not (targets.silver.columns: declared)"
+         else
+           s"The table is written by ${shared.map(_.value).sorted.mkString(", ")} as well " +
+             "(targets.silver.table, disabled sources among them), and the rebuild of one source " +
+             "gives it no other type of a column, which no widening gives, and no other " +
+             "partitioning: only the rebuild of a table that one source writes overwrites the " +
+             "table whole. The way on is the type or the partitioning that the configuration " +
+             "had, or another table of Silver for these sources (targets.silver.table). A " +
+             "column that Bronze took under another type is left out where Silver takes the " +
+             "columns that are declared, and that one is not (targets.silver.columns: declared)")
     )
+
+  /**
+   * What the rebuild of a table that the configuration gives to its source alone is refused
+   * with, where the table has a row of another source: it would take that row away.
+   */
+  private def ofAnother(table: TableLocation, batch: SilverBatch): String =
+    s"the table at ${table.uri} has a row of another source than ${batch.source}, and " +
+      s"${batch.id}, the rebuild of a table that no other source of the configuration names " +
+      "(targets.silver.table, disabled sources among them), overwrites the whole table: it " +
+      "would take that row away. Nothing was written, and the batch stays planned. The rows " +
+      "of a source that the configuration no longer has, or whose table of Silver is now " +
+      "another, are left in the table by no rebuild of another source. The way on is to name " +
+      "the table again in the configuration of the source whose rows it has, disabled where it " +
+      "is not to run: the rebuild then overwrites the rows of its own source alone"
+
 }
