@@ -30,7 +30,8 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       keys: String = "id",
       columns: String = "",
       rejected: String = "",
-      bronzeTable: Option[String] = None
+      bronzeTable: Option[String] = None,
+      more: String = ""
   ): Source = {
     val directory = id.replace('.', '_')
     Files.createDirectories(landingDirectory.resolve(directory))
@@ -41,6 +42,7 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
            |connector: { type: file, path: $directory, format: csv }
            |load: { mode: new_files }
            |keys: [$keys]
+           |$more
            |${if (columns.isEmpty) "" else s"columns: { $columns }"}
            |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
            |targets:

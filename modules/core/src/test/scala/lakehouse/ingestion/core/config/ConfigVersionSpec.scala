@@ -783,6 +783,59 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     ofSilver(version(flagged), version(flagged)) shouldBe empty
   }
 
+  /**
+   * A snapshot as the control plane gives it back, a jsonb: the keys of each object in an order
+   * of its own, the shorter first, and a number written another way.
+   */
+  private def asStored(json: Json): Json =
+    json.arrayOrObject(
+      json.asNumber
+        .flatMap(_.toBigDecimal)
+        .fold(json)(number => Json.fromBigDecimal(number.setScale(number.scale + 1))),
+      values => Json.fromValues(values.map(asStored)),
+      fields =>
+        Json.fromFields(fields.toList.sortBy { case (key, _) => (key.length, key) }.map {
+          case (key, value) => key -> asStored(value)
+        })
+    )
+
+  test("a snapshot is compared as JSON, whatever order its keys come back in and its numbers") {
+    val marked = "how the rows that the source deleted are found says which rows Silver marks, " +
+      "and the rows already in it were marked the other way, or not at all"
+    val columns = "  email: { pii: email, silver: { mask: hmac } }\n" +
+      "  day: { silver: { type: date, format: dd/MM/yyyy } }\n"
+    val flagged = merged(columns, "deletes: { strategy: deleted_flag, column: deleted }\n")
+    asStored(version(flagged).content).noSpaces should not be version(flagged).content.noSpaces
+    Seq(version(), version(flagged)).foreach { now =>
+      ConfigVersion.breakingChanges(asStored(now.content), now) shouldBe empty
+    }
+
+    // A value with a number in it is the same number however it is written. No field that is
+    // compared has one yet.
+    val withNumber = version(flagged).content.hcursor
+      .downField("source")
+      .downField("deletes")
+      .withFocus(_.mapObject(_.add("since", Json.fromDoubleOrNull(1e-5))))
+      .top
+      .getOrElse(fail("a content with no source"))
+    ConfigVersion.breakingChanges(
+      asStored(withNumber),
+      version(flagged).copy(content = withNumber)
+    ) shouldBe empty
+
+    // A change is said with the keys of each value in order, whatever order it has them in.
+    ofSilver(version(flagged), version(merged(columns))) shouldBe Seq(
+      """deletes of the source was not said and is """ +
+        s"""{"column":"deleted","strategy":"deleted_flag"}: $marked"""
+    )
+    val stored = version(flagged).copy(content = asStored(version(flagged).content))
+    val elsewhere = merged(columns, "deletes: { strategy: deleted_flag, column: removed }\n")
+    ofSilver(version(elsewhere), stored) shouldBe Seq(
+      """deletes of the source was {"column":"deleted","strategy":"deleted_flag"} and is """ +
+        s"""{"column":"removed","strategy":"deleted_flag"}: $marked"""
+    )
+  }
+
   test("the mask, the type and the format of a column are what Silver is made by") {
     val plain = version(merged("  email: { pii: email }\n  amount: {}\n  day: {}\n"))
     def now(columns: String): ConfigVersion = version(merged(columns))

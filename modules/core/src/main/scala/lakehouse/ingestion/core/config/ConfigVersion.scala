@@ -253,12 +253,16 @@ object ConfigVersion {
    * that had no mask and has one is a change. Every snapshot of a run into Silver was written
    * by an application that had those fields.
    *
+   * A value is compared as JSON, never as text: the control plane gives a snapshot back as
+   * PostgreSQL keeps a jsonb, with the keys of an object in an order of its own and a number
+   * written its own way. A change says each value with the keys of its objects in order.
+   *
    * @param last the content of the snapshot of the last run
    */
   def breakingChanges(last: Json, now: ConfigVersion): Vector[BreakingChange] = {
     def at(content: Json, path: String*): Option[Json] =
       path.foldLeft(content.hcursor: ACursor)(_.downField(_)).focus.filterNot(_.isNull)
-    def shown(value: Json): String = value.asString.getOrElse(value.noSpaces)
+    def shown(value: Json): String = value.asString.getOrElse(value.noSpacesSortKeys)
 
     val silver = Seq("source", "targets", "silver", "table")
     val sameSilver =
@@ -298,7 +302,7 @@ object ConfigVersion {
       differs(_ == _, breaksBronze = false, breaksSilver = true)(consequence, path: _*)
 
     /** A change of what Silver is made by, where one of the two may say nothing of it. */
-    def ofSilver(was: Option[String], is: Option[String], unsaid: String)(
+    def ofSilver(was: Option[Json], is: Option[Json], unsaid: String)(
         consequence: String,
         field: String
     ): Option[BreakingChange] =
@@ -306,8 +310,8 @@ object ConfigVersion {
         BreakingChange(
           "source",
           field,
-          was.getOrElse(unsaid),
-          is.getOrElse(unsaid),
+          was.fold(unsaid)(shown),
+          is.fold(unsaid)(shown),
           consequence,
           breaksBronze = false,
           breaksSilver = true
@@ -317,8 +321,8 @@ object ConfigVersion {
     /** As `ofSilver`, for a field at a path. */
     def saidOfSilver(unsaid: String)(consequence: String, path: String*): Option[BreakingChange] =
       ofSilver(
-        at(last, "source" +: path: _*).map(shown),
-        at(now.content, "source" +: path: _*).map(shown),
+        at(last, "source" +: path: _*),
+        at(now.content, "source" +: path: _*),
         unsaid
       )(consequence, path.mkString("."))
 
@@ -351,8 +355,8 @@ object ConfigVersion {
     // The mask, the type and the format of each column, in the order of their names.
     val ofColumns = (columnsWere.keySet ++ columnsAre.keySet).toVector.sorted.flatMap { key =>
       val name = columnsAre.get(key).orElse(columnsWere.get(key)).map(_._1).getOrElse(key)
-      def said(columns: Map[String, (String, Json)], what: String): Option[String] =
-        columns.get(key).flatMap { case (_, spec) => at(spec, "silver", what) }.map(shown)
+      def said(columns: Map[String, (String, Json)], what: String): Option[Json] =
+        columns.get(key).flatMap { case (_, spec) => at(spec, "silver", what) }
       Vector(
         ("mask", "not masked", "the values already in Silver were written the other way"),
         ("type", "the type of Bronze", "the values already in Silver have the other type"),
@@ -373,11 +377,13 @@ object ConfigVersion {
     // Which columns are named, where Silver takes those that are named, before and now.
     val declared = Some(Json.fromString(Targets.Silver.Columns.Declared.name))
     val taken = Seq("source", "targets", "silver", "columns")
+    def named(columns: Map[String, (String, Json)]): Option[Json] =
+      Some(Json.fromString(columns.keySet.toSeq.sorted.mkString("[", ", ", "]")))
     val ofTheNamed = Option
       .when(at(last, taken: _*) == declared && at(now.content, taken: _*) == declared)(
         ofSilver(
-          Some(columnsWere.keySet.toSeq.sorted.mkString("[", ", ", "]")),
-          Some(columnsAre.keySet.toSeq.sorted.mkString("[", ", ", "]")),
+          named(columnsWere),
+          named(columnsAre),
           "[]"
         )(
           "Silver takes the columns that are named, and the rows already in it were made with " +
