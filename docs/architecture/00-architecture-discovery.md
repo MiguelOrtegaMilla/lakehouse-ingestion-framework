@@ -667,13 +667,13 @@ Every phase ends with code, green tests in CI, an updated README and commit(s). 
 | **P11** | Lineage + observability (commit ↔ run views, freshness, JSON logs, `write_conflicts`/`commit_contention`) · in-JVM parallel runner · **multi-instance engine demo**: N ingestion processes on shared Bronze/Silver tables + `OPTIMIZE` running concurrently, checked by a verifier | MVP |
 | **P12** | Documentation & portfolio v1: README, architecture, ADRs, runbooks, demo script, known limitations, **threat model** (`docs/security/`) · tag `v1.0` | MVP |
 | ⛳ | **Checkpoint B — MVP-for-CV** | |
+| E7 | **SCD2 in Silver, with reproducible snapshots of a table for ML**, together: the first block of extensions after P12, since both serve a join at a point in time. A snapshot is the exact version of Delta that a batch recorded; a history is made of Bronze, which keeps every image (§20) | Extension |
 | E1 | **Multi-node**: Docker Compose with Spark Standalone (master + 2 workers) + MinIO (`s3a`) + PostgreSQL; the LogStore's `s3a://` publish, with its tests; the coordination secret mounted on the workers (ADR-0004 §3.9); same stress harness and verifier; `spark.cores.max` pitfalls | Extension |
 | E2 | **Multi-cluster**: two independent Spark applications/clusters sharing MinIO and PostgreSQL; run in CI or cloud (documented cloud variant: S3 + managed PostgreSQL) | Extension |
 | E3 | Performance engineering with before/after measurement (partitioned JDBC reads, small files, `OPTIMIZE`/Z-order, `MERGE` pruning, LogStore commit latency) | Extension |
 | E4 | Full CI/CD (coverage threshold, heavy stress/multi-node suites in CI, release artifact) | Extension |
 | E5 | Grafana over the control plane | Extension |
 | E6 | REST connector | Extension |
-| E7 | SCD2 in Silver | Extension |
 | — | Streaming, CDC (CDC of PostgreSQL in batch is a candidate extension for after P10, §20), Gold, OpenLineage, column-level lineage, **migration to `catalogManaged` tables with Unity Catalog OSS** | Future (not designed) |
 
 **P1 breakdown** (decided during P1, 2026-11-13). Each part ends with a commit on `main`; until the CI exists (P1.5), commits go straight to `main`.
