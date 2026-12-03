@@ -1329,9 +1329,15 @@ final class IngestionService(
               s"changed of the table: ${change.summary}"
           )
       write match {
-        // A table given another partitioning first, by an overwrite of the whole table, is said
-        // by the write itself (`BatchAppend`), with the run and the batch.
-        case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData, _) =>
+        case BatchAppend.Appended(
+              version,
+              conflicts,
+              rows,
+              change,
+              widening,
+              changeData,
+              repartitioned
+            ) =>
           recorded(change, version)
           rows match {
             case None =>
@@ -1354,7 +1360,7 @@ final class IngestionService(
             byThisRun = true,
             conflicts,
             rows,
-            Outcome.TableChanged(change, widening, changeData)
+            Outcome.TableChanged(change, widening, changeData, repartitioned)
           )
         // The changes of a batch, merged into the rows that the table has (ADR-0028 §4): what the
         // commit counts is the rows that it added or changed, and a change that is not after the
@@ -1613,15 +1619,19 @@ object IngestionService {
      * changed of the schema, and what of the read went elsewhere, as the commit of the rows
      * records it (`SchemaChange`); and whether it turned type widening on for the table, or
      * change data, for the Silver of its source (ADR-0028 §2), each in a commit of its own,
-     * which changes the protocol of the table. Nothing, for a batch with no rows, and for one
-     * that another writer of its sequence wrote, whose change was that writer's to make.
+     * which changes the protocol of the table; and the partitioning that the rebuild of a table
+     * of Silver that one source writes gave it, in a commit of its own that wrote every row of
+     * it again (ADR-0028 §9). Nothing, for a batch with no rows, and for one that another writer
+     * of its sequence wrote, whose change was that writer's to make.
      */
     final case class TableChanged(
         schema: SchemaChange,
         typeWideningTurnedOn: Boolean,
-        changeDataTurnedOn: Boolean = false
+        changeDataTurnedOn: Boolean = false,
+        repartitioned: Option[BatchAppend.Repartitioned] = None
     ) {
-      def isEmpty: Boolean = schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn
+      def isEmpty: Boolean =
+        schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn && repartitioned.isEmpty
     }
 
     object TableChanged {

@@ -405,7 +405,11 @@ final class BatchAppend(
             way,
             changeData,
             conflicts,
-            turned.copy(repartitioned = true)
+            turned.copy(repartitioned = way match {
+              case whole: Way.Whole =>
+                now.map(there => Repartitioned(there.partitionColumns, whole.partitionBy))
+              case _ => None
+            })
           )
         case _ =>
           val lost = Seq(feed, widening, repartitioning).flatten.collectFirst {
@@ -953,8 +957,9 @@ object BatchAppend {
    *   commit of its own before that of its rows, which changes the protocol of the table
    * @param changeDataTurnedOn whether this write turned change data on for a table that was
    *   there, in a commit of its own before that of its rows, which changes its protocol too
-   * @param repartitioned whether this write, an overwrite of the whole table, gave the table its
-   *   partitioning, in a commit of its own before that of its rows that wrote every row again
+   * @param repartitioned the partitioning that this write, an overwrite of the whole table, gave
+   *   the table in place of the one it had, in a commit of its own before that of its rows that
+   *   wrote every row again; none, where it gave it none
    */
   final case class Appended(
       version: Long,
@@ -963,8 +968,16 @@ object BatchAppend {
       change: SchemaChange = SchemaChange.Unchanged,
       typeWideningTurnedOn: Boolean = false,
       changeDataTurnedOn: Boolean = false,
-      repartitioned: Boolean = false
+      repartitioned: Option[Repartitioned] = None
   ) extends Result
+
+  /**
+   * A table given another partitioning, by the columns of each, in their order.
+   *
+   * @param from what it was partitioned by
+   * @param to what it is partitioned by
+   */
+  final case class Repartitioned(from: Seq[String], to: Seq[String])
 
   /**
    * This write committed the batch, by a merge.
@@ -1048,11 +1061,11 @@ object BatchAppend {
   final private case class Turned(
       typeWidening: Boolean,
       changeData: Boolean,
-      repartitioned: Boolean
+      repartitioned: Option[Repartitioned]
   )
 
   private object Turned {
-    val Nothing: Turned = Turned(typeWidening = false, changeData = false, repartitioned = false)
+    val Nothing: Turned = Turned(typeWidening = false, changeData = false, repartitioned = None)
   }
 
   /**

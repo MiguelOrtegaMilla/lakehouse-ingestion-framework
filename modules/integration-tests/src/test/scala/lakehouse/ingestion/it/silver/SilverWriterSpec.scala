@@ -645,7 +645,7 @@ final class SilverWriterSpec
     )
     written match {
       case done: Appended =>
-        (done.version, done.repartitioned, done.typeWideningTurnedOn) shouldBe ((2L, false, false))
+        (done.version, done.repartitioned, done.typeWideningTurnedOn) shouldBe ((2L, None, false))
         done.change.retyped shouldBe Vector(
           SchemaChange.Widening("amount", StringType, IntegerType)
         )
@@ -686,7 +686,9 @@ final class SilverWriterSpec
     // transaction, and then the rows of the batch, with the same partitioning.
     written match {
       case done: Appended =>
-        (done.version, done.repartitioned, done.change.isEmpty) shouldBe ((2L, true, true))
+        (done.version, done.change.isEmpty) shouldBe ((2L, true))
+        done.repartitioned shouldBe
+          Some(BatchAppend.Repartitioned(Seq(EngineColumns.SourceId), Seq("order_id")))
       case other => fail(s"the batch was not written by this write: $other")
     }
     val log = DeltaLog.forTable(spark, target.uri)
