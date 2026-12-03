@@ -98,7 +98,10 @@ import org.slf4j.LoggerFactory
  * and no record. Its files are recorded as taken by the commit, and no table is made nor given
  * a version: a table is made by the first batch that has rows, with the columns of its source.
  * A table made from an empty batch would have the columns of the engine alone, and the next
- * batch could not be appended to it.
+ * batch could not be appended to it. But for a batch that reads its source whole, a snapshot of
+ * a table: with no rows it is a commit of its transaction alone, to a table that is there, which
+ * says to Silver that the source had none (ADR-0028 §8). And a batch of Silver is a commit of its
+ * table whatever it has (ADR-0028 §6).
  *
  * '''Rows that are read from their source each time are gone over once'''
  * (`ReadResult.OnePass`): a table of a database. They are not counted before they are written,
@@ -1045,19 +1048,15 @@ final class IngestionService(
       // The probe is a job of Spark, and a statement at the source: neither is for a run that
       // has lost its lease.
       leased.verify()
-      // One row of it is taken. A batch with none writes nothing, and its table is not touched.
+      // One row of it is taken. A batch with none leaves in its table what its sequence says,
+      // and the source is not asked again.
       val some = overItsRows(read.probe.head(1).nonEmpty)
       hooks.at(FaultPoint.AfterCounts, batch)
 
-      val data = Option.when(some) {
-        leased.verify()
+      val data =
         // The one pass over the rows. Nothing was counted, so the commit is held to nothing.
-        val written = this.written(table, batch, counted = None) {
-          overItsRows(sequence.write(rowsOf(batch, readAt, read)))
-        }
-        hooks.at(sequence.afterItsCommit, batch)
-        written
-      }
+        if (some) Some(writeOf(batch, counted = None)(sequence.write(rowsOf(batch, readAt, read))))
+        else ofNoRows(batch, readAt, read)
 
       // Rows of such a source are never records to parse: none of them is rejected.
       val known = RunCounts(rowsRejected = Some(0L), bytesRead = progress.bytes)
@@ -1196,16 +1195,10 @@ final class IngestionService(
       if (source.quality.exceededBy(rejected = unparsed, read = ofTheRead.read))
         tooManyRejected(batch, withWrites(counted, apart.toSeq))
       else {
-        // A batch with no rows writes nothing to Bronze, and its table is not touched. One of
-        // Silver is a commit of its table whatever it has (`LayerSequence.writesNoRows`).
-        val data = Option.when(rows > 0 || sequence.writesNoRows) {
-          leased.verify()
-          val written = this.written(table, batch, counted = Some(rows)) {
-            overItsRows(sequence.write(rowsOf(batch, readAt, read)))
-          }
-          hooks.at(sequence.afterItsCommit, batch)
-          written
-        }
+        val data =
+          if (rows > 0)
+            Some(writeOf(batch, counted = Some(rows))(sequence.write(rowsOf(batch, readAt, read))))
+          else ofNoRows(batch, readAt, read)
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))
@@ -1219,6 +1212,38 @@ final class IngestionService(
         commit(batch, progress, outputs, counts, data)
       }
     }
+
+    /**
+     * Writes a batch to the table of its sequence, once the lease is looked at a last time.
+     *
+     * @param counted as for `written`
+     */
+    private def writeOf(batch: PlannedBatch, counted: Option[Long])(
+        write: => BatchAppend.Result
+    ): Written = {
+      leased.verify()
+      val done = this.written(table, batch, counted)(overItsRows(write))
+      hooks.at(sequence.afterItsCommit, batch)
+      done
+    }
+
+    /**
+     * What a batch with no rows leaves in the table of its sequence (`LayerSequence.writesNoRows`):
+     * a batch of Silver is a commit of its table whatever it has (ADR-0028 §6), and in Bronze a
+     * snapshot of its source whole, with no row, is a commit of its transaction alone, to a table
+     * that is there (ADR-0028 §8). Any other leaves the table as it is, and none is made of it.
+     */
+    private def ofNoRows(batch: PlannedBatch, readAt: Instant, read: ReadResult): Option[Written] =
+      Option
+        .when(sequence.writesNoRows(batch.plan)) {
+          leased.verify()
+          overItsRows(sequence.writeNoRows(rowsOf(batch, readAt, read))).map { result =>
+            val done = this.written(table, batch, counted = Some(0L))(result)
+            hooks.at(sequence.afterItsCommit, batch)
+            done
+          }
+        }
+        .flatten
 
     /** The rows of a batch as the write of its sequence is given them, with what it writes by. */
     private def rowsOf(batch: PlannedBatch, readAt: Instant, read: ReadResult): LayerSequence.Rows =

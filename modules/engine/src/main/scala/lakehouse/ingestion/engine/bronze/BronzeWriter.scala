@@ -15,7 +15,7 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.{Column => SparkColumn, DataFrame}
+import org.apache.spark.sql.{Column => SparkColumn, DataFrame, Row, SparkSession}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import org.apache.spark.sql.functions.{
   coalesce,
@@ -38,6 +38,7 @@ import org.apache.spark.sql.types.{
   StructField,
   StructType
 }
+import org.slf4j.LoggerFactory
 
 /**
  * A batch that is to be written to Bronze.
@@ -69,6 +70,9 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * '''The table of a source that has a table of Silver keeps the data of its changes'''
  * (ADR-0028 §2), turned on by the write that makes the table, or before the rows of the next
  * batch for a table that is there and says nothing of it.
+ *
+ * '''A snapshot of a source with no rows is a commit of its transaction alone''' (ADR-0028 §8),
+ * to a table that is there (`transactionAlone`).
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
@@ -140,9 +144,66 @@ final class BronzeWriter(
       }
     }
   }
+
+  /**
+   * Leaves in a table of Bronze a batch that read its source whole and found no row: a commit
+   * of its transaction alone, with no file, which says that the source had no row when it was
+   * read (ADR-0028 §8). The snapshots before it stay as they were, and the last snapshot of the
+   * source in the table is this one, of no row: Silver marks as deleted the rows that it does
+   * not have.
+   *
+   * It changes nothing of the table, whatever the source has: the rows of the write are none,
+   * with the columns of the table as it is at each attempt, and a column that the source has
+   * and the table does not is added by the next batch with rows, as its policy says. Nor is
+   * change data turned on, nor type widening: a commit of no row needs neither, and the next
+   * batch with rows turns on what it needs. Its commit names the version that it looked at, as
+   * a commit of rows does (ADR-0026), and a table changed after it is looked at again.
+   *
+   * @param session what makes the rows of the write, which are none
+   * @return none, for a table that is not there: no table is made of no row, since a table made
+   *   so would have the columns of the engine alone, and the next batch could not be appended
+   *   to it
+   * @throws RunFailedException as `write`, but for rows that the policy refuses: there are none
+   */
+  def transactionAlone(
+      table: TableLocation,
+      batch: BronzeBatch,
+      session: SparkSession
+  ): Option[BatchAppend.Result] = {
+    require(
+      context.runId == batch.run.uuid,
+      s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
+    )
+    lake.confine(table)
+    Option.when(tables.shapeOf(table).nonEmpty) {
+      val written = appends.appendShaped(
+        table,
+        BatchAppend.Written(batch.run, batch.source, batch.id),
+        Map.empty
+      ) { schema =>
+        val columns = schema.getOrElse {
+          throw new IllegalStateException(
+            s"the table at ${table.uri} was there when ${batch.id} looked at it, and is gone"
+          )
+        }
+        BatchAppend.Shaped(session.createDataFrame(java.util.List.of[Row](), columns))
+      }
+      written match {
+        case appended: BatchAppend.Appended =>
+          log.info(
+            s"${batch.id} read its source whole and found no row: its commit at version " +
+              s"${appended.version} of ${table.uri} has its transaction alone, which says so"
+          )
+        case _ => ()
+      }
+      written
+    }
+  }
 }
 
 object BronzeWriter {
+
+  private val log = LoggerFactory.getLogger(classOf[BronzeWriter])
 
   /**
    * The columns of the engine that a read gives. `_source_file` is written as it comes.
