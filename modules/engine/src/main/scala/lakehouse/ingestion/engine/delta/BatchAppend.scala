@@ -640,9 +640,10 @@ final class BatchAppend(
    *
    * '''Every column of the rows is given by its name''', to a row that is changed and to one that
    * is added, and nothing by `*`: the rows are those of their shape, which has every column of
-   * the table. The `MERGE` is told to evolve the schema only where the shape adds a column, which
-   * is then added in the commit of the rows (ADR-0028 §12): told always, Delta would decide what
-   * the shape did not.
+   * the table, and every field within one. The `MERGE` is told to evolve the schema only where the
+   * shape adds a column, or a field within one (ADR-0027), which is then added in the commit of
+   * the rows (ADR-0028 §12): told always, Delta would decide what the shape did not. Not told, it
+   * refuses a field more within a struct (`DeltaMergeContractSpec`).
    *
    * '''The transaction and what the commit says''' are set on the session just before the
    * `MERGE` is run, and taken off when it returns: committed, skipped because the table had it,
@@ -666,7 +667,8 @@ final class BatchAppend(
       .update(values)
       .whenNotMatched()
       .insert(values)
-    val statement = if (shaped.change.added.nonEmpty) clauses.withSchemaEvolution() else clauses
+    val adds = shaped.change.added.nonEmpty || shaped.change.within.added.nonEmpty
+    val statement = if (adds) clauses.withSchemaEvolution() else clauses
 
     val settings = Seq(
       TransactionApp -> batch.id.app.value,
