@@ -30,7 +30,7 @@ import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, Wr
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, expr, lit}
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, TimestampType}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -443,6 +443,128 @@ final class SilverWriterSpec
 
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
     read(target).columns.take(2).toSeq shouldBe Seq("order_id", "amount")
+  }
+
+  /** Changes with a struct, an array of it and a map of it under `k`, of the fields in SQL. */
+  private def nestedOf(rows: DataFrame, fields: String): DataFrame =
+    rows
+      .withColumn("s", expr(s"named_struct($fields)"))
+      .withColumn("l", expr(s"array(named_struct($fields))"))
+      .withColumn("m", expr(s"map('k', named_struct($fields))"))
+
+  /** By source and key: the fields `a` and `b` of the struct, of the array and of the map. */
+  private def fieldsOf(table: TableLocation): Seq[((String, Long), Seq[Option[String]])] =
+    read(table)
+      .selectExpr(
+        EngineColumns.SourceId,
+        "order_id",
+        "s.a",
+        "s.b",
+        "l[0].a",
+        "l[0].b",
+        "m['k'].a",
+        "m['k'].b"
+      )
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getLong(1)) -> (2 to 7).map(i => Option(row.getString(i))))
+      .sortBy(_._1)
+
+  test(
+    "a field that Bronze took within a struct is added by a rebuild; one they lack has nothing"
+  ) {
+    val target = table("silver/shop/fields-change")
+    rebuild(
+      target,
+      batch(orders, 1),
+      nestedOf(changes(orders, Change(1, "10", None, 1)), "'a', 'one'")
+    )
+    rebuild(
+      target,
+      batch(returns, 1),
+      nestedOf(changes(returns, Change(7, "70", None, 1)), "'a', 'seven'")
+    )
+
+    // A field more, within a struct, an array and a map, written before the field of the table:
+    // added at the end of its struct, each value in its own field, and nothing in it in the rows
+    // of the other source.
+    val (version, added) = changed(
+      rebuild(
+        target,
+        batch(orders, 2),
+        nestedOf(changes(orders, Change(1, "11", None, 2)), "'b', 'x', 'a', 'uno'")
+      )
+    )
+    version shouldBe 2L
+    added.within.added.map(a => a.at.shown -> a.dataType) shouldBe
+      Vector("s.b" -> StringType, "l.{element}.b" -> StringType, "m.{value}.b" -> StringType)
+    added.changesTable shouldBe true
+    read(target).schema("s").dataType.sql shouldBe "STRUCT<a: STRING, b: STRING>"
+    read(target).schema("l").dataType.sql shouldBe "ARRAY<STRUCT<a: STRING, b: STRING>>"
+    read(target).schema("m").dataType.sql shouldBe "MAP<STRING, STRUCT<a: STRING, b: STRING>>"
+    fieldsOf(target) shouldBe Seq(
+      ("shop.orders", 1L) -> Seq.fill(3)(Seq(Some("uno"), Some("x"))).flatten,
+      ("shop.returns", 7L) -> Seq.fill(3)(Seq(Some("seven"), None)).flatten
+    )
+    // In one commit, which says what it changed, by path.
+    lastCommit(target).userMetadata.value should include(
+      """"within":{"added":[{"name":"s","path":["b"],"type":"STRING"}"""
+    )
+
+    // The other source has no such field: its rows have nothing in it, and change nothing.
+    val (next, missing) = changed(
+      rebuild(
+        target,
+        batch(returns, 2),
+        nestedOf(changes(returns, Change(7, "71", None, 2)), "'a', 'siete'")
+      )
+    )
+    next shouldBe 3L
+    missing.within.missing.map(_.shown) shouldBe Vector("s.b", "l.{element}.b", "m.{value}.b")
+    missing.changesTable shouldBe false
+    fieldsOf(target) shouldBe Seq(
+      ("shop.orders", 1L) -> Seq.fill(3)(Seq(Some("uno"), Some("x"))).flatten,
+      ("shop.returns", 7L) -> Seq.fill(3)(Seq(Some("siete"), None)).flatten
+    )
+  }
+
+  test("a field within a struct is widened by a rebuild, beside one added, as Bronze widens it") {
+    val target = table("silver/shop/fields-widened")
+    def numbered(source: SourceId, fields: String, version: Long): DataFrame =
+      nestedOf(changes(source, Change(1, "", None, version)), fields)
+    rebuild(target, batch(orders, 1), numbered(orders, "'n', CAST(1 AS INT)", 1))
+    rebuild(target, batch(returns, 1), numbered(returns, "'n', CAST(7 AS INT)", 1))
+
+    // A long within each, and a field more: type widening is turned on in a commit of its own,
+    // and the commit of the rows widens each leaf and adds each field.
+    val wider = rebuild(
+      target,
+      batch(orders, 2),
+      numbered(orders, s"'n', CAST(${Long.MaxValue} AS BIGINT), 'x', 'y'", 2)
+    )
+    wider match {
+      case done: Appended =>
+        (done.version, done.typeWideningTurnedOn) shouldBe ((3L, true))
+        done.change.widened shouldBe empty
+        done.change.within.widened.map(w => (w.at.shown, w.from, w.to)) shouldBe Vector(
+          ("s.n", IntegerType, LongType),
+          ("l.{element}.n", IntegerType, LongType),
+          ("m.{value}.n", IntegerType, LongType)
+        )
+        done.change.within.added.map(_.at.shown) shouldBe
+          Vector("s.x", "l.{element}.x", "m.{value}.x")
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    read(target).schema("m").dataType.sql shouldBe "MAP<STRING, STRUCT<n: BIGINT, x: STRING>>"
+    read(target)
+      .selectExpr(EngineColumns.SourceId, "s.n", "l[0].n", "m['k'].n", "s.x")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), (1 to 3).map(row.getLong), Option(row.getString(4))))
+      .sortBy(_._1) shouldBe Seq(
+      ("shop.orders", Seq.fill(3)(Long.MaxValue), Some("y")),
+      ("shop.returns", Seq.fill(3)(7L), None)
+    )
   }
 
   test("a table that is partitioned another way than the write says is refused") {

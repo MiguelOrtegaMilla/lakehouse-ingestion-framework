@@ -43,9 +43,9 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.expressions.UserDefinedFunction
-import org.apache.spark.sql.functions.{col, lit, udf}
+import org.apache.spark.sql.functions.{col, expr, lit, udf}
 import org.apache.spark.sql.types.{IntegerType, StringType}
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues, TryValues}
@@ -930,6 +930,88 @@ final class SilverMergeSpec
     (written.version, written.conflicts, written.change.missing) shouldBe ((2L, 1, Vector("note")))
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
     read(target).select("note").head().isNullAt(0) shouldBe true
+    setInTheSession shouldBe empty
+  }
+
+  /**
+   * Changes with a struct, an array of it and a map of it under `k`, of the fields in SQL, and
+   * none of them in the change of `none`.
+   */
+  private def nestedOf(rows: DataFrame, fields: String, none: Long = -1L): DataFrame = {
+    def unless(value: String) = expr(s"CASE WHEN order_id = $none THEN NULL ELSE $value END")
+    rows
+      .withColumn("s", unless(s"named_struct($fields)"))
+      .withColumn("l", unless(s"array(named_struct($fields))"))
+      .withColumn("m", unless(s"map('k', named_struct($fields))"))
+  }
+
+  /** By key: the fields `a` and `b` of the struct, of the array and of the map. */
+  private def fieldsOf(table: TableLocation): Map[Long, Seq[Option[String]]] =
+    read(table)
+      .selectExpr("order_id", "s.a", "s.b", "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
+      .collect()
+      .toSeq
+      .map(row => row.getLong(0) -> (1 to 6).map(i => Option(row.getString(i))))
+      .toMap
+
+  test("a field that Bronze took within a struct, an array or a map is added by the merge") {
+    val target = table("silver/shop/fields-change")
+    val first = changes(orders, Change(1, "10", None, 1), Change(2, "20", None, 1))
+    rebuild(target, orders, nestedOf(first, "'a', 'one'")): Unit
+
+    // A field more, written before the field of the table: added at the end of its struct, each
+    // value in its own field, by the one commit of the rows.
+    val second = batch(orders, 2)
+    val added = merged(
+      merge(
+        target,
+        second,
+        nestedOf(
+          changes(orders, Change(2, "21", None, 2), Change(3, "30", None, 2)),
+          "'b', 'x', 'a', 'two'",
+          none = 3
+        )
+      )
+    )
+    (added.version, added.rows) shouldBe ((1L, Some(2L)))
+    added.change.within.added.map(a => a.at.shown -> a.dataType) shouldBe
+      Vector("s.b" -> StringType, "l.{element}.b" -> StringType, "m.{value}.b" -> StringType)
+    read(target).schema("s").dataType.sql shouldBe "STRUCT<a: STRING, b: STRING>"
+    read(target).schema("l").dataType.sql shouldBe "ARRAY<STRUCT<a: STRING, b: STRING>>"
+    read(target).schema("m").dataType.sql shouldBe "MAP<STRING, STRUCT<a: STRING, b: STRING>>"
+    val commit = lastCommit(target)
+    (commit.changesMetadata, commit.transactions) shouldBe ((true, Seq(OrdersSilver -> 2L)))
+    commit.userMetadata.value shouldBe
+      CommitMetadata(second.run, orders, second.id, added.change).text
+    commit.userMetadata.value should include(
+      """"within":{"added":[{"name":"s","path":["b"],"type":"STRING"}"""
+    )
+    // The row that the merge did not change has nothing in it, and what is null stays null.
+    fieldsOf(target) shouldBe Map(
+      1L -> Seq.fill(3)(Seq(Some("one"), None)).flatten,
+      2L -> Seq.fill(3)(Seq(Some("two"), Some("x"))).flatten,
+      3L -> Seq.fill(6)(None)
+    )
+    read(target)
+      .where("order_id = 3")
+      .selectExpr("s IS NULL", "l IS NULL", "m IS NULL")
+      .head() shouldBe
+      Row(true, true, true)
+
+    // Changes that lack it: the row that one changes has nothing in it, and nothing of the table
+    // changes.
+    val lacking = merged(
+      merge(
+        target,
+        batch(orders, 3),
+        nestedOf(changes(orders, Change(2, "22", None, 3)), "'a', 'tres'")
+      )
+    )
+    lacking.change.within.missing
+      .map(_.shown) shouldBe Vector("s.b", "l.{element}.b", "m.{value}.b")
+    lacking.change.changesTable shouldBe false
+    lastCommit(target).changesMetadata shouldBe false
+    fieldsOf(target)(2L) shouldBe Seq.fill(3)(Seq(Some("tres"), None)).flatten
     setInTheSession shouldBe empty
   }
 

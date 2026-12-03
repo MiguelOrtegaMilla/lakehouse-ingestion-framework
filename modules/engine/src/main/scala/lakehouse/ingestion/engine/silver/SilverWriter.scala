@@ -49,10 +49,11 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  *
  * '''The rows are held to the table as it is when each attempt starts''' (`SilverTableChange`,
  * ADR-0028 §12): a column that Bronze took is added, one that the rows do not have has nothing in
- * them, a narrower type is cast to that of the table and a wider one widens it. A column of
- * another type, which no widening gives, is refused, for good and with nothing written. What the
- * rows change of the table is recorded in their commit, and is the one change that the write
- * merges into its schema.
+ * them, a narrower type is cast to that of the table and a wider one widens it; and the same of a
+ * field within a struct, an array or a map, as Bronze holds one (ADR-0027). A column of another
+ * type, which no widening gives, is refused, for good and with nothing written. What the rows
+ * change of the table is recorded in their commit, and is the one change that the write merges
+ * into its schema.
  *
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it

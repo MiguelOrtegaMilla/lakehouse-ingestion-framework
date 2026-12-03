@@ -24,14 +24,15 @@ import org.scalatest.{EitherValues, OptionValues, Suite}
 trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues {
   this: Suite with Matchers =>
 
-  /** A source of files with a table of Silver, of what a case says of it. */
+  /** A source of files with a table of Silver, of what a case says of it: of CSV, unless said. */
   protected def orders(
       id: String = newSourceId().value,
       keys: String = "id",
       columns: String = "",
       rejected: String = "",
       bronzeTable: Option[String] = None,
-      more: String = ""
+      more: String = "",
+      format: String = "csv"
   ): Source = {
     val directory = id.replace('.', '_')
     Files.createDirectories(landingDirectory.resolve(directory))
@@ -39,7 +40,7 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       .load(
         s"$id.yaml",
         s"""id: $id
-           |connector: { type: file, path: $directory, format: csv }
+           |connector: { type: file, path: $directory, format: $format }
            |load: { mode: new_files }
            |keys: [$keys]
            |$more
