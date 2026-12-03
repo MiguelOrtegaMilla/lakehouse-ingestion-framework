@@ -16,7 +16,7 @@ import lakehouse.ingestion.core.control.{
 }
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.Leases
-import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Reconcile}
+import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Reconcile, Unreadable}
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
@@ -221,6 +221,16 @@ final class ReconcileDeletesSpec
     (Option(row.getTimestamp(0)), row.getLong(1), row.getLong(2))
   }
 
+  /** When the row of a key was marked, if it is. */
+  private def deletedAtOf(of: Source, id: Int): Option[Timestamp] =
+    Option(
+      rowsOfSilver(of)
+        .where(col("id") === id)
+        .select(EngineColumns.DeletedAt)
+        .head()
+        .getTimestamp(0)
+    )
+
   /** What the last commit of the table of Silver of a source says of itself. */
   private def saidByTheLastCommit(of: Source): String = {
     val log = DeltaLog.forTable(spark, silver(of).uri)
@@ -408,6 +418,63 @@ final class ReconcileDeletesSpec
       (1, thisKey.token("ana@example.com"), false),
       (2, thisKey.token("luis@example.com"), true)
     )
+  }
+
+  test(
+    "a rebuild from a cursor keeps what a reconciliation marked, and an image after it is back"
+  ) {
+    // ADR-0028 §9: Bronze does not have what a reconciliation marked, and a rebuild that nobody
+    // asked for, since its range cannot be read, does not bring it back.
+    val name = "rec_rebuilt"
+    asOwner { c =>
+      execute(
+        c,
+        s"CREATE TABLE $name (id int PRIMARY KEY, name text, updated_at timestamptz NOT NULL, " +
+          "qty smallint)"
+      )
+      (1 to 4).foreach { id =>
+        execute(c, s"INSERT INTO $name VALUES ($id, 'n$id', now() - interval '1 hour', $id)")
+      }
+    }
+    val source = changing(name, more = "schema: { on_type_change: widen }")
+    ingested(toBronze(source))
+    ingested(toSilver(source))
+    sql(s"DELETE FROM $name WHERE id IN (2, 4)")
+    ingested(reconcile(source))
+    val said = batch(source, 2).sourceClock.value
+    val cursor = cursorOf(source).value
+    val ofTheMark = saidOf(source, 2)
+    silverOf(source) shouldBe
+      Seq((1, "n1", false), (2, "n2", true), (3, "n3", false), (4, "n4", true))
+
+    // The source widens a column, which Bronze follows and Silver cannot read as a range; and
+    // it writes one of the keys again, after its mark.
+    waitUntilAfter(said.plusSeconds(1))
+    sql(s"ALTER TABLE $name ALTER COLUMN qty TYPE integer")
+    val again = written(name, 4, "written again")
+    val head = ingested(toBronze(source)).outputs
+      .find(_.table == source.targets.bronze.table)
+      .value
+      .version
+      .value
+
+    // Two hours after the reconciliation, by the clock of the engine.
+    val rebuilt = service(at = Now.plusSeconds(7200))
+      .run(SilverSequence.of(source, None, spark, lakeRoot, database), versionOf(source), None)
+
+    ingested(rebuilt).batch.seq.value shouldBe 3L
+    planOf(source, 3) shouldBe
+      Rebuild(head, Some(cursor.bronzeVersion), None, Some(Unreadable.TypeChanged))
+    silverOf(source) shouldBe
+      Seq((1, "n1", false), (2, "n2", true), (3, "n3", false), (4, "written again", false))
+    // The row that is marked has the order of its mark and the version of Bronze that it had,
+    // from the batch that wrote it now, and the moment at which the reconciliation marked it.
+    saidOf(source, 2) shouldBe ((ofTheMark._1, ofTheMark._2, 3L))
+    ofTheMark._1.value shouldBe Timestamp.from(said.minusSeconds(60))
+    deletedAtOf(source, 2) shouldBe Some(Timestamp.from(Now))
+    // The image that the source wrote after the mark is the row, with its own order.
+    saidOf(source, 4)._1.value shouldBe Timestamp.from(again)
+    deletedAtOf(source, 4) shouldBe None
   }
 
   // ---------------------------------------------------------------------------------------------

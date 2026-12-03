@@ -12,7 +12,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{coalesce, col, lit, when}
 import org.apache.spark.sql.types.{StructType, TimestampType}
-import org.apache.spark.sql.{Column, DataFrame}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 
 /**
  * A batch that is to be written to Silver.
@@ -76,6 +76,9 @@ final class SilverWriter(
    *   They are computed by the write, and again if the write is tried again
    * @param partitionBy the columns that the table is partitioned by, as Silver names them, if
    *   this write makes it
+   * @param marks the columns of the key of the source, as Silver names them, for a rebuild that
+   *   keeps what a reconciliation marked (`keeping`); none, for one that keeps nothing of the
+   *   rows that it takes the place of
    * @throws RunFailedException a permanent failure: a table outside the lake, or one that
    *   forgets its transactions; a table that has a column of another type than the changes,
    *   which no widening gives, or that is partitioned another way; a batch that another writer
@@ -86,13 +89,14 @@ final class SilverWriter(
       table: TableLocation,
       batch: SilverBatch,
       changes: DataFrame,
-      partitionBy: Seq[String]
+      partitionBy: Seq[String],
+      marks: Option[Seq[String]] = None
   ): BatchAppend.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
     )
-    val absent = OfAChange.filterNot(changes.columns.contains)
+    val absent = (OfAChange ++ marks.toSeq.flatten).filterNot(changes.columns.contains)
     require(
       absent.isEmpty,
       s"the changes of ${batch.id} say nothing of ${absent.mkString(", ")}"
@@ -104,10 +108,88 @@ final class SilverWriter(
       BatchAppend.Written(batch.run, batch.source, batch.id),
       partitionBy
     ) {
+      // A table that is not there has no row that anything marked.
       case None => BatchAppend.Shaped(rows)
-      case Some(schema) => heldTo(schema, table, batch, rows)
+      case Some(schema) =>
+        heldTo(schema, table, batch, marks.fold(rows)(keeping(table, batch, rows, _)))
     }
   }
+
+  /**
+   * '''The rows of a rebuild, with what a reconciliation marked kept''' (ADR-0028 §9): for a
+   * rebuild from a cursor of a source whose deletes are found by its keys. Bronze does not have
+   * what a reconciliation marked, so a rebuild of what Bronze has would bring every such row
+   * back; and nobody asked for this rebuild, whose range could not be read.
+   *
+   * Every row that the table has of the source and that is marked was marked by a
+   * reconciliation, and is a delete of the rebuild, with the order that its row has, by the
+   * source and by Bronze. By the guard of §4 it marks the row that Bronze gives for its key,
+   * which keeps then that order and the moment at which it was marked, where the image of
+   * Bronze is not after it; an image that is, as one that the source wrote when the key came
+   * back, is the row. A marked row has the values of the last image that Bronze has of it, and a
+   * key that Bronze has no row of is of no row.
+   *
+   * The rows that are marked are read from the rows that the rebuild takes the place of, by
+   * what it writes: when it is run, and by its transaction (`DeltaReplaceWhereContractSpec`).
+   *
+   * @param rows the rows of the rebuild, as it would write them with nothing kept
+   * @param keys the columns of the key of the source, as Silver names them
+   */
+  private def keeping(
+      table: TableLocation,
+      batch: SilverBatch,
+      rows: DataFrame,
+      keys: Seq[String]
+  ): DataFrame = {
+    val ofTheKeys = keys.map(quoted)
+    val (order, version) = (EngineColumns.SourceOrder, EngineColumns.BronzeVersion)
+    val marked = rows.sparkSession.read
+      .format("delta")
+      .load(table.uri)
+      .where(
+        col(EngineColumns.SourceId) === lit(batch.source.value) && col(EngineColumns.IsDeleted)
+      )
+      .select(
+        ofTheKeys.map(col) ++ Seq(
+          col(order).as(Kept.Order),
+          col(version).as(Kept.Version),
+          col(EngineColumns.DeletedAt).as(Kept.At),
+          lit(true).as(Kept.Marked)
+        ): _*
+      )
+    // Whether the image of Bronze is after the mark, as a change is after a row (`After`).
+    val later = rows(order).isNotNull &&
+      (marked(Kept.Order).isNull || rows(order) > marked(Kept.Order))
+    val after = later ||
+      ((rows(order) <=> marked(Kept.Order)) && rows(version) > marked(Kept.Version))
+    val kept = coalesce(marked(Kept.Marked) && !after, lit(false))
+    val left = Map(
+      order -> when(kept, marked(Kept.Order)).otherwise(rows(order)),
+      version -> when(kept, marked(Kept.Version)).otherwise(rows(version)),
+      EngineColumns.IsDeleted -> (kept || rows(EngineColumns.IsDeleted)),
+      EngineColumns.DeletedAt ->
+        when(kept, marked(Kept.At)).otherwise(rows(EngineColumns.DeletedAt))
+    )
+    rows
+      .join(marked, ofTheKeys.map(key => rows(key) === marked(key)).reduce(_ && _), "left")
+      .select(rows.columns.toSeq.map(name => left.getOrElse(name, rows(quoted(name))).as(name)): _*)
+  }
+
+  /**
+   * How many rows the table has of the source of a batch that are marked: those that a rebuild
+   * that keeps what a reconciliation marked reads, before it is written. None, for a table that
+   * is not there.
+   */
+  def marked(table: TableLocation, batch: SilverBatch, session: SparkSession): Option[Long] =
+    tables.shapeOf(table).map { _ =>
+      session.read
+        .format("delta")
+        .load(table.uri)
+        .where(
+          col(EngineColumns.SourceId) === lit(batch.source.value) && col(EngineColumns.IsDeleted)
+        )
+        .count()
+    }
 
   /**
    * '''The rows that the last snapshot of a full load does not have''' (ADR-0028 §8), where the
@@ -394,6 +476,14 @@ object SilverWriter {
    * @param first the version of the first of them: as of which a key that none has is deleted
    */
   final case class Missing(seen: DataFrame, first: Long)
+
+  /** The columns of a row that is marked, as a rebuild that keeps its mark reads them. */
+  private object Kept {
+    val Order = "__kept_order"
+    val Version = "__kept_version"
+    val At = "__kept_at"
+    val Marked = "__kept"
+  }
 
   /**
    * What a reconciliation finds in a table before it writes to it.
