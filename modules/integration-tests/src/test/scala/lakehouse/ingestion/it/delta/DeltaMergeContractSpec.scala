@@ -852,6 +852,68 @@ final class DeltaMergeContractSpec
       .sortBy(_._1) shouldBe Seq((1, "uno", "x"), (2, "two", "y"))
   }
 
+  test("a field that the rows of a MERGE add within an array or a map is taken as in a struct") {
+    def nested(session: SparkSession, source: String, id: Int, fields: String): DataFrame =
+      session.sql(
+        s"SELECT '$source' AS $Source, $id AS id, array(named_struct($fields)) AS l, " +
+          s"map('k', named_struct($fields)) AS m"
+      )
+    def table(name: String): String = {
+      count += 1
+      val path = tablePath(s"$name-$count")
+      nested(spark, Orders, 1, "'a', 'one'")
+        .unionByName(nested(spark, Orders, 3, "'a', 'three'"))
+        .unionByName(nested(spark, Returns, 1, "'a', 'uno'"))
+        .write
+        .format("delta")
+        .partitionBy(Source)
+        .save(path)
+      path
+    }
+    // Every column given by its name, to a row that is changed and to one that is added, as the
+    // engine gives them.
+    def merge(path: String, evolving: Boolean): Unit = {
+      val session = spark.newSession()
+      val rows = nested(session, Orders, 1, "'a', 'ein', 'b', 'x'")
+        .unionByName(nested(session, Orders, 2, "'a', 'two', 'b', 'y'"))
+      val values = rows.columns.toSeq.map(name => name -> col(s"s.$name")).toMap
+      val merge = DeltaTable.forPath(session, path).as("t").merge(rows.as("s"), OfOrders)
+      (if (evolving) merge.withSchemaEvolution() else merge)
+        .whenMatched()
+        .update(values)
+        .whenNotMatched()
+        .insert(values)
+        .execute(): Unit
+    }
+
+    // Not told to evolve, the MERGE is refused, as for a field more within a struct.
+    val refused = table("nested-refused")
+    val refusal = intercept[Exception](merge(refused, evolving = false))
+    conditionOf(refusal) shouldBe Some("DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION")
+    snapshot(refused).version shouldBe 0L
+
+    // Told to, it adds the field within the elements of the array and the values of the map, in
+    // the one commit of its rows, with nothing in it in the rows that it was not given.
+    val evolved = table("nested-evolved")
+    merge(evolved, evolving = true)
+    lastCommit(evolved).metadata should have size 1
+    snapshot(evolved).schema("l").dataType.sql shouldBe "ARRAY<STRUCT<a: STRING, b: STRING>>"
+    snapshot(evolved).schema("m").dataType.sql shouldBe "MAP<STRING, STRUCT<a: STRING, b: STRING>>"
+    spark.read
+      .format("delta")
+      .load(evolved)
+      .selectExpr(Source, "id", "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getInt(1), (2 to 5).map(i => Option(row.getString(i)))))
+      .sortBy(row => (row._1, row._2)) shouldBe Seq(
+      (Orders, 1, Seq(Some("ein"), Some("x"), Some("ein"), Some("x"))),
+      (Orders, 2, Seq(Some("two"), Some("y"), Some("two"), Some("y"))),
+      (Orders, 3, Seq(Some("three"), None, Some("three"), None)),
+      (Returns, 1, Seq(Some("uno"), None, Some("uno"), None))
+    )
+  }
+
   test("rows that lack a column of the table are refused by a MERGE of all their columns") {
     val path = made("lacking", (Orders, 1, "a"))
     spark.sql(s"ALTER TABLE delta.`$path` ADD COLUMNS (extra STRING)").collect()
