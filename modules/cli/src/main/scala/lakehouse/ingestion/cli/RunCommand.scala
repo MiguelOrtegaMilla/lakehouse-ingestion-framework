@@ -61,15 +61,7 @@ object RunCommand {
       hooks: FaultHooks = FaultHooks.Off,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
   ): Int = {
-    def service(ready: SourceCommand.Ready): IngestionService = new IngestionService(
-      ready.database,
-      connectors(ready.profile, secrets),
-      ready.spark,
-      ready.profile.lake.uri,
-      LeaseTiming(ready.profile.leases.ttl),
-      ready.profile.retries,
-      hooks = hooks
-    )
+    def service(ready: SourceCommand.Ready): IngestionService = serviceOf(ready, secrets, hooks)
     val limits = Chain.Limits(maxBatches, stop)
     layer match {
       case Layer.Bronze =>
@@ -120,6 +112,21 @@ object RunCommand {
     }
   }
 
+  /** The service that runs the source of a command, with the connectors of the application. */
+  private[cli] def serviceOf(
+      ready: SourceCommand.Ready,
+      secrets: SecretResolver,
+      hooks: FaultHooks
+  ): IngestionService = new IngestionService(
+    ready.database,
+    connectors(ready.profile, secrets),
+    ready.spark,
+    ready.profile.lake.uri,
+    LeaseTiming(ready.profile.leases.ttl),
+    ready.profile.retries,
+    hooks = hooks
+  )
+
   /**
    * What a run into Silver asks before anything else (ADR-0028 §1, §11): that its source has a
    * table of Silver, and the key of its masks, where it has a column under `hmac`.
@@ -127,7 +134,7 @@ object RunCommand {
    * @return the key, none for a source that masks with none; or why the command is refused,
    *   by the name of a field and of a reference, with nothing of a secret in it
    */
-  private def keyOf(
+  private[cli] def keyOf(
       profile: Profile,
       source: Source,
       secrets: SecretResolver

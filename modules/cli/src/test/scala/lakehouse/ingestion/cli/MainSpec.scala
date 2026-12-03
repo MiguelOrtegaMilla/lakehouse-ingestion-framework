@@ -717,6 +717,123 @@ final class MainSpec
     RunCommand.exitOf(failed(FailureClass.Internal)) shouldBe 70
   }
 
+  /** `reconcile-deletes`, with the warnings of the profile left out of what it said. */
+  private def reconcileOf(profile: Path, sources: Path, source: String): Ran = {
+    val ran = run(
+      "reconcile-deletes",
+      "--profile",
+      profile.toString,
+      "--sources",
+      sources.toString,
+      "--source",
+      source
+    )
+    ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+  }
+
+  test("reconcile-deletes: a source and nothing else, or the command line is not one: 64") {
+    def reconcile(more: String*): Ran =
+      run(Seq("reconcile-deletes", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    reconcile().errors.head shouldBe "error: --source must be given"
+    reconcile("--source", "Sales.Orders").errors.head should startWith(
+      "error: --source must be words of lower-case letters"
+    )
+    // A reconciliation is of Silver alone, and is one batch: neither is said.
+    reconcile("--source", "sales.orders", "--layer", "silver").errors.head shouldBe
+      "error: '--layer' is not an option of this command"
+    reconcile("--source", "sales.orders", "--max-batches", "1").errors.head shouldBe
+      "error: '--max-batches' is not an option of this command"
+    Seq(
+      reconcile(),
+      reconcile("--source", "sales.orders", "--layer", "silver"),
+      reconcile("--source", "sales.orders", "--max-batches", "1")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    usage should include(
+      "lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory> --source <id>"
+    )
+    usage should include("the deletes were reconciled, or Silver has nothing of the source")
+  }
+
+  test("reconcile-deletes: what run --layer silver is refused for ends in 4, before any database") {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("reconcile")
+    val sources = runSources("reconcile")
+
+    val noSilver = reconcileOf(profile, sources, "sales.returns")
+    noSilver.exit shouldBe Main.Exit.Permanent
+    noSilver.errors shouldBe Seq(
+      "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+        "Silver of it to run",
+      "Nothing was reconciled."
+    )
+
+    // The key of the masks of the example is in a variable that this environment does not have.
+    val noKey = reconcileOf(profile, sources, "sales.orders")
+    noKey.exit shouldBe Main.Exit.Permanent
+    noKey.errors.head should include("masks.hmac_key")
+    noKey.errors.last shouldBe "Nothing was reconciled."
+    noKey.out shouldBe empty
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test("reconcile-deletes: a source that is disabled is not reconciled, and nothing is opened") {
+    val sources = runSources(
+      "reconcile-disabled",
+      "sales.orders" -> (_.replace("id: sales.orders\n", "id: sales.orders\nenabled: false\n"))
+    )
+    val ran =
+      reconcileOf(runProfile("reconcile-disabled", makeRoots = false), sources, "sales.orders")
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    ran.err shouldBe empty
+    ran.out.trim should startWith("The source sales.orders is disabled (enabled: false)")
+  }
+
+  test("reconcile-deletes: a reconciliation is said by its keys and its marks, and nothing to do") {
+    val orders = SourceId.parse("sales.orders").value
+    val run = RunId.generate()
+    val batch = BatchId(TxnAppId.of(orders, Layer.Silver), BatchSeq.First.next)
+    val counts = RunCounts(Some(3L), Some(1L), Some(0L), None)
+    val output = BatchOutput(RelativePath.parse("silver/sales/orders").value, Some(4L))
+
+    ReconcileDeletesCommand.report(orders, Outcome.NothingNew(run)) shouldBe (
+      (
+        RunCommand.Stream.Out,
+        s"The run $run of sales.orders found no batch of the source committed in Silver, and " +
+          "so nothing to reconcile: it ended well with no batch."
+      )
+    )
+    ReconcileDeletesCommand.report(
+      orders,
+      Outcome.Ingested(run, batch, Seq(output), counts, Outcome.Next.Ends)
+    ) shouldBe (
+      (
+        RunCommand.Stream.Out,
+        s"The run $run of sales.orders reconciled the deletes of the source by the batch " +
+          s"$batch: 3 keys of the source read, 1 row of Silver marked deleted or brought back, " +
+          "into silver/sales/orders at version 4."
+      )
+    )
+    // A count that the run did not make is not zero.
+    ReconcileDeletesCommand
+      .report(orders, Outcome.Ingested(run, batch, Nil, RunCounts.Nothing, Outcome.Next.Ends))
+      ._2 should endWith(
+      "an unknown number of keys of the source read, an unknown number of rows of Silver " +
+        "marked deleted or brought back, into no table."
+    )
+    // A batch of the source that a run before left, finished first: said as run says it.
+    val finished = Outcome.Ingested(run, batch, Seq(output), counts, Outcome.Next.Afresh)
+    ReconcileDeletesCommand.report(orders, finished) shouldBe RunCommand.report(orders, finished)
+    val rolled = Outcome.RolledForward(run, batch, Seq(output), counts)
+    ReconcileDeletesCommand.report(orders, rolled) shouldBe RunCommand.report(orders, rolled)
+    val skipped = Outcome.Skipped(run, RunId.generate(), Instant.EPOCH)
+    ReconcileDeletesCommand.report(orders, skipped) shouldBe RunCommand.report(orders, skipped)
+  }
+
   test("abandon-batch: each way an operator's action ends has its code, and the usage says it") {
     import lakehouse.ingestion.engine.operator.OperatorActions.{Outcome => Action}
     val run = RunId.generate()
