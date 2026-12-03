@@ -16,6 +16,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -26,7 +27,8 @@ import org.scalatest.matchers.should.Matchers
  * (`replaceWhere`), under a transaction: what its commit holds, when it is taken for written,
  * what it changes of the schema of the table, and what another writer at once makes of it. The
  * facts that the write of Silver that makes the rows of a source again is built on (discovery
- * §17, P10; §20).
+ * §17, P10; §20), and that of one whose rows are read from the rows that it takes the place of,
+ * as a rebuild that keeps what a reconciliation marked reads them (ADR-0028 §9; P10.9).
  *
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -452,6 +454,77 @@ final class DeltaReplaceWhereContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // An overwrite whose rows are read from the rows that it overwrites
+  // ---------------------------------------------------------------------------------------------
+
+  test("an overwrite of the rows of a source may be made of those rows, as the table has them") {
+    (Seq(Source) +: NotBySource).foreach { by =>
+      withClue(s"partitioned by ${by.mkString("(", ", ", ")")}: ") {
+        val path = madeBy("of-itself", by)((Orders, 1, 10), (Orders, 2, 20), (Returns, 1, 30))
+        // One of its rows with another number, one left out, and one that the table had not.
+        val kept = ofTheSource(path, Orders).where(col("id") === 2).withColumn("n", col("n") + 1)
+        val rows = kept.unionByName(ints((Orders, 3, 33)))
+        replaceIn(path, by, Orders, rows, Some(OrdersSilver -> 1L))
+
+        // Nothing refuses a write of what is read from where it is written, and the rows are
+        // read as they were before it: one commit, which takes them away and adds what it read.
+        val commit = lastCommit(path)
+        commit.version shouldBe 1L
+        commit.operation shouldBe Some("WRITE")
+        commit.transactions shouldBe Seq(OrdersSilver -> 1L)
+        rowsOf(path) shouldBe Seq((Orders, 2, 21L), (Orders, 3, 33L), (Returns, 1, 30L))
+        rowsAt(path, 0) shouldBe Seq((Orders, 1, 10L), (Orders, 2, 20L), (Returns, 1, 30L))
+      }
+    }
+  }
+
+  test("its rows are read when the overwrite is run, and not when it is said what to read") {
+    val path = made("of-itself-late")((Orders, 1, 10), (Returns, 1, 30))
+    val kept = ofTheSource(path, Orders)
+    ints((Orders, 9, 90)).write.format("delta").mode("append").save(path)
+
+    // A row committed between the two is one of the table, and is not lost to the overwrite.
+    replace(path, Orders, kept, Some(OrdersSilver -> 1L))
+    rowsOf(path) shouldBe Seq((Orders, 1, 10L), (Orders, 9, 90L), (Returns, 1, 30L))
+  }
+
+  test("what an overwrite reads of its table is read by its transaction") {
+    // Rows of orders made of those of returns, which the condition of the overwrite leaves out:
+    // a write to returns that it is committed under fails it, as one to its own rows does.
+    val path = made("of-itself-read")((Orders, 1, 10), (Returns, 1, 30))
+    def ours(): Unit = {
+      val ofReturns = ofTheSource(path, Returns).withColumn(Source, lit(Orders))
+      replace(path, Orders, ofReturns, Some(OrdersSilver -> 1L))
+    }
+    val outcome = under(path)(ours()) {
+      ints((Returns, 2, 31)).write.format("delta").mode("append").save(path)
+    }
+
+    failureOf(outcome) shouldBe a[ConcurrentAppendException]
+    snapshot(path).version shouldBe 1L
+    snapshot(path).transactions.get(OrdersSilver) shouldBe None
+
+    // Written again, it has the row that the other wrote among those that it reads.
+    ours()
+    rowsOf(path).filter(_._1 == Orders) shouldBe Seq((Orders, 1, 30L), (Orders, 2, 31L))
+  }
+
+  test("an overwrite made of the rows of its source is failed by no write to those of another") {
+    val path = made("of-itself-beside")((Orders, 1, 10), (Orders, 2, 20), (Returns, 1, 30))
+    val outcome = under(path) {
+      val kept = ofTheSource(path, Orders).where(col("id") === 2)
+      replace(path, Orders, kept, Some(OrdersSilver -> 1L))
+    } {
+      ints((Returns, 2, 31)).write.format("delta").mode("append").save(path)
+    }
+
+    outcome.isSuccess shouldBe true
+    snapshot(path).version shouldBe 2L
+    lastCommit(path).transactions shouldBe Seq(OrdersSilver -> 1L)
+    rowsOf(path) shouldBe Seq((Orders, 2, 20L), (Returns, 1, 30L), (Returns, 2, 31L))
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -532,6 +605,10 @@ final class DeltaReplaceWhereContractSpec
       }
       .save(path)
   }
+
+  /** The rows that a table has of a source, as a write that is made of them reads them. */
+  private def ofTheSource(path: String, source: String): DataFrame =
+    spark.read.format("delta").load(path).where(col(Source) === source)
 
   /** A `MERGE` of a row of a source, which names its partition in its condition. */
   private def merge(path: String, source: String, row: (String, Int, Int)): Unit = {
