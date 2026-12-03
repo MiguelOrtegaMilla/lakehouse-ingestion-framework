@@ -26,7 +26,8 @@ import org.scalatest.{EitherValues, LoneElement}
  * lake on disk, with the exit code as all that each says to whoever started it (discovery
  * §14.1).
  *
- * What the engine does with a batch of Silver is tested by its own suites (`SilverRebuildSpec`);
+ * What the engine does with a batch of Silver is tested by its own suites (`SilverRebuildSpec`,
+ * `SilverRangesSpec`);
  * here, that the commands put it together as they do, that the key of the masks is asked for
  * before anything else, and that each ends in the code of what happened. The commands run in
  * this JVM, through `Main.run`, each with a session of its own.
@@ -200,6 +201,26 @@ final class SilverRunCommandSpec
     silverOf(source, "id", "amount") shouldBe Seq(Seq("1", "10"))
   }
 
+  test("a later run --layer silver merges what Bronze has after its cursor, and ends in 0") {
+    val source = orders()
+    drop(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.Ok
+    drop(source, "b.csv", "id,amount\n2,21\n3,30\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+
+    val ran = toSilver(source)
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    ran.out should include(s"committed the batch ${source.id.value}/silver#2")
+    // The rows of Bronze of the range, and those that its commit changed and added.
+    ran.out should include("2 rows read, 2 written, 0 rejected")
+    said(ran) shouldBe empty
+    batchesOf(source, "silver") shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
+    silverOf(source, "id", "amount", "_batch_seq") shouldBe
+      Seq(Seq("1", "10", "1"), Seq("2", "21", "2"), Seq("3", "30", "2"))
+  }
+
   // ---------------------------------------------------------------------------------------------
   // What is refused before anything else
   // ---------------------------------------------------------------------------------------------
@@ -297,6 +318,46 @@ final class SilverRunCommandSpec
     ran.exit shouldBe Main.Exit.DataThreshold
     ran.err should include("nothing of it was written to Silver: it stays planned")
     batchesOf(source, "silver") shouldBe Seq("1" -> "PLANNED")
+  }
+
+  test("a run that finishes a batch that another left plans its own, up to what Bronze has") {
+    val source = orders(columns = "amount: { silver: { type: int } }", rejected = "0.25")
+    drop(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.Ok
+    drop(source, "b.csv", "id,amount\n3,30\n4,four\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    // Half of the range is set apart, more than the source allows: it stays planned.
+    toSilver(source).exit shouldBe Main.Exit.DataThreshold
+    batchesOf(source, "silver") shouldBe Seq("1" -> "COMMITTED", "2" -> "PLANNED")
+
+    // Bronze has more by the time the source allows it.
+    drop(source, "c.csv", "id,amount\n5,50\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    val file = files.sources.resolve(s"${source.id.value}.yaml")
+    val text = new String(Files.readAllBytes(file), UTF_8)
+    text should include("max_rejected_ratio: 0.25")
+    Files.write(
+      file,
+      text.replace("max_rejected_ratio: 0.25", "max_rejected_ratio: 0.9").getBytes(UTF_8)
+    )
+
+    val ran = toSilver(source)
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    // The batch as it was planned, and then one of its own up to the last version of Bronze.
+    ran.out should include(
+      s"committed the batch ${source.id.value}/silver#2: 2 rows read, 1 written, 1 rejected"
+    )
+    ran.out should include(
+      s"committed the batch ${source.id.value}/silver#3: 1 rows read, 1 written, 0 rejected"
+    )
+    ran.out should include("made 2 runs and committed 2 batches")
+    batchesOf(source, "silver") shouldBe
+      Seq("1" -> "COMMITTED", "2" -> "COMMITTED", "3" -> "COMMITTED")
+    silverOf(source, "id", "amount", "_batch_seq") shouldBe
+      Seq(Seq("1", "10", "1"), Seq("2", "20", "1"), Seq("3", "30", "2"), Seq("5", "50", "3"))
+    toSilver(source).out should include("found nothing new")
   }
 
   test("quarantine --layer silver shows the rows of Bronze that Silver could not take") {
