@@ -4,7 +4,7 @@ import lakehouse.ingestion.core.config.{ConnectorKind, Secret, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.{LeasedRun, Leases, SourceStates}
+import lakehouse.ingestion.engine.control.{LeasedRun, SourceStates}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
@@ -55,9 +55,6 @@ final class SilverOperatorActionsSpec extends AnyFunSuite with Matchers with Sil
         message
       case other => fail(s"the action was not refused: $other")
     }
-
-  private def holderOfSilver(of: Source): Option[RunId] =
-    database.run(Leases.find(_, LeaseKey.of(of.id, Layer.Silver))).flatMap(_.holder).map(_.run)
 
   private def silverState(of: Source): Option[SourceState] =
     database.run(SourceStates.find(_, of.id, Layer.Silver))

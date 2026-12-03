@@ -446,5 +446,7 @@ final class JdbcRunCommandSpec
     withClue(emptied.err)(emptied.exit shouldBe Main.Exit.Ok)
     emptied.out should include("0 rows read, 2 written, 0 rejected")
     silverOf() shouldBe Seq((1, "Lugo", true), (2, "Soria", true), (3, "Teruel", true))
+    // Of its snapshots in Bronze, and of its batches in Silver.
+    assertLedger(stores)
   }
 }

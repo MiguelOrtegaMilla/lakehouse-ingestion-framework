@@ -18,8 +18,9 @@ import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.connector.{ConnectorRegistry, Progress}
 import lakehouse.ingestion.engine.control._
 import lakehouse.ingestion.engine.delta.DeltaTableTransactions
+import lakehouse.ingestion.engine.silver.{SilverPlan, SilverSchema}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
-import lakehouse.ingestion.it.ingestion.IngestionLedger.{Facts, TakenFile, Violation}
+import lakehouse.ingestion.it.ingestion.IngestionLedger.{Facts, Reads, TakenFile, Violation}
 import lakehouse.ingestion.it.stress.{LogModel, LogReader}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.apache.spark.sql.functions.{col, lit}
@@ -30,6 +31,8 @@ import org.scalatest.matchers.should.Matchers
 /**
  * What the ledger of a source reads (P7.2, `IngestionLedger`): the control plane, the tables of
  * the source and `processed_file`, for each of its sequences, once no run of it is in flight.
+ * A source with a table of Silver has a sequence more, that of its runs into Silver (P10.11),
+ * with that table and the quarantine of Silver as its tables.
  *
  * It reads the tables with a session of Spark that the suite gives it, on the coordinated
  * LogStore, so that a read publishes a commit that a writer took and did not publish, as the next
@@ -60,15 +63,17 @@ trait LedgerFacts {
 
   /**
    * Every way in which the control plane, the tables and the files taken of a source disagree,
-   * in each of its sequences: its regular one, and that of each backfill that a run acted on.
+   * in each of its sequences: its regular one, that of each backfill that a run acted on, and
+   * that of its runs into Silver.
    */
   protected def ledgerViolations(of: Source, earlier: Source*): Seq[Violation] =
     ledgersOf(of, earlier: _*).flatMap { case (app, facts) =>
+      val where = app.backfill
+        .map(id => s"in the backfill $id, ")
+        .orElse(Option.when(facts.layer == Layer.Silver)("in Silver, "))
       val found = IngestionLedger.check(facts)
-      app.backfill.fold(found) { id =>
-        found.map(violation =>
-          violation.copy(message = s"in the backfill $id, ${violation.message}")
-        )
+      where.fold(found) { said =>
+        found.map(violation => violation.copy(message = s"$said${violation.message}"))
       }
     }
 
@@ -86,24 +91,40 @@ trait LedgerFacts {
     }: Unit
   }
 
+  /** Asks the ledger of the sequence of a source into Silver alone, once no run of it is in flight. */
+  protected def assertSilverLedger(of: Source): Unit = {
+    val violations = IngestionLedger.check(silverLedgerOf(of))
+    withClue(violations.mkString(s"the ledger of ${of.id} in Silver:\n  ", "\n  ", "\n")) {
+      violations shouldBe empty
+    }: Unit
+  }
+
   /**
-   * The facts of each sequence of a source: its regular one, always, and that of each backfill
-   * that a run acted on. The tables are the same for all, and each has what is of its sequence:
-   * the commits under its `txnAppId`, and the rows that its runs wrote. A row whose run is of no
-   * sequence is the regular one's, which has no such run.
+   * The facts of each sequence of a source: its regular one, always, that of each backfill
+   * that a run acted on, and that of its runs into Silver, for a source with a table of Silver.
+   * The tables of Bronze are the same for those that write it, and each has what is of its
+   * sequence: the commits under its `txnAppId`, and the rows that its runs wrote. A row whose
+   * run is of no sequence is the regular one's, which has no such run.
    */
-  protected def ledgersOf(of: Source, earlier: Source*): Seq[(TxnAppId, Facts)] = {
-    val regular = TxnAppId.of(of.id, Layer.Bronze)
-    val runs = asSuperuser { c =>
+  protected def ledgersOf(of: Source, earlier: Source*): Seq[(TxnAppId, Facts)] =
+    bronzeLedgersOf(of, earlier) ++
+      of.targets.silver.map(_ => TxnAppId.of(of.id, Layer.Silver) -> silverLedgerOf(of))
+
+  /** The runs of a source in a layer, each with its sequence. */
+  private def runsOf(of: Source, layer: Layer): Seq[(TxnAppId, RunId)] =
+    asSuperuser { c =>
       query(
         c,
         "SELECT run_id::text, txn_app_id FROM control.ingestion_run " +
           "WHERE source_id = ? AND layer = ?",
         of.id.value,
-        Layer.Bronze.name
+        layer.name
       )
     }.map(row => TxnAppId.parse(row(1)).value -> RunId.parse(row(0)).value)
-    val bySequence = runs.groupMap(_._1)(_._2)
+
+  private def bronzeLedgersOf(of: Source, earlier: Seq[Source]): Seq[(TxnAppId, Facts)] = {
+    val regular = TxnAppId.of(of.id, Layer.Bronze)
+    val bySequence = runsOf(of, Layer.Bronze).groupMap(_._1)(_._2)
     val sequences = regular +: bySequence.keys.filter(_ != regular).toSeq.sortBy(_.value)
     sequences.map { app =>
       val its = bySequence.getOrElse(app, Nil)
@@ -144,17 +165,7 @@ trait LedgerFacts {
         .getOrElse(Try(bound.head.progress(plan)))
         .get
 
-    val records = asSuperuser { c =>
-      query(
-        c,
-        "SELECT batch_seq::text FROM control.ingestion_batch WHERE txn_app_id = ? ORDER BY 1",
-        app.value
-      )
-    }.map(row =>
-      database.run(Batches.find(_, BatchId(app, BatchSeq.of(row.head.toLong).value))).value
-    )
-
-    val batches = records.map { record =>
+    val batches = recordsOf(app).map { record =>
       val progress = progressOf(record.plan)
       IngestionLedger.Batch(
         seq = record.id.seq.value,
@@ -182,39 +193,10 @@ trait LedgerFacts {
       )
     }
 
-    val runs = runIds.map { id =>
-      val run = database.run(Runs.find(_, id)).value
-      IngestionLedger.Run(
-        run.start.id,
-        run.batch.map(_.value),
-        run.status,
-        run.counts.rowsWritten,
-        run.start.kind
-      )
-    }
+    val runs = runIds.map(ledgerRun)
 
     // A reset is of the state of the source, which is that of its regular sequence.
-    val resets = app.backfill.fold {
-      asSuperuser { c =>
-        query(
-          c,
-          "SELECT run_id::text, before::text, after::text FROM control.state_change_log " +
-            "WHERE source_id = ? AND layer = ? ORDER BY change_id",
-          of.id.value,
-          Layer.Bronze.name
-        )
-      }.map { row =>
-        def state(text: String): IngestionLedger.State = {
-          val document = StoredJson.parse(text).value.hcursor
-          IngestionLedger.State(
-            document.downField("watermark").focus.filterNot(_.isNull),
-            document.get[Long]("last_committed_batch_seq").value,
-            RunId.parse(document.get[String]("updated_by_run").value).value
-          )
-        }
-        IngestionLedger.Reset(RunId.parse(row(0)).value, state(row(1)), state(row(2)))
-      }
-    }(_ => Nil)
+    val resets = app.backfill.fold(resetsOf(of, Layer.Bronze))(_ => Nil)
 
     // The files that batches took, and those that batches could not read (ADR-0023).
     def files(status: String) = asSuperuser { c =>
@@ -252,13 +234,7 @@ trait LedgerFacts {
 
     // The state of the sequence: that of the source, or the progress of the backfill.
     val (state, backfill) = app.backfill match {
-      case None =>
-        val state = database
-          .run(SourceStates.find(_, of.id, Layer.Bronze))
-          .map(state =>
-            IngestionLedger.State(state.watermark, state.lastCommitted.value, state.updatedBy)
-          )
-        (state, None)
+      case None => (stateOf(of, Layer.Bronze), None)
       case Some(id) =>
         database.run(Backfills.find(_, of.id, Layer.Bronze, id)) match {
           case None => (None, None)
@@ -276,12 +252,137 @@ trait LedgerFacts {
     Facts(batches, runs, state, taken, data, apart, resets, backfill, failed)
   }
 
+  /**
+   * What the control plane and the tables say of the sequence of a source into Silver: its
+   * batches by their plans, which say what each reads of Bronze and where it leaves the cursor;
+   * its table of Silver, with the rows of the source in it, a table of several sources among
+   * them; and the quarantine of Silver of the source.
+   *
+   * The keys of the source are named as Silver names them, by the schema that the configuration
+   * makes of the table of Bronze as it is. They are asked of a table that has their columns: one
+   * that a configuration of before made by another key, and that no rebuild has made again, is
+   * not held to the key of now.
+   */
+  private def silverLedgerOf(of: Source): Facts = {
+    val app = TxnAppId.of(of.id, Layer.Silver)
+    val configured = ledgerLocator.locate(of.targets.silver.value.table)
+
+    val batches = recordsOf(app).map { record =>
+      val plan =
+        SilverPlan.of(record.plan).fold(why => fail(s"the plan of ${record.id} $why"), identity)
+      IngestionLedger.Batch(
+        seq = record.id.seq.value,
+        status = record.status,
+        target = record.target.getOrElse(configured.uri),
+        committedBy = record.committedBy,
+        outputs = record.outputs.toSeq.flatten.map { output =>
+          IngestionLedger.Output(ledgerLocator.locate(output.table).uri, output.version)
+        },
+        watermark = Some(plan.cursor.json),
+        reads = Some(plan match {
+          case rebuild: SilverPlan.Rebuild => Reads(Reads.Rebuild, rebuild.from, rebuild.to)
+          case range: SilverPlan.Range => Reads(Reads.Range, Some(range.from), range.to)
+          case reconcile: SilverPlan.Reconcile => Reads.reconcile(reconcile.to)
+        })
+      )
+    }
+
+    val keys = {
+      val bronze = Paths.get(URI.create(ledgerLocator.locate(of.targets.bronze.table).uri))
+      Option
+        .when(Files.isDirectory(bronze.resolve("_delta_log")))(
+          ledgerSession.read.format("delta").load(bronze.toUri.toString).schema
+        )
+        .flatMap(SilverSchema.of(of, _).toOption)
+        .map(_.keyNames)
+    }
+    val ofTheSource = col(EngineColumns.SourceId) === of.id.value
+    val data = (batches.map(_.target) :+ configured.uri).distinct.map { uri =>
+      ledgerTable(uri, app, EngineColumns.RunId, EngineColumns.BatchSeq, ofTheSource, keys)
+    }
+    val apart = ledgerTable(
+      ledgerLocator.locate(Quarantine.table(of.id, Layer.Silver)).uri,
+      app,
+      Quarantine.RunId,
+      Quarantine.BatchSeq,
+      lit(true)
+    )
+
+    Facts(
+      batches,
+      runsOf(of, Layer.Silver).map { case (_, id) => ledgerRun(id) },
+      stateOf(of, Layer.Silver),
+      taken = Set.empty,
+      data,
+      apart,
+      resetsOf(of, Layer.Silver),
+      layer = Layer.Silver
+    )
+  }
+
+  /** The batches of a sequence, in the order of their numbers. */
+  private def recordsOf(app: TxnAppId): Seq[BatchRecord] =
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT batch_seq::text FROM control.ingestion_batch WHERE txn_app_id = ? ORDER BY 1",
+        app.value
+      )
+    }.map(row =>
+      database.run(Batches.find(_, BatchId(app, BatchSeq.of(row.head.toLong).value))).value
+    )
+
+  private def ledgerRun(id: RunId): IngestionLedger.Run = {
+    val run = database.run(Runs.find(_, id)).value
+    IngestionLedger.Run(
+      run.start.id,
+      run.batch.map(_.value),
+      run.status,
+      run.counts.rowsWritten,
+      run.start.kind
+    )
+  }
+
+  /** The resets of the state of a source in a layer, in the order they were made. */
+  private def resetsOf(of: Source, layer: Layer): Seq[IngestionLedger.Reset] =
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text, before::text, after::text FROM control.state_change_log " +
+          "WHERE source_id = ? AND layer = ? ORDER BY change_id",
+        of.id.value,
+        layer.name
+      )
+    }.map { row =>
+      def state(text: String): IngestionLedger.State = {
+        val document = StoredJson.parse(text).value.hcursor
+        IngestionLedger.State(
+          document.downField("watermark").focus.filterNot(_.isNull),
+          document.get[Long]("last_committed_batch_seq").value,
+          RunId.parse(document.get[String]("updated_by_run").value).value
+        )
+      }
+      IngestionLedger.Reset(RunId.parse(row(0)).value, state(row(1)), state(row(2)))
+    }
+
+  private def stateOf(of: Source, layer: Layer): Option[IngestionLedger.State] =
+    database
+      .run(SourceStates.find(_, of.id, layer))
+      .map(state =>
+        IngestionLedger.State(state.watermark, state.lastCommitted.value, state.updatedBy)
+      )
+
+  /**
+   * @param keys the columns of the key of the source in the table, for a table of Silver, whose
+   *   rows of the source are to be one for each key
+   */
   private def ledgerTable(
       uri: String,
       app: TxnAppId,
       run: String,
       batch: String,
-      itsRows: Column
+      itsRows: Column,
+      keys: Option[Seq[String]] = None
   ): IngestionLedger.Table = {
     val directory = Paths.get(URI.create(uri))
     if (!Files.isDirectory(directory.resolve("_delta_log"))) IngestionLedger.Table(uri)
@@ -295,7 +396,7 @@ trait LedgerFacts {
       // A first commit that the LogStore refused leaves the directory of a log with no version
       // in it, which Delta asked just now: there is no table, as there is none for Delta.
       if (log.versions.isEmpty) IngestionLedger.Table(uri)
-      else tableOf(uri, app, run, batch, itsRows, lastTxn, log)
+      else tableOf(uri, app, run, batch, itsRows, lastTxn, log, keys)
     }
   }
 
@@ -307,12 +408,14 @@ trait LedgerFacts {
       batch: String,
       itsRows: Column,
       lastTxn: Option[Long],
-      log: LogModel.LogView
+      log: LogModel.LogView,
+      keys: Option[Seq[String]]
   ): IngestionLedger.Table = {
-    val rows = ledgerSession.read
-      .format("delta")
-      .load(uri)
-      .filter(itsRows)
+    val its = ledgerSession.read.format("delta").load(uri).filter(itsRows)
+    val twice = keys.filter(_.forall(its.columns.contains)).fold(0L) { names =>
+      its.groupBy(names.map(name => col(s"`$name`")): _*).count().where(col("count") > 1).count()
+    }
+    val rows = its
       .groupBy(col(run), col(batch))
       .count()
       .collect()
@@ -326,7 +429,8 @@ trait LedgerFacts {
       ),
       log.versions.minOption,
       lastTxn,
-      rows
+      rows,
+      twice
     )
   }
 }
