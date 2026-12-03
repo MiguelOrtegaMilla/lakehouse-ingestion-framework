@@ -111,6 +111,33 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
     silverRows(source) shouldBe Seq(("1", "10", first, 1L), ("2", "20", second, 2L))
   }
 
+  test("a source whose deleted rows a column marks merges its ranges, and marks their rows") {
+    // The control plane gives back the configuration of the batch before with the keys of its
+    // deletes in an order of its own: it is the same configuration.
+    val source = orders(
+      columns = "deleted: { silver: { type: boolean } }",
+      more = "deletes: { strategy: deleted_flag, column: deleted }"
+    )
+    val first = toBronze(source, "a.csv", "id,amount,deleted\n1,10,false\n2,20,false\n")
+    ingested(toSilver(source))
+    val second = toBronze(source, "b.csv", "id,amount,deleted\n2,21,true\n3,30,false\n", later(60))
+
+    val done = ingested(toSilver(source))
+
+    planOf(source, 2) shouldBe Range(first, second, None)
+    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(2L), Some(2L)))
+    silverRows(source) shouldBe
+      Seq(("1", "10", first, 1L), ("2", "21", second, 2L), ("3", "30", second, 2L))
+    spark.read
+      .format("delta")
+      .load(silver(source).uri)
+      .selectExpr("id", s"${EngineColumns.DeletedAt} IS NOT NULL")
+      .collect()
+      .map(row => row.getString(0) -> row.getBoolean(1))
+      .sorted
+      .toSeq shouldBe Seq("1" -> false, "2" -> true, "3" -> false)
+  }
+
   test("a range with no row of its source is a commit of its table, which its cursor moves by") {
     // A table of Bronze that another source writes too.
     val shared = s"bronze/shared/${newSourceId().value.replace('.', '_')}"
