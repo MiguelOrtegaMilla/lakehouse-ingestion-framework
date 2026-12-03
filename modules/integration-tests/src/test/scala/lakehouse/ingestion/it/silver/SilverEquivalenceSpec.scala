@@ -1,0 +1,481 @@
+package lakehouse.ingestion.it.silver
+
+import java.sql.Timestamp
+import java.time.temporal.ChronoUnit
+import java.time.{Instant, OffsetDateTime, ZoneOffset}
+
+import scala.util.Using
+
+import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.silver.SilverCursor
+import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
+import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
+import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.TableGenerator
+import lakehouse.ingestion.it.support.TableGenerator._
+import org.apache.logging.log4j.Level
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.functions.col
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * What the ranges of a source leave in Silver is what a rebuild of the same Bronze leaves
+ * (ADR-0028 §9), end to end: by the service, on real tables through the coordinated LogStore,
+ * with a real control plane, for a table of a database read by a watermark with a lookback.
+ *
+ * It is the load whose images have an order of the source, so that the guard of the `MERGE`
+ * compares two parts of an order (ADR-0028 §3, §4), and whose last stretch every batch reads
+ * again, so that an image comes to Silver once more at a later version. The table is changed by
+ * its applications (`TableGenerator`): rows inserted, updated and deleted, rows that share a
+ * moment, rows changed twice before they are read, and transactions left open while a batch is
+ * read. And by hand, for what the generator does not make: a column that marks a row deleted,
+ * and an image stamped before the one that Silver has of its key.
+ *
+ * Each source runs into Silver as Bronze takes its batches, by ranges after its first batch,
+ * some of one batch of Bronze and some of two. The table that they leave is compared with what
+ * Bronze has, last image by key, and then with what a rebuild of the same Bronze leaves in its
+ * place: the rebuild that the engine plans once an operator sets change data off for the table
+ * of Bronze, which adds no row to it. Every column is compared but those of the batch that
+ * wrote a row (`_run_id`, `_batch_seq`), and of `_deleted_at` whether it has a moment: the
+ * moment is that of the batch that marked the row.
+ *
+ * The windows are decided by the configuration alone, a `start` and a range that are months
+ * behind any clock, as in `GeneratedTableSpec`: nothing here depends on the time.
+ */
+final class SilverEquivalenceSpec
+    extends AnyFunSuite
+    with Matchers
+    with JdbcIngestionSuite
+    with SilverRunsSuite {
+
+  import SilverEquivalenceSpec._
+
+  private val Start = Instant.parse("2026-01-01T00:00:00Z")
+
+  /** The window of the `n`th round of the generator: the `n`th day of 2026. */
+  private def day(n: Int): Window =
+    Window(Start.plus((n - 1).toLong, ChronoUnit.DAYS), Start.plus(n.toLong, ChronoUnit.DAYS))
+
+  /** A moment of the `n`th day of 2026, from its first. */
+  private def on(n: Int, hours: Int): Instant =
+    Start.plus((n - 1).toLong, ChronoUnit.DAYS).plus(hours.toLong, ChronoUnit.HOURS)
+
+  /**
+   * A source of a table of `sales` with a table of Silver, read by `updated_at` a day at a time,
+   * with the last six hours before its watermark read again by each batch.
+   *
+   * @param more what else the file says, whole lines
+   */
+  private def watermarked(table: String, more: String = ""): Source = {
+    val id = newSourceId().value
+    val path = id.replace('.', '/')
+    Source
+      .load(
+        s"$id.yaml",
+        s"""id: $id
+           |connector:
+           |  type: jdbc
+           |  connection:
+           |    url: "${pg.jdbcUrl("sales")}"
+           |    user: sales_ro
+           |    password: { secretRef: "env:SALES_RO_PASSWORD" }
+           |    tls: { mode: disable }
+           |  table: public.$table
+           |load:
+           |  mode: incremental
+           |  watermark: { column: updated_at, safety_margin: 1m, lookback: 6h, start: "$Start" }
+           |  max_batch_range: 1d
+           |keys: [order_id]
+           |$more
+           |targets:
+           |  bronze: { table: bronze/$path }
+           |  silver: { table: silver/$path, partition_by: [_source_id] }
+           |""".stripMargin
+      )
+      .value
+      .value
+  }
+
+  /** One run of the source into Bronze, which commits a batch, and the version of its commit. */
+  private def bronzeBatch(of: Source): Long =
+    ingested(launch(of, reading())).outputs
+      .find(_.table == of.targets.bronze.table)
+      .value
+      .version
+      .value
+
+  /** An operator sets change data off for the table of Bronze of a source: a version more. */
+  private def changeDataOff(of: Source): Long = {
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${bronze(of).uri}` " +
+          "SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')"
+      )
+      .collect(): Unit
+    versionAt(bronze(of))
+  }
+
+  /**
+   * What Silver has of a source: every column, by its name, and every row, by its key; of the
+   * columns of the batch that wrote a row, none, and of `_deleted_at` whether it has a moment.
+   */
+  private def silverTable(of: Source): SilverTable = {
+    val read = spark.read
+      .format("delta")
+      .load(silver(of).uri)
+      .where(col(EngineColumns.SourceId) === of.id.value)
+    val rows = read
+      .drop(EngineColumns.RunId, EngineColumns.BatchSeq)
+      .withColumn(EngineColumns.DeletedAt, col(EngineColumns.DeletedAt).isNotNull)
+    val columns = rows.columns.toSeq.sorted
+    SilverTable(
+      columns,
+      rows
+        .select(columns.map(name => col(name)): _*)
+        .orderBy("order_id")
+        .collect()
+        .toSeq
+        .map(_.toSeq)
+    )
+  }
+
+  private def momentOf(value: Any): Instant = value match {
+    case at: Timestamp => at.toInstant
+    case at: Instant => at
+    case other => fail(s"a moment read as $other")
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table that its applications change
+  // ---------------------------------------------------------------------------------------------
+
+  private val Everything =
+    Mix(
+      inserts = 6,
+      updates = 3,
+      deletes = 2,
+      ties = 3,
+      replaced = 2,
+      moved = 2,
+      lost = 2,
+      early = 2
+    )
+
+  /** The rounds of each seed: a batch of Bronze is read after each, and one more after the last. */
+  private val Rounds = 4
+
+  /**
+   * The batches of Bronze after which the source runs into Silver: the first is a rebuild, and
+   * the range after the third has two batches of Bronze.
+   */
+  private val SilverAfter = Set(1, 2, 4, 5)
+
+  /** Each image of Bronze of the source: its row, and the batch of Bronze that read it. */
+  private def imagesOf(of: Source): Vector[(Long, Image)] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .select(
+        col("order_id"),
+        col("customer_email"),
+        col("amount"),
+        col("status"),
+        col("updated_at"),
+        col(EngineColumns.BatchSeq)
+      )
+      .collect()
+      .toVector
+      .map { row =>
+        row.getLong(5) -> Image(
+          row.getLong(0),
+          Option(row.getString(1)),
+          BigDecimal(row.getDecimal(2)),
+          row.getString(3),
+          momentOf(row.get(4))
+        )
+      }
+
+  /** What Silver has of a source of the generator, as its rows say it. */
+  private def ordersIn(of: Source): Vector[OrderInSilver] =
+    rowsIn(
+      of,
+      "order_id",
+      "customer_email",
+      "amount",
+      "status",
+      "updated_at",
+      EngineColumns.SourceOrder,
+      EngineColumns.BronzeVersion,
+      EngineColumns.IsDeleted
+    ).map { row =>
+      OrderInSilver(
+        Image(
+          row.getLong(0),
+          Option(row.getString(1)),
+          BigDecimal(row.getDecimal(2)),
+          row.getString(3),
+          momentOf(row.get(4))
+        ),
+        momentOf(row.get(5)),
+        row.getLong(6),
+        row.getBoolean(7)
+      )
+    }
+
+  private def rowsIn(of: Source, columns: String*): Vector[org.apache.spark.sql.Row] = {
+    val read: DataFrame = spark.read.format("delta").load(silver(of).uri)
+    read
+      .where(col(EngineColumns.SourceId) === of.id.value)
+      .select(columns.map(name => col(name)): _*)
+      .orderBy("order_id")
+      .collect()
+      .toVector
+  }
+
+  test("a watermark with a lookback: the ranges leave in Silver what a rebuild of Bronze leaves") {
+    for (seed <- Seq(41L, 42L, 43L)) withClue(s"seed $seed: ") {
+      val name = s"silver_generated_$seed"
+      asOwner(TableGenerator.create(_, name))
+      val orders = watermarked(name)
+
+      // Round by round: the changes, the batch of Bronze of their window, what was held, and
+      // then, after some batches, a run into Silver.
+      val (versions, cursor) =
+        (1 to Rounds + 1).foldLeft((Map.empty[Long, Long], Option.empty[Long], Table.Empty)) {
+          case ((versions, cursor, before), n) =>
+            val made =
+              if (n > Rounds) None
+              else {
+                val mix = if (n == 1) Everything.copy(updates = 0, deletes = 0) else Everything
+                Some(round(seed, n, day(n), before, mix))
+              }
+            val held = made.map(write(_, name, ownersConnection))
+            val version =
+              try {
+                val version = bronzeBatch(orders)
+                held.foreach(_.commit())
+                version
+              } finally held.foreach(_.close())
+            val after = versions + (n.toLong -> version)
+            val moved =
+              if (!SilverAfter(n)) cursor
+              else
+                withClue(s"the run into Silver after the batch $n of Bronze: ") {
+                  val done = ingested(toSilver(orders))
+                  val seq = done.batch.seq.value
+                  cursor match {
+                    case None => planOf(orders, seq) shouldBe Rebuild(version, None, None)
+                    case Some(from) =>
+                      planOf(orders, seq) shouldBe Range(from, version, None)
+                      // The images of the batches of Bronze of the range: every key of them is
+                      // written, an image that the lookback read again among them, since it
+                      // came at a later version (ADR-0028 §4).
+                      val read = imagesOf(orders).filter { case (batch, _) =>
+                        after(batch) > from
+                      }
+                      (done.counts.rowsRead, done.counts.rowsWritten) shouldBe
+                        ((
+                          Some(read.size.toLong),
+                          Some(read.map(_._2.orderId).distinct.size.toLong)
+                        ))
+                  }
+                  Some(version)
+                }
+            (after, moved, made.fold(before)(_.afterwards(before)))
+        } match { case (versions, cursor, _) => (versions, cursor.value) }
+
+      // What Silver has is the last image of each key that Bronze has, by its moment and then
+      // by the version that brought it: a row that the source deleted is there as it was last
+      // read, since a load by a watermark sees no delete, and nothing marks it.
+      val images = imagesOf(orders)
+      val last = images
+        .groupBy(_._2.orderId)
+        .values
+        .map(_.maxBy { case (batch, image) => (image.updatedAt, versions(batch)) })
+        .map { case (batch, image) =>
+          OrderInSilver(image, image.updatedAt, versions(batch), deleted = false)
+        }
+        .toVector
+        .sortBy(_.image.orderId)
+      ordersIn(orders) shouldBe last
+      // The lookback read images again: the rows that share the last moment of a day among
+      // them, which the range of the batches 3 and 4 of Bronze has twice.
+      images.size should be > images.map(_._2).distinct.size
+      cursorOf(orders).value shouldBe SilverCursor(cursor, None)
+
+      // A rebuild of the same Bronze leaves the same table.
+      val byRanges = silverTable(orders)
+      val head = changeDataOff(orders)
+      val rebuilt = ingested(toSilver(orders))
+      planOf(orders, rebuilt.batch.seq.value) shouldBe
+        Rebuild(head, Some(cursor), None, Some(Unreadable.ChangeDataOff))
+      (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe
+        ((Some(images.size.toLong), Some(last.size.toLong)))
+      silverTable(orders) shouldBe byRanges
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table with a column that marks a row deleted
+  // ---------------------------------------------------------------------------------------------
+
+  /** A table of orders whose rows are marked deleted, and never taken away. */
+  private def markedTable(name: String): Unit =
+    asOwner(
+      execute(
+        _,
+        s"CREATE TABLE $name (order_id bigint PRIMARY KEY, amount numeric(12,2) NOT NULL, " +
+          "deleted boolean NOT NULL, updated_at timestamptz NOT NULL)"
+      )
+    )
+
+  /** A row of such a table, as the test says it and stamped by the test, not by the server. */
+  private def stamp(table: String, id: Long, amount: Int, deleted: Boolean, at: Instant): Unit =
+    asOwner { c =>
+      Using.resource(
+        c.prepareStatement(
+          s"INSERT INTO $table (order_id, amount, deleted, updated_at) VALUES (?, ?, ?, ?) " +
+            "ON CONFLICT (order_id) DO UPDATE SET amount = EXCLUDED.amount, " +
+            "deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at"
+        )
+      ) { statement =>
+        statement.setLong(1, id)
+        statement.setBigDecimal(2, java.math.BigDecimal.valueOf(amount.toLong))
+        statement.setBoolean(3, deleted)
+        statement.setObject(4, OffsetDateTime.ofInstant(at, ZoneOffset.UTC))
+        statement.executeUpdate(): Unit
+      }
+    }
+
+  /** What Silver has of a source of such a table, as its rows say it. */
+  private def markedIn(of: Source): Vector[MarkedInSilver] =
+    rowsIn(
+      of,
+      "order_id",
+      "amount",
+      "deleted",
+      EngineColumns.SourceOrder,
+      EngineColumns.BronzeVersion,
+      EngineColumns.IsDeleted
+    ).map { row =>
+      MarkedInSilver(
+        row.getLong(0),
+        BigDecimal(row.getDecimal(1)).toInt,
+        row.getBoolean(2),
+        momentOf(row.get(3)),
+        row.getLong(4),
+        row.getBoolean(5)
+      )
+    }
+
+  test("a column that marks a row, and an image stamped before the row: as a rebuild has them") {
+    markedTable("marked_orders")
+    val marked =
+      watermarked("marked_orders", more = "deletes: { strategy: deleted_flag, column: deleted }")
+
+    // Day 1. The order 4 is in the last six hours of its window: the next batch reads it again.
+    stamp("marked_orders", 1, 10, deleted = false, on(1, 10))
+    stamp("marked_orders", 2, 20, deleted = false, on(1, 11))
+    stamp("marked_orders", 3, 30, deleted = false, on(1, 12))
+    stamp("marked_orders", 4, 40, deleted = false, on(1, 20))
+    val first = bronzeBatch(marked)
+    ingested(toSilver(marked))
+
+    // Day 2: an order changed, one marked deleted, and one changed late in the day.
+    stamp("marked_orders", 1, 11, deleted = false, on(2, 10))
+    stamp("marked_orders", 2, 20, deleted = true, on(2, 11))
+    stamp("marked_orders", 3, 31, deleted = false, on(2, 22))
+    val second = bronzeBatch(marked)
+    val two = ingested(toSilver(marked))
+    planOf(marked, 2) shouldBe Range(first, second, None)
+    // The order 4, read again, is a later change of the same values, and is written.
+    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(4L)))
+
+    // Day 3: the order 3 is written with a moment before the one that Silver has of it, as a
+    // transaction that took its moment and committed hours later leaves it, which the lookback
+    // reads; the order 2 is back; and a new one.
+    stamp("marked_orders", 3, 32, deleted = false, on(2, 20))
+    stamp("marked_orders", 2, 21, deleted = false, on(3, 5))
+    stamp("marked_orders", 5, 50, deleted = false, on(3, 8))
+    val third = bronzeBatch(marked)
+    val (three, logged) = CapturedLogs.under(classOf[IngestionService].getName, Level.INFO)(
+      ingested(toSilver(marked))
+    )
+    planOf(marked, 3) shouldBe Range(second, third, None)
+    // The image of the order 3 is not after its row, and changes nothing: the run says it.
+    (three.counts.rowsRead, three.counts.rowsWritten) shouldBe ((Some(3L), Some(2L)))
+    logged
+      .filter(_.level == Level.INFO)
+      .map(_.message)
+      .filter(_.startsWith(s"of the 3 changes of ${three.batch}")) should have size 1
+
+    // Days 4 and 5, one batch of Bronze each, and one range of Silver for both.
+    stamp("marked_orders", 5, 50, deleted = true, on(4, 1))
+    stamp("marked_orders", 1, 12, deleted = false, on(4, 2))
+    val fourth = bronzeBatch(marked)
+    stamp("marked_orders", 1, 13, deleted = false, on(5, 3))
+    val fifth = bronzeBatch(marked)
+    val four = ingested(toSilver(marked))
+    planOf(marked, 4) shouldBe Range(third, fifth, None)
+    (four.counts.rowsRead, four.counts.rowsWritten) shouldBe ((Some(3L), Some(2L)))
+    fourth should be < fifth
+
+    // The last change of each key, by its moment and then by its version. The order 3 keeps the
+    // image of the second day, which the source no longer has: what came late changes nothing
+    // that is newer (ADR-0028 §4).
+    markedIn(marked) shouldBe Vector(
+      MarkedInSilver(1, 13, deleted = false, on(5, 3), fifth, isDeleted = false),
+      MarkedInSilver(2, 21, deleted = false, on(3, 5), third, isDeleted = false),
+      MarkedInSilver(3, 31, deleted = false, on(2, 22), second, isDeleted = false),
+      MarkedInSilver(4, 40, deleted = false, on(1, 20), second, isDeleted = false),
+      MarkedInSilver(5, 50, deleted = true, on(4, 1), fourth, isDeleted = true)
+    )
+    // The row that is marked has the moment of the batch that marked it.
+    val byRanges = silverTable(marked)
+    byRanges.rows.map(_(byRanges.columns.indexOf(EngineColumns.DeletedAt))) shouldBe
+      Seq(false, false, false, false, true)
+
+    // A rebuild of the same Bronze leaves the same table: it reads the fourteen images of the
+    // five batches of Bronze.
+    val head = changeDataOff(marked)
+    val rebuilt = ingested(toSilver(marked))
+    planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
+    (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(14L), Some(5L)))
+    silverTable(marked) shouldBe byRanges
+  }
+}
+
+object SilverEquivalenceSpec {
+
+  /** The values of a row of a table of the generator, as the source had them. */
+  final private case class Image(
+      orderId: Long,
+      email: Option[String],
+      amount: BigDecimal,
+      status: String,
+      updatedAt: Instant
+  )
+
+  /** A row of Silver of such a table: its image, and what its last change says. */
+  final private case class OrderInSilver(
+      image: Image,
+      order: Instant,
+      version: Long,
+      deleted: Boolean
+  )
+
+  /** A row of Silver of a table whose rows are marked deleted. */
+  final private case class MarkedInSilver(
+      orderId: Long,
+      amount: Int,
+      deleted: Boolean,
+      order: Instant,
+      version: Long,
+      isDeleted: Boolean
+  )
+
+  /** A table of Silver, as the specs compare two: its columns, and its rows by key. */
+  final private case class SilverTable(columns: Seq[String], rows: Seq[Seq[Any]])
+}
