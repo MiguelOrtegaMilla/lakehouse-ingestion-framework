@@ -3,8 +3,8 @@ package lakehouse.ingestion.engine.silver
 import java.util.Locale
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, Source, TableLocation}
-import lakehouse.ingestion.core.control.{Layer, TxnAppId}
+import lakehouse.ingestion.core.config.{EngineColumns, Load, Source, TableLocation}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
@@ -80,6 +80,7 @@ final class BronzeAsSource(
   )
 
   private val sequence = TxnAppId.of(of.id, Layer.Silver)
+  private val ofBronze = TxnAppId.of(of.id, Layer.Bronze)
   private val fingerprint: Option[String] = key.map(_.fingerprint)
 
   override def plan(context: PlanContext): Option[Json] = {
@@ -136,7 +137,8 @@ final class BronzeAsSource(
           version,
           of.id,
           schema,
-          key
+          key,
+          snapshotsIn(rebuild, byRun.batches)
         )
         kept(changes)
 
@@ -157,11 +159,83 @@ final class BronzeAsSource(
             version,
             of.id,
             schemaOf(images),
-            key
+            key,
+            snapshotsIn(range, Map.empty)
           )
         )
     }
   }
+
+  /**
+   * The snapshots of a full load that a batch reads, with the keys that their rows have as Silver
+   * has them (`SilverChanges.seenIn`): what the write of the batch marks the rows that the table
+   * has of the source by, where they are not among the changes (ADR-0028 §8). None, for a source
+   * that is no full load, and for a range in which no batch of the source was committed. The keys
+   * are read when they are asked for their rows, from the table of Bronze at the version of the
+   * plan: the rows of the snapshots of a range, and every row of the source for a rebuild.
+   *
+   * @throws RunFailedException as `read`, for a table that the configuration does not make
+   *   into Silver
+   */
+  def lastSnapshot(plan: Json, spark: SparkSession): Option[BronzeAsSource.LastSnapshot] = {
+    val planned = planOf(plan)
+    snapshotsIn(
+      planned,
+      versions.of(bronze, of.targets.bronze.table, of.id, planned.to).batches
+    ).map { snapshots =>
+      val images = imagesAt(planned.to, spark)
+      val read = planned match {
+        case _: SilverPlan.Range =>
+          images.where(col(EngineColumns.BatchSeq).isin(snapshots.batches.map(_.batch): _*))
+        case _: SilverPlan.Rebuild => images
+      }
+      BronzeAsSource.LastSnapshot(
+        snapshots,
+        SilverChanges.seenIn(read, of.id, schemaOf(images), key, snapshots)
+      )
+    }
+  }
+
+  /**
+   * The snapshots of a full load that a plan reads (ADR-0028 §8), each a batch of the sequence of
+   * the source in Bronze with the version of its commit, a batch of no rows among them.
+   *
+   *  - '''A range''' has those whose commits are among its versions, read from the log, where
+   *    Delta recorded the transaction of each with its commit. Where it has none, every commit of
+   *    the range is of another writer, as another source of the same table, and no key of the
+   *    source is a delete for it.
+   *  - '''A rebuild''' has every batch of the sequence up to the last that the table has at the
+   *    version of the plan, as Delta keeps it, each where the rows of its runs are
+   *    (`BronzeVersions`): by the log, by its record, or where its number puts it. A last batch
+   *    that nothing records is as of the version of the plan, which is at it or after it.
+   *
+   * @param batches where each batch of the source in the table is: asked only for a rebuild
+   */
+  private def snapshotsIn(
+      planned: SilverPlan,
+      batches: => Map[BatchId, Long]
+  ): Option[SilverChanges.Snapshots] =
+    Option.when(of.load == Load.Full)(planned).flatMap {
+      case range: SilverPlan.Range =>
+        SilverChanges.Snapshots.of(
+          tables.batchesWithin(bronze, ofBronze, range.from + 1, range.to).map {
+            case (seq, version) => SilverChanges.Snapshot(seq, version)
+          }
+        )
+      case rebuild: SilverPlan.Rebuild =>
+        tables.lastBatchAt(bronze, ofBronze, rebuild.to).flatMap { last =>
+          val known = batches.collect {
+            case (batch, version) if batch.app == ofBronze && batch.seq.value < last =>
+              SilverChanges.Snapshot(batch.seq.value, version)
+          }
+          val ofTheLast = BatchSeq
+            .of(last)
+            .toOption
+            .flatMap(seq => batches.get(BatchId(ofBronze, seq)))
+            .getOrElse(rebuild.to)
+          SilverChanges.Snapshots.of(known.toVector :+ SilverChanges.Snapshot(last, ofTheLast))
+        }
+    }
 
   private def kept(changes: SilverChanges): ReadResult.Kept =
     ReadResult.Kept(
@@ -346,6 +420,7 @@ final class BronzeAsSource(
     val missingKey = of(SilverChanges.Counts.MissingKey)
     val changes = of(SilverChanges.Counts.Changes)
     val withNoVersion = of(SilverChanges.Counts.WithNoVersion)
+    val notInTheSnapshot = of(SilverChanges.Counts.NotInTheSnapshot)
     if (withNoVersion > 0)
       log.warn(
         s"$withNoVersion rows of ${source.id} in its table of Bronze were written by a run " +
@@ -359,7 +434,10 @@ final class BronzeAsSource(
         s"key with nothing in it, ${of(SilverChanges.Counts.WithNoOrder)} taken with nothing " +
         s"in the watermark column, $withNoVersion with no version of Bronze that is known, " +
         s"and ${of(SilverChanges.Counts.ChosenFor)} keys whose last change has the order of " +
-        "another"
+        "another" + (if (notInTheSnapshot == 0) ""
+                     else
+                       s"; $notInTheSnapshot changes are deletes of keys that the last snapshot " +
+                         "of the source does not have")
     )
     ReadResult.Counted(read = images, rows = changes, unparsed = failedCast + missingKey)
   }
@@ -397,6 +475,16 @@ final class BronzeAsSource(
 object BronzeAsSource {
 
   private val log = LoggerFactory.getLogger(classOf[BronzeAsSource])
+
+  /**
+   * The snapshots of a full load that a batch has (ADR-0028 §8).
+   *
+   * @param seen the keys that their rows have, as Silver has them, with what the last says of
+   *   each (`SilverChanges.seenIn`)
+   */
+  final case class LastSnapshot(snapshots: SilverChanges.Snapshots, seen: DataFrame) {
+    def of: SilverChanges.Snapshot = snapshots.last
+  }
 
   /** The columns that a read adds to the rows of Bronze, under names that the table has not. */
   private val VersionColumn = "__version_of_bronze"

@@ -344,7 +344,7 @@ final class BatchAppend(
               }
               way match {
                 case _: Way.ByMerge =>
-                  Merged(commit.version, conflicts, commit.rows, shaped.change)
+                  Merged(commit.version, conflicts, commit.rows, shaped.change, commit.rowsGiven)
                 case _: Way.ByWriter =>
                   Appended(
                     commit.version,
@@ -795,12 +795,16 @@ object BatchAppend {
    *   it: not those given, of which one that is not after the row of its key changes nothing;
    *   none, if the commit does not say
    * @param change what the rows of the attempt that committed changed of the table
+   * @param rowsGiven how many rows the commit says that the merge was given: those of the shape,
+   *   and with them any that the shape read from the table itself; none, if the commit does not
+   *   say
    */
   final case class Merged(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
-      change: SchemaChange = SchemaChange.Unchanged
+      change: SchemaChange = SchemaChange.Unchanged,
+      rowsGiven: Option[Long] = None
   ) extends Result
 
   /**
