@@ -5,7 +5,14 @@ import java.time.Instant
 import scala.concurrent.duration.FiniteDuration
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, Load, PathTableLocator, RootUri, Source}
+import lakehouse.ingestion.core.config.{
+  Deletes,
+  EngineColumns,
+  Load,
+  PathTableLocator,
+  RootUri,
+  Source
+}
 import lakehouse.ingestion.core.control.{Layer, RunKind}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
@@ -49,15 +56,31 @@ final class SilverSequence private (bronze: BronzeAsSource, override val kind: R
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
-      case Right(_: SilverPlan.Rebuild) =>
+      case Right(rebuild: SilverPlan.Rebuild) =>
         bronze.lastSnapshot(rows.batch.plan, session).foreach { last =>
           warnedOf(rows, bronze.keys(rows.batch.plan, session), last)
+        }
+        // What a reconciliation marked is not in Bronze. A rebuild from a cursor keeps it:
+        // nobody asked for it, and nothing of the configuration by which Silver is made has
+        // changed. One with no cursor, the first of a source or the one after a reset, keeps
+        // nothing of the rows that it takes the place of (ADR-0028 §9).
+        val marks = Option.when(
+          rebuild.from.nonEmpty && source.deletes.contains(Deletes.KeyReconciliation)
+        )(bronze.keys(rows.batch.plan, session))
+        marks.flatMap(_ => writer.marked(rows.to, batch, session)).filter(_ > 0).foreach { kept =>
+          log.info(
+            s"${rows.to.uri} has $kept rows of ${source.id} that a reconciliation marked, " +
+              s"which Bronze does not say: ${rows.batch.id}, a rebuild from the version " +
+              s"${rebuild.from.getOrElse(0L)} of Bronze, keeps each marked where Bronze has no " +
+              "image of its key after its mark"
+          )
         }
         writer.rebuild(
           rows.to,
           batch,
           rows.read.rows,
-          bronze.partitionBy(rows.batch.plan, session)
+          bronze.partitionBy(rows.batch.plan, session),
+          marks
         )
       case Right(_: SilverPlan.Range) =>
         val keys = bronze.keys(rows.batch.plan, session)

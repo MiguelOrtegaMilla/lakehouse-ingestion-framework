@@ -745,6 +745,68 @@ final class SilverMergeSpec
     rowsOf(target) should contain(("shop.returns", 1L, "71", 2L))
   }
 
+  test("a rebuild that keeps what a reconciliation marked marks what Bronze has no image after") {
+    val rows =
+      (1 to 8).map(id => Change(id.toLong, s"${id}0", if (id == 5) None else Some(At), id.toLong))
+    val target = made("kept", rows: _*)
+    // Every key but the first is gone from the source, and marked.
+    reconcile(target, batch(orders, 2), keysOf(1)): Unit
+    keptOf(target).count(_._2.deleted) shouldBe 7
+
+    // What Bronze has by the time of a rebuild, which no reconciliation wrote to.
+    val third = batch(orders, 3, at = mergedAt.plusSeconds(3600))
+    val writtenAgain = Timestamp.from(SaidAt.plusSeconds(60))
+    val ofBronze = changes(
+      orders,
+      Change(1, "11", Some(Later), 9),
+      // An image that came after the mark, and is older than it by its source.
+      Change(2, "late", Some(Latest), 9),
+      // The source wrote the key again, after the mark.
+      Change(3, "again", Some(writtenAgain), 9),
+      // Bronze has no row of the key 4.
+      Change(5, "50", None, 5),
+      Change(6, "60", Some(At), 6),
+      // At the moment of the mark itself: the version of Bronze says which is the later.
+      Change(7, "at it", Some(Marked), 9),
+      Change(8, "at it", Some(Marked), 8),
+      Change(9, "new", Some(At), 9)
+    )
+    writerOf(third).rebuild(target, third, ofBronze, BySource, Some(Keys)) shouldBe
+      a[BatchAppend.Appended]
+
+    val kept = keptOf(target)
+    kept.keySet shouldBe Set(1L, 2L, 3L, 5L, 6L, 7L, 8L, 9L)
+    // Marked still: with the values of the last image that Bronze has, the order of the mark
+    // by the source and by Bronze, and the moment at which the reconciliation marked it.
+    Seq(2L -> "late", 5L -> "50", 6L -> "60", 8L -> "at it").foreach { case (id, amount) =>
+      withClue(s"the row $id: ") {
+        kept(id) shouldBe Kept(
+          amount,
+          Some(Marked),
+          id,
+          deleted = true,
+          Some(Timestamp.from(mergedAt)),
+          third.run.toString,
+          3L
+        )
+      }
+    }
+    // Back: the image is after the mark, and is the row.
+    Seq(3L -> Some(writtenAgain), 7L -> Some(Marked)).foreach { case (id, order) =>
+      withClue(s"the row $id: ") {
+        (kept(id).deleted, kept(id).order, kept(id).version, kept(id).deletedAt) shouldBe
+          ((false, order, 9L, None))
+      }
+    }
+    Seq(1L, 9L).foreach(id => withClue(s"the row $id: ")(kept(id).deleted shouldBe false))
+
+    // A rebuild that is told to keep nothing, as the first of a source and the one after a
+    // reset, has every row as Bronze gives it.
+    val fourth = batch(orders, 4)
+    writerOf(fourth).rebuild(target, fourth, ofBronze, BySource): Unit
+    keptOf(target).values.count(_.deleted) shouldBe 0
+  }
+
   test("a reconciliation makes no table, and takes no keys that lack a column of the key") {
     val gone = table("silver/shop/never-made")
     val second = batch(orders, 2)
