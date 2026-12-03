@@ -139,7 +139,13 @@ final class BronzeAsSource(
         )
         None
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
-        throw keyIsAnother(s"the state of $sequence", ofTheState, Some(ofTheRun), "planned, read")
+        throw keyIsAnother(
+          s"the state of $sequence",
+          ofTheState,
+          Some(ofTheRun),
+          "planned, read",
+          planned = false
+        )
       case Left(other) =>
         throw new IllegalStateException(s"a reconciliation of $sequence is refused as $other")
     }
@@ -161,7 +167,13 @@ final class BronzeAsSource(
     SilverPlan.next(state, latest.map(_.version), fingerprint, unreadable) match {
       case Right(next) => next.map(_.json)
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
-        throw keyIsAnother(s"the state of $sequence", ofTheState, Some(ofTheRun), "planned, read")
+        throw keyIsAnother(
+          s"the state of $sequence",
+          ofTheState,
+          Some(ofTheRun),
+          "planned, read",
+          planned = false
+        )
       case Left(SilverPlan.Refused.BronzeIsBehind(cursor, last)) =>
         throw RunFailedException.permanent(
           s"Silver has the changes of ${of.id} up to the version $cursor of its table of " +
@@ -180,7 +192,8 @@ final class BronzeAsSource(
         s"the plan of the batch of $sequence that is planned",
         planned.hmacKey.getOrElse("none"),
         fingerprint,
-        "read"
+        "read",
+        planned = true
       )
     planned match {
       case rebuild: SilverPlan.Rebuild =>
@@ -595,12 +608,15 @@ final class BronzeAsSource(
    *
    * @param where what has the fingerprint of the key that masked them
    * @param done what the run did not do
+   * @param planned whether a batch of the sequence is planned, which is given up before the state
+   *   is reset
    */
   private def keyIsAnother(
       where: String,
       had: String,
       has: Option[String],
-      done: String
+      done: String,
+      planned: Boolean
   ): RunFailedException =
     RunFailedException.permanent(
       s"the key of hmac of this run (masks.hmac_key of the profile) is not the one that " +
@@ -608,7 +624,14 @@ final class BronzeAsSource(
         has.fold("the run has no key")(mine => s"its fingerprint starts with ${shown(mine)}") +
         s", and $where has ${shown(had)}. With another key every value would have another " +
         s"text, and what joins would no longer join. Nothing was $done or written. Give the " +
-        "profile the key that it had, and run again: it is the one way on"
+        "profile the key that it had, and run again. Or, to mask every row of the source with " +
+        "the key of now, " +
+        (if (planned)
+           "give up the batch that is planned (abandon-batch --layer silver, with its number) " +
+             "and then reset "
+         else "reset ") +
+        "the state of the source in Silver (reset-state --layer silver): the next run makes " +
+        "its rows again from Bronze with the key that it is given"
     )
 }
 
