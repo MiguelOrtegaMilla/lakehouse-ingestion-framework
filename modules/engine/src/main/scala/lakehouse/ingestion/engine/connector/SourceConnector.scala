@@ -459,12 +459,16 @@ object ReadResult {
    * @param counts what the read counts of itself, asked once, where the engine would count the
    *   rows and the records set apart: it runs jobs of Spark, and is asked when a run may start
    *   one. None for a read whose rows and records set apart are the records that it read
+   * @param asOf what the source said the time was before the rows were read, for a read that
+   *   asked it and whose rows are what the source had from then on, as the keys that a
+   *   reconciliation reads (ADR-0028 §8): what is written of them says it. None for any other
    */
   final case class Kept(
       rows: DataFrame,
       unparsed: Option[DataFrame],
       parts: Vector[ReadResult.Part] = Vector.empty,
-      counts: Option[() => ReadResult.Counted] = None
+      counts: Option[() => ReadResult.Counted] = None,
+      asOf: Option[Instant] = None
   ) extends ReadResult
 
   /**
@@ -601,3 +605,18 @@ object UnreadableFilesException {
    */
   final case class Unreadable(item: String, why: String)
 }
+
+/**
+ * A plan that the run which found it has no way to read, and that a run of its own kind reads:
+ * the plan of a reconciliation, whose keys a run into Silver does not read, having nothing of
+ * the source but what Bronze has (ADR-0028 §8). A read raises it in place of rows, with nothing
+ * of the plan given to be written.
+ *
+ * It is not a failure, as `SourceChangedException` is not: nothing is wrong with the source or
+ * with the run, and what follows is the engine's. The batch is given up, if nothing of it is
+ * in its tables, and the run goes on to what it is for: a plan of that kind names nothing that
+ * a later one of it would not read anew.
+ *
+ * @param summary why the plan is not this run's to read, for a person
+ */
+final class PlanOfAnotherKindException(val summary: String) extends RuntimeException(summary)

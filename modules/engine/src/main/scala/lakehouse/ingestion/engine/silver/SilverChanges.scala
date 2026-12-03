@@ -360,6 +360,59 @@ object SilverChanges {
       )
   }
 
+  /**
+   * The keys that a source has, as Silver has those of its rows (ADR-0028 §8): each column of the
+   * key first as Bronze has it, with the type of its column there, and then typed, masked and
+   * named as `of` makes that of a row of Bronze, so that a key of the source and the key of the
+   * row of Silver that came of it are one value. With them, whether a row has a key that tells
+   * a row of Silver (`Told`): one with nothing in a column of it, or with a value that cannot be
+   * typed, is the key of no row there, since Silver sets such a row apart. Nothing is read until
+   * what is given back is asked for its rows.
+   *
+   * @param keys one row for each row of the source, with the columns of its key, each under its
+   *   name in Bronze, case aside (`KeyReader`)
+   * @param bronze the columns of the table of Bronze of the source
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `of`
+   * @throws IllegalArgumentException for rows that lack a column of the key
+   */
+  def keysOf(
+      keys: DataFrame,
+      source: SourceId,
+      schema: SilverSchema,
+      bronze: StructType,
+      key: Option[MaskKey]
+  ): DataFrame = {
+    checked(keys, source, schema, key)
+    val columns = schema.keys.map(key => schema.columns.find(_.bronze == key).get)
+    val silver = inSilver(key)
+    val typed = columns.indices.map(index => s"k$index")
+    def asBronzeHas(column: SilverSchema.Column): Column = {
+      val read = keys.columns.find(caseAside(_) == caseAside(column.bronze)).getOrElse {
+        throw new IllegalArgumentException(
+          s"the keys of $source have no column ${column.bronze}, of its key"
+        )
+      }
+      // As the write of Bronze holds a value to its column, before Silver types it: a column
+      // that Bronze has widened, or has under another type, is compared as Bronze has it.
+      val ofBronze = bronze.find(field => caseAside(field.name) == caseAside(column.bronze))
+      ofBronze.fold(named(read))(field => named(read).try_cast(field.dataType))
+    }
+    keys
+      .select(columns.zipWithIndex.map { case (column, index) =>
+        column.read.cast.of(asBronzeHas(column)).as(typed(index))
+      }: _*)
+      .select(
+        columns.zipWithIndex.map { case (column, index) =>
+          silver(column, col(typed(index)))
+        } :+ typed.map(col(_).isNotNull).reduce(_ && _).as(Told): _*
+      )
+  }
+
+  /** The column of `keysOf` that says whether a row has a key that tells a row of Silver. */
+  val Told = "__told_by_its_key"
+
+  private def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
+
   /** What every function of the changes asks before it makes anything. */
   private def checked(
       images: DataFrame,

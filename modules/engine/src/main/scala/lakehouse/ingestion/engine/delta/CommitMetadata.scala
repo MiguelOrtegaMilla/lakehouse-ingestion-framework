@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{BatchId, RunId}
@@ -26,12 +28,16 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
  *   batch in the control plane
  * @param schema what the rows change of the schema of the table; said only where there is
  *   something to say
+ * @param sourceClock what the source said the time was when it was asked for what the rows of
+ *   the commit are made of, for the commit of a reconciliation (ADR-0028 §8): what it marks is
+ *   true of the source at that moment. Said only by a commit that has one
  */
 final case class CommitMetadata(
     run: RunId,
     source: SourceId,
     batch: BatchId,
-    schema: SchemaChange = SchemaChange.Unchanged
+    schema: SchemaChange = SchemaChange.Unchanged,
+    sourceClock: Option[Instant] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -42,7 +48,8 @@ final case class CommitMetadata(
         "source_id" -> Json.fromString(source.value),
         "txn_app_id" -> Json.fromString(batch.app.value),
         "batch_seq" -> Json.fromLong(batch.seq.value)
-      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json)
+      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json) ++
+        sourceClock.map(at => "source_clock" -> Json.fromString(at.toString))
     )
     .noSpaces
 }

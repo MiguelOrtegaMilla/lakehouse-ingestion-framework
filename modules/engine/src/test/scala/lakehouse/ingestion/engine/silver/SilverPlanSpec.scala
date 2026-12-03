@@ -2,7 +2,7 @@ package lakehouse.ingestion.engine.silver
 
 import io.circe.Json
 import lakehouse.ingestion.engine.control.StoredJson
-import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Refused, Unreadable}
+import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Reconcile, Refused, Unreadable}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -36,7 +36,9 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
       Rebuild(to = 9000000000L, from = Some(0), hmacKey = Some(ThisKey))
     ) ++ Unreadable.All.map(why => Rebuild(12, Some(7), Some(ThisKey), Some(why))) ++ Seq(
       Range(from = 7, to = 12, hmacKey = None),
-      Range(from = 0, to = 9000000000L, hmacKey = Some(ThisKey))
+      Range(from = 0, to = 9000000000L, hmacKey = Some(ThisKey)),
+      Reconcile(to = 0, hmacKey = None),
+      Reconcile(to = 9000000000L, hmacKey = Some(ThisKey))
     )
     plans.foreach { plan =>
       SilverPlan.of(plan.json).value shouldBe plan
@@ -69,6 +71,15 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
       "to" -> Json.fromLong(12),
       "hmac_key_fingerprint" -> Json.fromString(ThisKey)
     )
+    // A reconciliation, by the cursor of its sequence alone: it names no range, and no moment of
+    // its source, which it asks when it is run (ADR-0028 §8).
+    Reconcile(7, Some(ThisKey)).json shouldBe Json.obj(
+      "kind" -> Json.fromString("reconcile"),
+      "cursor" -> Json.fromLong(7),
+      "hmac_key_fingerprint" -> Json.fromString(ThisKey)
+    )
+    Reconcile(7, None).json shouldBe
+      Json.obj("kind" -> Json.fromString("reconcile"), "cursor" -> Json.fromLong(7))
   }
 
   test("a document that is no plan of this engine is none, and says why") {
@@ -113,6 +124,12 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     of(range, "cursor" -> Json.fromLong(1)).left.value should include("says no version of Bronze")
     of(range, "cursor" -> Json.fromLong(3), "to" -> Json.fromLong(3)).isLeft shouldBe true
     of(range, "cursor" -> Json.fromLong(-1), "to" -> Json.fromLong(3)).isLeft shouldBe true
+
+    // A reconciliation is of a sequence that is somewhere.
+    val reconcile = "kind" -> Json.fromString("reconcile")
+    of(reconcile).left.value should
+      include("says no version of Bronze that its sequence is at (cursor)")
+    of(reconcile, "cursor" -> Json.fromLong(-1)).isLeft shouldBe true
   }
 
   test("the state of a sequence is its cursor and the fingerprint of the key of its last batch") {
@@ -140,6 +157,35 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
   // ---------------------------------------------------------------------------------------------
   // The next plan of a sequence
   // ---------------------------------------------------------------------------------------------
+
+  test("the commit of a reconciliation leaves the cursor where it was, with its fingerprint") {
+    Reconcile(7, Some(ThisKey)).cursor shouldBe SilverCursor(7, Some(ThisKey))
+    Reconcile(7, None).cursor shouldBe SilverCursor(7, None)
+  }
+
+  test("a reconciliation is planned of a sequence that has a state, by the key that masked it") {
+    // Before the first batch of a source, and after a reset: Silver has no row that a batch of
+    // the sequence left, and there is nothing to hold to the keys of the source.
+    SilverPlan.reconciliation(None, None).value shouldBe None
+    SilverPlan.reconciliation(None, Some(ThisKey)).value shouldBe None
+
+    SilverPlan.reconciliation(Some(SilverCursor(7, None)), None).value.value shouldBe
+      Reconcile(7, None)
+    SilverPlan
+      .reconciliation(Some(SilverCursor(7, Some(ThisKey))), Some(ThisKey))
+      .value
+      .value shouldBe
+      Reconcile(7, Some(ThisKey))
+    // Under another key every row would be one whose key the source does not have.
+    SilverPlan
+      .reconciliation(Some(SilverCursor(7, Some(ThisKey))), Some(AnotherKey))
+      .left
+      .value shouldBe
+      Refused.KeyIsAnother(ThisKey, AnotherKey)
+    // A state or a run with no fingerprint has none to be another, as for any batch.
+    SilverPlan.reconciliation(Some(SilverCursor(7, None)), Some(ThisKey)).value.value shouldBe
+      Reconcile(7, Some(ThisKey))
+  }
 
   test("a source with no table of Bronze has nothing to make Silver of, and no batch") {
     SilverPlan.next(state = None, head = None, hmacKey = None, NotAsked).value shouldBe None

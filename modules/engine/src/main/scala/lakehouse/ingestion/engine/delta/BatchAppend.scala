@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+
 import scala.annotation.tailrec
 
 import io.delta.exceptions.{
@@ -568,7 +570,13 @@ final class BatchAppend(
               .option("txnVersion", batch.id.seq.value)
               .option(
                 CommitMetadata.WriteOption,
-                CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+                CommitMetadata(
+                  batch.run,
+                  batch.source,
+                  batch.id,
+                  shaped.change,
+                  shaped.sourceClock
+                ).text
               )
               // On only where the shape changes the table: Delta merges nothing that it did not
               // decide, a byte or a short that it would widen to an int by itself among them.
@@ -663,7 +671,8 @@ final class BatchAppend(
     val settings = Seq(
       TransactionApp -> batch.id.app.value,
       TransactionVersion -> batch.id.seq.value.toString,
-      SaidByCommits -> CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+      SaidByCommits ->
+        CommitMetadata(batch.run, batch.source, batch.id, shaped.change, shaped.sourceClock).text
     )
     val set = settings.map(_._1).filter(session.conf.getOption(_).nonEmpty)
     if (set.nonEmpty)
@@ -697,10 +706,10 @@ object BatchAppend {
    * How rows are merged into those that a table has of their source.
    *
    * @param keys the columns that, with the source, say which row of the table a row given is of
-   * @param after whether a row given is after the row that the table has of its key, and takes
-   *   its place: a condition on the two, which names a column of the row of the table under
-   *   `Merge.Table` and one of the row given under `Merge.Given`. A row given whose key the
-   *   table does not have is added, whatever this says
+   * @param after whether a row given takes the place of the row that the table has of its key:
+   *   for a change, whether it is after it. A condition on the two, which names a column of the
+   *   row of the table under `Merge.Table` and one of the row given under `Merge.Given`. A row
+   *   given whose key the table does not have is added, whatever this says
    */
   final case class Merge(keys: Seq[String], after: Column) {
     require(keys.nonEmpty, "rows are merged by a key")
@@ -813,8 +822,14 @@ object BatchAppend {
    * @param rows computed by the write
    * @param change what they change of the table, which the commit records: the write merges into
    *   the schema of the table only where it changes it
+   * @param sourceClock the moment of the source that the rows are true of, where they are of
+   *   one, which the commit records with them (`CommitMetadata.sourceClock`)
    */
-  final case class Shaped(rows: DataFrame, change: SchemaChange = SchemaChange.Unchanged)
+  final case class Shaped(
+      rows: DataFrame,
+      change: SchemaChange = SchemaChange.Unchanged,
+      sourceClock: Option[Instant] = None
+  )
 
   /**
    * The table was at this batch of its sequence already, or beyond it, and nothing was written.

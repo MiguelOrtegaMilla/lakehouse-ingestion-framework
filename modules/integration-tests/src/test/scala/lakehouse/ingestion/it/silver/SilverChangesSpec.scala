@@ -12,6 +12,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverChanges, SilverSchema}
 import lakehouse.ingestion.it.support.{CapturedLogs, LocalSparkSuite}
 import org.apache.logging.log4j.Level
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.scalatest.{EitherValues, OptionValues}
@@ -819,6 +820,83 @@ final class SilverChangesSpec
     ).sortBy(_._1)
     // As the changes have them.
     changesOf(hidden, images).changes.where(s"order_id = '${masks.token("a")}'").count() shouldBe 1
+  }
+
+  test("the keys that a source has are those of its rows of Silver: typed, masked and named") {
+    // Bronze has the number as text, and Silver types it and hides the mail.
+    val hidden = source(
+      keys = "order_id, email",
+      columns = "order_id: { silver: { type: long } }, email: { silver: { mask: hmac } }"
+    )
+    val images = bronze("order_id" -> StringType, "email" -> StringType)(
+      at("7", "ana@example.com")(1),
+      at("8", "luis@example.com")(1)
+    )
+    val schema = SilverSchema.of(hidden, ofBronze(images)).value
+    // As a read of the source gives them: the type that the source has, a name in another case,
+    // a key that Silver has not, one with nothing in a column of it, and another.
+    def read(kind: DataType, ids: Any*): DataFrame = spark.createDataFrame(
+      ids
+        .zip(Seq("ana@example.com", "eva@example.com", "x@example.com", null))
+        .map { case (id, email) => Row(id, email) }
+        .asJava,
+      StructType(Seq(StructField("ORDER_ID", kind), StructField("email", StringType)))
+    )
+
+    val keys =
+      SilverChanges.keysOf(
+        read(IntegerType, 7, 9, null, 10),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
+
+    keys.columns.toSeq shouldBe Seq("order_id", "email", SilverChanges.Told)
+    keys.schema("order_id").dataType shouldBe LongType
+    def rowsOf(keys: DataFrame): Seq[(Option[Long], Option[String], Boolean)] =
+      keys
+        .collect()
+        .toSeq
+        .map(row =>
+          (Option(row.get(0)).map(_ => row.getLong(0)), Option(row.getString(1)), row.getBoolean(2))
+        )
+        .sortBy(_._1)
+    rowsOf(keys) shouldBe Seq(
+      (None, Some(masks.token("x@example.com")), false),
+      (Some(7L), Some(masks.token("ana@example.com")), true),
+      (Some(9L), Some(masks.token("eva@example.com")), true),
+      (Some(10L), None, false)
+    )
+    // One value with the key of the row of Silver that came of the same row of the source.
+    val ofSilver = changesOf(hidden, images).changes.select("order_id", "email")
+    keys
+      .where(col(SilverChanges.Told))
+      .drop(SilverChanges.Told)
+      .intersect(ofSilver)
+      .count() shouldBe 1
+
+    // A key that is no value of its type is the key of no row of Silver, which sets its row
+    // apart: as the text that Bronze has it as.
+    rowsOf(
+      SilverChanges.keysOf(
+        read(StringType, "7", "x9", "8"),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
+    ).map(row => (row._1, row._3)) shouldBe Seq((None, false), (Some(7L), true), (Some(8L), true))
+
+    // Rows that lack a column of the key are no keys of the source.
+    an[IllegalArgumentException] should be thrownBy
+      SilverChanges.keysOf(
+        read(IntegerType, 7).drop("email"),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
   }
 
   test("a date or a timestamp marks its row by having a value, and a text as its type says") {

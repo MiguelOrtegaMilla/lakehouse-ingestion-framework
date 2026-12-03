@@ -236,7 +236,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
    * by the statement of a read of the table, on a connection opened as every other to a source,
    * each column with the type that a read gives it and under the name that it has in Bronze, by
    * the rule that the write renames by (`SchemaPolicy.renameOf`). A key with a date that is not
-   * finite fails the read, as a row with one fails its batch.
+   * finite fails the read, as a row with one fails its batch, and says so of the key.
    *
    * The source is asked first, on one connection, what its table is and what time it is: a
    * table that Bronze cannot keep is refused as before a plan, and so is one without a column
@@ -344,7 +344,11 @@ final class JdbcSourceConnector(secrets: SecretResolver)
           // What a row of each column is refused with, by the place that the source gives.
           val refusals = array(finite.map { column =>
             val watermark = window.exists(_.column.value == column.name)
-            lit(JdbcFailures.Raised + infinite(source, config, column, watermark))
+            lit(
+              JdbcFailures.Raised +
+                (if (only.isEmpty) infinite(source, config, column, watermark)
+                 else infiniteKey(source, config, column))
+            )
           }: _*)
           inWindow
             .filter(
@@ -837,13 +841,30 @@ object JdbcSourceConnector {
         s"infinity or -infinity in a row of the batch, which PostgreSQL has for a " +
         s"${column.typeName} and Spark has not: it would be written to Bronze as another " +
         "date, the last day of the year 9999 for infinity. Nothing of the batch was written. " +
-        (SqlIdentifier.parse(column.name) match {
-          case Right(_) =>
-            s"Add ${column.name} to connector.text_columns, and the column is read as text, " +
-              "each value as the source writes it"
-          case Left(_) =>
-            "connector.text_columns would have the column read as text, each value as the " +
-              "source writes it, and takes a name of letters, digits and underscores, which " +
-              "this one is not: read the table through a view that gives the column such a name"
-        })
+        asText(column)
+
+  /** What a key with a date that is not finite fails the read of the keys of a source with. */
+  private def infiniteKey(
+      source: Source,
+      config: JdbcConnectorConfig,
+      column: SourceColumn
+  ): String =
+    s"the column ${column.name} of the table ${config.table} of ${where(source, config)} has " +
+      s"infinity or -infinity in a row, which PostgreSQL has for a ${column.typeName} and Spark " +
+      "has not, and it is a column of the key of the source (keys): Spark would read it as " +
+      "another date, the last day of the year 9999 for infinity, and the key would be compared " +
+      "as one that the source does not have. No key was compared, and no row was marked. " +
+      asText(column)
+
+  /** The way out of a date that is not finite: its column read as text, where it can be named. */
+  private def asText(column: SourceColumn): String =
+    SqlIdentifier.parse(column.name) match {
+      case Right(_) =>
+        s"Add ${column.name} to connector.text_columns, and the column is read as text, " +
+          "each value as the source writes it"
+      case Left(_) =>
+        "connector.text_columns would have the column read as text, each value as the " +
+          "source writes it, and takes a name of letters, digits and underscores, which " +
+          "this one is not: read the table through a view that gives the column such a name"
+    }
 }

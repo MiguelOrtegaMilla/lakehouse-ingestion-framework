@@ -54,7 +54,9 @@ import org.scalatest.{EitherValues, OptionValues, TryValues}
  * The merge of the writer of Silver on real tables, through the coordinated LogStore (ADR-0028
  * §4 to §7, §12): which changes of a batch it applies to the rows that the table has, that it
  * looks at the rows of its source alone, that it writes a batch once, what it leaves of itself
- * in its session, and what it refuses before it writes anything.
+ * in its session, and what it refuses before it writes anything. And the merge of a
+ * reconciliation (§8): which rows it marks and which it brings back, by the keys that the
+ * source has, and with which order.
  *
  * Every table is made as a run makes it: by a rebuild, the first batch of its source.
  */
@@ -549,6 +551,226 @@ final class SilverMergeSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A reconciliation of the deletes of a source (ADR-0028 §8)
+  // ---------------------------------------------------------------------------------------------
+
+  /** The keys that the source has, as Silver has those of its rows. */
+  private def keysOf(ids: Long*): DataFrame = {
+    val session = spark
+    import session.implicits._
+    ids.toDF("order_id")
+  }
+
+  private def reconcile(
+      target: TableLocation,
+      batch: SilverBatch,
+      keys: DataFrame,
+      asOf: Instant = SaidAt,
+      names: Seq[String] = Keys
+  ): BatchAppend.Result = writerOf(batch).reconcile(target, batch, keys, names, asOf, Margin)
+
+  test("a row whose key the source does not have is marked, as of its clock less the margin") {
+    val target = made(
+      "reconciled",
+      Change(1, "10", Some(At), 1),
+      Change(2, "20", Some(At), 2),
+      // With no order of its source, which is before any.
+      Change(3, "30", None, 3),
+      // Written within the margin before the keys were read, and at the moment that it ends at.
+      Change(4, "40", Some(WithinTheMargin), 4),
+      Change(5, "50", Some(Marked), 5)
+    )
+    val second = batch(orders, 2)
+
+    reconcile(target, second, keysOf(1)) shouldBe Merged(1L, 0, Some(2L), rowsGiven = Some(2L))
+
+    val rows = keptOf(target)
+    // Marked: with the moment as its order from then on, when the batch was written as when it
+    // was marked, its values, and the version of Bronze that it had.
+    Seq(2L -> (("20", 2L)), 3L -> (("30", 3L))).foreach { case (id, (amount, version)) =>
+      withClue(s"the row $id: ") {
+        rows(id) shouldBe Kept(
+          amount,
+          Some(Marked),
+          version,
+          deleted = true,
+          Some(Timestamp.from(mergedAt)),
+          second.run.toString,
+          2L
+        )
+      }
+    }
+    // The key that the source has, and the rows that a transaction of the source that the read
+    // did not see may have written, are as their batch left them.
+    Seq(1L, 4L, 5L).foreach { id =>
+      withClue(s"the row $id: ")((rows(id).deleted, rows(id).batch) shouldBe ((false, 1L)))
+    }
+    rows(4L).order shouldBe Some(WithinTheMargin)
+  }
+
+  test("a row that is marked and whose key the source has is back, with the order of its mark") {
+    val target = made("back", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 2))
+    reconcile(target, batch(orders, 2), keysOf()): Unit
+    keptOf(target).values.map(_.deleted).toSeq shouldBe Seq(true, true)
+
+    // Later, the source has one of them again: the other stays as it was marked, and is not
+    // marked again.
+    val third = batch(orders, 3, at = mergedAt.plusSeconds(7200))
+    reconcile(target, third, keysOf(2), asOf = SaidAt.plusSeconds(7200)) shouldBe
+      Merged(2L, 0, Some(1L), rowsGiven = Some(1L))
+
+    val rows = keptOf(target)
+    rows(2L) shouldBe Kept("20", Some(Marked), 2L, deleted = false, None, third.run.toString, 3L)
+    (rows(1L).deleted, rows(1L).order, rows(1L).batch) shouldBe ((true, Some(Marked), 2L))
+    rows(1L).deletedAt shouldBe Some(Timestamp.from(mergedAt))
+  }
+
+  test("a key marked, written again and reconciled again before its image comes has its values") {
+    // ADR-0028 §8: the source deletes the key, a reconciliation marks it, the source writes it
+    // again, and a second reconciliation runs before the image of that reaches Silver, which
+    // is behind Bronze, as Bronze is behind the source.
+    val target = made("twice", Change(1, "before it was deleted", Some(At), 1))
+    reconcile(target, batch(orders, 2), keysOf()): Unit
+    val writtenAgain = Timestamp.from(SaidAt.plusSeconds(300))
+    // An hour after it was written again: the moment of this one, less the margin, is after it.
+    reconcile(target, batch(orders, 3), keysOf(1), asOf = SaidAt.plusSeconds(3900)): Unit
+    val back = keptOf(target)(1L)
+    (back.deleted, back.amount, back.order) shouldBe ((
+      false,
+      "before it was deleted",
+      Some(Marked)
+    ))
+
+    // The image is after the mark, whose order the row kept, and is applied: with the moment of
+    // the second reconciliation as its order, the row would keep the values of before.
+    merge(
+      target,
+      batch(orders, 4),
+      changes(orders, Change(1, "as it was written again", Some(writtenAgain), 7))
+    ) shouldBe Merged(3L, 0, Some(1L), rowsGiven = Some(1L))
+    val now = keptOf(target)(1L)
+    (now.deleted, now.amount, now.order, now.version) shouldBe
+      ((false, "as it was written again", Some(writtenAgain), 7L))
+  }
+
+  test("an image from before a mark does not bring its row back, and one after it does") {
+    val target = made("waited", Change(1, "10", Some(Earlier), 1))
+    reconcile(target, batch(orders, 2), keysOf()): Unit
+
+    // It waited in Bronze: read before the delete, and applied after the mark.
+    merge(target, batch(orders, 3), changes(orders, Change(1, "late", Some(At), 9))) shouldBe
+      Merged(2L, 0, Some(0L), rowsGiven = Some(1L))
+    val still = keptOf(target)(1L)
+    (still.deleted, still.amount, still.order) shouldBe ((true, "10", Some(Marked)))
+
+    val after = Timestamp.from(SaidAt.plusSeconds(60))
+    merge(target, batch(orders, 4), changes(orders, Change(1, "new", Some(after), 10))): Unit
+    val back = keptOf(target)(1L)
+    (back.deleted, back.amount, back.order, back.deletedAt) shouldBe
+      ((false, "new", Some(after), None))
+  }
+
+  test("a reconciliation that finds nothing is a commit of its transaction alone, made once") {
+    val target = made("as-it-is", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 2))
+    val second = batch(orders, 2)
+
+    reconcile(target, second, keysOf(1, 2, 3)) shouldBe Merged(
+      1L,
+      0,
+      Some(0L),
+      rowsGiven = Some(0L)
+    )
+
+    val commit = lastCommit(target)
+    commit.transactions shouldBe Seq(OrdersSilver -> 2L)
+    (commit.added, commit.removed) shouldBe ((Nil, Nil))
+    // It says what the source said the time was, with its run and its batch, and leaves nothing
+    // of itself in its session.
+    commit.userMetadata.value shouldBe
+      CommitMetadata(second.run, orders, second.id, sourceClock = Some(SaidAt)).text
+    commit.userMetadata.value should include(""""source_clock":"2026-12-02T12:00:00Z"""")
+    setInTheSession shouldBe empty
+
+    // The batch that the table has is not written again, whatever keys it is given.
+    reconcile(target, batch(orders, 2), keysOf()) shouldBe AlreadyThere(Some(1L))
+    keptOf(target).values.map(_.deleted).toSeq shouldBe Seq(false, false)
+  }
+
+  test("a reconciliation looks at the rows of its source alone, and by every column of its key") {
+    val target = made("of-its-source", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 1))
+    rebuild(target, returns, changes(returns, Change(2, "70", Some(At), 1))): Unit
+
+    reconcile(target, batch(orders, 2), keysOf(1)): Unit
+
+    // The row of returns under the key that orders no longer has is as it was, and no file of
+    // its partition is in the commit.
+    val commit = lastCommit(target)
+    (commit.added ++ commit.removed).filterNot(
+      _.startsWith(s"${EngineColumns.SourceId}=shop.orders/")
+    ) shouldBe empty
+    rowsOf(target) shouldBe Seq(
+      ("shop.orders", 1L, "10", 1L),
+      ("shop.orders", 2L, "20", 2L),
+      ("shop.returns", 2L, "70", 1L)
+    )
+    read(target).where(col(EngineColumns.IsDeleted)).count() shouldBe 1
+
+    // A key of two columns: the row that has one of them and not the other is not the source's.
+    val pairs = made("of-two-columns", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 1))
+    val has = keysOf(1, 2).withColumn("amount", lit("10"))
+    reconcile(pairs, batch(orders, 2), has, names = Seq("order_id", "amount")): Unit
+    keptOf(pairs).map { case (id, row) => id -> row.deleted } shouldBe Map(1L -> false, 2L -> true)
+  }
+
+  test("a write of another source that fails a reconciliation leaves it to mark the same again") {
+    val target = table("silver/shop/reconciled-at-once")
+    rebuild(
+      target,
+      orders,
+      changes(orders, Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 1)),
+      Nil
+    ): Unit
+    rebuild(target, returns, changes(returns, Change(1, "70", None, 1)), Nil): Unit
+    val ours = batch(orders, 2)
+
+    // Held where it reads its keys, once it has read its table, while returns are merged.
+    val outcome = Gate.held(reconcile(target, ours, gated(keysOf(1)))) {
+      mergeOfReturns(target, Change(1, "71", None, 2)): Unit
+    }
+
+    val failure = outcome.failure.exception
+    causesOf(failure).exists(_.isInstanceOf[ConcurrentAppendException]) shouldBe true
+    Failures.classify(failure).map(_.failure) shouldBe Some(FailureClass.Conflict)
+    read(target).where(col(EngineColumns.IsDeleted)).count() shouldBe 0
+    setInTheSession shouldBe empty
+
+    // Tried again from the same keys, with the table as the other left it.
+    reconcile(target, ours, keysOf(1)) shouldBe Merged(3L, 0, Some(1L), rowsGiven = Some(1L))
+    keptOf(target).map { case (id, row) => id -> row.deleted } shouldBe Map(1L -> false, 2L -> true)
+    rowsOf(target) should contain(("shop.returns", 1L, "71", 2L))
+  }
+
+  test("a reconciliation makes no table, and takes no keys that lack a column of the key") {
+    val gone = table("silver/shop/never-made")
+    val second = batch(orders, 2)
+    val refused = refusal(reconcile(gone, second, keysOf(1)))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage shouldBe
+      s"the table at ${gone.uri} is not there, and ${second.id} holds the rows that it has of " +
+      "shop.orders to the keys that the source has: the table that Silver made of the source " +
+      "is gone, and with it the rows of every batch before this one. Nothing was written, and " +
+      "the batch stays planned"
+
+    val target = made("mistaken", Change(1, "10", Some(At), 1))
+    an[IllegalArgumentException] should be thrownBy
+      reconcile(target, batch(orders, 2), keysOf(1), names = Seq("order_id", "line"))
+    an[IllegalArgumentException] should be thrownBy
+      new SilverWriter(lake, delta, CommitContext.forRun(UUID.randomUUID()))
+        .reconcile(target, batch(orders, 2), keysOf(1), Keys, SaidAt, Margin)
+    lastCommit(target).version shouldBe 0L
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // The columns of the changes, and those of the table
   // ---------------------------------------------------------------------------------------------
 
@@ -716,6 +938,16 @@ object SilverMergeSpec {
   private val At = Timestamp.from(Instant.parse("2026-11-30T08:00:00Z"))
   private val Later = Timestamp.from(Instant.parse("2026-12-01T08:00:00Z"))
   private val Latest = Timestamp.from(Instant.parse("2026-12-02T08:00:00Z"))
+
+  /**
+   * What the source said the time was before the keys of a reconciliation were read, how long a
+   * transaction of it may take to commit, and the moment that a mark has as its order: the one
+   * less the other. And a moment within the margin.
+   */
+  private val SaidAt = Instant.parse("2026-12-02T12:00:00Z")
+  private val Margin = 10.minutes
+  private val Marked = Timestamp.from(Instant.parse("2026-12-02T11:50:00Z"))
+  private val WithinTheMargin = Timestamp.from(Instant.parse("2026-12-02T11:55:00Z"))
 
   /** The settings of a session that a merge sets for itself, and takes off (ADR-0028 §5). */
   private val TransactionApp = "spark.databricks.delta.write.txnAppId"
