@@ -3,6 +3,8 @@ package lakehouse.ingestion.it.silver
 import java.nio.file.Files
 import java.time.Instant
 
+import scala.collection.mutable
+
 import lakehouse.ingestion.core.config.{EngineColumns, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
@@ -14,15 +16,40 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.Died
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.{EitherValues, OptionValues, Suite}
+import org.scalatest.{EitherValues, OptionValues, TestSuite, TestSuiteMixin}
 
 /**
  * What the specs of a run into Silver share: a source of files with a table of Silver, a batch
  * of it into Bronze, a run of it into Silver by the service that runs a source into Bronze, and
  * what the run left in the lake and in the control plane.
+ *
+ * '''Every test ends with the ledger''' of the sequence into Silver of each source that it ran
+ * there (`toSilver`), under the configuration of its last run, whatever the test asks
+ * (P10.11): what the control plane and the tables of Silver say of each other. It is asked once
+ * the test has passed, and of a source that no run holds the lease of: one that a test leaves
+ * with a run that died in the middle of a batch is in flight, and the ledger is of what is left
+ * once the next run has finished.
  */
-trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues {
-  this: Suite with Matchers =>
+trait SilverRunsSuite
+    extends IngestionSuite
+    with OptionValues
+    with EitherValues
+    with TestSuiteMixin {
+  this: TestSuite with Matchers =>
+
+  /** The sources that the test that is running ran into Silver, as each was last configured. */
+  private val ranIntoSilver = mutable.LinkedHashMap.empty[SourceId, Source]
+
+  abstract override def withFixture(test: NoArgTest): org.scalatest.Outcome = {
+    ranIntoSilver.clear()
+    val outcome = super.withFixture(test)
+    if (outcome.isSucceeded)
+      ranIntoSilver.values.toSeq.filter(holderOfSilver(_).isEmpty).foreach(assertSilverLedger)
+    outcome
+  }
+
+  protected def holderOfSilver(of: Source): Option[RunId] =
+    database.run(Leases.find(_, LeaseKey.of(of.id, Layer.Silver))).flatMap(_.holder).map(_.run)
 
   /** A source of files with a table of Silver, of what a case says of it: of CSV, unless said. */
   protected def orders(
@@ -77,12 +104,14 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       key: Option[MaskKey] = None,
       hooks: FaultHooks = FaultHooks.Off,
       others: Seq[SourceId] = Nil
-  ): Outcome =
+  ): Outcome = {
+    ranIntoSilver.update(of.id, of)
     service(hooks).run(
       SilverSequence.of(of, others, key, spark, lakeRoot, database),
       versionOf(of),
       None
     )
+  }
 
   protected def silver(of: Source): TableLocation = locator.locate(of.targets.silver.value.table)
 
