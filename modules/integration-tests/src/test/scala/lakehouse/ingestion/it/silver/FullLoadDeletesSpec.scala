@@ -3,9 +3,10 @@ package lakehouse.ingestion.it.silver
 import java.sql.Timestamp
 
 import lakehouse.ingestion.core.config.{EngineColumns, Source}
-import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.{FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
-import lakehouse.ingestion.engine.silver.SilverSequence
+import lakehouse.ingestion.engine.silver.{SilverCursor, SilverSequence}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs
 import org.apache.logging.log4j.Level
@@ -352,5 +353,53 @@ final class FullLoadDeletesSpec
     all(files) should startWith(s"${EngineColumns.SourceId}=${ours.id.value}/")
     assertLedger(ours)
     assertLedger(theirs)
+  }
+
+  test("a run that dies at any point of a range that marks leaves its marks in Silver once") {
+    val points = Seq(
+      FaultPoint.AfterPlan,
+      FaultPoint.AfterRead,
+      FaultPoint.AfterCounts,
+      FaultPoint.AfterQuarantineWrite,
+      FaultPoint.AfterSilverCommit,
+      FaultPoint.BeforeStateCommit
+    )
+    points.zipWithIndex.foreach { case (point, n) =>
+      withClue(s"dying at $point: ") {
+        val name = s"whole_dying_$n"
+        table(name, (1, "a"), (2, "b"), (3, "c"))
+        sql(s"ALTER TABLE $name ADD COLUMN qty text")
+        sql(s"UPDATE $name SET qty = '1'")
+        // A column that Silver types, so that a row of a snapshot is set apart.
+        val source = whole(
+          name,
+          more = "columns: { qty: { silver: { type: int } } }\nquality: { max_rejected_ratio: 0.9 }"
+        )
+        val first = snapshot(source)
+        ingested(toSilver(source))
+        // The order 2 gone, the order 1 changed, and the order 3 with a value that Silver
+        // cannot take: it is in the snapshot, and no delete.
+        sql(s"DELETE FROM $name WHERE id = 2")
+        sql(s"UPDATE $name SET name = 'a2' WHERE id = 1")
+        sql(s"UPDATE $name SET qty = 'many' WHERE id = 3")
+        val head = snapshot(source)
+        dies(source, point)
+
+        toSilver(source) should (be(a[Outcome.Ingested]) or be(a[Outcome.RolledForward]))
+
+        silverOf(source) shouldBe Seq(
+          (1, "a2", head, false),
+          (2, "b", head, true),
+          (3, "c", first, false)
+        )
+        // One commit of the range, whichever run made it.
+        versionAt(silver(source)) shouldBe 1L
+        cursorOf(source).value shouldBe SilverCursor(head, None)
+        statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"))
+        // The row set apart is in the quarantine once, whichever run put it there.
+        spark.read.format("delta").load(silverQuarantine(source).uri).count() shouldBe 1L
+        toSilver(source) shouldBe a[Outcome.NothingNew]
+      }
+    }
   }
 }
