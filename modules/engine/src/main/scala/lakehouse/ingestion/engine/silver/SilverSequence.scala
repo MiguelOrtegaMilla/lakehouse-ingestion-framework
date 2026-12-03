@@ -1,5 +1,6 @@
 package lakehouse.ingestion.engine.silver
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{PathTableLocator, RootUri, Source}
 import lakehouse.ingestion.core.control.Layer
 import lakehouse.ingestion.engine.control.ControlDatabase
@@ -20,7 +21,9 @@ import org.apache.spark.sql.SparkSession
 final class SilverSequence private (bronze: BronzeAsSource)
     extends LayerSequence(Layer.Silver, bronze) {
 
-  override val writesNoRows: Boolean = true
+  override def writesNoRows(plan: Json): Boolean = true
+
+  override def writeNoRows(rows: LayerSequence.Rows): Option[BatchAppend.Result] = Some(write(rows))
 
   override val afterItsCommit: FaultPoint = FaultPoint.AfterSilverCommit
 
