@@ -169,6 +169,16 @@ abstract class SourceConnector[C <: ConnectorConfig](implicit configClass: Class
   def ranges(source: Source, config: C): Option[RangePlanner] = None
 
   /**
+   * How this connector reads the keys that a source has (ADR-0028 §8): none, for a source that
+   * it reads no keys of, or that names no key. It is a capability that a connector does not have
+   * unless it says so, and the deletes of a source are not reconciled without it.
+   *
+   * It is no batch of Bronze: nothing of it is planned, and nothing that it reads is written
+   * as it is. What is read is compared with the rows that Silver has of the source.
+   */
+  def keyReader(source: Source, config: C): Option[KeyReader] = None
+
+  /**
    * This connector for one source: none if the source is of another kind. The engine holds a
    * source by what this gives, and never sees `C`.
    */
@@ -200,6 +210,8 @@ abstract class SourceConnector[C <: ConnectorConfig](implicit configClass: Class
       SourceConnector.this.failure(source, config, error)
 
     override def ranges: Option[RangePlanner] = SourceConnector.this.ranges(source, config)
+
+    override def keyReader: Option[KeyReader] = SourceConnector.this.keyReader(source, config)
   }
 }
 
@@ -233,7 +245,52 @@ abstract class BoundSource private[engine] (val source: Source) {
 
   /** @see [[SourceConnector.ranges]] */
   def ranges: Option[RangePlanner]
+
+  /** @see [[SourceConnector.keyReader]] */
+  def keyReader: Option[KeyReader]
 }
+
+/**
+ * How a connector reads the keys that one source has (ADR-0028 §8): the columns of `keys` of
+ * every row of the source as it is, and nothing else of it.
+ *
+ * What it guarantees:
+ *
+ *  - '''The clock of the source is asked first, and no key is read before it answers.''' The
+ *    rows are read from the source when they are gone over, which is after: a key that the
+ *    source had from before that moment, and still has, is among them.
+ *  - '''The rows are read from the source each time they are gone over,''' as those of a read
+ *    that says so are (`ReadResult.OnePass`), and two reads of a source that others write need
+ *    not say the same. Whoever compares anything with them goes over them once, and keeps them.
+ *  - '''Each read is one statement, of the columns of the key alone,''' by a session that
+ *    writes nothing, with every name quoted (ADR-0013 §1): the keys are those of one moment of
+ *    the source, as it has them for a reader.
+ *  - '''Each column has the name that it has in Bronze, and the type that a read of the source
+ *    gives it:''' by the renames of the source, and with what it reads as text. What Silver makes
+ *    of a column of Bronze, it makes of them.
+ *  - '''It has no effect,''' and writes nothing: not to the source, nor to the lake, nor to the
+ *    control plane.
+ */
+trait KeyReader {
+
+  /**
+   * Asks the source what time it is, and says how its keys are read.
+   *
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException with its class, if the source
+   *   cannot be asked, has no table that the keys can be read from, or has one without a column
+   *   of the key. Nothing was read
+   */
+  def read(context: ReadContext): SourceKeys
+}
+
+/**
+ * The keys that a source has, as a `KeyReader` gives them.
+ *
+ * @param asOf what the source said the time was, before any key was read
+ * @param rows one row for each row of the source, with the columns of its key alone. Nothing
+ *   is read before they are gone over, and they are read again each time that they are
+ */
+final case class SourceKeys(asOf: Instant, rows: DataFrame)
 
 /**
  * How a connector plans the chunks of a backfill of one source (ADR-0021 §5): what time it is
