@@ -1315,11 +1315,16 @@ final class JdbcSourceConnectorSpec
 
     val byDate = source("public.lines", keys = Seq("line", "valid_to"))
     val failed = failureOf(byDate)(keysOf(byDate).rows.collect())
+    // Said of the key, and of what was not done for it: no batch read it, and it is of no table.
     failed.failure shouldBe FailureClass.Permanent
-    failed.getMessage should startWith(
+    failed.getMessage shouldBe
       s"the column valid_to of the table public.lines of ${where(byDate)} has infinity or " +
-        "-infinity in a row of the batch, which PostgreSQL has for a date and Spark has not"
-    )
+      "-infinity in a row, which PostgreSQL has for a date and Spark has not, and it is a " +
+      "column of the key of the source (keys): Spark would read it as another date, the last " +
+      "day of the year 9999 for infinity, and the key would be compared as one that the " +
+      "source does not have. No key was compared, and no row was marked. Add valid_to to " +
+      "connector.text_columns, and the column is read as text, each value as the source " +
+      "writes it"
     // Read as text, it is a key as the source writes it, as it is a value of Bronze.
     val asText =
       source("public.lines", keys = Seq("line", "valid_to"), textColumns = Seq("valid_to"))

@@ -1,8 +1,13 @@
 package lakehouse.ingestion.engine.silver
 
+import java.time.Instant
+
+import scala.concurrent.duration.FiniteDuration
+
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, PathTableLocator, RootUri, Source}
+import lakehouse.ingestion.core.config.{EngineColumns, Load, PathTableLocator, RootUri, Source}
 import lakehouse.ingestion.core.control.Layer
+import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
@@ -67,9 +72,42 @@ final class SilverSequence private (bronze: BronzeAsSource)
             SilverWriter.Missing(snapshots.seen, snapshots.snapshots.first.version)
           )
         )
+      case Right(_: SilverPlan.Reconcile) =>
+        writer.reconcile(
+          rows.to,
+          batch,
+          rows.read.rows,
+          bronze.keys(rows.batch.plan, session),
+          asOf(rows),
+          margin(rows)
+        )
       case Left(reason) =>
         throw new IllegalStateException(s"the plan of ${rows.batch.id} $reason")
     }
+  }
+
+  /** What the source said the time was before the keys of a reconciliation were read. */
+  private def asOf(rows: LayerSequence.Rows): Instant =
+    (rows.read match {
+      case kept: ReadResult.Kept => kept.asOf
+      case _ => None
+    }).getOrElse {
+      throw new IllegalStateException(
+        s"the keys of ${rows.batch.id} do not say what time the source said it was"
+      )
+    }
+
+  /**
+   * How long a transaction of the source that has taken its timestamp may take to commit, as the
+   * load of the source says it: a source whose deletes are reconciled is loaded by a watermark.
+   */
+  private def margin(rows: LayerSequence.Rows): FiniteDuration = source.load match {
+    case incremental: Load.Incremental => incremental.watermark.safetyMargin
+    case other =>
+      throw new IllegalStateException(
+        s"${rows.batch.id} reconciles the deletes of ${source.id}, whose load is " +
+          s"${other.mode.name}: only those of a load by a watermark are reconciled"
+      )
   }
 
   /**
@@ -137,6 +175,8 @@ object SilverSequence {
    * @param spark the session of the run, whose configuration names the LogStore
    * @param lake the root of the lake of the profile: the tables of the source are under it
    * @param database the control plane, which knows where the batches of Bronze were committed
+   * @param itself the source itself, as its connector reads it, for the run of a reconciliation
+   *   of its deletes (ADR-0028 §8); none, for a run into Silver
    * @throws IllegalArgumentException for a source with no table of Silver, or with a column
    *   under `hmac` and no key: what a command refuses before it comes here
    */
@@ -145,7 +185,8 @@ object SilverSequence {
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
-      database: ControlDatabase
+      database: ControlDatabase,
+      itself: Option[BoundSource] = None
   ): SilverSequence =
     new SilverSequence(
       new BronzeAsSource(
@@ -154,7 +195,8 @@ object SilverSequence {
         new PathTableLocator(lake).locate(source.targets.bronze.table),
         new DeltaTableTransactions(spark),
         new BronzeVersions(spark, database),
-        new BronzeRanges(spark)
+        new BronzeRanges(spark),
+        itself
       )
     )
 }

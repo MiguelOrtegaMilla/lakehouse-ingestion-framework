@@ -3,6 +3,8 @@ package lakehouse.ingestion.engine.silver
 import java.sql.Timestamp
 import java.time.Instant
 
+import scala.concurrent.duration.FiniteDuration
+
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
@@ -208,6 +210,129 @@ final class SilverWriter(
       }: _*)
   }
 
+  /**
+   * '''A reconciliation of the deletes of a source''' (ADR-0028 §8): the rows that the table has
+   * of the source are held to the keys that the source has, by one merge.
+   *
+   *  - '''A row that is not marked, whose order of the source is before the clock of the source
+   *    less `margin` or is none, and whose key is not among `keys`, is marked:''' with that
+   *    moment as its order from then on, with when the batch is written as when it was marked,
+   *    and with its values. A row with a later order is left: a transaction of the source that
+   *    took its timestamp within the margin may not have been seen by the read of the keys
+   *    (ADR-0020 §3).
+   *  - '''A row that is marked, and whose key is among them, is back, with the order that it
+   *    has,''' which is that of its mark: the image that the source wrote when the key came back
+   *    is after it, and is applied when it reaches Silver.
+   *
+   * Neither is an image of Bronze, and the version of Bronze of a row stays as it is in both:
+   * between two images of one order it is still Bronze that says which is the later.
+   *
+   * The rows are read from the table by what the merge is given, as those that a snapshot does
+   * not have are (`merge`): the merge reads them in its transaction, from the partition of its
+   * source alone, and a write to that partition fails it. A row given changes its row only
+   * where it says of it the contrary of what the row says, and no row given is of a key that the
+   * table does not have. A reconciliation that finds nothing is a commit of its transaction
+   * alone (§6). The commit says what the source said the time was (`CommitMetadata`).
+   *
+   * @param keys the keys that the source has, as Silver has those of its rows
+   *   (`SilverChanges.keysOf`), held apart from the source: they are gone over at each attempt
+   *   of the write, and are the same at each
+   * @param names the columns of the key of the source, as Silver names them
+   * @param asOf what the source said the time was before the keys were read
+   * @param margin how long a transaction of the source that has taken its timestamp may take to
+   *   commit (`load.watermark.safety_margin`)
+   * @return `BatchAppend.Merged`, for a batch that this write committed, with the rows that it
+   *   marked or brought back
+   * @throws RunFailedException a permanent failure: a table outside the lake, one that forgets
+   *   its transactions, or one that is not there. A conflict: a table that others kept changing
+   */
+  def reconcile(
+      table: TableLocation,
+      batch: SilverBatch,
+      keys: DataFrame,
+      names: Seq[String],
+      asOf: Instant,
+      margin: FiniteDuration
+  ): BatchAppend.Result = {
+    require(
+      context.runId == batch.run.uuid,
+      s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
+    )
+    val absent = names.filterNot(keys.columns.contains)
+    require(absent.isEmpty, s"the keys of ${batch.id} say nothing of ${absent.mkString(", ")}")
+    lake.confine(table)
+    val before = asOf.minusNanos(margin.toNanos)
+    writes.merged(
+      table,
+      BatchAppend.Written(batch.run, batch.source, batch.id),
+      BatchAppend.Merge(names, SaysTheContrary)
+    ) {
+      case None =>
+        throw RunFailedException.permanent(
+          s"the table at ${table.uri} is not there, and ${batch.id} holds the rows that it has " +
+            s"of ${batch.source} to the keys that the source has: the table that Silver made " +
+            "of the source is gone, and with it the rows of every batch before this one. " +
+            "Nothing was written, and the batch stays planned"
+        )
+      case Some(_) =>
+        BatchAppend.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
+    }
+  }
+
+  /**
+   * The rows that a reconciliation changes, each as it leaves it: those that it marks, and those
+   * that it brings back. They are read when the merge reads what it is given.
+   *
+   * @param before the moment that a mark has as its order, and that a row is marked only where
+   *   its own order is before
+   */
+  private def reconciled(
+      table: TableLocation,
+      batch: SilverBatch,
+      keys: DataFrame,
+      names: Seq[String],
+      before: Instant
+  ): DataFrame = {
+    val ofTheKeys = names.map(quoted)
+    val has = keys.select(ofTheKeys.map(col): _*)
+    val ofTheSource = keys.sparkSession.read
+      .format("delta")
+      .load(table.uri)
+      .where(col(EngineColumns.SourceId) === lit(batch.source.value))
+    def ofOneKey(rows: DataFrame): Column =
+      ofTheKeys.map(key => rows(key) === has(key)).reduce(_ && _)
+    def left(rows: DataFrame, values: Map[String, Column]): DataFrame =
+      rows.select(ofTheSource.columns.toSeq.map { name =>
+        values.getOrElse(name, rows(quoted(name))).as(name)
+      }: _*)
+
+    val moment = lit(Timestamp.from(before))
+    val order = col(EngineColumns.SourceOrder)
+    val ofTheBatch = Map(
+      EngineColumns.RunId -> lit(batch.run.toString),
+      EngineColumns.BatchSeq -> lit(batch.id.seq.value)
+    )
+    val there =
+      ofTheSource.where(!col(EngineColumns.IsDeleted) && (order.isNull || order < moment))
+    val gone = left(
+      there.join(has, ofOneKey(there), "left_anti"),
+      ofTheBatch ++ Map(
+        EngineColumns.SourceOrder -> moment,
+        EngineColumns.IsDeleted -> lit(true),
+        EngineColumns.DeletedAt -> lit(Timestamp.from(batch.writtenAt))
+      )
+    )
+    val marked = ofTheSource.where(col(EngineColumns.IsDeleted))
+    val back = left(
+      marked.join(has, ofOneKey(marked), "left_semi"),
+      ofTheBatch ++ Map(
+        EngineColumns.IsDeleted -> lit(false),
+        EngineColumns.DeletedAt -> lit(null).cast(TimestampType)
+      )
+    )
+    gone.unionByName(back)
+  }
+
   /** The rows of an attempt, held to the table as it is, and what they change of it. */
   private def heldTo(
       schema: StructType,
@@ -258,6 +383,16 @@ object SilverWriter {
     val sameOrder = ofTheChange(order) <=> ofTheRow(order)
     later || (sameOrder && ofTheChange(version) > ofTheRow(version))
   }
+
+  /**
+   * Whether a row that a reconciliation gives says of the row of its key the contrary of what
+   * the row says (ADR-0028 §8): marked, of one that is not, or back, of one that is marked. It
+   * is no change of the source, and is not held to the order of one (`After`): a row that is
+   * back keeps the order of its mark, which is no later than its own.
+   */
+  private val SaysTheContrary: Column =
+    col(s"${BatchAppend.Merge.Given}.${EngineColumns.IsDeleted}") =!=
+      col(s"${BatchAppend.Merge.Table}.${EngineColumns.IsDeleted}")
 
   private def withEngineColumns(changes: DataFrame, batch: SilverBatch): DataFrame =
     changes.select(

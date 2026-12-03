@@ -2,6 +2,8 @@ package lakehouse.ingestion.engine.silver
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.{EngineColumns, Load, Source, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, TxnAppId}
@@ -11,6 +13,7 @@ import lakehouse.ingestion.engine.connector.{
   BoundSource,
   KeyReader,
   PlanContext,
+  PlanOfAnotherKindException,
   Progress,
   RangePlanner,
   ReadContext,
@@ -19,7 +22,7 @@ import lakehouse.ingestion.engine.connector.{
 }
 import lakehouse.ingestion.engine.delta.{DeltaTableTransactions, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import org.apache.spark.sql.functions.{broadcast, col, to_json}
+import org.apache.spark.sql.functions.{broadcast, col, count, lit, to_json, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
 import org.slf4j.LoggerFactory
@@ -63,6 +66,9 @@ import org.slf4j.LoggerFactory
  * @param versions where the rows of each run of Bronze were committed
  * @param changeData the ranges of the table of Bronze as change data: whether one can be read,
  *   and its read
+ * @param itself the source itself, as its connector reads it, for the run of a reconciliation
+ *   of its deletes, whose batch reads the keys that the source has (ADR-0028 §8); none, for a
+ *   run into Silver, which reads nothing of it
  */
 final class BronzeAsSource(
     of: Source,
@@ -70,7 +76,8 @@ final class BronzeAsSource(
     bronze: TableLocation,
     tables: DeltaTableTransactions,
     versions: BronzeVersions,
-    changeData: BronzeRanges
+    changeData: BronzeRanges,
+    itself: Option[BoundSource] = None
 ) extends BoundSource(of) {
   import BronzeAsSource._
 
@@ -143,6 +150,8 @@ final class BronzeAsSource(
         )
         kept(changes)
 
+      case _: SilverPlan.Reconcile => keysOfTheSource(context)
+
       case range: SilverPlan.Range =>
         val read = changesOf(range)
         val columns = read.columns.toSeq.filterNot(TableShape.ChangeDataColumns.contains)
@@ -168,6 +177,71 @@ final class BronzeAsSource(
   }
 
   /**
+   * The keys that the source has, as Silver has those of its rows, for a reconciliation of its
+   * deletes (ADR-0028 §8): the source is asked what time it is, and its keys are then read once,
+   * typed, masked and named as the key of a row of Bronze is (`SilverChanges.keysOf`), and kept
+   * by Spark apart from the source (`Dataset.localCheckpoint`), as they are masked: every
+   * attempt of the write compares the rows of the table with the same keys, however often Spark
+   * or Delta goes over them, and the source is asked once. What is read says the time that the
+   * source said (`ReadResult.Kept.asOf`).
+   *
+   * The rows that it gives are the keys that tell a row of Silver. One with nothing in a column
+   * of it, or with a value that is no value of its type, is the key of no row there, whose row
+   * Silver sets apart: it is left out, and counted.
+   *
+   * @throws PlanOfAnotherKindException for a run that was not given the source itself: a run
+   *   into Silver, which reads what Bronze has of it
+   * @throws RunFailedException with its class, for a source whose connector reads no keys, and
+   *   for what the source fails with, as its connector says it
+   */
+  private def keysOfTheSource(context: ReadContext): ReadResult.Kept = {
+    val source = itself.getOrElse {
+      throw new PlanOfAnotherKindException(
+        s"the batch of $sequence that is planned is a reconciliation of the deletes of " +
+          s"${of.id}, which reads the keys that the source has, and this run reads what Bronze " +
+          "has of the source and nothing of the source itself: a reconciliation reads them " +
+          "anew (reconcile-deletes)"
+      )
+    }
+    val reader = source.keyReader.getOrElse {
+      throw RunFailedException.permanent(
+        s"the connector of ${of.id} reads no keys of a source, or the source names none " +
+          "(keys), and its deletes are not reconciled without them. Nothing was read"
+      )
+    }
+    val said = reader.read(context)
+    val table = context.spark.read.format("delta").load(bronze.uri)
+    val keys =
+      try
+        SilverChanges
+          .keysOf(said.rows, of.id, schemaOf(table), table.schema, key)
+          .localCheckpoint(eager = true)
+      catch {
+        // The source is read here, as the keys are gone over: what it fails with is its
+        // connector's to say.
+        case NonFatal(e) => throw source.failure(e).getOrElse(e)
+      }
+    ReadResult.Kept(
+      rows = keys.where(col(SilverChanges.Told)).drop(SilverChanges.Told),
+      unparsed = None,
+      counts = Some { () =>
+        val counted = keys
+          .agg(count(lit(1)).as("read"), count(when(col(SilverChanges.Told), lit(1))).as("told"))
+          .head()
+        val (read, told) = (counted.getAs[Long]("read"), counted.getAs[Long]("told"))
+        log.info(
+          s"the batch of $sequence read $read keys of ${of.id}, as the source had them when " +
+            s"it said that the time was ${said.asOf}: ${read - told} have nothing in a column " +
+            "of the key or a value that is no value of its type, and are the key of no row " +
+            "of Silver"
+        )
+        ReadResult.Counted(read = read, rows = told, unparsed = 0L)
+      },
+      asOf = Some(said.asOf)
+    )
+  }
+
+  /**
    * The snapshots of a full load that a batch reads, with the keys that their rows have as Silver
    * has them (`SilverChanges.seenIn`): what the write of the batch marks the rows that the table
    * has of the source by, where they are not among the changes (ADR-0028 §8). None, for a source
@@ -188,7 +262,7 @@ final class BronzeAsSource(
       val read = planned match {
         case _: SilverPlan.Range =>
           images.where(col(EngineColumns.BatchSeq).isin(snapshots.batches.map(_.batch): _*))
-        case _: SilverPlan.Rebuild => images
+        case _: SilverPlan.Rebuild | _: SilverPlan.Reconcile => images
       }
       BronzeAsSource.LastSnapshot(
         snapshots,
@@ -236,6 +310,8 @@ final class BronzeAsSource(
             .getOrElse(rebuild.to)
           SilverChanges.Snapshots.of(known.toVector :+ SilverChanges.Snapshot(last, ofTheLast))
         }
+      // It reads no snapshot of Bronze: its keys are those that the source has.
+      case _: SilverPlan.Reconcile => None
     }
 
   private def kept(changes: SilverChanges): ReadResult.Kept =
@@ -335,14 +411,18 @@ final class BronzeAsSource(
     val planned = planOf(plan)
     val first = planned match {
       // A rebuild reads the table whole, as it is at its last version.
-      case _: SilverPlan.Rebuild => 0L
+      case _: SilverPlan.Rebuild => Some(0L)
       // A range, the versions after its cursor.
-      case range: SilverPlan.Range => range.from + 1
+      case range: SilverPlan.Range => Some(range.from + 1)
+      // A reconciliation reads no version of Bronze, and leaves the cursor where it was.
+      case _: SilverPlan.Reconcile => None
     }
     Progress(
       watermark = Some(planned.cursor.json),
       files = None,
-      inputs = Some(Json.obj("from" -> Json.fromLong(first), "to" -> Json.fromLong(planned.to)))
+      inputs = first.map { from =>
+        Json.obj("from" -> Json.fromLong(from), "to" -> Json.fromLong(planned.to))
+      }
     )
   }
 
