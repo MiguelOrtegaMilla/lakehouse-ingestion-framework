@@ -68,6 +68,79 @@ object SilverChanges {
      * the same at every run, and nothing says that it is the one that the source has.
      */
     val ChosenFor = "chosen_for"
+
+    /**
+     * The changes that are deletes because the last snapshot of a full load does not have their
+     * key (ADR-0028 §8); none, where the batch was given no snapshot.
+     */
+    val NotInTheSnapshot = "not_in_the_snapshot"
+  }
+
+  /**
+   * A snapshot of a full load in Bronze: a batch of its source, which is the whole of it.
+   *
+   * @param batch its number in the sequence of its source in Bronze, which its rows say
+   *   (`_batch_seq`): it may have none, a snapshot of a source with no row
+   * @param version the version of Bronze at which it was committed
+   */
+  final case class Snapshot(batch: Long, version: Long)
+
+  /**
+   * The snapshots of a full load among what a batch reads (ADR-0028 §8), by their numbers. The
+   * last says which keys are deletes: those that it does not have. Each delete is as of the first
+   * snapshot that does not have its key, after the last that had it: when the source was seen
+   * without it, whichever batches read the snapshots, so that a rebuild leaves what the ranges
+   * left (§9).
+   *
+   * @param batches at least one, in the order of their numbers, which is that of their versions
+   */
+  final case class Snapshots(batches: Vector[Snapshot]) {
+    require(batches.nonEmpty, "a batch with snapshots has one at least")
+    require(
+      batches.map(_.batch) == batches.map(_.batch).sorted.distinct,
+      "snapshots are given in the order of their numbers, once each"
+    )
+
+    def first: Snapshot = batches.head
+
+    def last: Snapshot = batches.last
+
+    /**
+     * The version as of which a key is deleted that a snapshot of `seen` had last: that of the
+     * first snapshot after it, and that of the first of all where `seen` is nothing, before them.
+     */
+    def goneAfter(seen: Column): Column =
+      coalesce(
+        array_min(
+          transform(
+            filter(
+              typedLit(batches.map(one => (one.batch, one.version))),
+              one => seen.isNull || one.getField("_1") > seen
+            ),
+            _.getField("_2")
+          )
+        ),
+        lit(last.version)
+      )
+  }
+
+  object Snapshots {
+
+    /** The snapshots, in the order of their numbers; none, for no snapshot. */
+    def of(batches: Seq[Snapshot]): Option[Snapshots] =
+      Option.when(batches.nonEmpty)(Snapshots(batches.distinctBy(_.batch).sortBy(_.batch).toVector))
+  }
+
+  /**
+   * The columns that `seenIn` gives besides the keys, under names of the engine's own.
+   */
+  object Seen {
+
+    /** Whether the last snapshot has the key. */
+    val InTheLast = "__in_the_last_snapshot"
+
+    /** The version as of which the key is deleted, where the last snapshot does not have it. */
+    val GoneAt = "__gone_at"
   }
 
   // What a session is to say for a text to be the moment that these functions make of it.
@@ -92,6 +165,12 @@ object SilverChanges {
    *     version of Bronze, where a row that was given none is before any, and is written as of
    *     the version before any. Among changes of one order, one is taken, the same at every
    *     run: by the file of its row and then by the row itself, as text.
+   *  1. '''A key that the last snapshot does not have is a delete''', where the batch is given
+   *     snapshots (ADR-0028 §8): its change is its last image, marked, as of the first snapshot
+   *     after the last that had the key (`Snapshots.goneAfter`). A snapshot has a key where it
+   *     has a row of it that can be told by its key, whether the row is taken or set apart for
+   *     a value of another column: the source has the key, and a row that Silver cannot take is
+   *     no delete of it.
    *  1. '''Masks''', on the typed value: `hmac` of its text, so that a value has one text
    *     whatever its source wrote it as; `redact` leaves nothing, of the type of the column.
    *  1. '''Names''', by `SilverName`.
@@ -101,6 +180,7 @@ object SilverChanges {
    *   committed, as whoever read the rows found it, and nothing for a row that it found none
    *   for (`Counts.WithNoVersion`). It is no part of the row of Bronze
    * @param key the key of `hmac`, for a source with a column under it
+   * @param snapshots the snapshots of a full load that `images` are of, where they are
    * @throws lakehouse.ingestion.engine.failure.RunFailedException permanent, where the session
    *   of `images` would read a text otherwise than this is tested to
    */
@@ -109,17 +189,14 @@ object SilverChanges {
       version: String,
       source: SourceId,
       schema: SilverSchema,
-      key: Option[MaskKey]
+      key: Option[MaskKey],
+      snapshots: Option[Snapshots] = None
   ): SilverChanges = {
-    inItsSession(images.sparkSession)
-    val masked = schema.columns.filter(_.mask.contains(ColumnSpec.Mask.Hmac))
-    require(
-      masked.isEmpty || key.nonEmpty,
-      s"$source has columns under hmac (${masked.map(_.bronze).mkString(", ")}) and was given no key"
-    )
+    checked(images, source, schema, key)
 
     val reads = schema.reads
     def typedOf(read: SilverSchema.Read): Column = col(s"typed.c${reads.indexOf(read)}")
+    val byKey = schema.keys.map(key => typedOf(readOfKey(schema, key)))
 
     // Nothing of Bronze is a column from here on, so no name of a source meets one of these.
     val typed = images
@@ -174,7 +251,7 @@ object SilverChanges {
     // The last first. Among those of one order, by the file and then by the row as text:
     // two rows that this does not tell apart are the same row.
     val lastFirst = Window
-      .partitionBy(schema.keys.map(key => typedOf(readOfKey(schema, key))): _*)
+      .partitionBy(byKey: _*)
       .orderBy(
         col("order").desc_nulls_last,
         // A row with no version is before any, one of the first version among them.
@@ -182,10 +259,19 @@ object SilverChanges {
         inRow(EngineColumns.SourceFile, images).desc_nulls_last,
         to_json(col("row")).desc
       )
+    // The last snapshot that has the key, by any row of it that has one: looked at before the
+    // rows that are set apart are left out. A row with nothing in its key is of no key.
+    val seen = snapshots.fold(lit(null).cast(LongType)) { _ =>
+      max(inRow(EngineColumns.BatchSeq)).over(Window.partitionBy(byKey: _*))
+    }
+    val absent =
+      snapshots.fold(lit(false))(all => !(col("seen") <=> lit(all.last.batch)))
     val ranked = judged
+      .withColumn("seen", seen)
+      .withColumn("absent", absent)
       .where(!isFailed && !isMissing)
       .withColumn("order", order)
-      .withColumn("deleted", deleted)
+      .withColumn("deleted", deleted || col("absent"))
       .withColumn("place", row_number().over(lastFirst))
       .withColumn(
         "chosen",
@@ -196,23 +282,18 @@ object SilverChanges {
         )
       )
 
-    val token = key.map { key =>
-      udf((text: String) => if (text == null) null else key.token(text)).withName("hmac")
-    }
+    val silver = inSilver(key)
     val changes = ranked
       .where(col("place") === 1)
       .select(
-        schema.columns.map { column =>
-          val value = typedOf(column.read)
-          (column.mask match {
-            case Some(ColumnSpec.Mask.Hmac) => token.get.apply(SilverCast.asText(value))
-            case Some(ColumnSpec.Mask.Redact) => lit(null).cast(column.read.to)
-            case None => value
-          }).as(column.name)
-        } ++ Seq(
+        schema.columns.map(column => silver(column, typedOf(column.read))) ++ Seq(
           lit(source.value).as(EngineColumns.SourceId),
           col("order").as(EngineColumns.SourceOrder),
-          written("version").as(EngineColumns.BronzeVersion),
+          snapshots
+            .fold(written("version")) { all =>
+              when(col("absent"), all.goneAfter(col("seen"))).otherwise(written("version"))
+            }
+            .as(EngineColumns.BronzeVersion),
           col("deleted").as(EngineColumns.IsDeleted)
         ): _*
       )
@@ -230,11 +311,81 @@ object SilverChanges {
           (if (schema.order.isEmpty) lit(0L) else howMany(col("order").isNull))
             .as(Counts.WithNoOrder),
           howMany(col("place") === 1).as(Counts.Changes),
-          howMany(col("place") === 1 && col("chosen")).as(Counts.ChosenFor)
+          howMany(col("place") === 1 && col("chosen")).as(Counts.ChosenFor),
+          howMany(col("place") === 1 && col("absent")).as(Counts.NotInTheSnapshot)
         )
       )
 
     SilverChanges(changes, setApart, counts)
+  }
+
+  /**
+   * The keys that rows of Bronze have of a source, as Silver has them: by their names, typed and
+   * masked, as `of` makes them; each with whether the last of `snapshots` has it
+   * (`Seen.InTheLast`) and, where it does not, the version as of which it is deleted
+   * (`Seen.GoneAt`), as `of` says both. A row has a key where its key can be typed and has
+   * something in each column, whether Silver takes the row or sets it apart for a value of
+   * another column (ADR-0028 §8). Nothing is read until what is given back is asked for its rows.
+   *
+   * @param images rows of the table of Bronze, with every column of it: those of the snapshots
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `of`
+   */
+  def seenIn(
+      images: DataFrame,
+      source: SourceId,
+      schema: SilverSchema,
+      key: Option[MaskKey],
+      snapshots: Snapshots
+  ): DataFrame = {
+    checked(images, source, schema, key)
+    val keys = schema.keys.map(key => schema.columns.find(_.bronze == key).get)
+    val silver = inSilver(key)
+    val typed = keys.indices.map(index => s"k$index")
+    images
+      .where(col(EngineColumns.SourceId) === source.value)
+      .select(keys.zipWithIndex.map { case (column, index) =>
+        column.read.cast.of(named(column.bronze)).as(typed(index))
+      } :+ named(EngineColumns.BatchSeq).as("seen"): _*)
+      .where(typed.map(col(_).isNotNull).reduce(_ && _))
+      .groupBy(typed.map(col): _*)
+      .agg(max(col("seen")).as("seen"))
+      .select(
+        keys.zipWithIndex.map { case (column, index) =>
+          silver(column, col(typed(index)))
+        } ++ Seq(
+          (col("seen") === lit(snapshots.last.batch)).as(Seen.InTheLast),
+          when(col("seen") =!= lit(snapshots.last.batch), snapshots.goneAfter(col("seen")))
+            .as(Seen.GoneAt)
+        ): _*
+      )
+  }
+
+  /** What every function of the changes asks before it makes anything. */
+  private def checked(
+      images: DataFrame,
+      source: SourceId,
+      schema: SilverSchema,
+      key: Option[MaskKey]
+  ): Unit = {
+    inItsSession(images.sparkSession)
+    val masked = schema.columns.filter(_.mask.contains(ColumnSpec.Mask.Hmac))
+    require(
+      masked.isEmpty || key.nonEmpty,
+      s"$source has columns under hmac (${masked.map(_.bronze).mkString(", ")}) and was given no key"
+    )
+  }
+
+  /** A typed value of a column as Silver has it: masked, and under its name. */
+  private def inSilver(key: Option[MaskKey]): (SilverSchema.Column, Column) => Column = {
+    val token = key.map { key =>
+      udf((text: String) => if (text == null) null else key.token(text)).withName("hmac")
+    }
+    (column, value) =>
+      (column.mask match {
+        case Some(ColumnSpec.Mask.Hmac) => token.get.apply(SilverCast.asText(value))
+        case Some(ColumnSpec.Mask.Redact) => lit(null).cast(column.read.to)
+        case None => value
+      }).as(column.name)
   }
 
   private def readOfKey(schema: SilverSchema, key: String): SilverSchema.Read =

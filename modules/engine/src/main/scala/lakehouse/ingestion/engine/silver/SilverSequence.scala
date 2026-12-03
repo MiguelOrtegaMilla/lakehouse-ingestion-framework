@@ -1,12 +1,14 @@
 package lakehouse.ingestion.engine.silver
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{PathTableLocator, RootUri, Source}
+import lakehouse.ingestion.core.config.{EngineColumns, PathTableLocator, RootUri, Source}
 import lakehouse.ingestion.core.control.Layer
 import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.functions.{col, count, lit, when}
+import org.slf4j.LoggerFactory
 
 /**
  * The sequences of a source in Silver (ADR-0028 §1): read from what Bronze has of the source
@@ -20,6 +22,7 @@ import org.apache.spark.sql.SparkSession
  */
 final class SilverSequence private (bronze: BronzeAsSource)
     extends LayerSequence(Layer.Silver, bronze) {
+  import SilverSequence._
 
   override def writesNoRows(plan: Json): Boolean = true
 
@@ -42,6 +45,9 @@ final class SilverSequence private (bronze: BronzeAsSource)
     val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
       case Right(_: SilverPlan.Rebuild) =>
+        bronze.lastSnapshot(rows.batch.plan, session).foreach { last =>
+          warnedOf(rows, bronze.keys(rows.batch.plan, session), last)
+        }
         writer.rebuild(
           rows.to,
           batch,
@@ -49,14 +55,79 @@ final class SilverSequence private (bronze: BronzeAsSource)
           bronze.partitionBy(rows.batch.plan, session)
         )
       case Right(_: SilverPlan.Range) =>
-        writer.merge(rows.to, batch, rows.read.rows, bronze.keys(rows.batch.plan, session))
+        val keys = bronze.keys(rows.batch.plan, session)
+        val last = bronze.lastSnapshot(rows.batch.plan, session)
+        last.foreach(warnedOf(rows, keys, _))
+        writer.merge(
+          rows.to,
+          batch,
+          rows.read.rows,
+          keys,
+          last.map(snapshots =>
+            SilverWriter.Missing(snapshots.seen, snapshots.snapshots.first.version)
+          )
+        )
       case Left(reason) =>
         throw new IllegalStateException(s"the plan of ${rows.batch.id} $reason")
     }
   }
+
+  /**
+   * Warns where the last snapshot of a full load does not have more than half of the rows that
+   * the table has of the source and as there, before the batch is written: the batch marks them
+   * deleted, and a table that was emptied by mistake looks so. Only the keys that the snapshot
+   * does not have are counted, and not those that a column marks. A table with no such row, as
+   * before the first batch of a source, is warned of nothing. The rows are counted again at each
+   * attempt of the write, and are those that it marks: no other writer writes the rows of a
+   * source, under its lease.
+   *
+   * There is no bound that keeps such a batch from being written (discovery §20): every delete is
+   * soft, and the next snapshot that has the rows brings them back.
+   *
+   * @param keys the columns of the key of the source, as Silver names them
+   */
+  private def warnedOf(
+      rows: LayerSequence.Rows,
+      keys: Seq[String],
+      last: BronzeAsSource.LastSnapshot
+  ): Unit =
+    if (rows.tables.shapeOf(rows.to).nonEmpty) {
+      val ofTheKeys = keys.map(name => s"`${name.replace("`", "``")}`")
+      val there = last.seen.sparkSession.read
+        .format("delta")
+        .load(rows.to.uri)
+        .where(
+          col(EngineColumns.SourceId) === lit(source.id.value) && !col(EngineColumns.IsDeleted)
+        )
+      val inIt = last.seen
+        .where(col(SilverChanges.Seen.InTheLast))
+        .select(ofTheKeys.map(col) :+ lit(true).as(InTheSnapshot): _*)
+      val counted = there
+        .join(inIt, ofTheKeys.map(key => there(key) === inIt(key)).reduce(_ && _), "left")
+        .agg(
+          count(lit(1)).as("there"),
+          count(when(inIt(InTheSnapshot).isNull, lit(1))).as("gone")
+        )
+        .head()
+      val (live, gone) = (counted.getAs[Long]("there"), counted.getAs[Long]("gone"))
+      if (2 * gone > live)
+        log.warn(
+          s"the last snapshot of ${source.id} in its table of Bronze, its batch " +
+            s"${last.of.batch} at version ${last.of.version}, does not have $gone of the $live " +
+            s"rows that ${rows.to.uri} has of the source as there, and ${rows.batch.id} marks " +
+            "them deleted: more than half, as a table of the source that was emptied by mistake " +
+            "leaves them. The batch is written. Every delete of Silver is soft: the next " +
+            "snapshot of the source that has a row brings it back"
+        )
+    }
 }
 
 object SilverSequence {
+
+  private val log = LoggerFactory.getLogger(classOf[SilverSequence])
+
+  /** The column that says that the last snapshot has a key, beside the columns of the key. */
+  private val InTheSnapshot = "__in_the_snapshot"
 
   /**
    * The sequences of `source` in Silver, in a lake.

@@ -8,7 +8,7 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.functions.{col, lit, when}
+import org.apache.spark.sql.functions.{coalesce, col, lit, when}
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.sql.{Column, DataFrame}
 
@@ -108,11 +108,22 @@ final class SilverWriter(
   }
 
   /**
+   * '''The rows that the last snapshot of a full load does not have''' (ADR-0028 §8), where the
+   * batch has one: the rows that the table has of the source, that are not marked, and whose key
+   * is neither among the changes nor among the keys of the snapshot. They are given to the merge
+   * with the changes, each marked with its values, as of the first snapshot after the last that
+   * had its key, and are
+   * read from the table by what the merge is given: the merge reads them, in its transaction and
+   * from the partition of its source alone, and a write to that partition fails it
+   * (`DeltaMergeContractSpec`). No clause of the merge is for the rows that it was not given.
+   *
    * @param changes as for `rebuild`: one change for each key of the source, and no two of one
    * @param keys the columns of the key of the source, as Silver names them: with the source,
    *   they say which row of the table a change is of
+   * @param missing the snapshots of a full load that the batch has
    * @return `BatchAppend.Merged`, for a batch that this write committed: with the rows that it
-   *   added or changed, which are not the changes where one is not after the row of its key
+   *   added or changed, which are not the changes where one is not after the row of its key, and
+   *   the rows that it was given, those that it read from the table among them
    * @throws RunFailedException a permanent failure: as `rebuild`, and a table that is not
    *   there. A conflict: a table that others kept changing
    * @throws IllegalStateException for changes that widen a column of the table, which a range
@@ -122,7 +133,8 @@ final class SilverWriter(
       table: TableLocation,
       batch: SilverBatch,
       changes: DataFrame,
-      keys: Seq[String]
+      keys: Seq[String],
+      missing: Option[SilverWriter.Missing] = None
   ): BatchAppend.Result = {
     require(
       context.runId == batch.run.uuid,
@@ -141,8 +153,59 @@ final class SilverWriter(
       BatchAppend.Merge(keys, After)
     ) {
       case None => throw notThere(table, batch)
-      case Some(schema) => heldTo(schema, table, batch, rows)
+      case Some(schema) =>
+        val held = heldTo(schema, table, batch, rows)
+        missing.fold(held) { snapshot =>
+          held.copy(rows =
+            held.rows.unionByName(marked(table, batch, keys, snapshot, held.rows), true)
+          )
+        }
     }
+  }
+
+  /**
+   * The rows that the table has of the source of a batch, that are not marked, and whose key is
+   * neither among `changes` nor among those that the last snapshot has: each marked as the batch
+   * marks a row, as of the first snapshot after the last that had its key, with its values and no
+   * order of the source, which a full load has none of. A key that no snapshot of the batch has
+   * is deleted as of the first of them. They are read when the merge reads what it is given.
+   */
+  private def marked(
+      table: TableLocation,
+      batch: SilverBatch,
+      keys: Seq[String],
+      missing: SilverWriter.Missing,
+      changes: DataFrame
+  ): DataFrame = {
+    val ofTheKeys = keys.map(quoted)
+    val changed = changes.select(ofTheKeys.map(col): _*)
+    val ofTheSource = changes.sparkSession.read
+      .format("delta")
+      .load(table.uri)
+      .where(
+        col(EngineColumns.SourceId) === lit(batch.source.value) && !col(EngineColumns.IsDeleted)
+      )
+    val seen = missing.seen
+    val marks = Map(
+      EngineColumns.SourceOrder -> lit(null).cast(TimestampType),
+      EngineColumns.BronzeVersion ->
+        coalesce(seen(quoted(SilverChanges.Seen.GoneAt)), lit(missing.first)),
+      EngineColumns.IsDeleted -> lit(true),
+      EngineColumns.DeletedAt -> lit(Timestamp.from(batch.writtenAt)),
+      EngineColumns.RunId -> lit(batch.run.toString),
+      EngineColumns.BatchSeq -> lit(batch.id.seq.value)
+    )
+    ofTheSource
+      .join(
+        changed,
+        ofTheKeys.map(key => ofTheSource(key) === changed(key)).reduce(_ && _),
+        "left_anti"
+      )
+      .join(seen, ofTheKeys.map(key => ofTheSource(key) === seen(key)).reduce(_ && _), "left")
+      .where(!coalesce(seen(quoted(SilverChanges.Seen.InTheLast)), lit(false)))
+      .select(ofTheSource.columns.toSeq.map { name =>
+        marks.getOrElse(name, ofTheSource(quoted(name))).as(name)
+      }: _*)
   }
 
   /** The rows of an attempt, held to the table as it is, and what they change of it. */
@@ -159,6 +222,18 @@ final class SilverWriter(
 }
 
 object SilverWriter {
+
+  /**
+   * The snapshots of a full load that a batch has, as a merge marks by them the rows whose keys
+   * the last does not have (ADR-0028 §8).
+   *
+   * @param seen the keys that their rows have, as Silver has them, with what the last says of
+   *   each (`SilverChanges.seenIn`)
+   * @param first the version of the first of them: as of which a key that none has is deleted
+   */
+  final case class Missing(seen: DataFrame, first: Long)
+
+  private def quoted(name: String): String = s"`${name.replace("`", "``")}`"
 
   /** The columns of the engine that a change says, which the write adds none of. */
   private val OfAChange: Seq[String] = Seq(

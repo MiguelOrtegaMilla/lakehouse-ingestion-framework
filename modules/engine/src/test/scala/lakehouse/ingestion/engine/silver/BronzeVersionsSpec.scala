@@ -91,7 +91,11 @@ final class BronzeVersionsSpec
       committed(two, batch(2), Some(8L))
     )
 
-    found shouldBe BronzeVersions.ByRun(Map(one.toString -> 4L, two.toString -> 9L), placed = 0)
+    found shouldBe BronzeVersions.ByRun(
+      Map(one.toString -> 4L, two.toString -> 9L),
+      placed = 0,
+      batches = Map(batch(1) -> 4L, batch(2) -> 9L)
+    )
   }
 
   test("a commit that the log no longer keeps is where its batch recorded it") {
@@ -103,7 +107,11 @@ final class BronzeVersionsSpec
       committed(recent, batch(2), Some(40L))
     )
 
-    found shouldBe BronzeVersions.ByRun(Map(old.toString -> 3L, recent.toString -> 40L), 0)
+    found shouldBe BronzeVersions.ByRun(
+      Map(old.toString -> 3L, recent.toString -> 40L),
+      placed = 0,
+      batches = Map(batch(1) -> 3L, batch(2) -> 40L)
+    )
   }
 
   test("every run that took a batch on is where the batch is: one of them wrote its rows") {
@@ -122,7 +130,7 @@ final class BronzeVersionsSpec
 
     // Written and not said to the control plane: the run after it rolls it forward.
     resolved(Map(writer -> 5L), Taken(writer, batch(1), outputs = None)) shouldBe
-      BronzeVersions.ByRun(Map(writer.toString -> 5L), placed = 0)
+      BronzeVersions.ByRun(Map(writer.toString -> 5L), placed = 0, Map(batch(1) -> 5L))
   }
 
   test("a batch that neither has at a version is put where its number puts it in its sequence") {
@@ -148,6 +156,14 @@ final class BronzeVersionsSpec
     )
     // Three batches that are committed have no version of their own.
     found.placed shouldBe 3
+    // And each batch is where its rows are: a batch with no rows too.
+    found.batches shouldBe Map(
+      batch(1) -> BronzeVersions.BeforeAny,
+      batch(2) -> 10L,
+      batch(3) -> 10L,
+      batch(4) -> 30L,
+      batch(5) -> 30L
+    )
   }
 
   test("a batch is put by the numbers of its own sequence, and not by those of a backfill") {
@@ -169,6 +185,8 @@ final class BronzeVersionsSpec
 
     // Its rows are in no table: a batch that was given up, or that is still planned.
     resolved(Map.empty, Taken(gaveUp, batch(1), outputs = None)).placed shouldBe 0
+    // Nor is it a batch of the table, with a version.
+    resolved(Map.empty, Taken(gaveUp, batch(1), outputs = None)).batches shouldBe empty
   }
 
   test("what a batch wrote to another table says nothing of where it is in this one") {

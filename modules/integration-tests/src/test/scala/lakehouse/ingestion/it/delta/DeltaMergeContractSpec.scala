@@ -324,7 +324,7 @@ final class DeltaMergeContractSpec
   // What the commit of a MERGE says of itself
   // ---------------------------------------------------------------------------------------------
 
-  test("the commit of a MERGE counts the rows that it added and those that it changed") {
+  test("the commit of a MERGE counts the rows that it was given, added and changed") {
     // Three rows of a source in one file, so that what is written again of it is known.
     val path = madeInOneFile("counted", (Orders, 1, "a"), (Orders, 2, "b"), (Orders, 3, "c"))
 
@@ -337,6 +337,7 @@ final class DeltaMergeContractSpec
     )
     val commit = lastCommit(path)
     commit.operation shouldBe Some("MERGE")
+    commit.metric("numSourceRows") shouldBe Some(3L)
     commit.metric("numTargetRowsInserted") shouldBe Some(1L)
     commit.metric("numTargetRowsUpdated") shouldBe Some(1L)
     // The file is written again whole: the two rows that are as they were are counted with
@@ -355,6 +356,7 @@ final class DeltaMergeContractSpec
     val empty = lastCommit(path)
     empty.version shouldBe 2L
     (empty.added, empty.removed) shouldBe ((Nil, Nil))
+    empty.metric("numSourceRows") shouldBe Some(0L)
     empty.metric("numTargetRowsInserted") shouldBe Some(0L)
     empty.metric("numTargetRowsUpdated") shouldBe Some(0L)
     empty.metric("numOutputRows") shouldBe Some(0L)
@@ -618,6 +620,11 @@ final class DeltaMergeContractSpec
     commit.version shouldBe 1L
     commit.transactions shouldBe Seq(OrdersSilver -> 1L)
     (commit.added ++ commit.removed).filterNot(_.startsWith(s"$Source=$Orders/")) shouldBe empty
+    // The commit counts the rows that it was given once, those that it read from the table among
+    // them: the two given and the one that is missing, which it changed with the one that matched.
+    commit.metric("numSourceRows") shouldBe Some(3L)
+    commit.metric("numTargetRowsUpdated") shouldBe Some(2L)
+    commit.metric("numTargetRowsInserted") shouldBe Some(1L)
 
     // The table is read when the MERGE is run, as the MERGE reads it, and not when it is said
     // what to read: a row committed between the two is one of the table.

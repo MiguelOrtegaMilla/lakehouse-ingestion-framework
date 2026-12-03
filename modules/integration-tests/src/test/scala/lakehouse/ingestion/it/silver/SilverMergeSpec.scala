@@ -222,7 +222,7 @@ final class SilverMergeSpec
     val result =
       merge(target, second, changes(orders, Change(2, "21", None, 2), Change(3, "30", None, 2)))
 
-    result shouldBe Merged(1L, 0, Some(2L))
+    result shouldBe Merged(1L, 0, Some(2L), rowsGiven = Some(2L))
     rowsOf(target) shouldBe Seq(
       ("shop.orders", 1L, "10", 1L),
       ("shop.orders", 2L, "21", 2L),
@@ -255,7 +255,12 @@ final class SilverMergeSpec
 
     // What the commit counts is the rows that it changed: not the changes, nor the rows of a
     // file that it wrote again as they were.
-    result shouldBe Merged(1L, 0, Some(Guarded.count(_.applied).toLong))
+    result shouldBe Merged(
+      1L,
+      0,
+      Some(Guarded.count(_.applied).toLong),
+      rowsGiven = Some(Guarded.size.toLong)
+    )
     val kept = keptOf(target)
     Guarded.foreach { c =>
       withClue(s"a row of ${c.row} and a change of ${c.change}: ") {
@@ -280,7 +285,7 @@ final class SilverMergeSpec
         Change(1, "11", Some(Later), 2, deleted = true),
         Change(2, "21", Some(Earlier), 2, deleted = true)
       )
-    ) shouldBe Merged(1L, 0, Some(1L))
+    ) shouldBe Merged(1L, 0, Some(1L), rowsGiven = Some(2L))
     val marked = keptOf(target)
     (marked(1L).amount, marked(1L).deleted, marked(1L).deletedAt) shouldBe
       (("11", true, Some(Timestamp.from(mergedAt))))
@@ -296,13 +301,18 @@ final class SilverMergeSpec
   test("a merge with no changes is a commit of its transaction, and so is one that applies none") {
     val target = made("nothing", Change(1, "10", Some(At), 5))
 
-    merge(target, batch(orders, 2), changes(orders)) shouldBe Merged(1L, 0, Some(0L))
+    merge(target, batch(orders, 2), changes(orders)) shouldBe Merged(
+      1L,
+      0,
+      Some(0L),
+      rowsGiven = Some(0L)
+    )
     val empty = lastCommit(target)
     empty.transactions shouldBe Seq(OrdersSilver -> 2L)
     (empty.added, empty.removed) shouldBe ((Nil, Nil))
 
     merge(target, batch(orders, 3), changes(orders, Change(1, "late", Some(Earlier), 9))) shouldBe
-      Merged(2L, 0, Some(0L))
+      Merged(2L, 0, Some(0L), rowsGiven = Some(1L))
     lastCommit(target).transactions shouldBe Seq(OrdersSilver -> 3L)
 
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
@@ -339,7 +349,7 @@ final class SilverMergeSpec
       batch(orders, 2),
       named(Change(2, "21", None, 2), Change(3, "30", None, 2)),
       keys = Seq(BatchAppend.Merge.Given)
-    ) shouldBe Merged(1L, 0, Some(2L))
+    ) shouldBe Merged(1L, 0, Some(2L), rowsGiven = Some(2L))
 
     read(target)
       .select(BatchAppend.Merge.Given, BatchAppend.Merge.Table)
@@ -395,7 +405,12 @@ final class SilverMergeSpec
     // The merge after it in the session, under the next number of the sequence, is written,
     // and its commit says its own batch.
     val third = batch(orders, 3)
-    merge(target, third, changes(orders, Change(1, "13", None, 3))) shouldBe Merged(4L, 0, Some(1L))
+    merge(target, third, changes(orders, Change(1, "13", None, 3))) shouldBe Merged(
+      4L,
+      0,
+      Some(1L),
+      rowsGiven = Some(1L)
+    )
     val written = lastCommit(target)
     written.transactions shouldBe Seq(OrdersSilver -> 3L)
     written.userMetadata.value shouldBe CommitMetadata(third.run, orders, third.id).text
@@ -440,7 +455,7 @@ final class SilverMergeSpec
           target,
           batch(orders, 2),
           changes(orders, Change(1, "11", None, 2), Change(2, "20", None, 2))
-        ) shouldBe Merged(2L, 0, Some(2L))
+        ) shouldBe Merged(2L, 0, Some(2L), rowsGiven = Some(2L))
 
         // The row of the other source with the same key is as it was, in the file that it was.
         rowsOf(target) shouldBe Seq(
@@ -467,10 +482,15 @@ final class SilverMergeSpec
         gated(changes(orders, Change(1, "11", None, 2), Change(2, "20", None, 2)))
       )
     } {
-      mergeOfReturns(target, Change(1, "71", None, 2)) shouldBe Merged(2L, 0, Some(1L))
+      mergeOfReturns(target, Change(1, "71", None, 2)) shouldBe Merged(
+        2L,
+        0,
+        Some(1L),
+        rowsGiven = Some(1L)
+      )
     }
 
-    outcome.success.value shouldBe Merged(3L, 0, Some(2L))
+    outcome.success.value shouldBe Merged(3L, 0, Some(2L), rowsGiven = Some(2L))
     rowsOf(target) shouldBe Seq(
       ("shop.orders", 1L, "11", 2L),
       ("shop.orders", 2L, "20", 2L),
@@ -487,7 +507,12 @@ final class SilverMergeSpec
     val ofOurs = Seq(Change(1, "11", None, 2), Change(2, "20", None, 2))
 
     val outcome = Gate.held(merge(target, ours, gated(changes(orders, ofOurs: _*)))) {
-      mergeOfReturns(target, Change(1, "71", None, 2)) shouldBe Merged(2L, 0, Some(1L))
+      mergeOfReturns(target, Change(1, "71", None, 2)) shouldBe Merged(
+        2L,
+        0,
+        Some(1L),
+        rowsGiven = Some(1L)
+      )
     }
 
     // Delta cannot tell that the rows of the other are none of those that the merge read: what
@@ -499,7 +524,12 @@ final class SilverMergeSpec
     setInTheSession shouldBe empty
 
     // Tried again, with the table as the other left it, it is written.
-    merge(target, ours, changes(orders, ofOurs: _*)) shouldBe Merged(3L, 0, Some(2L))
+    merge(target, ours, changes(orders, ofOurs: _*)) shouldBe Merged(
+      3L,
+      0,
+      Some(2L),
+      rowsGiven = Some(2L)
+    )
     rowsOf(target) shouldBe Seq(
       ("shop.orders", 1L, "11", 2L),
       ("shop.orders", 2L, "20", 2L),

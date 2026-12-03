@@ -40,11 +40,13 @@ import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
  * '''What is used of Delta that is not its API''' (discovery §5, R3). Delta shows neither
  * answer through a public method, so its own classes are asked, in this file and in no other:
  *  - `Snapshot.transactions`, the last transaction of each application, which Delta keeps in
- *    the state of a table to skip a write that it has;
+ *    the state of a table to skip a write that it has, as it is now or at a version
+ *    (`DeltaLog.getSnapshotAt`);
  *  - `DeltaLog.getChanges`, the commits of a log from a version on, each with its actions, read
  *    one at a time as they are asked for;
  *  - `SetTransaction`, the action itself;
- *  - `CommitInfo.operationMetrics`, what a commit says of its write, in the same commit;
+ *  - `CommitInfo.operationMetrics`, what a commit says of its write, in the same commit: the
+ *    rows that it wrote, and those that a `MERGE` was given;
  *  - `DeltaLog.minSetTransactionRetentionInterval`, whether a table forgets its transactions.
  *
  * What is assumed of them is pinned by tests of Delta alone, with no code of the engine in
@@ -150,6 +152,53 @@ final class DeltaTableTransactions(
     }
 
   /**
+   * The number of the last batch of a sequence that a table had at a version: what Delta kept of
+   * the sequence in the state of the table then (`Snapshot.transactions`), which does not go with
+   * the commits that the log lets go, and not what any commit says of itself. A batch with no
+   * file is one, by its transaction alone (ADR-0028 §8).
+   *
+   * @param version a version of the table, which its log has
+   * @return none, where the table had no batch of the sequence at that version
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def lastBatchAt(table: TableLocation, app: TxnAppId, version: Long): Option[Long] = {
+    val snapshot = DeltaLog.forTable(spark, new Path(table.uri)).getSnapshotAt(version)
+    remembering(table, snapshot).transactions.get(app.value)
+  }
+
+  /**
+   * The batches of a sequence that the commits of a table from version `first` to version `last`
+   * hold, each with the version of its commit, in the order of the log: read from the log one
+   * commit at a time, as Delta recorded each transaction with its commit, a commit of no file
+   * among them (ADR-0028 §8). Those of the commits that the log no longer keeps are not known.
+   */
+  def batchesWithin(
+      table: TableLocation,
+      app: TxnAppId,
+      first: Long,
+      last: Long
+  ): Vector[(Long, Long)] =
+    if (first > last) Vector.empty
+    else {
+      // Delta lists the log here, and reads a commit when the iterator is asked for it.
+      val commits = DeltaLog.forTable(spark, new Path(table.uri)).getChanges(first)
+      @tailrec
+      def next(found: Vector[(Long, Long)]): Vector[(Long, Long)] =
+        if (!commits.hasNext) found
+        else {
+          val (version, actions) = commits.next()
+          if (version > last) found
+          else {
+            val held = actions.collect {
+              case SetTransaction(of, seq, _) if of == app.value => seq -> version
+            }
+            if (version == last) found ++ held else next(found ++ held)
+          }
+        }
+      next(Vector.empty)
+    }
+
+  /**
    * The log of a table and the table as it is now; none, if there is no table there.
    *
    * @throws RunFailedException a permanent failure, for a table that forgets its transactions
@@ -157,16 +206,23 @@ final class DeltaTableTransactions(
   private def current(table: TableLocation): Option[(DeltaLog, Snapshot)] = {
     val log = DeltaLog.forTable(spark, new Path(table.uri))
     val snapshot = log.update()
-    Option.when(snapshot.version >= 0) {
-      // Asked as Delta itself asks whether to drop a transaction when it computes a state.
-      if (DeltaLog.minSetTransactionRetentionInterval(snapshot.metadata).nonEmpty)
-        throw RunFailedException.permanent(
-          s"the table at ${table.uri} sets $TransactionRetention: Delta forgets the batches " +
-            "that were written to it longer ago than that, and one of them would be written " +
-            "again. Nothing is read from its log or written to it until the property is unset"
-        )
-      (log, snapshot)
-    }
+    Option.when(snapshot.version >= 0)((log, remembering(table, snapshot)))
+  }
+
+  /**
+   * A snapshot of a table that keeps its transactions.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets them
+   */
+  private def remembering(table: TableLocation, snapshot: Snapshot): Snapshot = {
+    // Asked as Delta itself asks whether to drop a transaction when it computes a state.
+    if (DeltaLog.minSetTransactionRetentionInterval(snapshot.metadata).nonEmpty)
+      throw RunFailedException.permanent(
+        s"the table at ${table.uri} sets $TransactionRetention: Delta forgets the batches " +
+          "that were written to it longer ago than that, and one of them would be written " +
+          "again. Nothing is read from its log or written to it until the property is unset"
+      )
+    snapshot
   }
 
   /**
@@ -185,7 +241,9 @@ final class DeltaTableTransactions(
         else {
           val seen = page.saw(
             version,
-            Option.when(holds(actions, batch))(BatchCommit(version, rows(actions)))
+            Option.when(holds(actions, batch))(
+              BatchCommit(version, rows(actions), rowsGiven(actions))
+            )
           )
           // After the last of the page the iterator is let be: asking it whether there is
           // more costs nothing, and taking what follows would read a commit of no use.
@@ -265,15 +323,34 @@ object DeltaTableTransactions {
    * nothing.
    */
   private def rows(actions: Seq[Action]): Option[Long] = {
-    val metrics = actions.collectFirst { case info: CommitInfo => info.operationMetrics }.flatten
-    def counted(metric: String): Option[Long] =
-      metrics.flatMap(_.get(metric)).flatMap(_.toLongOption).filter(_ >= 0)
     val merged = for {
-      added <- counted(RowsAdded)
-      changed <- counted(RowsChanged)
+      added <- counted(actions, RowsAdded)
+      changed <- counted(actions, RowsChanged)
     } yield added + changed
-    merged.orElse(counted(RowsWritten)).orElse(counted(FilesWritten).filter(_ == 0L))
+    merged
+      .orElse(counted(actions, RowsWritten))
+      .orElse(counted(actions, FilesWritten).filter(_ == 0L))
   }
+
+  /** The metric of a `MERGE` that counts the rows that it was given. */
+  private val RowsGiven = "numSourceRows"
+
+  /**
+   * How many rows a `MERGE` says that it was given, those that it read from its own table among
+   * them (`DeltaMergeContractSpec`); none, for the commit of any other write, or one that does not
+   * say.
+   */
+  private def rowsGiven(actions: Seq[Action]): Option[Long] =
+    counted(actions, RowsAdded).flatMap(_ => counted(actions, RowsGiven))
+
+  /** A metric of the commit, where it says it, and it is a whole number. */
+  private def counted(actions: Seq[Action], metric: String): Option[Long] =
+    actions
+      .collectFirst { case info: CommitInfo => info.operationMetrics }
+      .flatten
+      .flatMap(_.get(metric))
+      .flatMap(_.toLongOption)
+      .filter(_ >= 0)
 }
 
 /**
@@ -281,5 +358,7 @@ object DeltaTableTransactions {
  *
  * @param version the version of the table at which the rows of the batch are
  * @param rows how many rows the commit says that it wrote; none, if it does not say
+ * @param rowsGiven for the commit of a `MERGE`, how many rows it says that it was given; none, for
+ *   that of any other write
  */
-final case class BatchCommit(version: Long, rows: Option[Long])
+final case class BatchCommit(version: Long, rows: Option[Long], rowsGiven: Option[Long] = None)

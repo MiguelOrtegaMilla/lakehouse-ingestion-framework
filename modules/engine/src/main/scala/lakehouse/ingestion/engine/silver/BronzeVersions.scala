@@ -80,8 +80,15 @@ object BronzeVersions {
    *   row has it
    * @param placed how many batches that are committed were given the version that their
    *   number puts them at, for want of their own
+   * @param batches the version of each batch of the source that is in the table, found as that
+   *   of the rows of its runs is: by the log, by its record, or where its number puts it. A batch
+   *   with no rows has one, as a snapshot of no rows (ADR-0028 §8)
    */
-  final case class ByRun(versions: Map[String, Long], placed: Int)
+  final case class ByRun(
+      versions: Map[String, Long],
+      placed: Int,
+      batches: Map[BatchId, Long] = Map.empty
+  )
 
   /**
    * The run that a commit says it is of, where it is a commit of a batch of `source`: it says
@@ -154,6 +161,8 @@ object BronzeVersions {
     }
     val committedAndPlaced =
       taken.filter(one => one.outputs.nonEmpty && !known.contains(one.batch)).map(_.batch).distinct
-    ByRun(versions, committedAndPlaced.size)
+    // A batch that is not committed has no rows in the table, and is none of its batches.
+    val committed = taken.filter(_.outputs.nonEmpty).map(_.batch).toSet
+    ByRun(versions, committedAndPlaced.size, known ++ placed.filter(one => committed(one._1)))
   }
 }
