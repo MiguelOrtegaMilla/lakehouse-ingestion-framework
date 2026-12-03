@@ -35,6 +35,9 @@ import org.slf4j.LoggerFactory
  *    password is in no profile: the command is told where it is;
  *  - `run` runs one source into Bronze, a batch a run, as an orchestrator starts it, or into
  *    Silver, of what Bronze has of it (`--layer silver`, ADR-0028 §1; `RunCommand`);
+ *  - `reconcile-deletes` holds what Silver has of a source to the keys that the source has, and
+ *    marks deleted the rows whose keys it no longer has: a run of its own kind, which whoever
+ *    schedules the source starts as it starts `run` (ADR-0028 §8; `ReconcileDeletesCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -122,6 +125,8 @@ object Main {
        |       lakehouse-ingestion migrate --profile <file> --password <reference> [--user <role>]
        |       lakehouse-ingestion run --profile <file> --sources <directory> --source <id>
        |                               [--layer <layer>] [--max-batches <n>]
+       |       lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory>
+       |                               --source <id>
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id>]
@@ -156,6 +161,14 @@ object Main {
        |              what its table of Bronze has: the rows of the source are made again, one
        |              for each key, with its types and its masks. The key of the masks is read
        |              before anything else is, and no command runs both layers.
+       |  reconcile-deletes  Finds what the source of a table deleted by its keys
+       |              (deletes.strategy: key_reconciliation): reads the keys that the source
+       |              has, and nothing else, and marks deleted the rows of its table of Silver
+       |              whose keys it no longer has, as of its clock less the safety margin of
+       |              its load, and brings back those that are marked and whose keys it has.
+       |              A run of its own, under the lease of the Silver of the source, which
+       |              finishes first a batch that a run left planned. Started as run is, at the
+       |              pace that the deletes of the source need.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -243,7 +256,8 @@ object Main {
        |
        |exit codes: 0 the configuration is valid, the schemas are at their version, the run
        |              ended well (a batch committed, nothing new, or a source that is
-       |              disabled), the backfill ended well (chunks committed, or it is
+       |              disabled), the deletes were reconciled, or Silver has nothing of the
+       |              source to reconcile, the backfill ended well (chunks committed, or it is
        |              complete), the batch was given up or reprocessed, the state was reset,
        |              the table was maintained, or what was asked of a quarantine was shown,
        |              were it nothing;
@@ -268,8 +282,9 @@ object Main {
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
        |              has it whole;
-       |            128 + n run or backfill was stopped by the signal n before its first run:
-       |              nothing was run. One stopped after a run ends in the code of its last""".stripMargin
+       |            128 + n run, reconcile-deletes or backfill was stopped by the signal n before
+       |              its first run: nothing was run. One stopped after a run ends in the code
+       |              of its last""".stripMargin
 
   def main(args: Array[String]): Unit =
     sys.exit(run(args.toSeq, System.out, System.err, sys.env.get, Stop.onSignals(System.err)))
@@ -365,6 +380,26 @@ object Main {
             err,
             layer,
             limit,
+            stop,
+            hooks,
+            waits
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "reconcile-deletes" :: options =>
+      val asked = for {
+        found <- parse(options, Set("--profile", "--sources", "--source"))
+        source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+      } yield (found("--profile"), found("--sources"), source)
+      asked match {
+        case Right((profile, sources, source)) =>
+          ReconcileDeletesCommand.run(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            SecretResolver(environment),
+            out,
+            err,
             stop,
             hooks,
             waits

@@ -147,6 +147,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    * @param textColumns the columns that it reads as text
    * @param silver the keys of its rows, for a source with a table of Silver of its own,
    *   partitioned by source; none, for one with Bronze alone
+   * @param more whole lines of the file besides, as `deletes: { strategy: key_reconciliation }`
    */
   def tableSource(
       id: SourceId,
@@ -154,7 +155,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
       connection: String,
       load: String = "{ mode: full }",
       textColumns: Seq[String] = Nil,
-      silver: Seq[String] = Nil
+      silver: Seq[String] = Nil,
+      more: String = ""
   ): Source = {
     val path = id.value.replace('.', '/')
     // A source with Bronze alone is written as it always was.
@@ -172,6 +174,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
          |  table: $table
          |  text_columns: [${textColumns.mkString(", ")}]
          |load: $load
+         |$more
          |$targets
          |""".stripMargin
     Files.write(sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
