@@ -354,7 +354,7 @@ final class SilverWriter(
           s"the table at ${table.uri} is not there, and ${batch.id} holds the rows that it has " +
             s"of ${batch.source} to the keys that the source has: the table that Silver made " +
             "of the source is gone, and with it the rows of every batch before this one. " +
-            "Nothing was written, and the batch stays planned"
+            s"Nothing was written, and the batch stays planned. $WayOnWhereTheTableIsGone"
         )
       case Some(_) =>
         BatchAppend.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
@@ -545,9 +545,17 @@ object SilverWriter {
       s"the table at ${table.uri} is not there, and ${batch.id} merges the changes of a range " +
         s"of the versions of Bronze into the rows that it has of ${batch.source}: the table " +
         "that Silver made of the source is gone, and with it the rows of every batch before " +
-        "this one. Nothing was written, and the batch stays planned. No command resets what " +
-        "Silver has of a source"
+        s"this one. Nothing was written, and the batch stays planned. $WayOnWhereTheTableIsGone"
     )
+
+  /**
+   * What an operator does where the table that a batch of a sequence is planned for is gone:
+   * no run makes the rows of the batches before it again, but a rebuild with no cursor.
+   */
+  private val WayOnWhereTheTableIsGone =
+    "The way on is to give it up (abandon-batch --layer silver) and to reset the state of the " +
+      "source in Silver (reset-state --layer silver): the next run makes the table again from " +
+      "all that Bronze has of the source"
 
   private def refused(
       table: TableLocation,

@@ -868,7 +868,7 @@ final class MainSpec
     )
     misnamed.exit shouldBe Main.Exit.Usage
     misnamed.errors.head should startWith("error: --backfill 'History' must be lower-case")
-    usage should include("--batch <n> --reason <text> [--backfill <id>]")
+    usage should include("--batch <n> --reason <text> [--backfill <id> | --layer <layer>]")
     usage should include("With --backfill, the chunk of that backfill that is planned, under")
     usage should include("or the backfill named is not there")
   }
@@ -1007,6 +1007,106 @@ final class MainSpec
     usage should include("(--watermark <moment> | --forget-watermark")
     usage should include("the state was reset, the table was maintained, or what was asked")
     usage should include("reset: a batch is planned, the source has no state, or no such")
+  }
+
+  test("reset-state --layer silver forgets a cursor, and takes no way of a watermark: 64") {
+    def reset(more: String*): Ran =
+      run(
+        Seq(
+          "reset-state",
+          "--profile",
+          "p.yaml",
+          "--sources",
+          "conf/sources",
+          "--source",
+          "sales.orders",
+          "--reason",
+          "rekeyed"
+        ) ++ more: _*
+      )
+    Seq(
+      Seq("--keep-watermark") -> "--keep-watermark is given",
+      Seq(
+        "--forget-watermark",
+        "--keep-watermark"
+      ) -> "--forget-watermark and --keep-watermark are given",
+      Seq("--watermark", "2026-03-01T00:00:00Z") -> "--watermark is given"
+    ).foreach { case (ways, said) =>
+      withClue(ways.mkString(" ")) {
+        val ran = reset(Seq("--layer", "silver") ++ ways: _*)
+        ran.exit shouldBe Main.Exit.Usage
+        ran.errors.head shouldBe s"error: $said with --layer silver: the state of Silver is a " +
+          "cursor, which a reset forgets, and it has no watermark"
+        ran.out shouldBe empty
+      }
+    }
+    reset(
+      "--layer",
+      "gold"
+    ).errors.head shouldBe "error: --layer 'gold' must be one of bronze, silver"
+    // Of Bronze, as it was: one way of the watermark.
+    reset("--layer", "bronze").errors.head shouldBe
+      "error: one of --forget-watermark, --keep-watermark, --watermark must be given"
+    // A command line that is one: what it is refused for is its files.
+    reset("--layer", "silver").exit shouldBe Main.Exit.Permanent
+    usage should include("| --keep-watermark | --layer silver)")
+    usage should include("With --layer silver, the state of the source in Silver: its cursor")
+  }
+
+  test("abandon-batch --layer silver gives up a batch of Silver, which has no backfill: 64") {
+    def abandon(more: String*): Ran =
+      run(
+        Seq(
+          "abandon-batch",
+          "--profile",
+          "p.yaml",
+          "--sources",
+          "conf/sources",
+          "--source",
+          "sales.orders",
+          "--batch",
+          "2",
+          "--reason",
+          "the key is lost"
+        ) ++ more: _*
+      )
+    val both = abandon("--layer", "silver", "--backfill", "history-2024")
+    both.exit shouldBe Main.Exit.Usage
+    both.errors.head shouldBe "error: --backfill and --layer silver are given: a backfill is a " +
+      "sequence of Bronze, and Silver has none"
+    abandon("--layer", "silver", "--layer", "silver").errors.head shouldBe
+      "error: --layer is given twice"
+    abandon("--layer", "silver").exit shouldBe Main.Exit.Permanent
+    abandon("--layer", "bronze", "--backfill", "history-2024").exit shouldBe Main.Exit.Permanent
+    usage should include("[--backfill <id> | --layer <layer>]")
+    usage should include("With --layer silver, the batch of the source in Silver that is planned")
+  }
+
+  test("an action on Silver of a source with no table of Silver ends in 4, before any database") {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("silver-actions")
+    val sources = runSources("silver-actions")
+    def acted(command: String, source: String, more: String*): Ran = {
+      val ran = run(
+        Seq(command, "--profile", profile.toString, "--sources", sources.toString) ++
+          Seq("--source", source) ++ more: _*
+      )
+      ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+    }
+    val commands = Seq(
+      acted("reset-state", "sales.returns", "--layer", "silver", "--reason", "x"),
+      acted("abandon-batch", "sales.returns", "--layer", "silver", "--batch", "1", "--reason", "x")
+    )
+    commands.foreach { ran =>
+      ran.exit shouldBe Main.Exit.Permanent
+      ran.errors shouldBe Seq(
+        "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+          "Silver of it to act on",
+        "Nothing was changed."
+      )
+      ran.out shouldBe empty
+    }
+    SparkSession.getDefaultSession shouldBe empty
   }
 
   test(

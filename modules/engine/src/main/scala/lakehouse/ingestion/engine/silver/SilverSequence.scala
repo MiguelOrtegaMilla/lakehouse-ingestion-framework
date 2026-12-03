@@ -46,10 +46,11 @@ final class SilverSequence private (bronze: BronzeAsSource, override val kind: R
     "as rows of Bronze with a value that is no value of the type that its column declares, " +
       "or with nothing in a column of its key"
 
-  // The state of a sequence of Silver has no reset: the configuration of before is what there is.
   override val otherWayOn: String =
-    ": it is the one way on. No command resets what Silver has of a source, so a " +
-      "configuration that Silver cannot follow is not gone on under"
+    ". To go on under the new one, an operator resets the state of the source in Silver with " +
+      "reset-state --layer silver and a reason, after giving up a batch that is planned " +
+      "(abandon-batch --layer silver): the next run makes the rows of the source again from " +
+      "all that Bronze has, under the new configuration, which later runs are compared with"
 
   override def write(rows: LayerSequence.Rows): BatchAppend.Result = {
     val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)

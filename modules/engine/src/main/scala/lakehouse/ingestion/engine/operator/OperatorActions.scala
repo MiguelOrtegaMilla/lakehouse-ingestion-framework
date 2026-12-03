@@ -9,6 +9,7 @@ import lakehouse.ingestion.core.config.ConfigVersion.BreakingChange
 import lakehouse.ingestion.core.config.{
   ConfigVersion,
   ConnectorKind,
+  Deletes,
   PathTableLocator,
   Profile,
   RelativePath,
@@ -29,6 +30,7 @@ import lakehouse.ingestion.engine.control.{
 import lakehouse.ingestion.engine.delta.BatchLookup.Found
 import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions}
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.engine.silver.SilverCursor
 import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, RunRetries}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
@@ -78,18 +80,25 @@ final class OperatorActions(
    *   one that the batch was planned under: giving up a batch planned under another is what the
    *   action is for
    * @param backfill the backfill whose chunk is given up; none, for the regular sequence
+   * @param layer the layer of the sequence: Bronze, unless the batch is one of Silver (ADR-0028
+   *   §13), which has no backfill
    */
   def abandon(
       source: Source,
       config: ConfigVersion,
       seq: BatchSeq,
       request: OperatorRequest,
-      backfill: Option[BackfillId] = None
+      backfill: Option[BackfillId] = None,
+      layer: Layer = Layer.Bronze
   ): Outcome = {
-    val start = starting(source, config, RunKind.Abandon, request).copy(backfill = backfill)
+    require(
+      backfill.isEmpty || layer == Layer.Bronze,
+      s"a backfill is of Bronze, and not of $layer"
+    )
+    val start =
+      starting(source, config, RunKind.Abandon, request, layer).copy(backfill = backfill)
     // What runs next on the sequence: it commits a batch that its table has, or plans anew.
-    val next =
-      backfill.fold("the next run of the source")(id => s"the next run of the backfill $id")
+    val next = backfill.fold(nextRunOf(layer))(id => s"the next run of the backfill $id")
     held(start, config) { (leased, retried) =>
       val missing =
         backfill.filter(id => database.run(Backfills.find(_, source.id, start.layer, id)).isEmpty)
@@ -194,7 +203,75 @@ final class OperatorActions(
       to: WatermarkReset,
       request: OperatorRequest
   ): Outcome = {
-    val start = starting(source, config, RunKind.Reset, request)
+    val start = starting(source, config, RunKind.Reset, request, Layer.Bronze)
+    resetState(start, source, config, request)(before =>
+      watermarkOf(source, before.watermark, to)
+    ) { (before, watermark, through) =>
+      val said = s"Its watermark was ${shown(before.watermark)} and is ${shown(watermark)}; " +
+        "the last batch committed"
+      (said, if (to == WatermarkReset.Keep) risks(through) else Nil)
+    }
+  }
+
+  /**
+   * Resets the state of the sequence of `source` in Silver (ADR-0028 §13, ADR-0021 §3): its
+   * cursor is forgotten, and with it the fingerprint of the key of `hmac` that masked its rows,
+   * and the configuration that it is given is the one that later runs are compared with. That is
+   * how a change that Silver cannot follow is let through, and how the rows of a source are
+   * masked with another key: the next run into Silver makes them all again from Bronze (a
+   * rebuild with no cursor), with the key that it is given, and keeps no mark of a
+   * reconciliation (§9). A state with no cursor, as one reset already, is reset again: its
+   * configuration is that of this run.
+   *
+   * The numbers of the sequence go on, as in Bronze. It is refused while a batch is planned, and
+   * for a source with no state in Silver. The key of `hmac` is not read: the action is the way
+   * on for a key that is lost. For a source whose deletes are found by its keys, the outcome
+   * warns that it is to be reconciled after the next run.
+   */
+  def resetSilver(source: Source, config: ConfigVersion, request: OperatorRequest): Outcome = {
+    val start = starting(source, config, RunKind.Reset, request, Layer.Silver)
+    resetState(start, source, config, request)(_ => Right(None)) { (before, _, _) =>
+      val cursor = before.watermark.map { json =>
+        SilverCursor
+          .of(json)
+          .fold(
+            reason => throw new IllegalStateException(s"the state of ${start.txnAppId} $reason"),
+            identity
+          )
+      }
+      val said = cursor.fold("It had no cursor, and has none")(at =>
+        s"Silver had the changes of the source up to the version ${at.bronzeVersion} of its " +
+          "table of Bronze, and its cursor is forgotten, with the fingerprint of the key that " +
+          "masked its rows"
+      ) + ": the next run into Silver makes the rows of the source again from all that Bronze " +
+        "has, masked with the key that it is given; the last batch committed"
+      val reconcile = Option.when(source.deletes.contains(Deletes.KeyReconciliation))(
+        s"the deletes of ${source.id} are found by its keys, and what a reconciliation marked " +
+          "is in Silver alone: the next run into Silver brings those rows back as they are in " +
+          "Bronze, until a reconciliation marks them again. Run reconcile-deletes after it"
+      )
+      (said, reconcile.toSeq)
+    }
+  }
+
+  /**
+   * Resets the state of the sequence of `start`, under its lease, with the configuration of the
+   * run as the one that later runs are compared with.
+   *
+   * @param watermark the watermark that the reset leaves, of the state as it was; or why it
+   *   cannot
+   * @param said what is said of the watermark, up to "the last batch committed", and what is
+   *   warned of, of the state as it was, the watermark that the reset leaves, and the breaking
+   *   changes that it lets through
+   */
+  private def resetState(
+      start: RunStart,
+      source: Source,
+      config: ConfigVersion,
+      request: OperatorRequest
+  )(
+      watermark: SourceState => Either[String, Option[Json]]
+  )(said: (SourceState, Option[Json], Seq[BreakingChange]) => (String, Seq[String])): Outcome =
     held(start, config) { (leased, retried) =>
       leased.planned() match {
         case Some(planned) =>
@@ -202,8 +279,8 @@ final class OperatorActions(
             leased,
             s"the batch ${planned.id} is planned: the state of a source is not reset while a " +
               "batch is, since that batch is the next run's to finish under the configuration " +
-              "it was planned under, or an operator's to give up first (abandon-batch). " +
-              "Nothing was changed",
+              s"it was planned under, or an operator's to give up first (abandon-batch" +
+              s"${layerOption(start.layer)}). Nothing was changed",
             retried
           )
         case None =>
@@ -212,29 +289,33 @@ final class OperatorActions(
               refuse(
                 leased,
                 s"${source.id} has no state in ${start.layer.name}: no batch of it was ever " +
-                  "committed, and there is nothing to reset. Where its first batch starts is " +
-                  "load.watermark.start. Nothing was changed",
+                  "committed, and there is nothing to reset. " +
+                  (start.layer match {
+                    case Layer.Bronze =>
+                      "Where its first batch starts is load.watermark.start. "
+                    case Layer.Silver =>
+                      "Its first run into Silver makes its rows of all that Bronze has. "
+                  }) + "Nothing was changed",
                 retried
               )
             case Some(before) =>
-              watermarkOf(source, before.watermark, to) match {
+              watermark(before) match {
                 case Left(why) => refuse(leased, s"$why. Nothing was changed", retried)
-                case Right(watermark) =>
+                case Right(after) =>
                   val through = database
                     .run(ConfigSnapshots.ofState(_, source.id, start.layer))
                     .toSeq
                     .flatMap(last => ConfigVersion.breakingChanges(last.content, config))
                     .filter(SourceLayer.cannotFollow(_, start.layer))
-                  if (leased.reset(before, watermark, retried.into(RunCounts.Nothing))) {
+                  val (ofTheWatermark, warnings) = said(before, after, through)
+                  if (leased.reset(before, after, retried.into(RunCounts.Nothing))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
-                      s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. Its " +
-                      s"watermark was ${shown(before.watermark)} and is ${shown(watermark)}; " +
-                      s"the last batch committed is still ${before.lastCommitted}, and the " +
-                      s"next one is ${before.lastCommitted.value + 1}. The configuration of " +
-                      "this run is the one that later runs are compared with, and it lets " +
+                      s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. " +
+                      s"$ofTheWatermark is still ${before.lastCommitted}, and the next one is " +
+                      s"${before.lastCommitted.value + 1}. The configuration of this run is " +
+                      "the one that later runs are compared with, and it lets " +
                       (if (through.isEmpty) "no breaking change through"
                        else s"through: ${through.map(_.message).mkString("; ")}")
-                    val warnings = if (to == WatermarkReset.Keep) risks(through) else Nil
                     log.info(done)
                     warnings.foreach(warning => log.warn(warning))
                     Outcome.Done(start.id, done, warnings)
@@ -243,7 +324,6 @@ final class OperatorActions(
           }
       }
     }
-  }
 
   /** The watermark that a reset leaves, or why it cannot. */
   private def watermarkOf(
@@ -287,19 +367,20 @@ final class OperatorActions(
 
   /**
    * The run of an action. Its layer is that of the sequence that the action is on, and all
-   * that an action asks by its layer is asked by that of its run: Bronze, which is the one
-   * that there is to act on.
+   * that an action asks by its layer is asked by that of its run: its lease, its state, its
+   * batches and its table.
    */
   private def starting(
       source: Source,
       config: ConfigVersion,
       kind: RunKind,
-      request: OperatorRequest
+      request: OperatorRequest,
+      layer: Layer
   ): RunStart =
     RunStart(
       RunId.generate(),
       source.id,
-      Layer.Bronze,
+      layer,
       kind,
       Application.instance,
       Application.version,
@@ -481,6 +562,18 @@ object OperatorActions {
   }
 
   private def shown(watermark: Option[Json]): String = watermark.fold("none")(_.noSpaces)
+
+  /** What runs next on the regular sequence of a source in a layer. */
+  private def nextRunOf(layer: Layer): String = layer match {
+    case Layer.Bronze => "the next run of the source"
+    case Layer.Silver => "the next run of the source into Silver"
+  }
+
+  /** The option of a command of an operator that names a layer, as a message says it. */
+  private def layerOption(layer: Layer): String = layer match {
+    case Layer.Bronze => ""
+    case Layer.Silver => " --layer silver"
+  }
 
   /**
    * What keeping the watermark across the changes `through` may do, that the operator is to

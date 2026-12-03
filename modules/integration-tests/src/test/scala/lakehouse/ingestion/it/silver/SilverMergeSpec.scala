@@ -816,7 +816,9 @@ final class SilverMergeSpec
       s"the table at ${gone.uri} is not there, and ${second.id} holds the rows that it has of " +
       "shop.orders to the keys that the source has: the table that Silver made of the source " +
       "is gone, and with it the rows of every batch before this one. Nothing was written, and " +
-      "the batch stays planned"
+      "the batch stays planned. The way on is to give it up (abandon-batch --layer silver) and " +
+      "to reset the state of the source in Silver (reset-state --layer silver): the next run " +
+      "makes the table again from all that Bronze has of the source"
 
     val target = made("mistaken", Change(1, "10", Some(At), 1))
     an[IllegalArgumentException] should be thrownBy
