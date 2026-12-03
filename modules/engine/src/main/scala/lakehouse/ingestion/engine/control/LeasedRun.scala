@@ -173,6 +173,8 @@ final class LeasedRun private (
    *   false for the regular sequence, which is never complete
    * @param inputs the versions of Bronze that the batch read, for a batch of Silver: they are
    *   recorded with the batch (`ingestion_batch.input_bronze_versions`)
+   * @param sourceClock what the source said the time was before the keys of a reconciliation
+   *   were read: recorded with the batch (`ingestion_batch.source_clock`, ADR-0028 §8)
    * @return false if the lease is another run's: this process was a zombie, and nothing was
    *   changed. The batch is the other run's to finish, and the data that this one wrote is
    *   in the table once all the same, by the number of the batch
@@ -190,7 +192,8 @@ final class LeasedRun private (
       counts: => RunCounts = RunCounts.Nothing,
       files: Option[FilePlan] = None,
       completes: Boolean = false,
-      inputs: Option[Json] = None
+      inputs: Option[Json] = None,
+      sourceClock: Option[Instant] = None
   ): Boolean = {
     require(batch.app == start.txnAppId, s"the batch $batch is not of ${start.txnAppId}")
     inputs.foreach(Batches.readable("input_bronze_versions", _))
@@ -241,7 +244,7 @@ final class LeasedRun private (
             )
         }
         must(
-          Batches.commit(connection, batch, start.id, outputs, inputs),
+          Batches.commit(connection, batch, start.id, outputs, inputs, sourceClock),
           "it is not a planned batch"
         )
         must(

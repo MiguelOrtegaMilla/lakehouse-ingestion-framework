@@ -20,6 +20,7 @@ import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.connector.{
   ConnectorRegistry,
   PlanContext,
+  PlanOfAnotherKindException,
   Progress,
   RangePlanner,
   ReadContext,
@@ -261,6 +262,10 @@ final class IngestionService(
    * @param horizon as for a run into Bronze
    */
   def run(sequence: LayerSequence, config: ConfigVersion, horizon: Option[Json]): Outcome = {
+    require(
+      sequence.kind == RunKind.Regular,
+      s"what plans the batches of a run of the kind ${sequence.kind} is not run as a regular one"
+    )
     val source = sequence.source
     val start = RunStart(
       RunId.generate(),
@@ -273,6 +278,42 @@ final class IngestionService(
     )
 
     held(start, sequence, config, horizon)(_.run())
+  }
+
+  /**
+   * Reconciles once the deletes of the source of `sequence` (ADR-0028 §8), by a run of the kind
+   * `reconcile` on the regular sequence of the source in its layer, under its lease, so that no
+   * batch of the source is written beside it: one batch, which holds the rows that the layer
+   * has of the source to the keys that the source has, and leaves the state of the sequence
+   * where it was. It is no action of an operator: whoever schedules the source runs it.
+   *
+   * A batch that a run left planned is finished first, as a run of the source finishes it, and
+   * this run then plans none: the next one reconciles. A reconciliation that a run left planned
+   * and not written reads its keys again, at the clock of then. A sequence with no state has
+   * nothing to reconcile, and the run ends well with no batch.
+   *
+   * It is refused, as a permanent failure with nothing planned, for what a run of the source is
+   * refused for, for a source whose deletes are not found by its keys, and for one whose
+   * connector reads none.
+   *
+   * @param sequence what plans a reconciliation, reads the keys of the source and writes what
+   *   they say (`LayerSequence.kind`)
+   */
+  def reconcile(sequence: LayerSequence, config: ConfigVersion): Outcome = {
+    require(
+      sequence.kind == RunKind.Reconcile,
+      s"what plans the batches of a run of the kind ${sequence.kind} plans no reconciliation"
+    )
+    val start = RunStart(
+      RunId.generate(),
+      sequence.source.id,
+      sequence.layer,
+      RunKind.Reconcile,
+      Application.instance,
+      Application.version,
+      config.hash
+    )
+    held(start, sequence, config, None)(_.run())
   }
 
   /**
@@ -963,7 +1004,9 @@ final class IngestionService(
           retried.into(read),
           progress.files,
           last,
-          progress.inputs
+          progress.inputs,
+          // What the run that wrote a reconciliation was told the time was, as its commit says.
+          tables.commit(table, batch.id).flatMap(_.sourceClock)
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}, rolled forward${completed(last)}")
@@ -1014,6 +1057,7 @@ final class IngestionService(
         catch {
           case changed: SourceChangedException => Left(changed)
           case cannot: UnreadableFilesException => Left(cannot)
+          case another: PlanOfAnotherKindException => Left(another)
         }
       read match {
         case Left(failed) =>
@@ -1026,6 +1070,7 @@ final class IngestionService(
           failed match {
             case changed: SourceChangedException => giveUp(batch, changed)
             case cannot: UnreadableFilesException => skip(batch, progress, cannot)
+            case another: PlanOfAnotherKindException => leave(batch, another)
             case other => throw other
           }
         case Right(kept: ReadResult.Kept) => finish(batch, progress, kept)
@@ -1109,9 +1154,16 @@ final class IngestionService(
         progress: Progress,
         outputs: Vector[BatchOutput],
         written: RunCounts,
-        data: Option[Written]
+        data: Option[Written],
+        asOf: Option[Instant] = None
     ): Outcome = {
       val readByThisRun = data.forall(_.byThisRun)
+      // What the source said the time was before the keys of a reconciliation were read: as this
+      // run was told, for a batch that it wrote; as the commit of the batch says, for one that
+      // another writer of the sequence wrote from keys of its own.
+      val sourceClock =
+        if (readByThisRun) asOf
+        else asOf.flatMap(_ => tables.commit(table, batch.id).flatMap(_.sourceClock))
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
       // As in `rollForward`: the counts are made for each time the commit is, and once it is.
@@ -1123,7 +1175,8 @@ final class IngestionService(
           retried.into(written),
           progress.files,
           last,
-          progress.inputs
+          progress.inputs,
+          sourceClock
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}${completed(last)}")
@@ -1209,7 +1262,7 @@ final class IngestionService(
           counted.copy(rowsWritten = data.fold(Option(0L))(_.rows)),
           apart.toSeq ++ data
         )
-        commit(batch, progress, outputs, counts, data)
+        commit(batch, progress, outputs, counts, data, read.asOf)
       }
     }
 
@@ -1344,6 +1397,17 @@ final class IngestionService(
             rows,
             Outcome.TableChanged(change, typeWideningTurnedOn = false)
           )
+        // The merge of a reconciliation (ADR-0028 §8): what its commit counts is the rows that
+        // it marked or brought back, which the write said before it made it. The run counted
+        // the keys that it read, and the commit is not held to that count.
+        case BatchAppend.Reconciled(version, conflicts, rows) =>
+          if (rows.isEmpty)
+            log.warn(
+              s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
+                "many rows it marked or brought back, and what the run wrote there is recorded " +
+                "as not known. A session of the engine has Delta say it"
+            )
+          Written(Some(version), byThisRun = true, conflicts, rows)
         // A run before this one wrote it: the quarantine of a batch that is run again.
         case BatchAppend.AlreadyThere(version) =>
           if (version.isEmpty)
@@ -1414,6 +1478,34 @@ final class IngestionService(
           )
           if (leased.abandon(batch.id, changed.summary, Some(changedDetail(changed)), end))
             Outcome.GivenUp(start.id, batch.id, changed.summary)
+          else fenced(start, "another run holds it")
+      }
+
+    /**
+     * Gives up a batch whose plan is not this run's to read, if its table does not have it: the
+     * reconciliation that a run left planned, found by a run of the source into Silver, which
+     * reads nothing of the source itself (ADR-0028 §8). The run succeeds: nothing is wrong with
+     * the source or with it, and the next run plans what this one is for. A reconciliation names
+     * nothing that the next one does not read anew.
+     */
+    private def leave(batch: PlannedBatch, another: PlanOfAnotherKindException): Outcome =
+      Recovery.of(Some(batch), table, tables) match {
+        case Recovery.RollForward(_) =>
+          throw new IllegalStateException(
+            s"the plan of ${batch.id} is not this run's to read, and the table at ${table.uri} " +
+              "has the batch: another writer of this sequence wrote it. Nothing was given up, " +
+              "and nothing was changed: the run after this one recovers the batch as the table " +
+              s"says. Why it is not read: ${another.summary}"
+          )
+        case _ =>
+          log.warn(
+            s"${batch.id} was given up, with nothing of it written, and the next run plans " +
+              s"anew: ${another.summary}"
+          )
+          // Made for each time the transaction is, with the retries made by then.
+          def end = RunEnd.Succeeded(retried.into(RunCounts(rowsWritten = Some(0L))))
+          if (leased.abandon(batch.id, another.summary, None, end))
+            Outcome.LeftToItsKind(start.id, batch.id, another.summary)
           else fenced(start, "another run holds it")
       }
 
@@ -1594,6 +1686,13 @@ object IngestionService {
         batch: BatchId,
         skipped: Seq[UnreadableFilesException.Unreadable]
     ) extends Outcome
+
+    /**
+     * The batch that a run before this one left planned is not this run's to read, and was
+     * given up with nothing of it written: a reconciliation, found by a run of the source into
+     * Silver (ADR-0028 §8). The run succeeded, and the next run plans what this one is for (0).
+     */
+    final case class LeftToItsKind(run: RunId, batch: BatchId, reason: String) extends Outcome
 
     /** The run failed, with the class that says what to do next (3, 4 or 5). */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

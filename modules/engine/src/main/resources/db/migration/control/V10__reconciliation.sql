@@ -42,7 +42,21 @@ ALTER TABLE control.ingestion_batch
     ADD CONSTRAINT batch_that_reconciles_is_of_silver
         CHECK (run_kind <> 'reconcile' OR layer = 'silver');
 
+-- What the source said the time was before the keys of a reconciliation were read: what the
+-- batch marked is true of the source at that moment, less the safety margin of its load. The
+-- commit of the batch in its table of Silver says it too (`source_clock`, in its userMetadata),
+-- atomic with the marks; the log of a table is cleaned, and this is what is asked afterwards.
+--
+-- It is written with the commit of the batch, by the run that read the keys. A run that finds
+-- the batch written, and commits it with nothing read, takes it from the commit of the table,
+-- and leaves nothing here where the log no longer keeps that commit.
+ALTER TABLE control.ingestion_batch
+    ADD COLUMN source_clock timestamptz,
+    ADD CONSTRAINT source_clock_of_a_reconciliation_that_is_committed
+        CHECK (source_clock IS NULL OR (run_kind = 'reconcile' AND status = 'COMMITTED'));
+
 UPDATE control.schema_version SET version = 10;
 
--- The engine writes a run and a batch of the kind as it writes those of every other: nothing is
--- granted that it did not have.
+-- The engine writes a run and a batch of the kind as it writes those of every other, and the
+-- clock of the source with the commit of the batch, as it writes what the batch wrote.
+GRANT UPDATE (source_clock) ON control.ingestion_batch TO ingest_control;

@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, Source, TableLocation}
-import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, SourceLayer}
+import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
@@ -49,6 +49,13 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
 
   /** The layer, as a sentence names it. */
   final def named: String = layer.name.capitalize
+
+  /**
+   * The kind of the runs that plan the batches of what this reads: regular ones, but for what
+   * plans a reconciliation of the deletes of its source (ADR-0028 §8). A run of another kind
+   * finishes a batch that one of these left, and plans none of its own by it.
+   */
+  def kind: RunKind = RunKind.Regular
 
   /**
    * Whether a batch of a plan is written when it has no rows. In Silver every batch is a commit

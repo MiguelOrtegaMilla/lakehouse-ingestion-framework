@@ -664,6 +664,40 @@ final class MainSpec
     file.errors.head should include("roots/lake, is not a directory")
   }
 
+  test("run: a batch of another kind that is given up ends its run well, and the chain goes on") {
+    val orders = SourceId.parse("sales.orders").value
+    val run = RunId.generate()
+    val batch = BatchId(TxnAppId.of(orders, Layer.Silver), BatchSeq.First.next)
+    val left = Outcome.LeftToItsKind(run, batch, "it is a reconciliation, which reads keys")
+
+    RunCommand.exitOf(left) shouldBe 0
+    // Said on the error output, as what is to be looked at, and not as an error.
+    RunCommand.report(orders, left) shouldBe (
+      (
+        RunCommand.Stream.Err,
+        s"warning: The run $run of sales.orders gave up the batch $batch, with nothing of it " +
+          "written, and ended well: it is a reconciliation, which reads keys. The next run " +
+          "plans anew."
+      )
+    )
+
+    // The next run of the invocation plans as its first does: with no horizon.
+    val (out, err) = (new ByteArrayOutputStream, new ByteArrayOutputStream)
+    var asked = Vector.empty[Option[io.circe.Json]]
+    val code = Chain(
+      Chain.Limits(maxBatches = None, Stop.Never),
+      Chain.Words("The invocation of sales.orders", "batch", "batches", "and more.", "after."),
+      new PrintStream(out, true, UTF_8),
+      new PrintStream(err, true, UTF_8)
+    )(_ => ()) { horizon =>
+      asked :+= horizon
+      if (asked.size == 1) left else Outcome.NothingNew(RunId.generate())
+    }
+    code shouldBe 0
+    asked shouldBe Vector(None, None)
+    out.toString(UTF_8) should include("made 2 runs and committed 0 batches")
+  }
+
   test("run: each way a run ends has its code") {
     val run = RunId.generate()
     val batch =

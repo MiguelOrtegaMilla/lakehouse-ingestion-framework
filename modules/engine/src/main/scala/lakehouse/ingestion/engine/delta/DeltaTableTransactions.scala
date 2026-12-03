@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+
 import scala.annotation.tailrec
 
 import lakehouse.ingestion.core.config.TableLocation
@@ -242,7 +244,7 @@ final class DeltaTableTransactions(
           val seen = page.saw(
             version,
             Option.when(holds(actions, batch))(
-              BatchCommit(version, rows(actions), rowsGiven(actions))
+              BatchCommit(version, rows(actions), rowsGiven(actions), sourceClock(actions))
             )
           )
           // After the last of the page the iterator is let be: asking it whether there is
@@ -343,6 +345,16 @@ object DeltaTableTransactions {
   private def rowsGiven(actions: Seq[Action]): Option[Long] =
     counted(actions, RowsAdded).flatMap(_ => counted(actions, RowsGiven))
 
+  /**
+   * What the commit that holds the transaction of a batch says that its source said the time
+   * was, where it is that of a reconciliation (`CommitMetadata.sourceClockOf`).
+   */
+  private def sourceClock(actions: Seq[Action]): Option[Instant] =
+    actions
+      .collectFirst { case info: CommitInfo => info.userMetadata }
+      .flatten
+      .flatMap(CommitMetadata.sourceClockOf)
+
   /** A metric of the commit, where it says it, and it is a whole number. */
   private def counted(actions: Seq[Action], metric: String): Option[Long] =
     actions
@@ -360,5 +372,12 @@ object DeltaTableTransactions {
  * @param rows how many rows the commit says that it wrote; none, if it does not say
  * @param rowsGiven for the commit of a `MERGE`, how many rows it says that it was given; none, for
  *   that of any other write
+ * @param sourceClock what the commit says that its source said the time was, for the commit of a
+ *   reconciliation (`CommitMetadata.sourceClockOf`); none, for that of any other write
  */
-final case class BatchCommit(version: Long, rows: Option[Long], rowsGiven: Option[Long] = None)
+final case class BatchCommit(
+    version: Long,
+    rows: Option[Long],
+    rowsGiven: Option[Long] = None,
+    sourceClock: Option[Instant] = None
+)

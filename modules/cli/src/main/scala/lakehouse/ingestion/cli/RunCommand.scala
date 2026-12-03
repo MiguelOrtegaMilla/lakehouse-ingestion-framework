@@ -215,6 +215,8 @@ object RunCommand {
     case _: Outcome.NothingNew | _: Outcome.Ingested | _: Outcome.RolledForward => Main.Exit.Ok
     // What the source says to do with a file that cannot be read (ADR-0023 §5).
     case _: Outcome.FilesSkipped => Main.Exit.Ok
+    // A reconciliation that a run left planned is not a run into Silver's to read (ADR-0028 §8).
+    case _: Outcome.LeftToItsKind => Main.Exit.Ok
     case _: Outcome.Skipped => Main.Exit.SkippedLocked
     case _: Outcome.GivenUp => Main.Exit.Transient
     case Outcome.Failed(_, failure, _) =>
@@ -259,6 +261,11 @@ object RunCommand {
           "anew.")
       case Outcome.FilesSkipped(_, batch, skipped) =>
         Stream.Err -> skippedLines(run, s"the batch $batch", skipped)
+      // On the error output, as what is to be looked at: the run that left the batch did not
+      // do what it was started for.
+      case Outcome.LeftToItsKind(_, batch, reason) =>
+        Stream.Err -> (s"warning: $run gave up the batch $batch, with nothing of it written, " +
+          s"and ended well: ${Text.printable(reason)}. The next run plans anew.")
       case Outcome.Failed(_, failure, message) =>
         Stream.Err -> s"error: $run failed ($failure): ${Text.printable(message)}"
     }

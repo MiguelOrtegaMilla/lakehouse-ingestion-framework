@@ -276,8 +276,45 @@ final class SilverWriter(
         )
       case Some(_) =>
         BatchAppend.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
+    } match {
+      case BatchAppend.Merged(version, conflicts, rows, _, _) =>
+        BatchAppend.Reconciled(version, conflicts, rows)
+      case other => other
     }
   }
+
+  /**
+   * What a reconciliation finds in the table as it is, before it is written: how many rows the
+   * table has of the source as there, how many of them it marks, and how many of those that are
+   * marked it brings back. The same rows as `reconcile` gives its merge, which no other writer
+   * changes under the lease of the source.
+   *
+   * @return none, for a table that is not there
+   */
+  def reconciling(
+      table: TableLocation,
+      batch: SilverBatch,
+      keys: DataFrame,
+      names: Seq[String],
+      asOf: Instant,
+      margin: FiniteDuration
+  ): Option[SilverWriter.Reconciling] =
+    tables.shapeOf(table).map { _ =>
+      val changes = reconciled(table, batch, keys, names, asOf.minusNanos(margin.toNanos))
+        .groupBy(col(EngineColumns.IsDeleted))
+        .count()
+        .collect()
+        .map(row => row.getBoolean(0) -> row.getLong(1))
+        .toMap
+      val there = keys.sparkSession.read
+        .format("delta")
+        .load(table.uri)
+        .where(
+          col(EngineColumns.SourceId) === lit(batch.source.value) && !col(EngineColumns.IsDeleted)
+        )
+        .count()
+      SilverWriter.Reconciling(there, changes.getOrElse(true, 0L), changes.getOrElse(false, 0L))
+    }
 
   /**
    * The rows that a reconciliation changes, each as it leaves it: those that it marks, and those
@@ -357,6 +394,15 @@ object SilverWriter {
    * @param first the version of the first of them: as of which a key that none has is deleted
    */
   final case class Missing(seen: DataFrame, first: Long)
+
+  /**
+   * What a reconciliation finds in a table before it writes to it.
+   *
+   * @param there the rows that the table has of the source that are not marked
+   * @param marked how many of them it marks
+   * @param back how many rows that are marked it brings back
+   */
+  final case class Reconciling(there: Long, marked: Long, back: Long)
 
   private def quoted(name: String): String = s"`${name.replace("`", "``")}`"
 
