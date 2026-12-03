@@ -30,7 +30,7 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 9, 9 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 10, 10 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 

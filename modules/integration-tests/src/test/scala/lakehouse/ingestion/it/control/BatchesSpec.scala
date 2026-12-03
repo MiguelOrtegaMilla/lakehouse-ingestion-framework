@@ -683,6 +683,53 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     batch(again.id).status shouldBe BatchStatus.Committed
   }
 
+  test("a reconciliation plans a batch of its kind in the sequence of its source in Silver") {
+    val orders = newSource()
+    def reconciling(): LeasedRun = {
+      val start = starting(orders, Layer.Silver).copy(kind = RunKind.Reconcile)
+      LeasedRun.open(database, start, versionOf(orders), timing, TakenAtItsWord).value
+    }
+    val silver = locator.locate(RelativePath.parse(s"silver/${orders.id.value}").value)
+    val delta = new SimulatedDelta
+    val cursor = Some(Json.obj("bronze_version" -> Json.fromLong(4)))
+    def committed(leased: LeasedRun, batch: PlannedBatch): Boolean = {
+      val version = delta.write(silver, batch.id, Seq(s"of ${batch.id}")).value
+      leased.commit(batch.id, cursor, Seq(BatchOutput(orders.targets.bronze.table, version)))
+    }
+
+    // After a batch of a run of the source into Silver: the next number of the same sequence,
+    // under the same lease (ADR-0028 §8).
+    val regular = open(orders, Layer.Silver)
+    committed(regular, regular.plan(range(0, 4))) shouldBe true
+    val first = reconciling()
+    first.start.leaseKey shouldBe regular.start.leaseKey
+    val reconciliation = first.plan(Json.obj("kind" -> Json.fromString("reconcile")))
+    reconciliation.id shouldBe BatchId(regular.start.txnAppId, BatchSeq.First.next)
+    batch(reconciliation.id).kind shouldBe RunKind.Reconcile
+    database.run(Runs.find(_, first.start.id)).value.start.kind shouldBe RunKind.Reconcile
+    database.run(Runs.find(_, first.start.id)).value.start.request shouldBe None
+
+    // Its commit leaves the state of the sequence where it was, with its batch as the last.
+    committed(first, reconciliation) shouldBe true
+    batch(reconciliation.id).status shouldBe BatchStatus.Committed
+    state(orders, Layer.Silver).value.watermark shouldBe cursor
+    state(orders, Layer.Silver).value.lastCommitted shouldBe reconciliation.id.seq
+
+    // One that a run left planned is found by the run of the source after it, of any kind,
+    // which may give it up: the next batch of the sequence has the number after it.
+    val died = reconciling()
+    val left = died.plan(Json.obj("kind" -> Json.fromString("reconcile")))
+    dies(died)
+    val next = open(orders, Layer.Silver)
+    next.planned().value.id shouldBe left.id
+    next.abandon(left.id, Reason, None, GivenUp) shouldBe true
+    batch(left.id).status shouldBe BatchStatus.Abandoned
+    val after = open(orders, Layer.Silver)
+    after.planned() shouldBe None
+    after.plan(range(4, 9)).id.seq.value shouldBe 4L
+    batch(BatchId(regular.start.txnAppId, BatchSeq.of(4).value)).kind shouldBe RunKind.Regular
+  }
+
   test("a zombie gives no batch up: it is the run that took over's, to finish or to give up") {
     val orders = newSource()
     val delta = new SimulatedDelta

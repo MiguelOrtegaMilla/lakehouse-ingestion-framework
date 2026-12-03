@@ -53,8 +53,9 @@ object RunStatus {
  * watermark or its files. The others are what an operator does to a source, each a run under
  * the lease of the sequence that it acts on, which says who asked for it and why: giving a
  * planned batch up, resetting the state of a source, reading the files of a committed batch
- * again, and reading a range of its watermark on a sequence of its own, a backfill. The names are
- * those of `run_kind` in the control plane.
+ * again, and reading a range of its watermark on a sequence of its own, a backfill. And one is
+ * neither: a reconciliation of the deletes of a source, which whoever schedules the source runs
+ * (ADR-0028 §8). The names are those of `run_kind` in the control plane.
  *
  * A kind acts on the regular sequence of its source, on that of a backfill of it, or on either:
  * a batch is given up in the sequence that it is planned in, and the state of a source, or its
@@ -72,6 +73,10 @@ sealed abstract class RunKind(
     val ofRegular: Boolean,
     val ofBackfills: Boolean
 ) {
+
+  /** Whether it may act on a sequence of a layer: every kind on those of any, but for one. */
+  def of(layer: Layer): Boolean = true
+
   override def toString: String = name
 }
 
@@ -118,7 +123,24 @@ object RunKind {
         ofBackfills = true
       )
 
-  val All: Seq[RunKind] = Seq(Regular, Abandon, Reset, Reprocess, Backfill)
+  /**
+   * A reconciliation of the deletes of a source (ADR-0028 §8): it reads the keys that the source
+   * has, and plans one batch of the regular sequence of the source in Silver, which marks the
+   * rows whose keys the source does not have. It is no action of an operator: whoever schedules
+   * the source runs it, as a regular run is run. And it is of Silver alone.
+   */
+  case object Reconcile
+      extends RunKind(
+        "reconcile",
+        operators = false,
+        plans = true,
+        ofRegular = true,
+        ofBackfills = false
+      ) {
+    override def of(layer: Layer): Boolean = layer == Layer.Silver
+  }
+
+  val All: Seq[RunKind] = Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile)
 
   /** The kinds that a batch may have: those of the runs that plan one. */
   val OfBatches: Seq[RunKind] = All.filter(_.plans)

@@ -256,7 +256,7 @@ final class ControlDatabaseSpec
       val failure = ControlDatabase.open(control, secrets).left.value
       failure shouldBe a[DatabaseFailure.Refused]
       failure.message should include(
-        "is at version 10, and this application was built for version 9"
+        "is at version 11, and this application was built for version 10"
       )
     } finally setVersion(ControlSchema.Version)
     opened()(one(_, "SELECT 1") shouldBe "1")
