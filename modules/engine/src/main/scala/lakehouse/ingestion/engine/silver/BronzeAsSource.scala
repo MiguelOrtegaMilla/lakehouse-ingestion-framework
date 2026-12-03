@@ -9,6 +9,7 @@ import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
   BoundSource,
+  KeyReader,
   PlanContext,
   Progress,
   RangePlanner,
@@ -371,6 +372,9 @@ final class BronzeAsSource(
 
   /** Silver follows Bronze by its versions: a backfill of a source is into Bronze. */
   override def ranges: Option[RangePlanner] = None
+
+  /** The keys that a source has are read from the source, by its connector, and not from Bronze. */
+  override def keyReader: Option[KeyReader] = None
 
   private def planOf(plan: Json): SilverPlan =
     SilverPlan
