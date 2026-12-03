@@ -32,7 +32,8 @@ import org.scalatest.matchers.should.Matchers
  * overwrite of the whole table, as the rebuild of a table that one source writes makes it,
  * which may give the table another type or another partitioning: what it keeps of what the table
  * says of itself, and what another writer at once makes of it (ADR-0028 §9, §12; P10.10); and a
- * field added within a struct by either (ADR-0027).
+ * field added within a struct by either, also within the elements of an array and the values of
+ * a map (ADR-0027).
  *
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -744,6 +745,61 @@ final class DeltaReplaceWhereContractSpec
     overwrite(whole, added, Seq(Source), Some(OrdersSilver -> 1L), "mergeSchema" -> "true")
     lastCommit(whole).metadata should have size 1
     structOf(whole) shouldBe "STRUCT<a: STRING, b: STRING>"
+  }
+
+  test("with mergeSchema, it adds a field within an array or a map, as within a struct") {
+    def nested(source: String, fields: String): DataFrame =
+      spark.sql(
+        s"SELECT '$source' AS $Source, 1 AS id, array(named_struct($fields)) AS l, " +
+          s"map('k', named_struct($fields)) AS m"
+      )
+    def table(name: String): String = {
+      count += 1
+      val path = tablePath(s"$name-$count")
+      nested(Orders, "'a', 'one'")
+        .unionByName(nested(Returns, "'a', 'uno'"))
+        .write
+        .format("delta")
+        .partitionBy(Source)
+        .save(path)
+      path
+    }
+    def typesOf(path: String): Seq[String] =
+      Seq("l", "m").map(snapshot(path).schema(_).dataType.sql)
+    val added = nested(Orders, "'a', 'one', 'b', 'x'")
+    val Merged =
+      Seq("ARRAY<STRUCT<a: STRING, b: STRING>>", "MAP<STRING, STRUCT<a: STRING, b: STRING>>")
+
+    // Not told to merge the schema, it is refused, as for a field more within a struct.
+    val refused = table("nested-refused")
+    val refusal = intercept[Exception](replace(refused, Orders, added, Some(OrdersSilver -> 1L)))
+    conditionOf(refusal) shouldBe Some("DELTA_METADATA_MISMATCH")
+    snapshot(refused).version shouldBe 0L
+
+    // The rows of a source: the field is added, and the rows of the other have nothing in it.
+    val merged = table("nested-merged")
+    replace(merged, Orders, added, Some(OrdersSilver -> 1L), "mergeSchema" -> "true")
+    lastCommit(merged).metadata should have size 1
+    typesOf(merged) shouldBe Merged
+    spark.read
+      .format("delta")
+      .load(merged)
+      .selectExpr(Source, "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
+      .collect()
+      .toSeq
+      .map(row => row.getString(0) -> (1 to 4).map(i => Option(row.getString(i))))
+      .sortBy(_._1) shouldBe Seq(
+      Orders -> Seq(Some("one"), Some("x"), Some("one"), Some("x")),
+      Returns -> Seq(Some("uno"), None, Some("uno"), None)
+    )
+
+    // And an overwrite of the whole table, in one commit.
+    count += 1
+    val whole = tablePath(s"nested-whole-$count")
+    nested(Orders, "'a', 'one'").write.format("delta").partitionBy(Source).save(whole)
+    overwrite(whole, added, Seq(Source), Some(OrdersSilver -> 1L), "mergeSchema" -> "true")
+    lastCommit(whole).metadata should have size 1
+    typesOf(whole) shouldBe Merged
   }
 
   // ---------------------------------------------------------------------------------------------
