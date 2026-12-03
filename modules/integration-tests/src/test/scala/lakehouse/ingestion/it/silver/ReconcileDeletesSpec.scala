@@ -5,19 +5,21 @@ import java.time.{Instant, OffsetDateTime}
 
 import scala.util.Using
 
-import lakehouse.ingestion.core.config.{EngineColumns, Secret, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Secret, Source}
 import lakehouse.ingestion.core.control.{
   BatchStatus,
   FailureClass,
   Layer,
   LeaseKey,
+  OperatorRequest,
   RunKind,
   RunStatus
 }
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.Leases
+import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Reconcile, Unreadable}
-import lakehouse.ingestion.engine.silver.{MaskKey, SilverSequence}
+import lakehouse.ingestion.engine.silver.{BronzeAsSource, MaskKey, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -480,6 +482,75 @@ final class ReconcileDeletesSpec
   // ---------------------------------------------------------------------------------------------
   // What is not reconciled
   // ---------------------------------------------------------------------------------------------
+
+  // ---------------------------------------------------------------------------------------------
+  // A reset of the state of the source in Silver
+  // ---------------------------------------------------------------------------------------------
+
+  private lazy val actions =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+
+  test("after a reset of Silver, what a reconciliation marked is back, and that is said") {
+    // ADR-0028 §9: a rebuild with no cursor keeps no mark of a reconciliation.
+    val source = read("rec_reset", (1, "a"), (2, "b"), (3, "c"))(changing("rec_reset"))
+    sql("DELETE FROM rec_reset WHERE id = 2")
+    ingested(reconcile(source))
+    silverOf(source) shouldBe Seq((1, "a", false), (2, "b", true), (3, "c", false))
+    val head = cursorOf(source).value.bronzeVersion
+
+    // The reset says that the source is to be reconciled after the next run.
+    val asked = OperatorRequest.of("ops.oncall", "the keys are masked another way").value
+    val reset = actions.resetSilver(source, versionOf(source), asked) match {
+      case done: OperatorActions.Outcome.Done => done
+      case other => fail(s"the state was not reset: $other")
+    }
+    reset.warnings shouldBe Seq(
+      s"the deletes of ${source.id} are found by its keys, and what a reconciliation marked is " +
+        "in Silver alone: the next run into Silver brings those rows back as they are in " +
+        "Bronze, until a reconciliation marks them again. Run reconcile-deletes after it"
+    )
+
+    // Until the run that makes the rows again, there is nothing to reconcile: no cursor.
+    val (none, saidOfNone) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO) {
+      reconcile(source)
+    }
+    none shouldBe a[Outcome.NothingNew]
+    saidOfNone
+      .map(_.message)
+      .exists(
+        _.contains(s"Silver has no cursor of ${source.id}: no batch of")
+      ) shouldBe true
+    statuses(source).map(_._2).distinct shouldBe Seq("COMMITTED")
+
+    // The rebuild with no cursor: the row is back as Bronze has it, and the run says so.
+    val (rebuilt, said) = CapturedLogs.under(classOf[SilverSequence].getName, Level.INFO) {
+      ingested(toSilver(source))
+    }
+    planOf(source, rebuilt.batch.seq.value) shouldBe Rebuild(head, None, None)
+    silverOf(source) shouldBe Seq((1, "a", false), (2, "b", false), (3, "c", false))
+    said.filter(_.level == Level.WARN).map(_.message) shouldBe Seq(
+      s"${silver(source).uri} has 1 row of ${source.id} marked deleted, which Bronze does not " +
+        s"say, and ${app(source)}#${rebuilt.batch.seq.value}, a rebuild with no cursor, as after " +
+        "a reset of the state of the source in Silver, keeps none of them: they are back as " +
+        "Bronze has them, until a reconciliation marks them again. Run reconcile-deletes for " +
+        s"${source.id}"
+    )
+
+    // And the next reconciliation marks it again.
+    ingested(reconcile(source))
+    silverOf(source) shouldBe Seq((1, "a", false), (2, "b", true), (3, "c", false))
+  }
+
+  test("the first run of a source into Silver says nothing of what a reconciliation marked") {
+    table("rec_first_run", (1, "a"))
+    val source = changing("rec_first_run")
+    ingested(toBronze(source))
+
+    val (_, said) = CapturedLogs.under(classOf[SilverSequence].getName, Level.INFO) {
+      ingested(toSilver(source))
+    }
+    said.filter(_.level == Level.WARN) shouldBe empty
+  }
 
   test("a source that Silver has no state of has nothing to reconcile, and no batch") {
     table("rec_first", (1, "a"))

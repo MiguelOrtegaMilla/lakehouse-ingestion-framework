@@ -109,7 +109,8 @@ final class BronzeAsSource(
 
   /**
    * The plan of a reconciliation of the deletes of the source, for the run that reads its keys:
-   * none, where Silver has no row that a batch of the sequence left.
+   * none, where Silver has no cursor of the source: before its first batch, and after a reset of
+   * its state, until the rebuild that follows it.
    *
    * @throws RunFailedException a permanent failure, with nothing planned: a source whose deletes
    *   are not found so, one whose connector reads no keys, and a key of `hmac` that is not the
@@ -134,8 +135,9 @@ final class BronzeAsSource(
       case Right(Some(plan)) => Some(plan.json)
       case Right(None) =>
         log.info(
-          s"Silver has no row of ${of.id} that a batch of $sequence left, and there is nothing " +
-            "to hold to the keys of the source: a run of the source into Silver comes first"
+          s"Silver has no cursor of ${of.id}: no batch of $sequence was committed, or its " +
+            "state was reset, and there is nothing to hold to the keys of the source until a " +
+            "run of the source into Silver makes its rows: that run comes first"
         )
         None
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>

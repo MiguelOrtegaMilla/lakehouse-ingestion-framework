@@ -76,6 +76,18 @@ final class SilverSequence private (bronze: BronzeAsSource, override val kind: R
               "image of its key after its mark"
           )
         }
+        // One with no cursor brings them back: the source is to be reconciled again. Said where
+        // there are rows that it brings back, and not by the first run of a source.
+        if (rebuild.from.isEmpty && source.deletes.contains(Deletes.KeyReconciliation))
+          writer.marked(rows.to, batch, session).filter(_ > 0).foreach { back =>
+            log.warn(
+              s"${rows.to.uri} has ${counted(back, "row", "rows")} of ${source.id} marked " +
+                s"deleted, which Bronze does not say, and ${rows.batch.id}, a rebuild with no " +
+                "cursor, as after a reset of the state of the source in Silver, keeps none of " +
+                "them: they are back as Bronze has them, until a reconciliation marks them " +
+                s"again. Run reconcile-deletes for ${source.id}"
+            )
+          }
         writer.rebuild(
           rows.to,
           batch,
@@ -217,6 +229,9 @@ final class SilverSequence private (bronze: BronzeAsSource, override val kind: R
 object SilverSequence {
 
   private val log = LoggerFactory.getLogger(classOf[SilverSequence])
+
+  private def counted(count: Long, one: String, many: String): String =
+    s"$count ${if (count == 1) one else many}"
 
   /** The column that says that the last snapshot has a key, beside the columns of the key. */
   private val InTheSnapshot = "__in_the_snapshot"
