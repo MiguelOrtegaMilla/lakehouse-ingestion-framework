@@ -83,14 +83,16 @@ object ReconcileDeletesCommand {
    * One line for a run of a reconciliation. A batch that the run committed and that ends the
    * chain is a reconciliation: the batch of the source that a run before left, which is finished
    * first, is followed by another run (`Next.Afresh`), and is said as `run` says it. So is
-   * everything else, but a run that had nothing to reconcile.
+   * everything else, but a run that had nothing to reconcile: Silver has no cursor of the source,
+   * before its first batch or after a reset of its state.
    */
   private[cli] def report(source: SourceId, outcome: Outcome): (RunCommand.Stream, String) = {
     val run = s"The run ${outcome.run} of ${source.value}"
     outcome match {
       case Outcome.NothingNew(_) =>
-        RunCommand.Stream.Out -> (s"$run found no batch of the source committed in Silver, and " +
-          "so nothing to reconcile: it ended well with no batch.")
+        RunCommand.Stream.Out -> (s"$run found nothing to reconcile: Silver has no cursor of " +
+          "the source, since no batch of it was committed there or its state was reset, and a " +
+          "run of the source into Silver comes first. It ended well with no batch.")
       case Outcome.Ingested(_, batch, outputs, counts, Outcome.Next.Ends, _) =>
         // A count that the run did not make is not zero (RunCommand.report).
         def counted(count: Option[Long], one: String, many: String): String =

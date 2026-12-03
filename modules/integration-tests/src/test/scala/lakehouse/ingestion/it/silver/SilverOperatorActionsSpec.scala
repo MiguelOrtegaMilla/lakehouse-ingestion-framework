@@ -1,6 +1,6 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.config.{ConnectorKind, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, Secret, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
@@ -8,6 +8,7 @@ import lakehouse.ingestion.engine.control.{LeasedRun, Leases, SourceStates}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
+import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.TakenAtItsWord
 import org.scalatest.funsuite.AnyFunSuite
@@ -182,6 +183,60 @@ final class SilverOperatorActionsSpec extends AnyFunSuite with Matchers with Sil
     silverState(source) shouldBe None
     // That of Bronze is not reset by it, and is there.
     stateOf(source) should not be empty
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A key of hmac that is lost
+  // ---------------------------------------------------------------------------------------------
+
+  private val lostKey = MaskKey.of(new Secret("k" * 32)).value
+  private val newKey = MaskKey.of(new Secret("z" * 32)).value
+  private val Masked = "email: { silver: { mask: hmac } }"
+
+  test("a key that is lost, with a batch planned under it: given up, reset, and masked anew") {
+    val source = orders(columns = Masked)
+    toBronze(source, "a.csv", "id,amount,email\n1,10,ana@example.com\n")
+    ingested(toSilver(source, Some(lostKey)))
+    val head = toBronze(
+      source,
+      "b.csv",
+      "id,amount,email\n2,20,luis@example.com\n",
+      anHourAgo.plusSeconds(60)
+    )
+    dies(source, FaultPoint.AfterPlan, Some(lostKey))
+
+    // The key that planned the batch is lost: the run is refused, and says the way on.
+    val planned = failed(toSilver(source, Some(newKey)))
+    planned.message should include(
+      "give up the batch that is planned (abandon-batch --layer silver, with its number) and " +
+        "then reset the state of the source in Silver (reset-state --layer silver)"
+    )
+    // The reset is refused while it is planned; the batch is given up first, with no key.
+    refused(source, reset(source), RunKind.Reset) should include("abandon-batch --layer silver")
+    done(abandon(source, 2))
+    // With no batch planned, the run is refused for the fingerprint of the state, and says so.
+    val ofTheState = failed(toSilver(source, Some(newKey)))
+    ofTheState.message should include(
+      "reset the state of the source in Silver (reset-state --layer silver)"
+    )
+    ofTheState.message should not include "abandon-batch"
+
+    done(reset(source))
+
+    // The next run makes every row again, masked with the key of now, whose fingerprint the
+    // state has from then on.
+    val rebuilt = ingested(toSilver(source, Some(newKey)))
+    rebuilt.batch.seq.value shouldBe 3L
+    planOf(source, 3) shouldBe Rebuild(head, None, Some(newKey.fingerprint))
+    silverRows(source, "email").map(row => (row._1, row._2)) shouldBe Seq(
+      ("1", newKey.token("ana@example.com")),
+      ("2", newKey.token("luis@example.com"))
+    )
+    cursorOf(source).value shouldBe SilverCursor(head, Some(newKey.fingerprint))
+    statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "ABANDONED"), (3L, "COMMITTED"))
+    // And the key that was lost is now the one that is refused.
+    toBronze(source, "c.csv", "id,amount,email\n3,30,eva@example.com\n", anHourAgo.plusSeconds(120))
+    failed(toSilver(source, Some(lostKey))).failure shouldBe FailureClass.Permanent
   }
 
   // ---------------------------------------------------------------------------------------------

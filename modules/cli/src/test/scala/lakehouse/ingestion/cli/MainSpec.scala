@@ -803,8 +803,9 @@ final class MainSpec
     ReconcileDeletesCommand.report(orders, Outcome.NothingNew(run)) shouldBe (
       (
         RunCommand.Stream.Out,
-        s"The run $run of sales.orders found no batch of the source committed in Silver, and " +
-          "so nothing to reconcile: it ended well with no batch."
+        s"The run $run of sales.orders found nothing to reconcile: Silver has no cursor of the " +
+          "source, since no batch of it was committed there or its state was reset, and a run " +
+          "of the source into Silver comes first. It ended well with no batch."
       )
     )
     ReconcileDeletesCommand.report(
