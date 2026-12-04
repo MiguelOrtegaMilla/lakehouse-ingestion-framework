@@ -552,7 +552,9 @@ final class SilverRunCommandSpec
     refused.exit shouldBe Main.Exit.Permanent
     refused.err should include(s"has a row of another source than ${ours.id.value}")
     refused.err should include("name the table again in the configuration of the source")
-    silverAt(table, "_source_id", "id") shouldBe
+    // By the rows, and not by their order, which is that of the ids of the two sources, and
+    // each is made at random.
+    silverAt(table, "_source_id", "id") should contain theSameElementsAs
       Seq(Seq(ours.id.value, "1"), Seq(theirs.id.value, "7"))
 
     // Named again, disabled: the table is shared, and the rebuild overwrites the rows of ours.
@@ -568,7 +570,7 @@ final class SilverRunCommandSpec
     )
     val rebuilt = toSilver(ours)
     withClue(rebuilt.err)(rebuilt.exit shouldBe Main.Exit.Ok)
-    silverAt(table, "_source_id", "id", "_batch_seq") shouldBe
+    silverAt(table, "_source_id", "id", "_batch_seq") should contain theSameElementsAs
       Seq(Seq(ours.id.value, "1", "2"), Seq(theirs.id.value, "7", "1"))
   }
 
