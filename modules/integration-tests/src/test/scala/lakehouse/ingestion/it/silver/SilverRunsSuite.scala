@@ -5,7 +5,7 @@ import java.time.Instant
 
 import scala.collection.mutable
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source, SourceId, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
@@ -102,15 +102,17 @@ trait SilverRunsSuite
    *
    * @param others the other sources of the configuration that name its table of Silver: none,
    *   unless a case says so, as for a source whose table is its own
+   * @param tries for how long the run tries again: as the suite says, unless a case says otherwise
    */
   protected def toSilver(
       of: Source,
       key: Option[MaskKey] = None,
       hooks: FaultHooks = FaultHooks.Off,
-      others: Seq[SourceId] = Nil
+      others: Seq[SourceId] = Nil,
+      tries: Profile.Retries = retries
   ): Outcome = {
     ranIntoSilver.update(of.id, of)
-    service(hooks).run(
+    service(hooks, tries = tries).run(
       SilverSequence.of(of, others, key, spark, lakeRoot, database),
       versionOf(of),
       None
