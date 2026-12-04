@@ -14,7 +14,7 @@ import lakehouse.ingestion.core.config.{
   TableLocation
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
-import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
@@ -145,7 +145,7 @@ final class SilverWriterSpec
       changes(orders, Change(1, "10", Some(At), 7), Change(2, "20", None, 9, deleted = true))
     )
 
-    result shouldBe Appended(0L, 0, Some(2L))
+    result shouldBe Written(0L, 0, Some(2L))
     // The columns of the changes, and then those that the write adds.
     read(target).columns.toSeq shouldBe Seq(
       "order_id",
@@ -215,7 +215,7 @@ final class SilverWriterSpec
       changes(orders, Change(2, "21", None, 3), Change(3, "30", None, 3))
     )
 
-    third shouldBe Appended(2L, 0, Some(2L))
+    third shouldBe Written(2L, 0, Some(2L))
     rowsOf(target) shouldBe Seq(("shop.orders", 2L, "21", 3L), ("shop.orders", 3L, "30", 3L))
     // One commit: the files of before taken away, and those of the batch added.
     val commit = lastCommit(target)
@@ -245,7 +245,7 @@ final class SilverWriterSpec
   test("a rebuild with no changes is a commit: of the rows taken away, or of nothing") {
     val target = table("silver/shop/emptied")
     // It makes the table that is not there, with the columns that its rows would have.
-    rebuild(target, batch(orders, 1), changes(orders)) shouldBe Appended(0L, 0, Some(0L))
+    rebuild(target, batch(orders, 1), changes(orders)) shouldBe Written(0L, 0, Some(0L))
     read(target).columns should contain allOf ("order_id", EngineColumns.BatchSeq)
     delta.lastVersion(target, TxnAppId.of(orders, Layer.Silver)) shouldBe Some(1L)
 
@@ -253,7 +253,7 @@ final class SilverWriterSpec
     rebuild(target, batch(orders, 2), changes(orders, Change(1, "10", None, 1)))
     val emptied = rebuild(target, batch(orders, 3), changes(orders))
 
-    emptied shouldBe a[Appended]
+    emptied shouldBe a[Written]
     rowsOf(target) shouldBe Seq(("shop.returns", 1L, "70", 1L))
     val commit = lastCommit(target)
     commit.transactions shouldBe Seq("shop.orders/silver" -> 3L)
@@ -309,7 +309,7 @@ final class SilverWriterSpec
       changes(orders, Change(1, "10", None, 1)),
       BySource,
       sharing(orders)
-    ) shouldBe a[Appended]
+    ) shouldBe a[Written]
 
     WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
     val failure = intercept[Throwable](
@@ -374,7 +374,7 @@ final class SilverWriterSpec
 
   /** Where a write committed, and what it recorded that it changed of its table. */
   private def changed(result: BatchWrite.Result): (Long, SchemaChange) = result match {
-    case done: Appended => done.version -> done.change
+    case done: Written => done.version -> done.change
     case other => fail(s"the batch was not written by this write: $other")
   }
 
@@ -442,7 +442,7 @@ final class SilverWriterSpec
     // A long: type widening is turned on in a commit of its own, and the rows widen the column.
     val wider = rebuild(target, batch(orders, 2), typed(orders, Long.MaxValue, "bigint", 2))
     wider match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.typeWideningTurnedOn) shouldBe ((4L, true))
         done.change.widened shouldBe Vector(SchemaChange.Widening("amount", IntegerType, LongType))
       case other => fail(s"the batch was not written by this write: $other")
@@ -465,7 +465,7 @@ final class SilverWriterSpec
         EngineColumns.SourceOrder,
         EngineColumns.SourceId
       )
-    rebuild(target, batch(orders, 2), reordered) shouldBe a[Appended]
+    rebuild(target, batch(orders, 2), reordered) shouldBe a[Written]
 
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
     read(target).columns.take(2).toSeq shouldBe Seq("order_id", "amount")
@@ -569,7 +569,7 @@ final class SilverWriterSpec
       numbered(orders, s"'n', CAST(${Long.MaxValue} AS BIGINT), 'x', 'y'", 2)
     )
     wider match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.typeWideningTurnedOn) shouldBe ((3L, true))
         done.change.widened shouldBe empty
         done.change.within.widened.map(w => (w.at.shown, w.from, w.to)) shouldBe Vector(
@@ -644,7 +644,7 @@ final class SilverWriterSpec
       changes(orders, Change(1, "11", None, 2)).withColumn("amount", col("amount").cast("int"))
     )
     written match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.repartitioned, done.typeWideningTurnedOn) shouldBe ((2L, None, false))
         done.change.retyped shouldBe Vector(
           SchemaChange.Widening("amount", StringType, IntegerType)
@@ -685,7 +685,7 @@ final class SilverWriterSpec
     // A commit that writes every row again with the partitioning of the write, under no
     // transaction, and then the rows of the batch, with the same partitioning.
     written match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.change.isEmpty) shouldBe ((2L, true))
         done.repartitioned shouldBe
           Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("order_id")))
@@ -834,7 +834,7 @@ final class SilverWriterSpec
     // nothing in the column that they lack: once.
     shapes shouldBe 2
     written match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.conflicts, done.change.missing) shouldBe ((3L, 1, Vector("note")))
       case other => fail(s"the batch was not written by this write: $other")
     }

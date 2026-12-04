@@ -18,7 +18,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
@@ -152,7 +152,7 @@ final class BronzeChangeDataSpec
     val target = table("bronze/shop/made-with-it")
 
     write(target, batch(orders, 1), rows("1" -> "10", "2" -> "20"), withSilver = true) shouldBe
-      Appended(0, conflicts = 0, rows = Some(2))
+      Written(0, conflicts = 0, rows = Some(2))
 
     // In the commit of its rows, and in no other: nothing was turned on for a table that was.
     changeDataOf(target) shouldBe Some("true")
@@ -160,7 +160,7 @@ final class BronzeChangeDataSpec
     transactionsIn(target, 0) shouldBe Seq("shop.orders/bronze" -> 1L)
     // And its rows are read by the version of their commit, from its first.
     write(target, batch(orders, 2), rows("3" -> "30"), withSilver = true) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1))
+      Written(1, conflicts = 0, rows = Some(1))
     changedIn(target, from = 0, to = 1) shouldBe Seq("1" -> 0L, "2" -> 0L, "3" -> 1L)
     changesOfTheTable(target) shouldBe Seq(0L)
   }
@@ -169,9 +169,9 @@ final class BronzeChangeDataSpec
     val target = table("bronze/shop/without-it")
 
     write(target, batch(returns, 1), rows("1" -> "10"), withSilver = false) shouldBe
-      Appended(0, conflicts = 0, rows = Some(1))
+      Written(0, conflicts = 0, rows = Some(1))
     write(target, batch(returns, 2), rows("2" -> "20"), withSilver = false) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1))
+      Written(1, conflicts = 0, rows = Some(1))
 
     changeDataOf(target) shouldBe None
     changesOfTheTable(target) shouldBe Seq(0L)
@@ -185,7 +185,7 @@ final class BronzeChangeDataSpec
     // The source is given a table of Silver: its next batch turns change data on, and says so.
     val second = batch(orders, 2)
     write(target, second, rows("2" -> "20"), withSilver = true) shouldBe
-      Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true)
+      Written(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true)
 
     // Version 1: the property, and the protocol that it needs, with no batch in it, by the run.
     changeDataOf(target) shouldBe Some("true")
@@ -202,7 +202,7 @@ final class BronzeChangeDataSpec
 
     // It is turned on once: the batch after it is its rows alone.
     write(target, batch(orders, 3), rows("3" -> "30"), withSilver = true) shouldBe
-      Appended(3, conflicts = 0, rows = Some(1))
+      Written(3, conflicts = 0, rows = Some(1))
     changesOfTheTable(target) shouldBe Seq(0L, 1L)
     idsOf(target) shouldBe Seq("1", "2", "3")
   }
@@ -212,7 +212,7 @@ final class BronzeChangeDataSpec
     write(target, batch(orders, 1), rows("1" -> "10"), withSilver = true)
 
     write(target, batch(returns, 1), rows("r1" -> "70"), withSilver = false) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1))
+      Written(1, conflicts = 0, rows = Some(1))
 
     changeDataOf(target) shouldBe Some("true")
     changesOfTheTable(target) shouldBe Seq(0L)
@@ -231,7 +231,7 @@ final class BronzeChangeDataSpec
       .collect(): Unit
 
     write(target, batch(orders, 2), rows("2" -> "20"), withSilver = true) shouldBe
-      Appended(2, conflicts = 0, rows = Some(1))
+      Written(2, conflicts = 0, rows = Some(1))
 
     changeDataOf(target) shouldBe Some("false")
     // The operator's commit is the last that changed the table.
@@ -279,7 +279,7 @@ final class BronzeChangeDataSpec
     // Change data, then type widening, then the rows: three commits, each named against the
     // one before it.
     written match {
-      case done: Appended =>
+      case done: Written =>
         (done.version, done.conflicts, done.rows) shouldBe ((3L, 0, Some(1L)))
         (done.changeDataTurnedOn, done.typeWideningTurnedOn) shouldBe ((true, true))
       case other => fail(s"the batch was not written by this write: $other")
@@ -326,18 +326,18 @@ final class BronzeChangeDataSpec
     val turning = batch(orders, 1)
     val other = whileWriting(target, batch(returns, 2), rows("r2" -> "71")) {
       write(target, turning, rows("o1" -> "10"), withSilver = true) shouldBe
-        Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true)
+        Written(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true)
     }
 
     // Its commit lost to the one that changed the table, and it wrote its rows again: once.
-    other.value shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    other.value shouldBe Written(3, conflicts = 1, rows = Some(1))
     idsOf(target) shouldBe Seq("o1", "r1", "r2")
     changesOfTheTable(target) shouldBe Seq(0L, 1L)
     // And no more: its next batch, and that of the source that turned it on, are their rows.
     write(target, batch(returns, 3), rows("r3" -> "72"), withSilver = false) shouldBe
-      Appended(4, conflicts = 0, rows = Some(1))
+      Written(4, conflicts = 0, rows = Some(1))
     write(target, batch(orders, 2), rows("o2" -> "11"), withSilver = true) shouldBe
-      Appended(5, conflicts = 0, rows = Some(1))
+      Written(5, conflicts = 0, rows = Some(1))
     idsOf(target) shouldBe Seq("o1", "o2", "r1", "r2", "r3")
     changesOfTheTable(target) shouldBe Seq(0L, 1L)
     // Every row after it was turned on is read by the version of its commit, once.
@@ -361,15 +361,15 @@ final class BronzeChangeDataSpec
         shapes += 1
         if (shapes == 1)
           write(target, batch(orders, 1), rows("o1" -> "10"), withSilver = true) shouldBe
-            Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
+            Written(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
       }
     )
 
-    other shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    other shouldBe Written(3, conflicts = 1, rows = Some(1))
     shapes shouldBe 2
     idsOf(target) shouldBe Seq("o1", "r1", "r2")
     write(target, batch(returns, 3), rows("r3" -> "72"), withSilver = false) shouldBe
-      Appended(4, conflicts = 0, rows = Some(1))
+      Written(4, conflicts = 0, rows = Some(1))
     changesOfTheTable(target) shouldBe Seq(0L, 1L)
   }
 
@@ -389,13 +389,13 @@ final class BronzeChangeDataSpec
         shapes += 1
         if (shapes == 1)
           write(target, batch(orders, 1), rows("o1" -> "10"), withSilver = true) shouldBe
-            Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
+            Written(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
       }
     )
 
     // Its own commit to turn it on was refused for its base. It looked again, found it on, and
     // wrote its rows: it turned nothing on, and nothing was set a second time.
-    second shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    second shouldBe Written(3, conflicts = 1, rows = Some(1))
     changesOfTheTable(target) shouldBe Seq(0L, 1L)
     changeDataOf(target) shouldBe Some("true")
     idsOf(target) shouldBe Seq("o1", "r1", "r2")
@@ -412,7 +412,7 @@ final class BronzeChangeDataSpec
 
   /** Where a write committed its batch, after how many conflicts, and what it turned on. */
   private def committed(result: BatchWrite.Result): (Long, Int, Boolean) = result match {
-    case done: Appended => (done.version, done.conflicts, done.changeDataTurnedOn)
+    case done: Written => (done.version, done.conflicts, done.changeDataTurnedOn)
     case other => fail(s"the batch was not written by this write: $other")
   }
 
@@ -443,7 +443,7 @@ final class BronzeChangeDataSpec
       rows("1" -> "10").select(col("id"), struct(col("amount").as("_change_type")).as("at"))
 
     write(target, batch(orders, 1), nested, withSilver = true) shouldBe
-      Appended(0, conflicts = 0, rows = Some(1))
+      Written(0, conflicts = 0, rows = Some(1))
     changeDataOf(target) shouldBe Some("true")
     changedIn(target, from = 0, to = 0) shouldBe Seq("1" -> 0L)
   }
@@ -539,7 +539,7 @@ final class BronzeChangeDataSpec
           shapes += 1
           if (shapes == 1)
             write(target, batch(orders, 1), rows("o1" -> "10"), withSilver = true) shouldBe
-              Appended(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
+              Written(2, conflicts = 0, rows = Some(1), changeDataTurnedOn = true): Unit
         }
       )
     }

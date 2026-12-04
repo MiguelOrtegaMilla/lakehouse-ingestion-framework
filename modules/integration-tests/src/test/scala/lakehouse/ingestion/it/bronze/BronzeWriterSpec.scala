@@ -31,7 +31,7 @@ import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer,
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
@@ -139,7 +139,7 @@ final class BronzeWriterSpec
     val target = table("bronze/shop/written")
     val first = batch(returns, 1)
 
-    write(target, first, rows("1" -> "10.50", "2" -> "7")) shouldBe Appended(
+    write(target, first, rows("1" -> "10.50", "2" -> "7")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(2)
@@ -182,7 +182,7 @@ final class BronzeWriterSpec
     )
       .toDF("id", "_source_file", "_rescued_data")
 
-    write(target, batch(returns, 1), read) shouldBe Appended(0, conflicts = 0, rows = Some(2))
+    write(target, batch(returns, 1), read) shouldBe Written(0, conflicts = 0, rows = Some(2))
 
     this.read(target).columns.toSeq shouldBe
       Seq(
@@ -211,7 +211,7 @@ final class BronzeWriterSpec
   test("a batch that is written again adds nothing, whoever writes it and whatever it brings") {
     val target = table("bronze/shop/again")
     val first = batch(returns, 1)
-    write(target, first, rows("1" -> "10")) shouldBe Appended(0, conflicts = 0, rows = Some(1))
+    write(target, first, rows("1" -> "10")) shouldBe Written(0, conflicts = 0, rows = Some(1))
 
     // The run again, and then another run that recovers the batch, with rows that are not
     // those of its plan: nothing of either gets in.
@@ -219,7 +219,7 @@ final class BronzeWriterSpec
     write(target, batch(returns, 1), rows("9" -> "99")) shouldBe AlreadyThere(Some(0))
     versionOf(target.uri) shouldBe 0
 
-    write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Appended(
+    write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Written(
       1,
       conflicts = 0,
       rows = Some(1)
@@ -233,17 +233,17 @@ final class BronzeWriterSpec
   test("two sources of one table have each its batches, under numbers of their own") {
     val target = table("bronze/shop/fan-in")
 
-    write(target, batch(returns, 1), rows("r1" -> "1")) shouldBe Appended(
+    write(target, batch(returns, 1), rows("r1" -> "1")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
     )
-    write(target, batch(orders, 1), rows("o1" -> "1")) shouldBe Appended(
+    write(target, batch(orders, 1), rows("o1" -> "1")) shouldBe Written(
       1,
       conflicts = 0,
       rows = Some(1)
     )
-    write(target, batch(orders, 2), rows("o2" -> "1")) shouldBe Appended(
+    write(target, batch(orders, 2), rows("o2" -> "1")) shouldBe Written(
       2,
       conflicts = 0,
       rows = Some(1)
@@ -258,14 +258,14 @@ final class BronzeWriterSpec
 
   test("a batch of no rows is committed all the same, and the table has it") {
     val target = table("bronze/shop/no-rows")
-    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
     )
 
     val empty = batch(returns, 2)
-    write(target, empty, rows()) shouldBe Appended(1, conflicts = 0, rows = Some(0))
+    write(target, empty, rows()) shouldBe Written(1, conflicts = 0, rows = Some(0))
 
     delta.lastVersion(target, empty.id.app) shouldBe Some(2)
     idsOf(target) shouldBe Seq("1")
@@ -341,7 +341,7 @@ final class BronzeWriterSpec
     Files.createSymbolicLink(bronze.resolve("alias"), real)
 
     write(table("bronze/aliased/alias/orders"), batch(orders, 1), rows("1" -> "10")) shouldBe
-      Appended(0, conflicts = 0, rows = Some(1))
+      Written(0, conflicts = 0, rows = Some(1))
     Files.isDirectory(real.resolve("orders/_delta_log")) shouldBe true
 
     // The lake of a profile may be a link itself, as to a disk that is mounted elsewhere.
@@ -362,7 +362,7 @@ final class BronzeWriterSpec
       SchemaPolicy.Default,
       Map.empty,
       Vector.empty
-    ) shouldBe Appended(
+    ) shouldBe Written(
       1,
       conflicts = 0,
       rows = Some(1)
@@ -372,7 +372,7 @@ final class BronzeWriterSpec
 
   test("a table that forgets its transactions is not written to until it keeps them again") {
     val target = table("bronze/shop/forgetful")
-    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
@@ -392,7 +392,7 @@ final class BronzeWriterSpec
     spark.sql(
       s"ALTER TABLE delta.`${target.uri}` UNSET TBLPROPERTIES ('delta.setTransactionRetentionDuration')"
     ): Unit
-    write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Appended(
+    write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Written(
       3,
       conflicts = 0,
       rows = Some(1)
@@ -461,7 +461,7 @@ final class BronzeWriterSpec
     val target = table("bronze/shop/made")
     val strict = policy(OnNewColumn.Fail, OnMissingColumn.Fail, OnTypeChange.Fail)
     write(target, batch(returns, 1), rows("1" -> "10"), strict) shouldBe
-      Appended(0, conflicts = 0, rows = Some(1))
+      Written(0, conflicts = 0, rows = Some(1))
     read(target).columns.toSeq shouldBe
       Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
   }
@@ -476,7 +476,7 @@ final class BronzeWriterSpec
     val added = SchemaChange.Unchanged.copy(added = Vector(StructField("note", StringType)))
     val second = batch(returns, 2)
     write(target, second, more) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1), change = added)
+      Written(1, conflicts = 0, rows = Some(1), change = added)
 
     // At the end of the table, after the columns of the engine, as Delta adds one (P9.1).
     read(target).columns.toSeq shouldBe
@@ -511,7 +511,7 @@ final class BronzeWriterSpec
       finally compacting.foreach { case (key, _) => spark.conf.unset(key) }
 
     val added = SchemaChange.Unchanged.copy(added = Vector(StructField("note", StringType)))
-    written shouldBe Appended(2, conflicts = 0, rows = Some(1), change = added)
+    written shouldBe Written(2, conflicts = 0, rows = Some(1), change = added)
     // The commit of the rows names its base; the compaction after it names none, and is the run's.
     entry(target.uri, 2).basedOn shouldBe Some(1L)
     DeltaTable.forPath(spark, target.uri).history(1).select("version", "operation").head() shouldBe
@@ -575,7 +575,7 @@ final class BronzeWriterSpec
 
     val missing = SchemaChange.Unchanged.copy(missing = Vector("amount"))
     write(target, batch(returns, 2), Seq("2").toDF("id")) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1), change = missing)
+      Written(1, conflicts = 0, rows = Some(1), change = missing)
     read(target).select("id", "amount").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", "10"), Row("2", null))
     changedTheMetadata(target, 1) shouldBe false
@@ -598,7 +598,7 @@ final class BronzeWriterSpec
     write(target, batch(orders, 1), typed("1", "9000000000", "BIGINT"))
 
     write(target, batch(orders, 2), typed("2", "7", "INT")) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1))
+      Written(1, conflicts = 0, rows = Some(1))
     read(target).schema("v").dataType shouldBe LongType
     read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", 9000000000L), Row("2", 7L))
@@ -687,7 +687,7 @@ final class BronzeWriterSpec
     val second = batch(orders, 2)
     val widened = widening("v", "SMALLINT", "INT")
     write(target, second, typed("2", "70000", "INT"), Widen) shouldBe
-      Appended(2, conflicts = 0, rows = Some(1), change = widened, typeWideningTurnedOn = true)
+      Written(2, conflicts = 0, rows = Some(1), change = widened, typeWideningTurnedOn = true)
 
     // Version 1: the property and the protocol that it needs, with no batch in it, by the run.
     typeWideningOf(target) shouldBe Some("true")
@@ -717,7 +717,7 @@ final class BronzeWriterSpec
         s"SELECT '$id' AS id, CAST($v AS $of) AS v, named_struct('a', CAST($v AS $of)) AS s"
       )
     write(target, batch(orders, 1), rows("1", "7", "SMALLINT"), Widen)
-    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
+    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Written]
     versionOf(target.uri) shouldBe 2
 
     // A change within the column, said by its path (ADR-0027 §6), by a write that found type
@@ -734,7 +734,7 @@ final class BronzeWriterSpec
       )
     )
     write(target, batch(orders, 3), rows("3", "70001", "INT"), Widen) shouldBe
-      Appended(3, conflicts = 0, rows = Some(1), change = inStruct)
+      Written(3, conflicts = 0, rows = Some(1), change = inStruct)
     transactionsIn(target, 3).map(_.version) shouldBe Seq(3L)
     read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: INT>")
     read(target).select("id", "s.a").orderBy("id").collect().toSeq shouldBe
@@ -797,7 +797,7 @@ final class BronzeWriterSpec
           "array(named_struct('b', 'B2', 'a', 'A2'), CAST(NULL AS STRUCT<b: STRING, a: STRING>)) " +
           "AS l, map('k', named_struct('b', 'B2', 'a', 'A2')) AS m"
       )
-    ) shouldBe Appended(1, conflicts = 0, rows = Some(1))
+    ) shouldBe Written(1, conflicts = 0, rows = Some(1))
 
     read(target).schema.simpleString should include(
       "s:struct<a:string,b:string>,l:array<struct<a:string,b:string>>," +
@@ -833,7 +833,7 @@ final class BronzeWriterSpec
           "array(named_struct('a', 'A2', 'c', 3, 'b', 'B2')) AS l, " +
           "map('k', named_struct('c', 3, 'a', 'A2', 'b', 'B2')) AS m"
       )
-    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = change)
+    ) shouldBe Written(1, conflicts = 0, rows = Some(1), change = change)
 
     says(target, 1) shouldBe CommitMetadata(second.run, orders, second.id, change).text
     read(target).schema.simpleString should include(
@@ -864,7 +864,7 @@ final class BronzeWriterSpec
         "SELECT '2' AS id, named_struct('a', 'A2') AS s, array(named_struct('a', 'A2')) AS l, " +
           "map('k', named_struct('a', 'A2')) AS m"
       )
-    ) shouldBe Appended(1, conflicts = 0, rows = Some(1), change = change)
+    ) shouldBe Written(1, conflicts = 0, rows = Some(1), change = change)
 
     read(target)
       .selectExpr("id", "s.a", "s.b", "l[0].a", "l[0].b", "m['k'].a", "m['k'].b")
@@ -883,7 +883,7 @@ final class BronzeWriterSpec
           "array(CAST(NULL AS STRUCT<a: STRING>)) AS l, " +
           "CAST(NULL AS MAP<STRING, STRUCT<a: STRING>>) AS m"
       )
-    ) shouldBe a[Appended]
+    ) shouldBe a[Written]
     read(target).where("id = '3'").selectExpr("s", "l[0]", "m").head() shouldBe Row(
       null,
       null,
@@ -915,7 +915,7 @@ final class BronzeWriterSpec
           |  AS t(id, s, l, m)""".stripMargin
       ),
       Rescue
-    ) shouldBe Appended(1, conflicts = 0, rows = Some(2), change = change)
+    ) shouldBe Written(1, conflicts = 0, rows = Some(2), change = change)
 
     // The table is as it was, with _rescued_data, and each value of it in its field.
     read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: STRING, b: STRING>")
@@ -965,7 +965,7 @@ final class BronzeWriterSpec
           "map(CAST(5000000000 AS BIGINT), 'y') AS m"
       ),
       Widen
-    ) shouldBe Appended(2, conflicts = 0, rows = Some(1), change, typeWideningTurnedOn = true)
+    ) shouldBe Written(2, conflicts = 0, rows = Some(1), change, typeWideningTurnedOn = true)
 
     typeWideningOf(target) shouldBe Some("true")
     read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: BIGINT, b: STRING>")
@@ -1001,7 +1001,7 @@ final class BronzeWriterSpec
   test("a table that the feature was taken off is as one that never widened, unless set off") {
     val target = table("bronze/shop/widening-dropped")
     write(target, batch(orders, 1), typed("1", "7", "SMALLINT"), Widen)
-    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Appended]
+    write(target, batch(orders, 2), typed("2", "70000", "INT"), Widen) shouldBe a[Written]
     def alter(change: String): Unit =
       spark.sql(s"ALTER TABLE delta.`${target.uri}` $change").collect(): Unit
 
@@ -1023,7 +1023,7 @@ final class BronzeWriterSpec
     // Without the property, the next widening turns the feature on again, as for a table that
     // never widened: taking the feature off is not enough to keep a source that widens from it.
     alter("UNSET TBLPROPERTIES ('delta.enableTypeWidening')")
-    write(target, batch(orders, 3), typed("3", "9000000000", "BIGINT"), Widen) shouldBe a[Appended]
+    write(target, batch(orders, 3), typed("3", "9000000000", "BIGINT"), Widen) shouldBe a[Written]
     typeWideningOf(target) shouldBe Some("true")
     featuresOf(target) should contain("typeWidening")
     read(target).schema("v").dataType shouldBe LongType
@@ -1045,7 +1045,7 @@ final class BronzeWriterSpec
       Map.empty,
       Vector.empty
     ) shouldBe
-      a[Appended]
+      a[Written]
 
     // Another run takes the work over. The run that lost its turn does not know it yet, and its
     // next batch would widen: the commit that would turn the feature on is refused.
@@ -1119,7 +1119,7 @@ final class BronzeWriterSpec
     )
     val rescued = SchemaChange.Unchanged.copy(rescued = Vector("note"))
     write(target, batch(returns, 2), more, Rescue) shouldBe
-      Appended(1, conflicts = 0, rows = Some(3), change = rescued)
+      Written(1, conflicts = 0, rows = Some(3), change = rescued)
 
     read(target).columns.toSeq shouldBe
       Seq(
@@ -1184,7 +1184,7 @@ final class BronzeWriterSpec
       try write(target, batch(orders, 2), more, Rescue)
       finally spark.conf.set("spark.sql.session.timeZone", zone)
     val rescued = SchemaChange.Unchanged.copy(rescued = names, rescuedData = true)
-    written shouldBe Appended(1, conflicts = 0, rows = Some(3), change = rescued)
+    written shouldBe Written(1, conflicts = 0, rows = Some(3), change = rescued)
 
     // Given to the table as the column of the engine that it is, at its end, in the commit of
     // the rows, which says it.
@@ -1221,7 +1221,7 @@ final class BronzeWriterSpec
 
     // A table that has _rescued_data is given nothing more, and its metadata is not changed.
     write(target, batch(orders, 3), spark.sql("SELECT 5 AS id, 'x' AS txt"), Rescue) shouldBe
-      Appended(
+      Written(
         2,
         conflicts = 0,
         rows = Some(1),
@@ -1242,7 +1242,7 @@ final class BronzeWriterSpec
     val names = Seq("a.b", "it's", "t`ick", "a\"b", "a\\b", "tel")
     val renamed = policy(onNewColumn = OnNewColumn.Rescue, renames = Map("tel" -> "phone"))
     val more = Seq(("2", "x", "y", "z", "w", "v", "555")).toDF("id" +: names: _*)
-    write(target, batch(returns, 2), more, renamed) shouldBe a[Appended]
+    write(target, batch(returns, 2), more, renamed) shouldBe a[Written]
 
     val text = rescuedIn(target).toMap.apply("2")
     text shouldBe """{"a.b":"x","it's":"y","t`ick":"z","a\"b":"w","a\\b":"v","phone":"555"}"""
@@ -1267,7 +1267,7 @@ final class BronzeWriterSpec
     versionOf(target.uri) shouldBe 0
 
     // Added, the column is one that a mask of Silver reaches by its name.
-    write(target, batch(returns, 2), more, policy(), declared) shouldBe a[Appended]
+    write(target, batch(returns, 2), more, policy(), declared) shouldBe a[Written]
     read(target).select("email").where(col("id") === "2").head().getString(0) shouldBe
       "ann@example.com"
     rescuedIn(target) shouldBe Seq("1" -> null, "2" -> null)
@@ -1294,7 +1294,7 @@ final class BronzeWriterSpec
     )
 
     // Under add, the column of the table is written under the spelling of the table.
-    write(target, batch(returns, 2), rowsRead, parts = parts) shouldBe a[Appended]
+    write(target, batch(returns, 2), rowsRead, parts = parts) shouldBe a[Written]
     read(target).columns.toSeq.filterNot(_.startsWith("_")) shouldBe Seq("id", "amount", "note")
     read(target).select("id", "amount", "note").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", "10", null), Row("2", "20", null), Row("3", null, "late"))
@@ -1308,7 +1308,7 @@ final class BronzeWriterSpec
 
     val renamed = policy(renames = Map("cust_name" -> "customer"))
     write(target, batch(returns, 2), Seq("2" -> "bea").toDF("id", "cust_name"), renamed) shouldBe
-      Appended(1, conflicts = 0, rows = Some(1))
+      Written(1, conflicts = 0, rows = Some(1))
     read(target).select("id", "customer").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", "ann"), Row("2", "bea"))
   }
@@ -1321,7 +1321,7 @@ final class BronzeWriterSpec
     val first = Seq(("1", "x", "y", "z", "w")).toDF("id" +: names: _*)
     write(target, batch(returns, 1), first)
     val second = Seq(("2", "x2", "y2", "z2", "w2")).toDF("id" +: names: _*)
-    write(target, batch(returns, 2), second) shouldBe Appended(1, conflicts = 0, rows = Some(1))
+    write(target, batch(returns, 2), second) shouldBe Written(1, conflicts = 0, rows = Some(1))
 
     read(target).columns.toSeq.take(5) shouldBe "id" +: names
     read(target).orderBy("id").collect().map(row => (0 to 4).map(row.getString)).toSeq shouldBe
@@ -1400,7 +1400,7 @@ final class BronzeWriterSpec
     val target = table("bronze/shop/made-twice")
 
     val loser = whileWriting(target, batch(orders, 1), rows("o1" -> "1")) {
-      write(target, batch(returns, 1), rows("r1" -> "1")) shouldBe Appended(
+      write(target, batch(returns, 1), rows("r1" -> "1")) shouldBe Written(
         0,
         conflicts = 0,
         rows = Some(1)
@@ -1408,14 +1408,14 @@ final class BronzeWriterSpec
     }
 
     // The one that lost the making of the table wrote again, on the table that was there.
-    loser.value shouldBe Appended(1, conflicts = 1, rows = Some(1))
+    loser.value shouldBe Written(1, conflicts = 1, rows = Some(1))
     idsOf(target) shouldBe Seq("o1", "r1")
     (0L to 1L).map(entry(target.uri, _).complete) shouldBe Seq(true, true)
   }
 
   test("a batch that another writer of its sequence commits first is there, and is there once") {
     val target = table("bronze/shop/zombie")
-    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
@@ -1423,7 +1423,7 @@ final class BronzeWriterSpec
 
     // Two runs with batch 2: one that lost its lease and went on, and the one that took it.
     val late = whileWriting(target, batch(returns, 2), rows("2" -> "20")) {
-      write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Appended(
+      write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Written(
         1,
         conflicts = 0,
         rows = Some(1)
@@ -1439,7 +1439,7 @@ final class BronzeWriterSpec
     val target = table("bronze/shop/zombie-at-the-start")
 
     val late = whileWriting(target, batch(returns, 1), rows("1" -> "10")) {
-      write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
+      write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Written(
         0,
         conflicts = 0,
         rows = Some(1)
@@ -1453,7 +1453,7 @@ final class BronzeWriterSpec
 
   test("a sequence that another writer moves under a batch, without writing it, fails for good") {
     val target = table("bronze/shop/two-writers")
-    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Appended(
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
@@ -1462,7 +1462,7 @@ final class BronzeWriterSpec
     // Batch 3 is being written when batch 2 of the same sequence is committed: two writers of
     // one sequence, which is what a lease is there to prevent.
     val failed = whileWriting(target, batch(returns, 3), rows("3" -> "30")) {
-      write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Appended(
+      write(target, batch(returns, 2), rows("2" -> "20")) shouldBe Written(
         1,
         conflicts = 0,
         rows = Some(1)
@@ -1511,7 +1511,7 @@ final class BronzeWriterSpec
         )
       )
     )
-    widened shouldBe a[Appended]
+    widened shouldBe a[Written]
   }
 
   test("a column that another writer adds under a write is in its rows with nothing in it") {
@@ -1526,7 +1526,7 @@ final class BronzeWriterSpec
 
     // Shaped again against the table that the other left, once: the column is one that the
     // rows lack, which the policy leaves with nothing in it.
-    held.value shouldBe Appended(
+    held.value shouldBe Written(
       2,
       conflicts = 1,
       rows = Some(1),
@@ -1549,7 +1549,7 @@ final class BronzeWriterSpec
 
     // Shaped again against the table that the other left: the column is the table's now, and
     // nothing is rescued, nor is _rescued_data given to the table.
-    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    held.value shouldBe Written(2, conflicts = 1, rows = Some(1))
     read(target).columns should not contain "_rescued_data"
     read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", null), Row("2", "rescued at first"), Row("r1", "a note"))
@@ -1563,7 +1563,7 @@ final class BronzeWriterSpec
     }
 
     // Of a type narrower than its column now: cast, and no change (ADR-0025 §2).
-    held.value shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    held.value shouldBe Written(3, conflicts = 1, rows = Some(1))
     read(target).schema("v").dataType shouldBe LongType
     read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", 7L), Row("2", 8L), Row("r1", 9000000000L))
@@ -1606,7 +1606,7 @@ final class BronzeWriterSpec
       BatchWrite.Shaped(typed("2", "8", column.sql))
     }
 
-    result shouldBe Appended(3, conflicts = 1, rows = Some(1))
+    result shouldBe Written(3, conflicts = 1, rows = Some(1))
     against.toArray.toSeq shouldBe Seq("INT", "BIGINT")
     read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", 7L), Row("2", 8L), Row("r1", 9000000000L))
@@ -1693,7 +1693,7 @@ final class BronzeWriterSpec
     val held = shapedThen(target, second, rows("2" -> "20"))(notedByAnother(target))
 
     val missing = SchemaChange.Unchanged.copy(missing = Vector("note"))
-    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1), change = missing)
+    held.value shouldBe Written(2, conflicts = 1, rows = Some(1), change = missing)
     says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, missing).text
     // The commit names the version that its rows were shaped against the second time.
     entry(target.uri, 2).basedOn shouldBe Some(1L)
@@ -1708,7 +1708,7 @@ final class BronzeWriterSpec
     val notes = Seq(("2", "20", "rescued at first")).toDF("id", "amount", "note")
     val held = shapedThen(target, batch(orders, 2), notes, Rescue)(notedByAnother(target))
 
-    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    held.value shouldBe Written(2, conflicts = 1, rows = Some(1))
     read(target).columns should not contain "_rescued_data"
     read(target).select("id", "note").orderBy("id").collect().toSeq shouldBe
       Seq(Row("1", null), Row("2", "rescued at first"), Row("r1", "a note"))
@@ -1748,7 +1748,7 @@ final class BronzeWriterSpec
     }
 
     // The other's commit has no line of a change: the commit after it is taken at once.
-    held.value shouldBe Appended(2, conflicts = 0, rows = Some(1))
+    held.value shouldBe Written(2, conflicts = 0, rows = Some(1))
     entry(target.uri, 1).changesMetadata shouldBe Some(false)
     entry(target.uri, 2).basedOn shouldBe Some(0L)
   }
@@ -1786,7 +1786,7 @@ final class BronzeWriterSpec
       forgetWhatItChanged(target.uri, 1L)
     }
 
-    held.value shouldBe Appended(2, conflicts = 1, rows = Some(1))
+    held.value shouldBe Written(2, conflicts = 1, rows = Some(1))
     entry(target.uri, 2).basedOn shouldBe Some(1L)
     idsOf(target) shouldBe Seq("1", "2", "r1")
   }

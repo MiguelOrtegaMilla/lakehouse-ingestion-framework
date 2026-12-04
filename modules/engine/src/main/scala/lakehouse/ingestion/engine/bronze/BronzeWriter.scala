@@ -189,7 +189,7 @@ final class BronzeWriter(
         BatchWrite.Shaped(session.createDataFrame(java.util.List.of[Row](), columns))
       }
       written match {
-        case appended: BatchWrite.Appended =>
+        case appended: BatchWrite.Written =>
           log.info(
             s"${batch.id} read its source whole and found no row: its commit at version " +
               s"${appended.version} of ${table.uri} has its transaction alone, which says so"

@@ -1329,7 +1329,7 @@ final class IngestionService(
               s"changed of the table: ${change.summary}"
           )
       write match {
-        case BatchWrite.Appended(
+        case BatchWrite.Written(
               version,
               conflicts,
               rows,
