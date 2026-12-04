@@ -3,16 +3,19 @@ package lakehouse.ingestion.it.silver
 import java.net.URI
 import java.nio.file.{Files, Paths}
 
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
-import scala.util.Using
+import scala.util.{Try, Using}
 
 import lakehouse.ingestion.core.config.{ConnectorKind, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverSequence}
-import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
+import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
@@ -30,8 +33,16 @@ import org.scalatest.matchers.should.Matchers
  * table has, which is committed with nothing read. A batch that is stopped for the rows that it
  * sets apart stays planned, and staged. And what a batch that is no longer planned left there is
  * emptied before the next is planned.
+ *
+ * What is emptied is deleted, so a run that lost its lease empties nothing: its batch is left
+ * planned and staged for the run that has the lease, which finishes it.
  */
 final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+
+  // As any suite of runs has them, but for the test of a run that loses its lease, which is
+  // told so at its next renewal: twelve seconds there, renewed every four.
+  private var leases = LeaseTiming(2.minutes)
+  override protected def timing: LeaseTiming = leases
 
   private def staging(of: Source): TableLocation =
     locator.locate(Staging.table(of.id, Layer.Silver))
@@ -115,6 +126,69 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
 
     statuses(source) shouldBe Seq(1L -> "COMMITTED")
     silverRows(source).map(_._1) shouldBe Seq("1", "2")
+    emptyAndDeleted(source)
+  }
+
+  test("a run that lost its lease once its rows are in Silver deletes nothing that it staged") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    val lease = LeaseKey.of(source.id, Layer.Silver)
+    @volatile var taker = Option.empty[LeasedRun]
+    @volatile var stopped = Option.empty[Throwable]
+
+    leases = LeaseTiming(12.seconds)
+    val lost =
+      try
+        // With its rows in Silver, its lease runs out in the database and another run takes it,
+        // which finishes nothing and announces nothing to the LogStore: the epoch of the first
+        // is still the one in force for its tables, and nothing but the run itself keeps it from
+        // emptying its staging. It is told at its next renewal, in a job that would take a minute.
+        toSilver(
+          source,
+          hooks = hookAt(FaultPoint.AfterSilverCommit) { _ =>
+            asSuperuser { c =>
+              update(
+                c,
+                "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+                  "WHERE lease_key = ?",
+                lease.value
+              ) shouldBe 1: Unit
+            }
+            taker = Some(
+              LeasedRun
+                .open(
+                  database,
+                  starting(source, Layer.Silver),
+                  versionOf(source),
+                  timing,
+                  TakenAtItsWord
+                )
+                .value
+            )
+            val pace = Pace.fresh()
+            stopped = Try(
+              spark.sparkContext.parallelize(0 until 24000, 2).map(Pace.paced(pace, 5L)).count()
+            ).failed.toOption
+          }
+        )
+      finally leases = LeaseTiming(2.minutes)
+
+    stopped.value.getMessage should include(s"lost the lease of $lease")
+    val said = failed(lost)
+    said.failure shouldBe FailureClass.Transient
+    said.message should include(s"lost the lease of $lease")
+    // It let nothing go: the rows of its batch are staged as they were, in their files, by the
+    // one commit that staged them, and the batch is planned still, with its rows in Silver.
+    staged(source) shouldBe 2L
+    files(source) should not be empty
+    operations(source) shouldBe Seq("WRITE")
+    statuses(source) shouldBe Seq(1L -> "PLANNED")
+    silverRows(source).map(_._1) shouldBe Seq("1", "2")
+
+    // The run that has the lease lets it go, and the next one finishes the batch.
+    taker.value.finish(RunEnd.Failed(FailureClass.Transient, "stopped by the test")) shouldBe true
+    toSilver(source) shouldBe a[Outcome.RolledForward]
+    statuses(source) shouldBe Seq(1L -> "COMMITTED")
     emptyAndDeleted(source)
   }
 
