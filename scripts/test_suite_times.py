@@ -4,7 +4,7 @@ import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import suite_times
@@ -27,12 +27,18 @@ class SuiteTimesTest(unittest.TestCase):
         os.makedirs(self.one)
         os.makedirs(self.two)
 
-    def run_main(self, *directories, summary=None):
+    def run_main(self, *directories, summary=None, budget=None):
         env = {"GITHUB_STEP_SUMMARY": summary} if summary else {}
         out = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out):
-            code = suite_times.main(list(directories))
+            code = suite_times.main(list(directories), budget)
         return code, out.getvalue()
+
+    def refused(self, *given):
+        """The exit code of a command line that is not one, with what it says left unprinted."""
+        with self.assertRaises(SystemExit) as exit_, redirect_stderr(io.StringIO()):
+            suite_times.arguments(list(given))
+        return exit_.exception.code
 
     def test_the_suites_of_every_directory_the_longest_first(self):
         report(self.one, "a.FastSpec", 1.5, tests=3)
@@ -92,6 +98,48 @@ class SuiteTimesTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("no report of a suite", out)
         self.assertNotIn("::notice", out)
+
+    def test_suites_over_their_budget_are_a_warning_and_no_failure(self):
+        report(self.one, "a.FastSpec", 1.5)
+        report(self.one, "b.SlowSpec", 120.25)
+        code, out = self.run_main(self.one, budget=121.7)
+        self.assertEqual(code, 0)
+        printed = out.splitlines()
+        # After the notice, which is there as without a budget: the times are what it is read by.
+        self.assertTrue(printed[3].startswith("::notice title=Time of each suite::2 suites, 121.8 s"))
+        self.assertEqual(
+            printed[4],
+            "::warning title=Suites over their budget::2 suites took 121.8 s, more than the "
+            "121.7 s that they have: share the suites between the parts again, by the time of each",
+        )
+        self.assertEqual(len(printed), 5)
+
+    def test_suites_that_took_their_budget_or_less_are_no_warning(self):
+        report(self.one, "a.FastSpec", 1.5)
+        report(self.one, "b.SlowSpec", 120.25)
+        for budget in (121.75, 1200.0):
+            _, out = self.run_main(self.one, budget=budget)
+            self.assertNotIn("::warning", out)
+            self.assertEqual(len(out.splitlines()), 4)
+
+    def test_a_budget_and_no_report_is_no_warning(self):
+        code, out = self.run_main(self.one, budget=1.0)
+        self.assertEqual(code, 0)
+        self.assertNotIn("::warning", out)
+
+    def test_the_command_line_has_directories_and_may_have_a_budget(self):
+        self.assertEqual(suite_times.arguments(["one", "two"]), (["one", "two"], None))
+        self.assertEqual(suite_times.arguments(["--budget", "1200", "one"]), (["one"], 1200.0))
+        self.assertEqual(suite_times.arguments(["one", "--budget", "0.5"]), (["one"], 0.5))
+
+    def test_a_command_line_that_is_not_one_ends_in_2(self):
+        self.assertEqual(self.refused(), 2)
+        self.assertEqual(self.refused("--budget", "1200"), 2)
+        self.assertEqual(self.refused("--budget"), 2)
+        for budget in ("0", "-5", "many", "nan", "inf"):
+            self.assertEqual(self.refused("--budget", budget, "one"), 2, budget)
+        # No option by the start of its name, which a typo of another would be taken for.
+        self.assertEqual(self.refused("--bud", "1200", "one"), 2)
 
 
 if __name__ == "__main__":
