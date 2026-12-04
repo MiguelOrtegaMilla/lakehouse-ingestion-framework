@@ -72,9 +72,11 @@ final class SilverStaging(
    * @throws RunFailedException a permanent failure: a table that has the batch under another
    *   plan, or whose last commit is no longer that of the batch; and as `BatchWrite` fails
    */
-  def stage(table: TableLocation, batch: SilverBatch, plan: Json)(rows: => DataFrame): Staged = {
+  def stage(table: TableLocation, batch: BatchWrite.Batch, plan: Json)(
+      rows: => DataFrame
+  ): Staged = {
     val ofThePlan = fingerprintOf(plan)
-    writes.inPlaceOfAll(table, BatchWrite.Batch(batch.run, batch.source, batch.id), Properties)(
+    writes.inPlaceOfAll(table, batch, Properties)(
       BatchWrite.Shaped(rows, plan = Some(ofThePlan))
     ) match {
       case written: BatchWrite.Written => Staged(written.version, batch.run, byThisRun = true)
@@ -89,7 +91,7 @@ final class SilverStaging(
   /** What a run before this one staged of a batch, if it is still what the table has. */
   private def found(
       table: TableLocation,
-      batch: SilverBatch,
+      batch: BatchWrite.Batch,
       version: Long,
       ofThePlan: String
   ): Staged = {
@@ -175,12 +177,17 @@ final class SilverStaging(
       .collectFirst { case info: CommitInfo => info.userMetadata }
       .flatten
 
-  private def unusable(table: TableLocation, batch: SilverBatch, why: String): RunFailedException =
+  private def unusable(
+      table: TableLocation,
+      batch: BatchWrite.Batch,
+      why: String
+  ): RunFailedException =
     RunFailedException.permanent(
       s"the rows that ${batch.id} staged at ${table.uri} cannot be used: $why. Nothing was " +
-        "written, and the batch stays planned. The way on is to give it up (abandon-batch " +
-        "--layer silver, with its number), which empties the table: the next run plans what " +
-        "Bronze has again"
+        "written, and the batch stays planned. It is so where a command that gives the batch " +
+        "up emptied the table and did not get to say that the batch is given up. Give it up " +
+        "(abandon-batch --layer silver, with its number), again if it was given up before: " +
+        "the next run plans what Bronze has again"
     )
 }
 

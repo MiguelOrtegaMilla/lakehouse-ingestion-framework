@@ -799,12 +799,11 @@ final class SilverChangesSpec
       )
     val schema = SilverSchema.of(hidden, ofBronze(images)).value
 
-    val seen = SilverChanges.seenIn(
-      images,
-      hidden.id,
-      schema,
-      Some(masks),
-      taken(1L -> 3L, 2L -> 5L).value
+    val snapshots = taken(1L -> 3L, 2L -> 5L)
+    val seen = SilverChanges.seenOf(
+      SilverChanges.pass(images, Version, hidden.id, schema, Some(masks), snapshots),
+      schema.keyNames,
+      snapshots.value
     )
 
     seen.columns.toSeq shouldBe

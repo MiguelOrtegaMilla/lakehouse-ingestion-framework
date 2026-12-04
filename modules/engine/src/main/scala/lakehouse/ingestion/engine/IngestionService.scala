@@ -925,6 +925,8 @@ final class IngestionService(
 
     /** Plans the next batch of the source, and ingests it. */
     private def planNext(): Outcome = {
+      // No batch is planned: nothing that one kept of its rows is of a batch any more.
+      sequence.beforeItsPlan(LayerSequence.Run(spark, commits))
       val state = database.run(SourceStates.find(_, source.id, start.layer))
       val context = PlanContext(clock.instant(), state.flatMap(_.watermark), leased, horizon)
       bound.plan(context) match {
@@ -991,6 +993,8 @@ final class IngestionService(
       // This run read nothing, which it knows. What the batch wrote, and what of it was
       // rejected, were counted by the run that did, if it got to say so: not by this one.
       val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
+      // And what the run that wrote it kept of its rows, and did not get to let go.
+      sequence.afterItsRows(LayerSequence.Run(spark, commits))
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
@@ -1050,7 +1054,8 @@ final class IngestionService(
       val context = ReadContext(
         spark,
         verify = () => leased.verify(),
-        pause = wait => retried.pause(wait, leased.lost.isEmpty && !leased.ending): Unit
+        pause = wait => retried.pause(wait, leased.lost.isEmpty && !leased.ending): Unit,
+        batch = Some(ReadContext.Batch(start.id, batch.id, commits))
       )
       val read =
         try Right(bound.read(batch.plan, context))
@@ -1252,6 +1257,11 @@ final class IngestionService(
           if (rows > 0)
             Some(writeOf(batch, counted = Some(rows))(sequence.write(rowsOf(batch, readAt, read))))
           else ofNoRows(batch, readAt, read)
+        // The rows are in their table: what the sequence kept of them while it wrote is let
+        // go, under the lease, before the batch is committed. A run that dies from here on
+        // leaves a batch that its table has, which is committed with nothing read.
+        leased.verify()
+        overItsRows(sequence.afterItsRows(LayerSequence.Run(spark, commits)))
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))

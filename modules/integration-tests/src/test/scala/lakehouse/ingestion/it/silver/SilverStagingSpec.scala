@@ -1,7 +1,6 @@
 package lakehouse.ingestion.it.silver
 
 import java.nio.file.{Files, Path => LocalPath}
-import java.time.Instant
 import java.util.UUID
 
 import scala.jdk.CollectionConverters._
@@ -10,9 +9,9 @@ import scala.util.Using
 import io.circe.Json
 import lakehouse.ingestion.core.config.{PathTableLocator, RootUri, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.delta.{DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.silver.{SilverBatch, SilverStaging}
+import lakehouse.ingestion.engine.silver.SilverStaging
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
@@ -45,22 +44,23 @@ final class SilverStagingSpec
   private lazy val lake = new Lake(root, spark.sessionState.newHadoopConf())
   private lazy val delta = new DeltaTableTransactions(spark)
 
-  private val writtenAt = Instant.parse("2026-12-04T10:15:30.123456Z")
-
   /** A source of its own, and where its staging is. */
   private def source(): (SourceId, TableLocation) = {
     val id = SourceId.parse(s"shop.orders_${UUID.randomUUID().toString.take(8)}").value
     id -> locator.locate(Staging.table(id, Layer.Silver))
   }
 
-  private def batch(of: SourceId, seq: Long, run: RunId = RunId.generate()): SilverBatch =
-    SilverBatch(run, of, BatchId(TxnAppId.of(of, Layer.Silver), BatchSeq.of(seq).value), writtenAt)
+  private def batch(of: SourceId, seq: Long, run: RunId = RunId.generate()): BatchWrite.Batch =
+    BatchWrite.Batch(run, of, BatchId(TxnAppId.of(of, Layer.Silver), BatchSeq.of(seq).value))
 
   private def plan(to: Long): Json =
     Json.obj("kind" -> Json.fromString("rebuild"), "to" -> Json.fromLong(to))
 
   /** The staging as the run of a batch has it: with no epoch, unless a test gives it one. */
-  private def stagingOf(batch: SilverBatch, epoch: Option[WriterEpoch] = None): SilverStaging =
+  private def stagingOf(
+      batch: BatchWrite.Batch,
+      epoch: Option[WriterEpoch] = None
+  ): SilverStaging =
     new SilverStaging(
       spark,
       lake,
@@ -184,7 +184,8 @@ final class SilverStagingSpec
     val again = batch(orders, 1)
     val refused = refusal(stagingOf(again).stage(table, again, plan(7))(neverAsked))
     refused.getMessage should include("something was written to it since")
-    refused.getMessage should include("abandon-batch --layer silver")
+    // What an abandon-batch that emptied the table and died leaves: it is to be run again.
+    refused.getMessage should include("abandon-batch --layer silver, with its number), again")
   }
 
   test("a run whose epoch a later one replaced stages nothing, and empties nothing") {
