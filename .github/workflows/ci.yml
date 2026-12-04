@@ -107,7 +107,10 @@ jobs:
       # not by the times of one build: the same suites, of the same commit, take from a quarter
       # to two fifths longer on some runners than on others, and a job gets one or the other. By
       # those times no part takes more than 19 of the 30 minutes of its job; and the sixth, which
-      # is the one that grows with a suite that nobody lists, is the lightest.
+      # is the one that grows with a suite that nobody lists, is the lightest. The step that
+      # publishes the times warns when the suites of a part took more than their budget, and the
+      # parts are then shared again: a part that is cut at the time of its job ends as
+      # cancelled, as a build that a push replaces does, and is not seen.
       #
       # The third and the fourth are of Silver (P10.11): the matrix of faults of a run into
       # Silver, which is the longest suite, with its ledger and the runs into Bronze killed with
@@ -184,9 +187,11 @@ jobs:
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
+      # The budget of a part: 20 minutes of suites. The heaviest takes about 16 on a slower
+      # runner, and a job is cut at about 26, with what it takes to set up and to compile.
       - name: Time of each suite
         if: always()
-        run: python3 -I scripts/suite_times.py modules/*/target/test-reports
+        run: python3 -I scripts/suite_times.py --budget 1200 modules/*/target/test-reports
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
