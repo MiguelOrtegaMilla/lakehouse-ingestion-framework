@@ -27,7 +27,7 @@ import org.apache.spark.sql.{Column => SparkColumn, DataFrame}
  *  - '''A type narrower than that of the table''' is cast to it, with every value kept.
  *  - '''A type wider''' widens the table (`SchemaDecision.widens`, the widenings that the engine
  *    makes in Bronze), leaf by leaf within a struct, with type widening turned on first where the
- *    table does not have it (`BatchAppend`, ADR-0025 §4). Only a rebuild meets one: a range of
+ *    table does not have it (`BatchWrite`, ADR-0025 §4). Only a rebuild meets one: a range of
  *    Bronze within which a column was widened is not read as change data (§2).
  *  - '''Any other type is refused''', for good, with both types: a change of kind, as a struct
  *    where the table has a number, and a change of the key of a map that is no widening, a field

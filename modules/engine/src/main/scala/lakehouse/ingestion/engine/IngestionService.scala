@@ -39,7 +39,7 @@ import lakehouse.ingestion.engine.control.{
   ProcessedFiles,
   SourceStates
 }
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, SchemaChange}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, SchemaChange}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
@@ -1272,7 +1272,7 @@ final class IngestionService(
      * @param counted as for `written`
      */
     private def writeOf(batch: PlannedBatch, counted: Option[Long])(
-        write: => BatchAppend.Result
+        write: => BatchWrite.Result
     ): Written = {
       leased.verify()
       val done = this.written(table, batch, counted)(overItsRows(write))
@@ -1319,7 +1319,7 @@ final class IngestionService(
      *   did: the commit is held to it, and a difference is said
      */
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
-        write: => BatchAppend.Result
+        write: => BatchWrite.Result
     ): Written = {
       // What the rows changed of the table, as their commit records it (ADR-0025 §11).
       def recorded(change: SchemaChange, version: Long): Unit =
@@ -1329,7 +1329,7 @@ final class IngestionService(
               s"changed of the table: ${change.summary}"
           )
       write match {
-        case BatchAppend.Appended(
+        case BatchWrite.Appended(
               version,
               conflicts,
               rows,
@@ -1368,7 +1368,7 @@ final class IngestionService(
         // to that count. A merge is given, besides the changes, the rows of the table that the
         // last snapshot of a full load does not have, which it reads and marks (ADR-0028 §8):
         // they are the rows that the commit says it was given and the run did not count.
-        case BatchAppend.Merged(version, conflicts, rows, change, rowsGiven) =>
+        case BatchWrite.Merged(version, conflicts, rows, change, rowsGiven) =>
           recorded(change, version)
           rows match {
             case None =>
@@ -1408,7 +1408,7 @@ final class IngestionService(
         // The merge of a reconciliation (ADR-0028 §8): what its commit counts is the rows that
         // it marked or brought back, which the write said before it made it. The run counted
         // the keys that it read, and the commit is not held to that count.
-        case BatchAppend.Reconciled(version, conflicts, rows) =>
+        case BatchWrite.Reconciled(version, conflicts, rows) =>
           if (rows.isEmpty)
             log.warn(
               s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
@@ -1417,7 +1417,7 @@ final class IngestionService(
             )
           Written(Some(version), byThisRun = true, conflicts, rows)
         // A run before this one wrote it: the quarantine of a batch that is run again.
-        case BatchAppend.AlreadyThere(version) =>
+        case BatchWrite.AlreadyThere(version) =>
           if (version.isEmpty)
             log.warn(
               s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
@@ -1628,7 +1628,7 @@ object IngestionService {
         schema: SchemaChange,
         typeWideningTurnedOn: Boolean,
         changeDataTurnedOn: Boolean = false,
-        repartitioned: Option[BatchAppend.Repartitioned] = None
+        repartitioned: Option[BatchWrite.Repartitioned] = None
     ) {
       def isEmpty: Boolean =
         schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn && repartitioned.isEmpty

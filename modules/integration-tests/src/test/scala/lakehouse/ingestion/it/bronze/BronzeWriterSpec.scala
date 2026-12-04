@@ -31,9 +31,9 @@ import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer,
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
 import lakehouse.ingestion.engine.delta.{
-  BatchAppend,
+  BatchWrite,
   CommitMetadata,
   DeltaTableTransactions,
   Lake,
@@ -107,7 +107,7 @@ final class BronzeWriterSpec
       policy: SchemaPolicy = SchemaPolicy.Default,
       declared: Map[String, ColumnSpec] = Map.empty,
       parts: Vector[Part] = Vector.empty
-  ): BatchAppend.Result =
+  ): BatchWrite.Result =
     writerOf(batch).write(table, batch, rows, policy, declared, parts)
 
   /** Rows as a read of text gives them: every column a string. */
@@ -1331,10 +1331,10 @@ final class BronzeWriterSpec
   test("a write that Delta refuses for a feature that its table does not have is permanent") {
     val target = table("bronze/shop/feature")
     val first = batch(orders, 1)
-    val appends = new BatchAppend(lake, delta, CommitContext.forRun(first.run.uuid))
+    val appends = new BatchWrite(lake, delta, CommitContext.forRun(first.run.uuid))
     appends.append(
       target,
-      BatchAppend.Written(first.run, orders, first.id),
+      BatchWrite.Batch(first.run, orders, first.id),
       spark.sql("SELECT DATE'2026-11-28' AS day"),
       Map("delta.enableTypeWidening" -> "true")
     )
@@ -1347,10 +1347,10 @@ final class BronzeWriterSpec
     val refused = refusal(
       appends.appendShaped(
         target,
-        BatchAppend.Written(first.run, orders, batch(orders, 2, first.run).id),
+        BatchWrite.Batch(first.run, orders, batch(orders, 2, first.run).id),
         Map.empty
       )(_ =>
-        BatchAppend.Shaped(
+        BatchWrite.Shaped(
           spark.sql("SELECT TIMESTAMP_NTZ'2026-11-28 10:00:00' AS day"),
           widened
         )
@@ -1377,7 +1377,7 @@ final class BronzeWriterSpec
       policy: SchemaPolicy = SchemaPolicy.Default
   )(
       meanwhile: => Any
-  ): Either[Throwable, BatchAppend.Result] = {
+  ): Either[Throwable, BatchWrite.Result] = {
     val gate = Gate.close()
     val thread = Executors.newSingleThreadExecutor()
     try {
@@ -1499,12 +1499,12 @@ final class BronzeWriterSpec
   /** Another source of the table, which widens its column `v` to a long with a row of its own. */
   private def widenedByAnother(target: TableLocation): Assertion = {
     val other = batch(returns, 1)
-    val widened = new BatchAppend(lake, delta, CommitContext.forRun(other.run.uuid)).appendShaped(
+    val widened = new BatchWrite(lake, delta, CommitContext.forRun(other.run.uuid)).appendShaped(
       target,
-      BatchAppend.Written(other.run, returns, other.id),
+      BatchWrite.Batch(other.run, returns, other.id),
       Map.empty
     )(_ =>
-      BatchAppend.Shaped(
+      BatchWrite.Shaped(
         typed("r1", "9000000000", "BIGINT"),
         SchemaChange.Unchanged.copy(widened =
           Vector(SchemaChange.Widening("v", IntegerType, LongType))
@@ -1595,15 +1595,15 @@ final class BronzeWriterSpec
     val target = ofInts("bronze/shop/widened-between")
     val ours = batch(orders, 2)
     val against = new java.util.concurrent.ConcurrentLinkedQueue[String]
-    val result = new BatchAppend(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
+    val result = new BatchWrite(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
       target,
-      BatchAppend.Written(ours.run, orders, ours.id),
+      BatchWrite.Batch(ours.run, orders, ours.id),
       Map.empty
     ) { schema =>
       val column = schema.value("v").dataType
       against.add(column.sql)
       if (against.size == 1) widenedByAnother(target) else succeed
-      BatchAppend.Shaped(typed("2", "8", column.sql))
+      BatchWrite.Shaped(typed("2", "8", column.sql))
     }
 
     result shouldBe Appended(3, conflicts = 1, rows = Some(1))
@@ -1617,14 +1617,14 @@ final class BronzeWriterSpec
     val ours = batch(orders, 2)
     var shapes = 0
     val refused = refusal(
-      new BatchAppend(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
+      new BatchWrite(lake, delta, CommitContext.forRun(ours.run.uuid)).appendShaped(
         target,
-        BatchAppend.Written(ours.run, orders, ours.id),
+        BatchWrite.Batch(ours.run, orders, ours.id),
         Map.empty
       ) { _ =>
         shapes += 1
         // A long for a column of an int, with nothing said to change the table.
-        BatchAppend.Shaped(typed("2", "9000000000", "BIGINT"))
+        BatchWrite.Shaped(typed("2", "9000000000", "BIGINT"))
       }
     )
     refused.failure shouldBe FailureClass.Permanent
@@ -1646,7 +1646,7 @@ final class BronzeWriterSpec
       held: BronzeBatch,
       heldRows: DataFrame,
       policy: SchemaPolicy = SchemaPolicy.Default
-  )(meanwhile: => Any): Either[Throwable, BatchAppend.Result] = {
+  )(meanwhile: => Any): Either[Throwable, BatchWrite.Result] = {
     var shapes = 0
     val writer = new BronzeWriter(
       lake,
@@ -1661,7 +1661,7 @@ final class BronzeWriterSpec
   }
 
   /** Another source of the table, whose rows have a column `note` that the table does not. */
-  private def notedByAnother(target: TableLocation): BatchAppend.Result = {
+  private def notedByAnother(target: TableLocation): BatchWrite.Result = {
     val session = spark
     import session.implicits._
     write(target, batch(returns, 1), Seq(("r1", "5", "a note")).toDF("id", "amount", "note"))

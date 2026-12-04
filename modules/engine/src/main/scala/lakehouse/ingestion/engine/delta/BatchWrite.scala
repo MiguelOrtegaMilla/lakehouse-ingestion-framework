@@ -113,13 +113,13 @@ import org.slf4j.LoggerFactory
  * @param afterShape what a test does once the rows of an attempt are shaped, before the write
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
  */
-final class BatchAppend(
+final class BatchWrite(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => ()
 ) {
-  import BatchAppend._
+  import BatchWrite._
 
   /**
    * Appends rows that are the same whatever the table is, and change nothing of it: those of a
@@ -133,7 +133,7 @@ final class BatchAppend(
    */
   def append(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       rows: DataFrame,
       properties: Map[String, String] = Map.empty
   ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = false)(_ => Shaped(rows))
@@ -157,7 +157,7 @@ final class BatchAppend(
    */
   def appendShaped(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       properties: Map[String, String],
       changeData: Boolean = false
   )(
@@ -180,7 +180,7 @@ final class BatchAppend(
    */
   def inPlaceOfItsSource(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       partitionBy: Seq[String],
       properties: Map[String, String] = Map.empty
   )(shape: Option[TableShape] => Shaped): Result =
@@ -209,7 +209,7 @@ final class BatchAppend(
    */
   def inPlaceOfTheTable(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       partitionBy: Seq[String],
       refusal: String
   )(shape: Option[TableShape] => Shaped): Result =
@@ -233,7 +233,7 @@ final class BatchAppend(
    * @throws IllegalStateException for rows that widen a column of the table, which no merge
    *   does, and for a session that names a transaction already
    */
-  def merged(table: TableLocation, batch: Written, how: Merge)(
+  def merged(table: TableLocation, batch: Batch, how: Merge)(
       shape: Option[StructType] => Shaped
   ): Result =
     writeOf(table, batch, Map.empty, shapedAgainstTheTable = true, Way.ByMerge(how)) { now =>
@@ -255,7 +255,7 @@ final class BatchAppend(
    */
   private def writeOf(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
       way: Way = Way.Append,
@@ -289,7 +289,7 @@ final class BatchAppend(
   @tailrec
   private def attempts(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shape: Option[TableShape] => Shaped,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
@@ -501,7 +501,7 @@ final class BatchAppend(
    */
   private def changeDataFor(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       shape: TableShape
   ): Turning = {
@@ -559,7 +559,7 @@ final class BatchAppend(
    */
   private def guarded(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       whole: Way.Whole
   ): DataFrame = {
@@ -586,7 +586,7 @@ final class BatchAppend(
    */
   private def repartitionFor(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       whole: Way.Whole,
       shaped: Shaped,
       shape: TableShape
@@ -635,7 +635,7 @@ final class BatchAppend(
    */
   private def typeWideningFor(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       shape: TableShape
   ): Turning = shape.typeWidening match {
@@ -701,7 +701,7 @@ final class BatchAppend(
    */
   private def attempt(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       against: Option[StructType],
       base: Option[Long],
@@ -810,7 +810,7 @@ final class BatchAppend(
    *
    * @throws IllegalStateException for a session that has one of the settings already
    */
-  private def merge(table: TableLocation, batch: Written, shaped: Shaped, how: Merge): Unit = {
+  private def merge(table: TableLocation, batch: Batch, shaped: Shaped, how: Merge): Unit = {
     val session = shaped.rows.sparkSession
     def ofTheTable(name: String): Column = col(s"${Merge.Table}.${quoted(name)}")
     def ofTheRows(name: String): Column = col(s"${Merge.Given}.${quoted(name)}")
@@ -849,9 +849,9 @@ final class BatchAppend(
   }
 }
 
-object BatchAppend {
+object BatchWrite {
 
-  private val log = LoggerFactory.getLogger(classOf[BatchAppend])
+  private val log = LoggerFactory.getLogger(classOf[BatchWrite])
 
   /** What the name of a property of a table of Delta starts with. */
   val TableProperty = "delta."
@@ -861,7 +861,7 @@ object BatchAppend {
    *
    * @param run the attempt that writes it, which need not be the run that planned it
    */
-  final case class Written(run: RunId, source: SourceId, id: BatchId)
+  final case class Batch(run: RunId, source: SourceId, id: BatchId)
 
   /**
    * How rows are merged into those that a table has of their source.

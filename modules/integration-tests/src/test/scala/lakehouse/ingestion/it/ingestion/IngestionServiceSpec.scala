@@ -22,7 +22,7 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.{BatchAppend, CommitMetadata, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
@@ -1152,7 +1152,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         orders.schema,
         orders.columns,
         Vector.empty
-      ) shouldBe BatchAppend.Appended(0, conflicts = 0, rows = Some(1))
+      ) shouldBe BatchWrite.Appended(0, conflicts = 0, rows = Some(1))
       drop(orders, "a.csv", "id\n10\n11\n", at = Now.minusSeconds(1800)): Unit
     })
 

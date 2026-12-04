@@ -21,9 +21,9 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.Failures
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Merged, Reconciled}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Merged, Reconciled}
 import lakehouse.ingestion.engine.delta.{
-  BatchAppend,
+  BatchWrite,
   CommitMetadata,
   DeltaTableTransactions,
   Lake,
@@ -123,7 +123,7 @@ final class SilverMergeSpec
   ): SilverBatch = {
     val first = batch(source, 1, at = madeAt)
     writerOf(first).rebuild(target, first, rows, partitionBy, sharing(source)) shouldBe
-      a[BatchAppend.Appended]
+      a[BatchWrite.Appended]
     first
   }
 
@@ -139,7 +139,7 @@ final class SilverMergeSpec
       batch: SilverBatch,
       changes: DataFrame,
       keys: Seq[String] = Keys
-  ): BatchAppend.Result = writerOf(batch).merge(target, batch, changes, keys)
+  ): BatchWrite.Result = writerOf(batch).merge(target, batch, changes, keys)
 
   private def read(table: TableLocation): DataFrame = spark.read.format("delta").load(table.uri)
 
@@ -212,7 +212,7 @@ final class SilverMergeSpec
 
   private def refusal(body: => Any): RunFailedException = intercept[RunFailedException](body)
 
-  private def merged(result: BatchAppend.Result): Merged = result match {
+  private def merged(result: BatchWrite.Result): Merged = result match {
     case done: Merged => done
     case other => fail(s"the batch was not merged by this write: $other")
   }
@@ -346,19 +346,19 @@ final class SilverMergeSpec
     val target = table("silver/shop/named-as-the-merge")
     def named(rows: Change*): DataFrame =
       changes(orders, rows: _*)
-        .withColumnRenamed("order_id", BatchAppend.Merge.Given)
-        .withColumnRenamed("amount", BatchAppend.Merge.Table)
+        .withColumnRenamed("order_id", BatchWrite.Merge.Given)
+        .withColumnRenamed("amount", BatchWrite.Merge.Table)
     rebuild(target, orders, named(Change(1, "10", None, 1), Change(2, "20", None, 1))): Unit
 
     merge(
       target,
       batch(orders, 2),
       named(Change(2, "21", None, 2), Change(3, "30", None, 2)),
-      keys = Seq(BatchAppend.Merge.Given)
+      keys = Seq(BatchWrite.Merge.Given)
     ) shouldBe Merged(1L, 0, Some(2L), rowsGiven = Some(2L))
 
     read(target)
-      .select(BatchAppend.Merge.Given, BatchAppend.Merge.Table)
+      .select(BatchWrite.Merge.Given, BatchWrite.Merge.Table)
       .collect()
       .toSeq
       .map(row => row.getLong(0) -> row.getString(1))
@@ -544,7 +544,7 @@ final class SilverMergeSpec
   }
 
   /** A batch of returns, merged by a run of its own in a session of its own. */
-  private def mergeOfReturns(target: TableLocation, rows: Change*): BatchAppend.Result = {
+  private def mergeOfReturns(target: TableLocation, rows: Change*): BatchWrite.Result = {
     val session = spark.newSession()
     val theirs = batch(returns, 2)
     new SilverWriter(
@@ -571,7 +571,7 @@ final class SilverMergeSpec
       keys: DataFrame,
       asOf: Instant = SaidAt,
       names: Seq[String] = Keys
-  ): BatchAppend.Result = writerOf(batch).reconcile(target, batch, keys, names, asOf, Margin)
+  ): BatchWrite.Result = writerOf(batch).reconcile(target, batch, keys, names, asOf, Margin)
 
   test("a row whose key the source does not have is marked, as of its clock less the margin") {
     val target = made(
@@ -776,7 +776,7 @@ final class SilverMergeSpec
       Change(9, "new", Some(At), 9)
     )
     writerOf(third).rebuild(target, third, ofBronze, BySource, sharing(orders), Some(Keys)) shouldBe
-      a[BatchAppend.Appended]
+      a[BatchWrite.Appended]
 
     val kept = keptOf(target)
     kept.keySet shouldBe Set(1L, 2L, 3L, 5L, 6L, 7L, 8L, 9L)

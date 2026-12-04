@@ -18,8 +18,8 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore.CommitContext
@@ -84,7 +84,7 @@ final class BronzeChangeDataSpec
       withSilver: Boolean,
       policy: SchemaPolicy = SchemaPolicy.Default,
       afterShape: () => Unit = () => ()
-  ): BatchAppend.Result =
+  ): BatchWrite.Result =
     new BronzeWriter(lake, delta, CommitContext.forRun(batch.run.uuid), afterShape)
       .write(target, batch, rows, policy, Map.empty, Vector.empty, changeData = withSilver)
 
@@ -300,7 +300,7 @@ final class BronzeChangeDataSpec
    */
   private def whileWriting(target: TableLocation, held: BronzeBatch, heldRows: DataFrame)(
       meanwhile: => Any
-  ): Either[Throwable, BatchAppend.Result] = {
+  ): Either[Throwable, BatchWrite.Result] = {
     val gate = Gate.close()
     val thread = Executors.newSingleThreadExecutor()
     try {
@@ -411,7 +411,7 @@ final class BronzeChangeDataSpec
     rows(values: _*).withColumn(name, lit("insert"))
 
   /** Where a write committed its batch, after how many conflicts, and what it turned on. */
-  private def committed(result: BatchAppend.Result): (Long, Int, Boolean) = result match {
+  private def committed(result: BatchWrite.Result): (Long, Int, Boolean) = result match {
     case done: Appended => (done.version, done.conflicts, done.changeDataTurnedOn)
     case other => fail(s"the batch was not written by this write: $other")
   }

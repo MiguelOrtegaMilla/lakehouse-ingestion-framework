@@ -17,7 +17,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control.{Layer, RunKind}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions.{col, count, lit, when}
@@ -46,7 +46,7 @@ final class SilverSequence private (
 
   override def writesNoRows(plan: Json): Boolean = true
 
-  override def writeNoRows(rows: LayerSequence.Rows): Option[BatchAppend.Result] = Some(write(rows))
+  override def writeNoRows(rows: LayerSequence.Rows): Option[BatchWrite.Result] = Some(write(rows))
 
   override val afterItsCommit: FaultPoint = FaultPoint.AfterSilverCommit
 
@@ -60,7 +60,7 @@ final class SilverSequence private (
       "(abandon-batch --layer silver): the next run makes the rows of the source again from " +
       "all that Bronze has, under the new configuration, which later runs are compared with"
 
-  override def write(rows: LayerSequence.Rows): BatchAppend.Result = {
+  override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
     val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession

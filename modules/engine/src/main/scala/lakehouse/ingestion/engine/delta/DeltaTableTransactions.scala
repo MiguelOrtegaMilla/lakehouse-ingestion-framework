@@ -318,11 +318,11 @@ object DeltaTableTransactions {
    * that is no whole number is none as well, and is never read as another.
    *
    * A write that added no file put no row there, and its commit counts no rows: rows in place
-   * of those of a source, where there are none (`BatchAppend.inPlaceOfItsSource`). It says so by
+   * of those of a source, where there are none (`BatchWrite.inPlaceOfItsSource`). It says so by
    * its files.
    *
    * A commit that counts the rows that it added and those that it changed is that of a `MERGE`,
-   * and they are what it put in the table (`BatchAppend.merged`): none, for one that changed
+   * and they are what it put in the table (`BatchWrite.merged`): none, for one that changed
    * nothing.
    */
   private def rows(actions: Seq[Action]): Option[Long] = {
