@@ -94,6 +94,8 @@ object LocalSparkSuite {
     "spark.databricks.delta.allFilesInCrc.enabled" -> "false",
     // And what a batch keeps of a read, on the local disk of Spark, compressed.
     "spark.rdd.compress" -> "true",
+    // And what a VACUUM is about to delete, said in the log of its table first.
+    "spark.databricks.delta.vacuum.logging.enabled" -> "true",
     "spark.sql.warehouse.dir" -> dir.resolve("warehouse").toString
   )
 

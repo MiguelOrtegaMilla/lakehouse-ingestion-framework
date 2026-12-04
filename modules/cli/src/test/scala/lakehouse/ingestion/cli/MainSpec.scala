@@ -1332,6 +1332,7 @@ final class MainSpec
     engine("spark.sql.legacy.javaCharsets") shouldBe "true"
     engine("spark.databricks.delta.allFilesInCrc.enabled") shouldBe "false"
     engine("spark.rdd.compress") shouldBe "true"
+    engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     // What a value of Silver is typed in: as Spark has both by default.

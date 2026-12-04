@@ -27,6 +27,8 @@ import org.apache.spark.sql.delta.DeltaLog
  *    table is logged with values of its rows (`Profile.EngineSpark.FilesInChecksum`);
  *  - what a batch keeps of the rows of a read, on the local disk of Spark, compressed
  *    (`Profile.EngineSpark.RddCompress`);
+ *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
+ *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`);
  *  - `PostgresLogStore` for the scheme of the lake, so that every commit to a table of the lake
  *    is coordinated (ADR-0004);
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
@@ -106,6 +108,7 @@ object RunSession {
       Profile.EngineSpark.TimestampType -> "TIMESTAMP_LTZ",
       Profile.EngineSpark.FilesInChecksum -> "false",
       Profile.EngineSpark.RddCompress -> "true",
+      Profile.EngineSpark.VacuumLogged -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>
       s"spark.hadoop.$key" -> value
