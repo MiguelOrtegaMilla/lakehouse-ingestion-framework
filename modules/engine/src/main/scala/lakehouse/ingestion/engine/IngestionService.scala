@@ -926,7 +926,7 @@ final class IngestionService(
     /** Plans the next batch of the source, and ingests it. */
     private def planNext(): Outcome = {
       // No batch is planned: nothing that one kept of its rows is of a batch any more.
-      sequence.beforeItsPlan(LayerSequence.Run(spark, commits))
+      sequence.beforeItsPlan(asItsRun)
       val state = database.run(SourceStates.find(_, source.id, start.layer))
       val context = PlanContext(clock.instant(), state.flatMap(_.watermark), leased, horizon)
       bound.plan(context) match {
@@ -994,7 +994,7 @@ final class IngestionService(
       // rejected, were counted by the run that did, if it got to say so: not by this one.
       val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
       // And what the run that wrote it kept of its rows, and did not get to let go.
-      sequence.afterItsRows(LayerSequence.Run(spark, commits))
+      sequence.afterItsRows(asItsRun)
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
@@ -1147,6 +1147,10 @@ final class IngestionService(
         case NonFatal(failed) => throw bound.failure(failed).getOrElse(failed)
       }
 
+    /** This run, for what its sequence does of its own beside its batches. */
+    private def asItsRun: LayerSequence.Run =
+      LayerSequence.Run(spark, commits, () => leased.verify())
+
     /**
      * The commit of a batch that is written: step 7.
      *
@@ -1259,9 +1263,11 @@ final class IngestionService(
           else ofNoRows(batch, readAt, read)
         // The rows are in their table: what the sequence kept of them while it wrote is let
         // go, under the lease, before the batch is committed. A run that dies from here on
-        // leaves a batch that its table has, which is committed with nothing read.
-        leased.verify()
-        overItsRows(sequence.afterItsRows(LayerSequence.Run(spark, commits)))
+        // leaves a batch that its table has, which is committed with nothing read. The lease
+        // is not asked for here: a sequence that deletes what it kept asks, and one that kept
+        // nothing leaves the batch to its commit, which a run whose count ran out still makes
+        // if the control plane has its lease as its own.
+        overItsRows(sequence.afterItsRows(asItsRun))
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))

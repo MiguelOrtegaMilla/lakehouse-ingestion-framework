@@ -308,12 +308,22 @@ final class BronzeAsSource(
    * Empties the staging of the source, where a batch left something in it: once its rows are in
    * the table of Silver, and for what a batch that is no longer planned left.
    *
+   * What is emptied is deleted, so the run is asked for its lease first, and only where there is
+   * something to empty: the LogStore refuses the commits of a run whose epoch another replaced,
+   * and nobody but the run knows that its own count ran out.
+   *
+   * @param verify stops a run that has lost its lease
    * @return whether there was something to empty
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease,
+   *   with the staging as it was
    */
-  def emptied(spark: SparkSession, commits: CommitContext): Boolean =
+  def emptied(spark: SparkSession, commits: CommitContext, verify: () => Unit): Boolean =
     staging.exists { where =>
       val kept = new SilverStaging(spark, where.lake, tables, commits)
-      kept.holdsSomething(where.table) && kept.clear(where.table)
+      kept.holdsSomething(where.table) && {
+        verify()
+        kept.clear(where.table)
+      }
     }
 
   /**

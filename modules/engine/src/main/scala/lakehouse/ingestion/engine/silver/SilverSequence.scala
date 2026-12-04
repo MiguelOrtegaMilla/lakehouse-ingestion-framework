@@ -60,13 +60,16 @@ final class SilverSequence private (
       "(abandon-batch --layer silver): the next run makes the rows of the source again from " +
       "all that Bronze has, under the new configuration, which later runs are compared with"
 
-  /** The rows of a batch are let go once they are in its table: its staging is emptied. */
+  /**
+   * The rows of a batch are let go once they are in its table: its staging is emptied, by a run
+   * that has its lease.
+   */
   override def afterItsRows(by: LayerSequence.Run): Unit =
-    bronze.emptied(by.spark, by.commits): Unit
+    bronze.emptied(by.spark, by.commits, by.verify): Unit
 
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
-    if (bronze.emptied(by.spark, by.commits))
+    if (bronze.emptied(by.spark, by.commits, by.verify))
       log.info(
         s"the staging of ${source.id} in Silver had what a batch that is no longer planned " +
           "left in it, and was emptied"

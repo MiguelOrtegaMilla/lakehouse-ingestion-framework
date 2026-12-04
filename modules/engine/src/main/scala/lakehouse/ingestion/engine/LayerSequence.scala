@@ -110,13 +110,22 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
    * then, under the lease of its run. A batch that is left planned after it has its rows in its
    * table, and is committed with nothing read.
+   *
+   * A sequence that deletes what it kept asks the run for its lease first (`Run.verify`), and
+   * only where there is something to delete: a run that lost its lease deletes nothing, and its
+   * batch is left planned for the run that has it. A sequence that keeps nothing asks nothing: a
+   * run whose count ran out with its rows written goes on to the commit of its batch, which is
+   * the control plane's to refuse (ADR-0006).
+   *
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease
+   *   and has something to let go
    */
   def afterItsRows(by: LayerSequence.Run): Unit = ()
 
   /**
    * What a sequence does before a batch of it is planned, where none is: nothing, but for a
    * sequence that keeps the rows of a batch somewhere, which lets go of what a batch that is no
-   * longer planned left there.
+   * longer planned left there, once the run is asked for its lease, as for `afterItsRows`.
    */
   def beforeItsPlan(by: LayerSequence.Run): Unit = ()
 }
@@ -142,8 +151,10 @@ object LayerSequence {
    * The run that a sequence is run by, for what it does of its own beside its batches.
    *
    * @param commits the context of the run, in which it commits to a table
+   * @param verify stops a run that has lost its lease (`LeasedRun.verify`): what a sequence asks
+   *   before it deletes anything
    */
-  final case class Run(spark: SparkSession, commits: CommitContext)
+  final case class Run(spark: SparkSession, commits: CommitContext, verify: () => Unit)
 
   final case class Rows(
       to: TableLocation,
