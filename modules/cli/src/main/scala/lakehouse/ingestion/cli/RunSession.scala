@@ -25,6 +25,8 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - any charset of the JDK for a reader of CSV, so that windows-1252 is read (ADR-0024 §2);
  *  - the checksums of Delta written without the files of their table, so that no snapshot of a
  *    table is logged with values of its rows (`Profile.EngineSpark.FilesInChecksum`);
+ *  - what a batch keeps of the rows of a read, on the local disk of Spark, compressed
+ *    (`Profile.EngineSpark.RddCompress`);
  *  - `PostgresLogStore` for the scheme of the lake, so that every commit to a table of the lake
  *    is coordinated (ADR-0004);
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
@@ -103,6 +105,7 @@ object RunSession {
       Profile.EngineSpark.TimeParserPolicy -> "CORRECTED",
       Profile.EngineSpark.TimestampType -> "TIMESTAMP_LTZ",
       Profile.EngineSpark.FilesInChecksum -> "false",
+      Profile.EngineSpark.RddCompress -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>
       s"spark.hadoop.$key" -> value

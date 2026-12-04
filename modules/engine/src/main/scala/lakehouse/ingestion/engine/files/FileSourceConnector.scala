@@ -52,6 +52,7 @@ import org.apache.spark.sql.functions.{
 }
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, SparkSession}
+import org.apache.spark.storage.StorageLevel
 import org.slf4j.LoggerFactory
 
 /**
@@ -168,7 +169,8 @@ import org.slf4j.LoggerFactory
  * at any moment. So, just before Spark reads the files, each name must still lead to a file of
  * the size and the time that were planned, and which file of the file system it is, its device
  * and its inode, is taken then (`Landing.confirm`); Spark then reads them all, and what it read
- * is kept, by Spark, apart from the files (`Dataset.localCheckpoint`); and just after, each name
+ * is kept, by Spark, apart from the files, on its local disk and nowhere else
+ * (`Dataset.localCheckpoint`, `StorageLevel.DISK_ONLY`); and just after, each name
  * must still lead to that same file, of that size and that time (`Landing.confirmAgain`). If one
  * does not, the read fails, before anything of it is written. What is kept is what everything
  * after the read is made from: the data, the records set apart, and their counts, which are
@@ -467,7 +469,7 @@ final class FileSourceConnector(
 
   /** The rows of a group of files of CSV or Parquet, read, and kept by Spark apart from them. */
   private def kept(config: FileConnectorConfig, rows: DataFrame): DataFrame =
-    try rows.localCheckpoint(eager = true)
+    try rows.localCheckpoint(eager = true, storageLevel = StorageLevel.DISK_ONLY)
     catch {
       case e: Exception if otherHeader(e) =>
         throw RunFailedException.permanent(
@@ -518,7 +520,7 @@ final class FileSourceConnector(
       )
       .withColumn(Look, lookedAt(col(Line)))
       .filter(col(s"$Look.kind") =!= Kind.Blank)
-      .localCheckpoint(eager = true)
+      .localCheckpoint(eager = true, storageLevel = StorageLevel.DISK_ONLY)
 
     val ofEachFile = fieldsOfJson(lines, inOrder)
     val spellings = ofEachFile.flatMap(_._2).distinct

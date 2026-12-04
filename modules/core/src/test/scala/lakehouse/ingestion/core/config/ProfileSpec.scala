@@ -378,6 +378,11 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "engine: Delta logs the checksum of a table with each snapshot of it, and with this " +
         "on the checksum has the files of the table, each with values of its rows"
     )
+    settings("spark.rdd.compress") shouldBe Seq(
+      s"$File: spark.settings.spark.rdd.compress is set by the engine: what a batch keeps of " +
+        "the rows of a read, apart from their source, is kept on the local disk of Spark, and " +
+        "compressed in every session of a run"
+    )
     // Off in every session of the engine, as by default; and under another case, as every key.
     Seq("spark.sql.caseSensitive", "spark.sql.CaseSensitive").foreach { key =>
       withClue(key)(

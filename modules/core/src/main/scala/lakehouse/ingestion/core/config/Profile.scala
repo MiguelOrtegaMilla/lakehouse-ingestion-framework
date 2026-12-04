@@ -315,6 +315,16 @@ object Profile {
     val FilesInChecksum = "spark.databricks.delta.allFilesInCrc.enabled"
 
     /**
+     * Whether Spark compresses what it keeps of the rows of a read, apart from their source, on
+     * the local disk of the process that keeps them. It is on in every session of the engine:
+     * what a batch keeps so is kept on disk alone (`Dataset.localCheckpoint`, with
+     * `StorageLevel.DISK_ONLY`), as the rows are written, one after another, and unpacked they
+     * take several times the space of their files. It is a setting of the context of Spark, read
+     * when a session starts: it is set here and nowhere else.
+     */
+    val RddCompress = "spark.rdd.compress"
+
+    /**
      * Whether a session tells the names of columns apart by their case. It is off in every
      * session of the engine, as it is by default, and as Delta tells the columns of a table
      * apart: the policy of a schema matches names case aside (ADR-0025 §5, §6), and the rows of
@@ -432,6 +442,11 @@ object Profile {
       Some(
         "is set by the engine: Delta logs the checksum of a table with each snapshot of it, " +
           "and with this on the checksum has the files of the table, each with values of its rows"
+      )
+    else if (is(EngineSpark.RddCompress))
+      Some(
+        "is set by the engine: what a batch keeps of the rows of a read, apart from their " +
+          "source, is kept on the local disk of Spark, and compressed in every session of a run"
       )
     else if (is(TransactionRetentionDefault))
       Some(
