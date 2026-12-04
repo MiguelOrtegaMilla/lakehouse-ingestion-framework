@@ -184,10 +184,12 @@ final class RetriesSpec
     took should be < 10.seconds
   }
 
-  test("a retryable conflict of Delta has the run try again, counted apart (injected: P10)") {
-    // No write of the engine meets one before the MERGE of Silver (P10, §20): the appends of
-    // Bronze have nothing that another writer can invalidate. Delta's own exception is thrown
-    // by a hook of the engine, once, where the batch is planned and nothing is written yet.
+  test("a retryable conflict of Delta has the run try again, counted apart (injected)") {
+    // No write of a run into Bronze meets one: its appends have nothing that another writer can
+    // invalidate. Delta's own exception is thrown by a hook of the engine, once, where the batch
+    // is planned and nothing is written yet. A conflict that Delta itself finds, at the commit
+    // of a `MERGE` of Silver that the run of another source commits under, is
+    // `SilverConflictSpec`'s.
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
     var thrown = false
