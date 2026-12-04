@@ -92,6 +92,8 @@ object LocalSparkSuite {
     "spark.sql.legacy.javaCharsets" -> "true",
     // And the checksums of Delta without the files of their table, which Delta logs.
     "spark.databricks.delta.allFilesInCrc.enabled" -> "false",
+    // And what a batch keeps of a read, on the local disk of Spark, compressed.
+    "spark.rdd.compress" -> "true",
     "spark.sql.warehouse.dir" -> dir.resolve("warehouse").toString
   )
 

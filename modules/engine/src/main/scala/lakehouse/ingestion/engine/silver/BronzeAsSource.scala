@@ -25,6 +25,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.spark.sql.functions.{broadcast, col, count, lit, to_json, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
+import org.apache.spark.storage.StorageLevel
 import org.slf4j.LoggerFactory
 
 /**
@@ -250,7 +251,8 @@ final class BronzeAsSource(
    * The keys that the source has, as Silver has those of its rows, for a reconciliation of its
    * deletes (ADR-0028 §8): the source is asked what time it is, and its keys are then read once,
    * typed, masked and named as the key of a row of Bronze is (`SilverChanges.keysOf`), and kept
-   * by Spark apart from the source (`Dataset.localCheckpoint`), as they are masked: every
+   * by Spark apart from the source, on its local disk (`Dataset.localCheckpoint`,
+   * `StorageLevel.DISK_ONLY`), as they are masked: every
    * attempt of the write compares the rows of the table with the same keys, however often Spark
    * or Delta goes over them, and the source is asked once. What is read says the time that the
    * source said (`ReadResult.Kept.asOf`).
@@ -279,7 +281,7 @@ final class BronzeAsSource(
       try
         SilverChanges
           .keysOf(said.rows, of.id, schemaOf(table), table.schema, key)
-          .localCheckpoint(eager = true)
+          .localCheckpoint(eager = true, storageLevel = StorageLevel.DISK_ONLY)
       catch {
         // The source is read here, as the keys are gone over: what it fails with is its
         // connector's to say.
