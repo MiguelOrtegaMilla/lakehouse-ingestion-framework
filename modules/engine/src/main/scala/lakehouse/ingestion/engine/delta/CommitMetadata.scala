@@ -40,7 +40,8 @@ final case class CommitMetadata(
     source: SourceId,
     batch: BatchId,
     schema: SchemaChange = SchemaChange.Unchanged,
-    sourceClock: Option[Instant] = None
+    sourceClock: Option[Instant] = None,
+    plan: Option[String] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -52,7 +53,8 @@ final case class CommitMetadata(
         "txn_app_id" -> Json.fromString(batch.app.value),
         "batch_seq" -> Json.fromLong(batch.seq.value)
       ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json) ++
-        sourceClock.map(at => "source_clock" -> Json.fromString(at.toString))
+        sourceClock.map(at => "source_clock" -> Json.fromString(at.toString)) ++
+        plan.map(of => "plan" -> Json.fromString(of))
     )
     .noSpaces
 }
@@ -76,6 +78,19 @@ object CommitMetadata {
       .toOption
       .flatMap(_.hcursor.get[String]("source_clock").toOption)
       .flatMap(said => Try(Instant.parse(said)).toOption)
+
+  /** What a commit says its rows were made of: the fingerprint of the plan of its batch. */
+  def planOf(text: String): Option[String] =
+    StoredJson.parse(text, Said).toOption.flatMap(_.hcursor.get[String]("plan").toOption)
+
+  /** The run that a commit says wrote it. */
+  def runOf(text: String): Option[RunId] =
+    StoredJson
+      .parse(text, Said)
+      .toOption
+      .flatMap(_.hcursor.get[String]("run_id").toOption)
+      .flatMap(said => Try(java.util.UUID.fromString(said)).toOption)
+      .flatMap(RunId.of(_).toOption)
 
   // What a commit says of itself is a line of a few fields.
   private val Said = StoredJson.Limits.copy(maxCodePoints = 64 * 1024, maxDepth = 8)

@@ -13,9 +13,9 @@ package lakehouse.ingestion.core.config
  * It also leaves out the names that Spark and Delta treat as hidden, the ones that start with
  * `_` or `.`. A target that ended in `_delta_log` would be the log of another table.
  *
- * So one directory of a lake can be the engine's own, `_quarantine`: no path that a
- * configuration gives is under it, and the tables that the engine makes there for a source are
- * no source's to name (`RelativePath.quarantine`).
+ * So a directory of a lake can be the engine's own, as `_quarantine` and `_staging` are: no path
+ * that a configuration gives is under one, and the tables that the engine makes there for a
+ * source are no source's to name (`RelativePath.quarantine`, `RelativePath.staging`).
  *
  * There is one way to write a path: no `/` at the end and no empty segment, so that two texts
  * never name one place. What the text cannot tell, a symbolic link that leads out of the root,
@@ -47,6 +47,18 @@ object RelativePath {
    */
   private[core] def quarantine(under: RelativePath): RelativePath =
     new RelativePath(s"$Quarantine/${under.value}")
+
+  /**
+   * Another directory of a lake that is the engine's own: under it are the tables where a batch
+   * keeps its rows while it is written, one for each source and layer that keeps them so
+   * (`Staging`). No path of a configuration is under it, and none that the control plane stores:
+   * it is no table that a batch says it wrote.
+   */
+  val Staging = "_staging"
+
+  /** A path under that directory, made by the engine from a path that is one by the grammar. */
+  private[core] def staging(under: RelativePath): RelativePath =
+    new RelativePath(s"$Staging/${under.value}")
 
   /**
    * A path as the control plane stored it, of a table that a batch wrote: one that a

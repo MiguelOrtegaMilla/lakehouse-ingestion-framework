@@ -222,6 +222,24 @@ final class BatchWrite(
     )(shape)
 
   /**
+   * Writes rows in place of all that the table has, with the schema that they have, whatever the
+   * table had: what a table that holds the rows of one batch at a time is written by, the
+   * staging of a batch (`Staging`). One commit, under the transaction of the batch, which takes
+   * away every row that the table had and gives it the columns of these. The rows are not
+   * shaped against the table, and name no version of it; and they are not asked for where the
+   * table has the batch already.
+   *
+   * @param properties as for `append`
+   * @param rows the rows, with what their commit says of them: asked at every attempt, and never
+   *   where the table has the batch
+   * @throws RunFailedException as `appendShaped`
+   */
+  def inPlaceOfAll(table: TableLocation, batch: Batch, properties: Map[String, String])(
+      rows: => Shaped
+  ): Result =
+    writeOf(table, batch, properties, shapedAgainstTheTable = false, Way.InPlaceOfAll)(_ => rows)
+
+  /**
    * Merges rows into those that the table has of the source of the batch (ADR-0028 §4): each row
    * given is of one key, and no two of one.
    *
@@ -727,7 +745,8 @@ final class BatchWrite(
                   batch.source,
                   batch.id,
                   shaped.change,
-                  shaped.sourceClock
+                  shaped.sourceClock,
+                  shaped.plan
                 ).text
               )
             // The schema of the rows, only where the shape gives a column another type, which an
@@ -930,6 +949,12 @@ object BatchWrite {
           .option("replaceWhere", s"${EngineColumns.SourceId} = '${source.value}'")
     }
 
+    /** In place of all that the table has, with the schema of the rows. */
+    case object InPlaceOfAll extends ByWriter {
+      override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
+        writer.mode("overwrite").option("overwriteSchema", "true")
+    }
+
     /**
      * In place of every row of the table, which the source alone writes.
      *
@@ -1008,11 +1033,14 @@ object BatchWrite {
    *   the schema of the table only where it changes it
    * @param sourceClock the moment of the source that the rows are true of, where they are of
    *   one, which the commit records with them (`CommitMetadata.sourceClock`)
+   * @param plan the fingerprint of the plan that the rows were made of, where the commit is to
+   *   say it: that of the staging of a batch (`CommitMetadata.plan`)
    */
   final case class Shaped(
       rows: DataFrame,
       change: SchemaChange = SchemaChange.Unchanged,
-      sourceClock: Option[Instant] = None
+      sourceClock: Option[Instant] = None,
+      plan: Option[String] = None
   )
 
   /**
