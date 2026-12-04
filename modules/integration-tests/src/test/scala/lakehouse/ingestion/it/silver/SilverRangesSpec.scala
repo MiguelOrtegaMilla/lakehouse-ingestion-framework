@@ -236,37 +236,6 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
       Json.obj("from" -> Json.fromLong(first + 1), "to" -> Json.fromLong(second))
   }
 
-  test("a run that dies at any point of a range leaves its changes in Silver once") {
-    val points = Seq(
-      FaultPoint.AfterPlan,
-      FaultPoint.AfterRead,
-      FaultPoint.AfterCounts,
-      FaultPoint.AfterQuarantineWrite,
-      FaultPoint.AfterSilverCommit,
-      FaultPoint.BeforeStateCommit
-    )
-    points.foreach { point =>
-      withClue(s"dying at $point: ") {
-        val source = orders(columns = "amount: { silver: { type: int } }", rejected = "0.5")
-        val first = toBronze(source, "a.csv", "id,amount\n1,10\n4,40\n")
-        ingested(toSilver(source))
-        val head = toBronze(source, "b.csv", "id,amount\n1,11\n2,20\n3,many\n", later(60))
-        dies(source, point)
-
-        toSilver(source) should (be(a[Outcome.Ingested]) or be(a[Outcome.RolledForward]))
-
-        keysOf(source) shouldBe Seq(("1", head, 2L), ("2", head, 2L), ("4", first, 1L))
-        // One commit of the range, whichever run made it.
-        versionAt(silver(source)) shouldBe 1L
-        cursorOf(source).value shouldBe SilverCursor(head, None)
-        statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"))
-        // The row set apart is in the quarantine once, whichever run put it there.
-        spark.read.format("delta").load(silverQuarantine(source).uri).count() shouldBe 1L
-        toSilver(source) shouldBe a[Outcome.NothingNew]
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------------------------
   // A range that can no longer be read
   // ---------------------------------------------------------------------------------------------

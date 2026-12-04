@@ -27,7 +27,7 @@ final class SilverLedgerSpec
 
   // Every test here breaks by hand what its runs left, and asks the ledger itself: the one
   // that the suite asks after each test would find what the test put there.
-  override def withFixture(test: NoArgTest): org.scalatest.Outcome = test()
+  override protected def asksTheLedgerItself: Boolean = true
 
   private def rules(of: Source): Set[Rule] = ledgerViolations(of).map(_.rule).toSet
 
