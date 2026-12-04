@@ -28,7 +28,8 @@ import org.scalatest.{EitherValues, OptionValues, TestSuite, TestSuiteMixin}
  * (P10.11): what the control plane and the tables of Silver say of each other. It is asked once
  * the test has passed, and of a source that no run holds the lease of: one that a test leaves
  * with a run that died in the middle of a batch is in flight, and the ledger is of what is left
- * once the next run has finished.
+ * once the next run has finished. A suite whose tests ask the ledger themselves, each of its own
+ * source, says so (`asksTheLedgerItself`).
  */
 trait SilverRunsSuite
     extends IngestionSuite
@@ -40,10 +41,13 @@ trait SilverRunsSuite
   /** The sources that the test that is running ran into Silver, as each was last configured. */
   private val ranIntoSilver = mutable.LinkedHashMap.empty[SourceId, Source]
 
+  /** Whether every test of the suite asks the ledger of its sources, or breaks it by hand. */
+  protected def asksTheLedgerItself: Boolean = false
+
   abstract override def withFixture(test: NoArgTest): org.scalatest.Outcome = {
     ranIntoSilver.clear()
     val outcome = super.withFixture(test)
-    if (outcome.isSucceeded)
+    if (outcome.isSucceeded && !asksTheLedgerItself)
       ranIntoSilver.values.toSeq.filter(holderOfSilver(_).isEmpty).foreach(assertSilverLedger)
     outcome
   }

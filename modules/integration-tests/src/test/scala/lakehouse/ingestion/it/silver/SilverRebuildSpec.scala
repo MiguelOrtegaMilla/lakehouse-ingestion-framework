@@ -206,33 +206,6 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     )
   }
 
-  test("a run that dies at any point of a batch leaves its rows in Silver once") {
-    val points = Seq(
-      FaultPoint.AfterPlan,
-      FaultPoint.AfterRead,
-      FaultPoint.AfterCounts,
-      FaultPoint.AfterQuarantineWrite,
-      FaultPoint.AfterSilverCommit,
-      FaultPoint.BeforeStateCommit
-    )
-    points.foreach { point =>
-      withClue(s"dying at $point: ") {
-        val source = orders(columns = "amount: { silver: { type: int } }", rejected = "0.5")
-        val head = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,many\n")
-        dies(source, point)
-
-        toSilver(source) should (be(a[Outcome.Ingested]) or be(a[Outcome.RolledForward]))
-
-        spark.read.format("delta").load(silver(source).uri).count() shouldBe 2L
-        cursorOf(source).value shouldBe SilverCursor(head, None)
-        statuses(source) shouldBe Seq((1L, "COMMITTED"))
-        // The row set apart is in the quarantine once, whichever run put it there.
-        spark.read.format("delta").load(silverQuarantine(source).uri).count() shouldBe 1L
-        toSilver(source) shouldBe a[Outcome.NothingNew]
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------------------------
   // The rows that Silver cannot take
   // ---------------------------------------------------------------------------------------------

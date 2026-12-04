@@ -589,38 +589,8 @@ final class ReconcileDeletesSpec
   // A run that dies, and the run after it
   // ---------------------------------------------------------------------------------------------
 
-  private val points = Seq(
-    FaultPoint.AfterPlan,
-    FaultPoint.AfterRead,
-    FaultPoint.AfterCounts,
-    FaultPoint.AfterSilverCommit,
-    FaultPoint.BeforeStateCommit
-  )
-
-  test("a reconciliation that dies at any point leaves its marks once, by the one after it") {
-    points.zipWithIndex.foreach { case (point, n) =>
-      withClue(s"dying at $point: ") {
-        val name = s"rec_dying_$n"
-        val source = read(name, (1, "a"), (2, "b"), (3, "c"))(changing(name))
-        val cursor = cursorOf(source).value
-        sql(s"DELETE FROM $name WHERE id = 2")
-        diesReconciling(source, point)
-
-        // Not written, it reads the keys again, at the clock of then; written, it is committed.
-        reconcile(source) should (be(a[Outcome.Ingested]) or be(a[Outcome.RolledForward]))
-
-        silverOf(source) shouldBe Seq((1, "a", false), (2, "b", true), (3, "c", false))
-        // One commit of the batch, whichever run made it, which says the clock that its batch
-        // has in the control plane.
-        versionAt(silver(source)) shouldBe 1L
-        statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"))
-        val said = batch(source, 2).sourceClock.value
-        saidByTheLastCommit(source) should include(s""""source_clock":"$said"""")
-        saidOf(source, 2)._1.value shouldBe Timestamp.from(said.minusSeconds(60))
-        cursorOf(source).value shouldBe cursor
-      }
-    }
-  }
+  // A reconciliation that dies at each point, with each of the two runs that may come after it,
+  // is in the matrix of faults (`SilverFaultMatrixSpec`); here, what each of the two says.
 
   test("a run into Silver gives up a reconciliation that is not written, ends well, and goes on") {
     Seq(FaultPoint.AfterPlan, FaultPoint.AfterRead, FaultPoint.AfterCounts).zipWithIndex.foreach {

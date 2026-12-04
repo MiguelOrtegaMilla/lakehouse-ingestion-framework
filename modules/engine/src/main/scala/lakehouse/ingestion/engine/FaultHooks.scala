@@ -70,6 +70,20 @@ object FaultPoint {
       AfterBronzeCommit,
       BeforeStateCommit
     )
+
+  /**
+   * Those of a run into Silver, a reconciliation among them, in the order that it reaches them:
+   * the commit of its rows is to another table, and the others are the same steps.
+   */
+  val OfSilver: Seq[FaultPoint] =
+    Seq(
+      AfterPlan,
+      AfterRead,
+      AfterCounts,
+      AfterQuarantineWrite,
+      AfterSilverCommit,
+      BeforeStateCommit
+    )
 }
 
 /** What a run does when it reaches a fault point. Outside tests: nothing. */

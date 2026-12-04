@@ -6,7 +6,9 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 /**
  * What the run that takes over the lease of a run that died, or that lost it, does with the batch
  * that the other left planned (ADR-0005 §4): the oracle of the matrix of faults
- * (`FaultMatrixSpec`) and of the runs killed with -9 (`KilledRunSpec`), said once.
+ * (`FaultMatrixSpec`) and of the runs killed with -9 (`KilledRunSpec`), said once. And of those
+ * of a run into Silver (`SilverFaultMatrixSpec`): the table of the data of a batch of Silver is
+ * its table of Silver, and what is said here of Bronze inside a commit is said of it.
  *
  * The table of the data of the batch decides, once a reader has made it what the LogStore says.
  * A batch whose rows are in it is rolled forward, and one whose rows are not is run again under
@@ -37,11 +39,13 @@ object RecoveryOracle {
 
   /**
    * At a point of the engine. The rows of the batch are in the table of its data from
-   * `AfterBronzeCommit` on; at `AfterQuarantineWrite` the quarantine has the rejected records,
-   * and the data does not.
+   * `AfterBronzeCommit` on, or from `AfterSilverCommit`, for a batch of Silver; at
+   * `AfterQuarantineWrite` the quarantine has the rejected records, and the data does not.
    */
   def recoveryAt(point: FaultPoint): Recovery = point match {
-    case FaultPoint.AfterBronzeCommit | FaultPoint.BeforeStateCommit => Recovery.RollForward
+    case FaultPoint.AfterBronzeCommit | FaultPoint.AfterSilverCommit |
+        FaultPoint.BeforeStateCommit =>
+      Recovery.RollForward
     case _ => Recovery.Replay
   }
 
