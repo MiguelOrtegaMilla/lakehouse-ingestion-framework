@@ -108,7 +108,7 @@ final class BronzeRangesSpec
         Vector.empty,
         changeData = withSilver
       ) match {
-      case done: BatchWrite.Appended => done.version
+      case done: BatchWrite.Written => done.version
       case other => fail(s"the batch was not written: $other")
     }
   }

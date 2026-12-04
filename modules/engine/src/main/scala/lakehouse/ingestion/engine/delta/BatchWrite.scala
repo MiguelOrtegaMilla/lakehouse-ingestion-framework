@@ -429,7 +429,7 @@ final class BatchWrite(
                 case _: Way.ByMerge =>
                   Merged(commit.version, conflicts, commit.rows, shaped.change, commit.rowsGiven)
                 case _: Way.ByWriter =>
-                  Appended(
+                  Written(
                     commit.version,
                     conflicts,
                     commit.rows,
@@ -961,7 +961,7 @@ object BatchWrite {
    *   the table in place of the one it had, in a commit of its own before that of its rows that
    *   wrote every row again; none, where it gave it none
    */
-  final case class Appended(
+  final case class Written(
       version: Long,
       conflicts: Int,
       rows: Option[Long],

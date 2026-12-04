@@ -251,7 +251,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
         source.schema,
         source.columns,
         Vector.empty
-      ) shouldBe BatchWrite.Appended(0, conflicts = 0, rows = Some(5))
+      ) shouldBe BatchWrite.Written(0, conflicts = 0, rows = Some(5))
       ()
     })
 

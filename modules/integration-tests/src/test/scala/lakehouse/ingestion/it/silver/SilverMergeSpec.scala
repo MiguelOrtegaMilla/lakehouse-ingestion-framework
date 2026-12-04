@@ -123,7 +123,7 @@ final class SilverMergeSpec
   ): SilverBatch = {
     val first = batch(source, 1, at = madeAt)
     writerOf(first).rebuild(target, first, rows, partitionBy, sharing(source)) shouldBe
-      a[BatchWrite.Appended]
+      a[BatchWrite.Written]
     first
   }
 
@@ -776,7 +776,7 @@ final class SilverMergeSpec
       Change(9, "new", Some(At), 9)
     )
     writerOf(third).rebuild(target, third, ofBronze, BySource, sharing(orders), Some(Keys)) shouldBe
-      a[BatchWrite.Appended]
+      a[BatchWrite.Written]
 
     val kept = keptOf(target)
     kept.keySet shouldBe Set(1L, 2L, 3L, 5L, 6L, 7L, 8L, 9L)
