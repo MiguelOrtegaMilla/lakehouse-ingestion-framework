@@ -193,130 +193,201 @@ object SilverChanges {
       snapshots: Option[Snapshots] = None
   ): SilverChanges = {
     checked(images, source, schema, key)
+    val made = inOnePass(images, version, source, schema, key, snapshots)
+    val ofThePass: String => Column = field => col(s"$Pass.$field")
+    val apart = ofThePass("apart")
 
-    val reads = schema.reads
-    def typedOf(read: SilverSchema.Read): Column = col(s"typed.c${reads.indexOf(read)}")
-    val byKey = schema.keys.map(key => typedOf(readOfKey(schema, key)))
-
-    // Nothing of Bronze is a column from here on, so no name of a source meets one of these.
-    val typed = images
-      .where(col(EngineColumns.SourceId) === source.value)
+    val changes = made
+      .where(!apart)
       .select(
-        struct(images.columns.toSeq.filterNot(_ == version).map(named): _*).as("row"),
-        named(version).cast(LongType).as("version"),
-        // Spark makes no struct of no field: one field of nothing is always there.
-        struct(
-          (lit(null).cast(BooleanType).as("none") +:
-            reads.zipWithIndex.map { case (read, index) =>
-              read.cast.of(named(read.column)).as(s"c$index")
-            }): _*
-        ).as("typed")
+        schema.columns.map(column => named(column.name)) ++ Seq(
+          lit(source.value).as(EngineColumns.SourceId),
+          col(EngineColumns.SourceOrder),
+          col(EngineColumns.BronzeVersion),
+          coalesce(col(EngineColumns.IsDeleted), lit(false)).as(EngineColumns.IsDeleted)
+        ): _*
       )
 
-    val failures = reads.flatMap { read =>
+    val setApart = made
+      .where(apart)
+      .select(
+        ofThePass("file").as(EngineColumns.SourceFile),
+        col(EngineColumns.BronzeVersion),
+        ofThePass("error").as(ReadResult.ErrorType),
+        ofThePass("detail").as(ReadResult.ErrorDetail),
+        ofThePass("row").as(ReadResult.Record)
+      )
+
+    def howMany(condition: Column): Column = count(when(condition, lit(1)))
+    def all(field: String): Column = coalesce(sum(ofThePass(field)), lit(0L))
+    val counts = made.agg(
+      (all("images") + howMany(apart)).as(Counts.Images),
+      howMany(ofThePass("error") === Quarantine.ErrorType.FailedCast).as(Counts.FailedCast),
+      howMany(ofThePass("error") === Quarantine.ErrorType.MissingKey).as(Counts.MissingKey),
+      all("with_no_version").as(Counts.WithNoVersion),
+      all("with_no_order").as(Counts.WithNoOrder),
+      howMany(!apart).as(Counts.Changes),
+      howMany(ofThePass("chosen")).as(Counts.ChosenFor),
+      howMany(ofThePass("absent")).as(Counts.NotInTheSnapshot)
+    )
+
+    SilverChanges(changes, setApart, counts)
+  }
+
+  /**
+   * The column of what the pass makes that says of each row what is not of Silver, under a name
+   * that no column of Silver has: no name of Silver has two underscores together (`SilverName`).
+   */
+  private val Pass = "__of_the_pass"
+
+  /**
+   * What a batch makes of its rows of Bronze, in one pass over them: one row for each key, its
+   * last, as Silver has it; and every row that is set apart, with its key where it has one. The
+   * rows are sent once to where the rows of their key are, by the columns of the key, typed, and
+   * nothing is made of them twice:
+   *
+   *  - '''before they are sent''', each row has what the pass goes by: its key, its order, the
+   *    mark of a delete, and why it is set apart, if it is. Its other values are typed after,
+   *    and only those of the row that is kept: a row is sent as Bronze has it, once;
+   *  - '''the last rows of a key''' are found by the order of the source and the version of
+   *    Bronze, among those that are taken; and the row as text, which tells two of one order
+   *    apart, is made of those alone, and not of every row. The one that is kept is the one
+   *    that the whole order would put first (`of`), since the whole order is this one and then
+   *    that one;
+   *  - '''each row that is kept says what the count needs of the rows of its key that are not''':
+   *    how many they were, how many had no order or no version, whether another was of its
+   *    order, and what the snapshots say of the key. A row that is set apart says its own.
+   *
+   * @return the columns of a change (`SilverChanges.changes`, but its source), with nothing in
+   *   those of a row that is set apart but its key, and `Pass`
+   */
+  private def inOnePass(
+      images: DataFrame,
+      version: String,
+      source: SourceId,
+      schema: SilverSchema,
+      key: Option[MaskKey],
+      snapshots: Option[Snapshots]
+  ): DataFrame = {
+    val keys = schema.keys.map { key =>
+      schema.columns.find(_.bronze == key).getOrElse {
+        throw new IllegalArgumentException(s"the key $key is none of the columns that Silver takes")
+      }
+    }
+    def typed(read: SilverSchema.Read): Column = read.cast.of(named(read.column))
+    val failures = schema.reads.flatMap { read =>
       read.declared.map { declared =>
         when(
-          SilverCast.failed(inRow(read.column), typedOf(read)),
+          SilverCast.failed(named(read.column), typed(read)),
           lit(s"${read.column} as $declared")
         )
       }
     }
-    val missing = schema.keys.map(key => when(inRow(key).isNull, lit(key)))
-    val judged = typed
-      .withColumn("failed", concat_ws("; ", failures: _*))
-      .withColumn("missing", concat_ws(", ", missing: _*))
-    val isFailed = col("failed") =!= ""
-    val isMissing = !isFailed && col("missing") =!= ""
-
-    val setApart = judged
-      .where(isFailed || isMissing)
-      .select(
-        (if (images.columns.contains(EngineColumns.SourceFile)) inRow(EngineColumns.SourceFile)
-         else lit(null).cast(StringType)).as(EngineColumns.SourceFile),
-        written("version").as(EngineColumns.BronzeVersion),
-        when(isFailed, lit(Quarantine.ErrorType.FailedCast))
-          .otherwise(lit(Quarantine.ErrorType.MissingKey))
-          .as(ReadResult.ErrorType),
-        when(isFailed, col("failed")).otherwise(col("missing")).as(ReadResult.ErrorDetail),
-        col("row").as(ReadResult.Record)
-      )
-
-    val order = schema.order.fold(lit(null).cast(TimestampType))(typedOf)
+    val missing = schema.keys.map(key => when(named(key).isNull, lit(key)))
+    // A value that is no value of its type is said before a key with nothing in it.
+    val failed = concat_ws("; ", failures: _*)
+    val lacking = concat_ws(", ", missing: _*)
     val deleted = schema.deleted.fold(lit(false)) { read =>
       read.to match {
-        case BooleanType => coalesce(typedOf(read), lit(false))
-        case _ => typedOf(read).isNotNull
+        case BooleanType => coalesce(typed(read), lit(false))
+        case _ => typed(read).isNotNull
       }
     }
-    // The last first. Among those of one order, by the file and then by the row as text:
-    // two rows that this does not tell apart are the same row.
-    val lastFirst = Window
-      .partitionBy(byKey: _*)
-      .orderBy(
-        col("order").desc_nulls_last,
-        // A row with no version is before any, one of the first version among them.
-        col("version").desc_nulls_last,
-        inRow(EngineColumns.SourceFile, images).desc_nulls_last,
-        to_json(col("row")).desc
+
+    // Nothing of Bronze is a column from here on, so no name of a source meets one of these.
+    val ofTheSource = images
+      .where(col(EngineColumns.SourceId) === source.value)
+      .select(
+        Seq(
+          struct(images.columns.toSeq.filterNot(_ == version).map(named): _*).as("row"),
+          named(version).cast(LongType).as("version"),
+          schema.order.fold(lit(null).cast(TimestampType))(typed).as("order"),
+          deleted.as("deleted"),
+          (failed =!= "" || lacking =!= "").as("apart"),
+          when(failed =!= "", lit(Quarantine.ErrorType.FailedCast))
+            .when(lacking =!= "", lit(Quarantine.ErrorType.MissingKey))
+            .as("error"),
+          when(failed =!= "", failed).when(lacking =!= "", lacking).as("detail")
+        ) ++ keys.zipWithIndex.map { case (column, index) => typed(column.read).as(s"k$index") }: _*
       )
-    // The last snapshot that has the key, by any row of it that has one: looked at before the
-    // rows that are set apart are left out. A row with nothing in its key is of no key.
-    val seen = snapshots.fold(lit(null).cast(LongType)) { _ =>
-      max(inRow(EngineColumns.BatchSeq)).over(Window.partitionBy(byKey: _*))
-    }
-    val absent =
-      snapshots.fold(lit(false))(all => !(col("seen") <=> lit(all.last.batch)))
-    val ranked = judged
-      .withColumn("seen", seen)
-      .withColumn("absent", absent)
-      .where(!isFailed && !isMissing)
-      .withColumn("order", order)
-      .withColumn("deleted", deleted || col("absent"))
-      .withColumn("place", row_number().over(lastFirst))
+
+    // By columns, and not by what makes them: Spark sends the rows once for every step below.
+    val ofTheKey = Window.partitionBy(keys.indices.map(index => col(s"k$index")): _*)
+    val taken = !col("apart")
+    def ofTheTaken(condition: Column): Column =
+      count(when(taken && condition, lit(1))).over(ofTheKey)
+    // The rows that are taken first, and among them the last: by the order of the source, and
+    // then by the version of Bronze, where a row with none is before any.
+    val lastFirst = ofTheKey.orderBy(
+      col("apart").asc,
+      col("order").desc_nulls_last,
+      col("version").desc_nulls_last
+    )
+    // Among those of one order, by the file and then by the row as text: two rows that this
+    // does not tell apart are the same row.
+    val oneOfThem = ofTheKey.orderBy(
+      col("apart").asc,
+      inRow(EngineColumns.SourceFile, images).desc_nulls_last,
+      to_json(col("row")).desc
+    )
+    val kept = ofTheSource
+      // The last snapshot that has the key, by any row of it that has one, taken or set apart.
       .withColumn(
-        "chosen",
-        coalesce(
-          lead(col("version"), 1).over(lastFirst) <=> col("version") &&
-            lead(col("order"), 1).over(lastFirst) <=> col("order"),
-          lit(false)
-        )
+        "seen",
+        snapshots.fold(lit(null).cast(LongType)) { _ =>
+          max(inRow(EngineColumns.BatchSeq)).over(ofTheKey)
+        }
+      )
+      .withColumn("images", ofTheTaken(lit(true)))
+      .withColumn(
+        "with_no_order",
+        if (schema.order.isEmpty) lit(0L) else ofTheTaken(col("order").isNull)
+      )
+      .withColumn("with_no_version", ofTheTaken(col("version").isNull))
+      .withColumn("rank", rank().over(lastFirst))
+      .where(col("apart") || col("rank") === 1)
+      // Those that are left of a key are its last, of one order and one version.
+      .withColumn("of_one_order", ofTheTaken(lit(true)))
+      .withColumn("place", row_number().over(oneOfThem))
+      .where(col("apart") || col("place") === 1)
+      .withColumn(
+        "absent",
+        snapshots.fold(lit(false))(all => !(col("seen") <=> lit(all.last.batch)))
       )
 
     val silver = inSilver(key)
-    val changes = ranked
-      .where(col("place") === 1)
-      .select(
-        schema.columns.map(column => silver(column, typedOf(column.read))) ++ Seq(
-          lit(source.value).as(EngineColumns.SourceId),
-          col("order").as(EngineColumns.SourceOrder),
-          snapshots
-            .fold(written("version")) { all =>
-              when(col("absent"), all.goneAfter(col("seen"))).otherwise(written("version"))
-            }
-            .as(EngineColumns.BronzeVersion),
-          col("deleted").as(EngineColumns.IsDeleted)
-        ): _*
-      )
-
-    def howMany(condition: Column): Column = count(when(condition, lit(1)))
-    val counts = judged
-      .agg(
-        count(lit(1)).as(Counts.Images),
-        howMany(isFailed).as(Counts.FailedCast),
-        howMany(isMissing).as(Counts.MissingKey),
-        howMany(col("version").isNull).as(Counts.WithNoVersion)
-      )
-      .crossJoin(
-        ranked.agg(
-          (if (schema.order.isEmpty) lit(0L) else howMany(col("order").isNull))
-            .as(Counts.WithNoOrder),
-          howMany(col("place") === 1).as(Counts.Changes),
-          howMany(col("place") === 1 && col("chosen")).as(Counts.ChosenFor),
-          howMany(col("place") === 1 && col("absent")).as(Counts.NotInTheSnapshot)
-        )
-      )
-
-    SilverChanges(changes, setApart, counts)
+    def ofSilver(column: SilverSchema.Column): Column = {
+      val ofTheKey = keys.indexOf(column)
+      if (ofTheKey >= 0) silver(column, col(s"k$ofTheKey"))
+      else
+        when(taken, silver(column, column.read.cast.of(inRow(column.read.column)))).as(column.name)
+    }
+    kept.select(
+      schema.columns.map(ofSilver) ++ Seq(
+        when(taken, col("order")).as(EngineColumns.SourceOrder),
+        snapshots
+          .fold(written("version")) { all =>
+            when(taken && col("absent"), all.goneAfter(col("seen"))).otherwise(written("version"))
+          }
+          .as(EngineColumns.BronzeVersion),
+        when(taken, col("deleted") || col("absent")).as(EngineColumns.IsDeleted),
+        struct(
+          col("apart").as("apart"),
+          col("error").as("error"),
+          col("detail").as("detail"),
+          when(col("apart"), inRow(EngineColumns.SourceFile, images)).as("file"),
+          when(col("apart"), col("row")).as("row"),
+          when(taken, col("images")).as("images"),
+          when(taken, col("with_no_order")).as("with_no_order"),
+          when(taken, col("with_no_version"))
+            .otherwise(when(col("version").isNull, lit(1L)).otherwise(lit(0L)))
+            .as("with_no_version"),
+          (taken && col("of_one_order") > 1).as("chosen"),
+          (taken && col("absent")).as("absent"),
+          col("seen").as("seen")
+        ).as(Pass)
+      ): _*
+    )
   }
 
   /**
@@ -440,11 +511,6 @@ object SilverChanges {
         case None => value
       }).as(column.name)
   }
-
-  private def readOfKey(schema: SilverSchema, key: String): SilverSchema.Read =
-    schema.columns.find(_.bronze == key).map(_.read).getOrElse {
-      throw new IllegalArgumentException(s"the key $key is none of the columns that Silver takes")
-    }
 
   /** A version as a row is written with it: that before any, for a row that has none. */
   private def written(version: String): Column =

@@ -20,7 +20,8 @@ import org.scalatest.matchers.should.Matchers
  * service, real Delta through the coordinated LogStore and a real control plane.
  *
  * A batch goes over what it reads once to count it, once more for the rows that it sets apart,
- * and again to write it; and each time the query is run, and the table of Bronze read. The
+ * and again to write it; and each time the query is run, and the table of Bronze read, once:
+ * what a batch makes of its rows is made in one pass over them (`SilverChanges`). The
  * rows that the tasks of the run read are counted as Spark counts them, and held against the
  * rows that the batch reads of Bronze: a source of many rows of few keys, so that what the run
  * reads of the table of Silver and of the logs is a small part of one read of Bronze.
@@ -94,13 +95,13 @@ final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with Silve
     (counts.rowsRead, counts.rowsWritten, counts.rowsRejected)
   }
 
-  test("the first batch of a source, a rebuild, reads Bronze three times") {
+  test("the first batch of a source, a rebuild, reads Bronze twice: to count it, and to write it") {
     val source = orders()
     toBronze(source, "a.csv", file(0, bad = false))
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(0L))): Unit
-    } shouldBe 3L
+    } shouldBe 2L
     planOf(source, 1) shouldBe a[Rebuild]
   }
 
@@ -110,7 +111,7 @@ final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with Silve
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(Rows / 100L))): Unit
-    } shouldBe 4L
+    } shouldBe 3L
   }
 
   test("a range reads the rows that its versions added as often as a rebuild reads its table") {
@@ -121,7 +122,7 @@ final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with Silve
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(Rows / 100L))): Unit
-    } shouldBe 4L
+    } shouldBe 3L
     planOf(source, 2) shouldBe a[Range]
   }
 }
