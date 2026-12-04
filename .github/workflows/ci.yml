@@ -105,8 +105,8 @@ jobs:
       #
       # The third and the fourth are of Silver (P10.11): the matrix of faults of a run into
       # Silver, which is the longest suite, in a part of its own; and its writers at once, in
-      # one JVM and in two processes, with the three longest of the other suites of Silver,
-      # taken from the part of every other suite. Shared by the times of each suite run by
+      # one JVM and in two processes, and its commands killed with -9, with the three longest of
+      # the other suites of Silver, taken from the part of every other suite. Shared by the times of each suite run by
       # itself on a machine of development, until a build publishes those of a runner.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
@@ -140,6 +140,7 @@ jobs:
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
+        lakehouse.ingestion.it.silver.KilledSilverRunSpec
         lakehouse.ingestion.it.silver.SilverEquivalenceSpec
         lakehouse.ingestion.it.silver.FullLoadDeletesSpec
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
