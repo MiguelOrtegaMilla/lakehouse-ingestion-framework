@@ -534,7 +534,7 @@ final class DeltaLogStoreContractSpec
     batch("CAST(id AS INT) AS id, CAST(id AS INT) AS v FROM range(4)").coalesce(1)
 
   /**
-   * Appends rows as the engine appends a batch to Bronze (`BatchAppend`): with the transaction of
+   * Appends rows as the engine appends a batch to Bronze (`BatchWrite`): with the transaction of
    * the batch, a text of its own in the commit, `mergeSchema` said, and the properties of the
    * table that the write makes, if it makes one.
    */

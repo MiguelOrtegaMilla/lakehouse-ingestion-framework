@@ -20,7 +20,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
 import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite

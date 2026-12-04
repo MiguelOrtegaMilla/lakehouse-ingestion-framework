@@ -13,7 +13,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column => SparkColumn, DataFrame, Row, SparkSession}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
@@ -65,7 +65,7 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * written.
  *
  * '''The write is an append that Delta makes idempotent''', inside the context of the run
- * (`BatchAppend`).
+ * (`BatchWrite`).
  *
  * '''The table of a source that has a table of Silver keeps the data of its changes'''
  * (ADR-0028 §2), turned on by the write that makes the table, or before the rows of the next
@@ -88,7 +88,7 @@ final class BronzeWriter(
 ) {
   import BronzeWriter._
 
-  private val appends = new BatchAppend(lake, tables, context, afterShape)
+  private val writes = new BatchWrite(lake, tables, context, afterShape)
 
   /**
    * @param rows what was read for the batch: the columns of the source, and those of the
@@ -116,7 +116,7 @@ final class BronzeWriter(
       declared: Map[String, ColumnSpec],
       parts: Vector[Part],
       changeData: Boolean = false
-  ): BatchAppend.Result = {
+  ): BatchWrite.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -128,16 +128,16 @@ final class BronzeWriter(
         Vector(
           Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
         )
-    appends.appendShaped(
+    writes.appendShaped(
       table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
+      BatchWrite.Batch(batch.run, batch.source, batch.id),
       Map.empty,
       changeData
     ) { schema =>
       SchemaDecision.decide(read, schema, policy, declared) match {
         case Left(refusal) => throw refused(table, batch, refusal)
         case Right(adjustment) =>
-          BatchAppend.Shaped(
+          BatchWrite.Shaped(
             withEngineColumns(adjusted(rows, adjustment), batch),
             adjustment.change
           )
@@ -169,16 +169,16 @@ final class BronzeWriter(
       table: TableLocation,
       batch: BronzeBatch,
       session: SparkSession
-  ): Option[BatchAppend.Result] = {
+  ): Option[BatchWrite.Result] = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
     )
     lake.confine(table)
     Option.when(tables.shapeOf(table).nonEmpty) {
-      val written = appends.appendShaped(
+      val written = writes.appendShaped(
         table,
-        BatchAppend.Written(batch.run, batch.source, batch.id),
+        BatchWrite.Batch(batch.run, batch.source, batch.id),
         Map.empty
       ) { schema =>
         val columns = schema.getOrElse {
@@ -186,10 +186,10 @@ final class BronzeWriter(
             s"the table at ${table.uri} was there when ${batch.id} looked at it, and is gone"
           )
         }
-        BatchAppend.Shaped(session.createDataFrame(java.util.List.of[Row](), columns))
+        BatchWrite.Shaped(session.createDataFrame(java.util.List.of[Row](), columns))
       }
       written match {
-        case appended: BatchAppend.Appended =>
+        case appended: BatchWrite.Appended =>
           log.info(
             s"${batch.id} read its source whole and found no row: its commit at version " +
               s"${appended.version} of ${table.uri} has its transaction alone, which says so"

@@ -12,7 +12,7 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector._
-import lakehouse.ingestion.engine.delta.{BatchAppend, BatchCommit, Lake}
+import lakehouse.ingestion.engine.delta.{BatchCommit, BatchWrite, Lake}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.failure.RunFailedException
@@ -251,7 +251,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
         source.schema,
         source.columns,
         Vector.empty
-      ) shouldBe BatchAppend.Appended(0, conflicts = 0, rows = Some(5))
+      ) shouldBe BatchWrite.Appended(0, conflicts = 0, rows = Some(5))
       ()
     })
 

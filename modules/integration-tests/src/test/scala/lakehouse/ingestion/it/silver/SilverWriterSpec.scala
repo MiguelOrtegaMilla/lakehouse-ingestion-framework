@@ -14,9 +14,9 @@ import lakehouse.ingestion.core.config.{
   TableLocation
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Appended}
 import lakehouse.ingestion.engine.delta.{
-  BatchAppend,
+  BatchWrite,
   CommitMetadata,
   DeltaTableTransactions,
   Lake,
@@ -82,7 +82,7 @@ final class SilverWriterSpec
       changes: DataFrame,
       partitionBy: Seq[String] = BySource,
       others: Option[Seq[SourceId]] = None
-  ): BatchAppend.Result =
+  ): BatchWrite.Result =
     writerOf(batch).rebuild(
       table,
       batch,
@@ -373,7 +373,7 @@ final class SilverWriterSpec
   // ---------------------------------------------------------------------------------------------
 
   /** Where a write committed, and what it recorded that it changed of its table. */
-  private def changed(result: BatchAppend.Result): (Long, SchemaChange) = result match {
+  private def changed(result: BatchWrite.Result): (Long, SchemaChange) = result match {
     case done: Appended => done.version -> done.change
     case other => fail(s"the batch was not written by this write: $other")
   }
@@ -621,7 +621,7 @@ final class SilverWriterSpec
       batch: SilverBatch,
       changes: DataFrame,
       partitionBy: Seq[String] = BySource
-  ): BatchAppend.Result = rebuild(table, batch, changes, partitionBy, others = Some(Nil))
+  ): BatchWrite.Result = rebuild(table, batch, changes, partitionBy, others = Some(Nil))
 
   private def snapshotOf(table: TableLocation) = DeltaLog.forTable(spark, table.uri).update()
 
@@ -688,7 +688,7 @@ final class SilverWriterSpec
       case done: Appended =>
         (done.version, done.change.isEmpty) shouldBe ((2L, true))
         done.repartitioned shouldBe
-          Some(BatchAppend.Repartitioned(Seq(EngineColumns.SourceId), Seq("order_id")))
+          Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("order_id")))
       case other => fail(s"the batch was not written by this write: $other")
     }
     val log = DeltaLog.forTable(spark, target.uri)

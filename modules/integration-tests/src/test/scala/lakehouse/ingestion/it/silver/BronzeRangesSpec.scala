@@ -20,7 +20,7 @@ import lakehouse.ingestion.engine.connector.{
   ReadResult,
   SourceChangedException
 }
-import lakehouse.ingestion.engine.delta.{BatchAppend, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.{BatchWrite, Lake, TableShape}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{
   BronzeAsSource,
@@ -108,7 +108,7 @@ final class BronzeRangesSpec
         Vector.empty,
         changeData = withSilver
       ) match {
-      case done: BatchAppend.Appended => done.version
+      case done: BatchWrite.Appended => done.version
       case other => fail(s"the batch was not written: $other")
     }
   }

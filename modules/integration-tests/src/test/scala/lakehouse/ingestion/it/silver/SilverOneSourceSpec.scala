@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.silver
 import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.delta.{BatchAppend, SchemaChange}
+import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
@@ -79,7 +79,7 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     operations(byKey) shouldBe Seq("WRITE", "WRITE", "WRITE")
     // The run says it, with what the table was partitioned by before.
     rebuilt.changed.repartitioned shouldBe
-      Some(BatchAppend.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
+      Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
     rebuilt.changed.schema.isEmpty shouldBe true
     versionAt(silver(byKey)) shouldBe 2L
     silverRows(byKey) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))

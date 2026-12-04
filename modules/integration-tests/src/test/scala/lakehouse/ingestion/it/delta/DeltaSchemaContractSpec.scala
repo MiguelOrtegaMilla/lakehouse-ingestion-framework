@@ -30,7 +30,7 @@ import org.scalatest.matchers.should.Matchers
  * These are characterisation tests, as those of `DeltaAppendContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is made as the engine makes one of Bronze,
  * by an append with no property of Delta, unless a test says otherwise; and rows are appended
- * as `BatchAppend` appends them, by a write of a `DataFrame`, with `mergeSchema` given. An
+ * as `BatchWrite` appends them, by a write of a `DataFrame`, with `mergeSchema` given. An
  * upgrade that changes one of these facts fails here, with the name of the assumption that it
  * breaks (ADR-0014, upgrade procedure).
  *

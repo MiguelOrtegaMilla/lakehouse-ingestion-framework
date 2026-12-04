@@ -7,7 +7,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{coalesce, col, lit, when}
@@ -32,16 +32,16 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  * is what the batch made of Bronze, and nothing of before. It is a commit whatever the changes
  * are, none among them, and it makes the table that is not there, partitioned as its source
  * says. In a table that other sources of the configuration write as well, it overwrites the
- * rows of its source (`BatchAppend.inPlaceOfItsSource`), and a column of another type than the
+ * rows of its source (`BatchWrite.inPlaceOfItsSource`), and a column of another type than the
  * table has, which no widening gives, or another partitioning, is refused: the way on is another
  * table for those sources. '''In a table that the configuration gives to its source alone, it
- * overwrites the whole table''' (`BatchAppend.inPlaceOfTheTable`, ADR-0028 §9): a column of
+ * overwrites the whole table''' (`BatchWrite.inPlaceOfTheTable`, ADR-0028 §9): a column of
  * another type is written as the rows have it, with the schema of the rows, and another
  * partitioning is given to the table first; and it is refused where the table has a row of
  * another source, which it would take away.
  *
  * '''A merge applies each change to the row that the table has of its key''', under the
- * transaction of the batch, in one commit (`BatchAppend.merged`, ADR-0028 §4). A change whose
+ * transaction of the batch, in one commit (`BatchWrite.merged`, ADR-0028 §4). A change whose
  * key the table does not have is a row more. One that is after the row of its key takes its
  * place, whole: by the order of its source, where none is before any, and then by the version
  * of Bronze that brought it. One that is not changes nothing, so that what came late leaves
@@ -76,7 +76,7 @@ final class SilverWriter(
 ) {
   import SilverWriter._
 
-  private val writes = new BatchAppend(lake, tables, context, afterShape)
+  private val writes = new BatchWrite(lake, tables, context, afterShape)
 
   /**
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns
@@ -103,7 +103,7 @@ final class SilverWriter(
       partitionBy: Seq[String],
       others: Seq[SourceId],
       marks: Option[Seq[String]] = None
-  ): BatchAppend.Result = {
+  ): BatchWrite.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -115,10 +115,10 @@ final class SilverWriter(
     )
     lake.confine(table)
     val rows = withEngineColumns(changes, batch)
-    val written = BatchAppend.Written(batch.run, batch.source, batch.id)
-    val shape: Option[TableShape] => BatchAppend.Shaped = {
+    val written = BatchWrite.Batch(batch.run, batch.source, batch.id)
+    val shape: Option[TableShape] => BatchWrite.Shaped = {
       // A table that is not there has no row that anything marked.
-      case None => BatchAppend.Shaped(rows)
+      case None => BatchWrite.Shaped(rows)
       case Some(there) =>
         val kept = marks.fold(rows)(keeping(table, batch, rows, _))
         if (others.isEmpty) heldTo(there.schema, table, batch, kept, retypes = true)
@@ -229,7 +229,7 @@ final class SilverWriter(
    * @param keys the columns of the key of the source, as Silver names them: with the source,
    *   they say which row of the table a change is of
    * @param missing the snapshots of a full load that the batch has
-   * @return `BatchAppend.Merged`, for a batch that this write committed: with the rows that it
+   * @return `BatchWrite.Merged`, for a batch that this write committed: with the rows that it
    *   added or changed, which are not the changes where one is not after the row of its key, and
    *   the rows that it was given, those that it read from the table among them
    * @throws RunFailedException a permanent failure: as `rebuild`, and a table that is not
@@ -243,7 +243,7 @@ final class SilverWriter(
       changes: DataFrame,
       keys: Seq[String],
       missing: Option[SilverWriter.Missing] = None
-  ): BatchAppend.Result = {
+  ): BatchWrite.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -257,8 +257,8 @@ final class SilverWriter(
     val rows = withEngineColumns(changes, batch)
     writes.merged(
       table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
-      BatchAppend.Merge(keys, After)
+      BatchWrite.Batch(batch.run, batch.source, batch.id),
+      BatchWrite.Merge(keys, After)
     ) {
       case None => throw notThere(table, batch)
       case Some(schema) =>
@@ -347,7 +347,7 @@ final class SilverWriter(
    * @param asOf what the source said the time was before the keys were read
    * @param margin how long a transaction of the source that has taken its timestamp may take to
    *   commit (`load.watermark.safety_margin`)
-   * @return `BatchAppend.Merged`, for a batch that this write committed, with the rows that it
+   * @return `BatchWrite.Merged`, for a batch that this write committed, with the rows that it
    *   marked or brought back
    * @throws RunFailedException a permanent failure: a table outside the lake, one that forgets
    *   its transactions, or one that is not there. A conflict: a table that others kept changing
@@ -359,7 +359,7 @@ final class SilverWriter(
       names: Seq[String],
       asOf: Instant,
       margin: FiniteDuration
-  ): BatchAppend.Result = {
+  ): BatchWrite.Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -370,8 +370,8 @@ final class SilverWriter(
     val before = asOf.minusNanos(margin.toNanos)
     writes.merged(
       table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
-      BatchAppend.Merge(names, SaysTheContrary)
+      BatchWrite.Batch(batch.run, batch.source, batch.id),
+      BatchWrite.Merge(names, SaysTheContrary)
     ) {
       case None =>
         throw RunFailedException.permanent(
@@ -381,10 +381,10 @@ final class SilverWriter(
             s"Nothing was written, and the batch stays planned. $WayOnWhereTheTableIsGone"
         )
       case Some(_) =>
-        BatchAppend.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
+        BatchWrite.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
     } match {
-      case BatchAppend.Merged(version, conflicts, rows, _, _) =>
-        BatchAppend.Reconciled(version, conflicts, rows)
+      case BatchWrite.Merged(version, conflicts, rows, _, _) =>
+        BatchWrite.Reconciled(version, conflicts, rows)
       case other => other
     }
   }
@@ -491,10 +491,10 @@ final class SilverWriter(
       rows: DataFrame,
       retypes: Boolean = false,
       shared: Seq[SourceId] = Nil
-  ): BatchAppend.Shaped =
+  ): BatchWrite.Shaped =
     SilverTableChange.decide(schema, rows.schema, retypes) match {
       case Left(reasons) => throw refused(table, batch, reasons, shared)
-      case Right(shape) => BatchAppend.Shaped(shape.of(rows), shape.change)
+      case Right(shape) => BatchWrite.Shaped(shape.of(rows), shape.change)
     }
 }
 
@@ -544,8 +544,8 @@ object SilverWriter {
    * the order of its row is the change that the row has, and is not applied again.
    */
   private val After: Column = {
-    def ofTheChange(name: String): Column = col(s"${BatchAppend.Merge.Given}.$name")
-    def ofTheRow(name: String): Column = col(s"${BatchAppend.Merge.Table}.$name")
+    def ofTheChange(name: String): Column = col(s"${BatchWrite.Merge.Given}.$name")
+    def ofTheRow(name: String): Column = col(s"${BatchWrite.Merge.Table}.$name")
     val (order, version) = (EngineColumns.SourceOrder, EngineColumns.BronzeVersion)
     val later = ofTheChange(order).isNotNull &&
       (ofTheRow(order).isNull || ofTheChange(order) > ofTheRow(order))
@@ -560,8 +560,8 @@ object SilverWriter {
    * back keeps the order of its mark, which is no later than its own.
    */
   private val SaysTheContrary: Column =
-    col(s"${BatchAppend.Merge.Given}.${EngineColumns.IsDeleted}") =!=
-      col(s"${BatchAppend.Merge.Table}.${EngineColumns.IsDeleted}")
+    col(s"${BatchWrite.Merge.Given}.${EngineColumns.IsDeleted}") =!=
+      col(s"${BatchWrite.Merge.Table}.${EngineColumns.IsDeleted}")
 
   private def withEngineColumns(changes: DataFrame, batch: SilverBatch): DataFrame =
     changes.select(

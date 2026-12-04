@@ -7,7 +7,7 @@ import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, Source, Tab
 import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
 
 /**
@@ -75,7 +75,7 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
    *   fails with
    */
-  def writeNoRows(rows: LayerSequence.Rows): Option[BatchAppend.Result]
+  def writeNoRows(rows: LayerSequence.Rows): Option[BatchWrite.Result]
 
   /**
    * The point of a run that is just after the rows of a batch are in the table, and before the
@@ -101,7 +101,7 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
    *   fails with
    */
-  def write(rows: LayerSequence.Rows): BatchAppend.Result
+  def write(rows: LayerSequence.Rows): BatchWrite.Result
 }
 
 object LayerSequence {
@@ -145,7 +145,7 @@ object LayerSequence {
 
     // A whole snapshot with no rows is a commit of its transaction alone, to a table that is
     // there: no table is made of no row, and nothing of one is changed by none.
-    override def writeNoRows(rows: Rows): Option[BatchAppend.Result] =
+    override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
       Option
         .when(writesNoRows(rows.batch.plan)) {
           new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
@@ -171,7 +171,7 @@ object LayerSequence {
         "compared with"
 
     // A writer for each write: what a test does after the shape of its rows is of its batch.
-    override def write(rows: Rows): BatchAppend.Result =
+    override def write(rows: Rows): BatchWrite.Result =
       new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
         .write(
           rows.to,

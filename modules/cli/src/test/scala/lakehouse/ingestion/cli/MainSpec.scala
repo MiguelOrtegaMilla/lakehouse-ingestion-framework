@@ -22,7 +22,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
-import lakehouse.ingestion.engine.delta.{BatchAppend, SchemaChange}
+import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.logstore.coordination.CoordinationSettings
 import lakehouse.ingestion.logstore.{
@@ -1277,7 +1277,7 @@ final class MainSpec
         SchemaChange.Unchanged
           .copy(retyped = Vector(SchemaChange.Widening("amount", IntegerType, StringType))),
         typeWideningTurnedOn = false,
-        repartitioned = Some(BatchAppend.Repartitioned(Seq("_source_id"), Seq("order_id", "day")))
+        repartitioned = Some(BatchWrite.Repartitioned(Seq("_source_id"), Seq("order_id", "day")))
       )
     ) shouldBe line + " What its source changed of the table: retyped amount (INT to STRING). " +
       "The table was partitioned by (order_id, day) in place of (_source_id), in a commit of its " +
@@ -1286,7 +1286,7 @@ final class MainSpec
       Outcome.TableChanged(
         SchemaChange.Unchanged,
         typeWideningTurnedOn = false,
-        repartitioned = Some(BatchAppend.Repartitioned(Nil, Seq("id")))
+        repartitioned = Some(BatchWrite.Repartitioned(Nil, Seq("id")))
       )
     ) shouldBe line + " The table was partitioned by (id) in place of nothing, in a commit of " +
       "its own that wrote every row of it again."
