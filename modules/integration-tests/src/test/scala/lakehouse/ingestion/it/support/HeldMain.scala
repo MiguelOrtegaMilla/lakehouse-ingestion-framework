@@ -31,6 +31,9 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  */
 object HeldMain {
 
+  /** The points of the engine that a run is held at: those of a run into Bronze, and into Silver. */
+  private val EnginePoints: Seq[FaultPoint] = (FaultPoint.All ++ FaultPoint.OfSilver).distinct
+
   /** What the process says, and then the batch, once it is held: a test waits for it. */
   def heldAt(point: FaultPoint): String = s"held at $point of"
 
@@ -64,11 +67,11 @@ object HeldMain {
         )
       )
     case "--hold" :: name :: "--" :: command =>
-      val point = FaultPoint.All
+      val point = EnginePoints
         .find(_.name == name)
         .getOrElse(
           throw new IllegalArgumentException(
-            s"no fault point is named $name: ${FaultPoint.All.mkString(", ")} are"
+            s"no fault point is named $name: ${EnginePoints.mkString(", ")} are"
           )
         )
       sys.exit(
