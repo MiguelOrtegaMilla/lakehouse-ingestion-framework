@@ -98,6 +98,7 @@ Pinned with no code of the engine by `DeltaMergeContractSpec`, `DeltaChangeDataC
 - **The condition of a `MERGE` names its source as a literal, `_source_id`,** in every table: the source is of the key (§3), and a `MERGE` looks at no row of another. Where the table is partitioned by it, the literal is the partition of the source, and its sources then write at once without meeting (P10.1).
 - **A table that several sources write and that is partitioned by a key alone has no such literal.** The values of a key are known only once the rows are read. The `MERGE`s of its sources meet as conflicts, which are retried (ADR-0010, ADR-0022). Such a table is valid, as since P3, and the reference says what it costs.
 - **A conflict is retried from step 2 of ADR-0005**, on a fresh snapshot, within the budget of the run. A `ConcurrentTransactionException` is not: it goes to recovery (ADR-0010 §1).
+- *As built (P10.11):* shown with the run of another source committing under the `MERGE` of a range, and under a reconciliation, at a hook of the LogStore, in a table partitioned by a key alone, and not meeting it in one partitioned by the source (`SilverConflictSpec`); and by two processes at once, with nothing done to make them meet (`SilverFanInSpec`). The rebuild of the table of one source that the first rows of another source are committed under meets a conflict, and the attempt after it is refused by the read of §9.
 
 ### 8. Deletes
 
