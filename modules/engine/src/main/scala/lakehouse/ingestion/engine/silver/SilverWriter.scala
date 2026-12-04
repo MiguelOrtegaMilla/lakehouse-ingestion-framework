@@ -505,7 +505,7 @@ object SilverWriter {
    * the last does not have (ADR-0028 §8).
    *
    * @param seen the keys that their rows have, as Silver has them, with what the last says of
-   *   each (`SilverChanges.seenIn`)
+   *   each (`SilverChanges.seenOf`)
    * @param first the version of the first of them: as of which a key that none has is deleted
    */
   final case class Missing(seen: DataFrame, first: Long)

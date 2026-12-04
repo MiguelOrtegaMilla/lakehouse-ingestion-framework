@@ -17,5 +17,3 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.silver.SilverStaging  The staging of a batch of Silver: written, read and emptied here (P10.12, a2.4), and used by the run of a batch in the step after it (a2.5).
-lakehouse.ingestion.core.control.Staging  Where that table is: named by the run of a batch in the step after it (a2.5).

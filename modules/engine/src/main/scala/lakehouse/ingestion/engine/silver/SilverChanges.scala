@@ -132,7 +132,7 @@ object SilverChanges {
   }
 
   /**
-   * The columns that `seenIn` gives besides the keys, under names of the engine's own.
+   * The columns that `seenOf` gives besides the keys, under names of the engine's own.
    */
   object Seen {
 
@@ -192,15 +192,49 @@ object SilverChanges {
       key: Option[MaskKey],
       snapshots: Option[Snapshots] = None
   ): SilverChanges = {
+    from(pass(images, version, source, schema, key, snapshots), source)
+  }
+
+  /**
+   * What a batch makes of its rows of Bronze, in one pass over them (`inOnePass`): what its
+   * changes, the rows that it sets apart and its counts are of (`from`), and the keys that its
+   * snapshots have (`seenOf`). It is what a batch stages, so that whichever run finishes the
+   * batch goes by the same rows (`SilverStaging`). Nothing is read until it is asked for its
+   * rows.
+   *
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `of`
+   */
+  def pass(
+      images: DataFrame,
+      version: String,
+      source: SourceId,
+      schema: SilverSchema,
+      key: Option[MaskKey],
+      snapshots: Option[Snapshots] = None
+  ): DataFrame = {
     checked(images, source, schema, key)
-    val made = inOnePass(images, version, source, schema, key, snapshots)
+    inOnePass(images, version, source, schema, key, snapshots)
+  }
+
+  /**
+   * The changes of a batch, the rows that it sets apart and its counts, of what a pass made of
+   * its rows (`pass`): as it made them, or as they were staged. It goes by the rows alone, and
+   * asks nothing of the configuration of the source or of the table of Bronze as they are now: a
+   * batch that is finished with the rows that a run before staged has the columns that they
+   * have.
+   *
+   * @param made what `pass` gave, or the same rows read from where they were staged
+   */
+  def from(made: DataFrame, source: SourceId): SilverChanges = {
     val ofThePass: String => Column = field => col(s"$Pass.$field")
     val apart = ofThePass("apart")
+    // The columns of Silver are those before what a change says of itself.
+    val ofSilver = made.columns.toSeq.takeWhile(_ != EngineColumns.SourceOrder)
 
     val changes = made
       .where(!apart)
       .select(
-        schema.columns.map(column => named(column.name)) ++ Seq(
+        ofSilver.map(named) ++ Seq(
           lit(source.value).as(EngineColumns.SourceId),
           col(EngineColumns.SourceOrder),
           col(EngineColumns.BronzeVersion),
@@ -391,42 +425,29 @@ object SilverChanges {
   }
 
   /**
-   * The keys that rows of Bronze have of a source, as Silver has them: by their names, typed and
-   * masked, as `of` makes them; each with whether the last of `snapshots` has it
-   * (`Seen.InTheLast`) and, where it does not, the version as of which it is deleted
-   * (`Seen.GoneAt`), as `of` says both. A row has a key where its key can be typed and has
-   * something in each column, whether Silver takes the row or sets it apart for a value of
-   * another column (ADR-0028 §8). Nothing is read until what is given back is asked for its rows.
+   * The keys that the rows of a batch have, as Silver has them, of what a pass made of the rows
+   * (`pass`): each with whether the last of `snapshots` has it (`Seen.InTheLast`) and, where it
+   * does not, the version as of which it is deleted (`Seen.GoneAt`), as `of` says both. A row has
+   * a key where its key can be typed and has something in each column, whether Silver takes the
+   * row or sets it apart for a value of another column (ADR-0028 §8): a row that is set apart
+   * keeps its key through the pass. Nothing is read until what is given back is asked for its
+   * rows.
    *
-   * @param images rows of the table of Bronze, with every column of it: those of the snapshots
-   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `of`
+   * @param made what `pass` gave of rows of `snapshots`, or the same rows as they were staged
+   * @param keys the columns of the key of the source, as Silver names them
    */
-  def seenIn(
-      images: DataFrame,
-      source: SourceId,
-      schema: SilverSchema,
-      key: Option[MaskKey],
-      snapshots: Snapshots
-  ): DataFrame = {
-    checked(images, source, schema, key)
-    val keys = schema.keys.map(key => schema.columns.find(_.bronze == key).get)
-    val silver = inSilver(key)
-    val typed = keys.indices.map(index => s"k$index")
-    images
-      .where(col(EngineColumns.SourceId) === source.value)
-      .select(keys.zipWithIndex.map { case (column, index) =>
-        column.read.cast.of(named(column.bronze)).as(typed(index))
-      } :+ named(EngineColumns.BatchSeq).as("seen"): _*)
-      .where(typed.map(col(_).isNotNull).reduce(_ && _))
-      .groupBy(typed.map(col): _*)
-      .agg(max(col("seen")).as("seen"))
+  def seenOf(made: DataFrame, keys: Seq[String], snapshots: Snapshots): DataFrame = {
+    val ofTheKey = keys.map(named)
+    // Under a name that no column of Silver has.
+    val seen = col("__seen")
+    made
+      .where(ofTheKey.map(_.isNotNull).reduce(_ && _))
+      .select(ofTheKey :+ col(s"$Pass.seen").as("__seen"): _*)
+      .distinct()
       .select(
-        keys.zipWithIndex.map { case (column, index) =>
-          silver(column, col(typed(index)))
-        } ++ Seq(
-          (col("seen") === lit(snapshots.last.batch)).as(Seen.InTheLast),
-          when(col("seen") =!= lit(snapshots.last.batch), snapshots.goneAfter(col("seen")))
-            .as(Seen.GoneAt)
+        ofTheKey ++ Seq(
+          (seen === lit(snapshots.last.batch)).as(Seen.InTheLast),
+          when(seen =!= lit(snapshots.last.batch), snapshots.goneAfter(seen)).as(Seen.GoneAt)
         ): _*
       )
   }

@@ -14,10 +14,10 @@ import lakehouse.ingestion.core.config.{
   Source,
   SourceId
 }
-import lakehouse.ingestion.core.control.{Layer, RunKind}
-import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
+import lakehouse.ingestion.core.control.{Layer, RunKind, Staging}
+import lakehouse.ingestion.engine.connector.{BoundSource, ReadContext, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions.{col, count, lit, when}
@@ -60,13 +60,29 @@ final class SilverSequence private (
       "(abandon-batch --layer silver): the next run makes the rows of the source again from " +
       "all that Bronze has, under the new configuration, which later runs are compared with"
 
+  /** The rows of a batch are let go once they are in its table: its staging is emptied. */
+  override def afterItsRows(by: LayerSequence.Run): Unit =
+    bronze.emptied(by.spark, by.commits): Unit
+
+  /** And what a batch that is no longer planned left in the staging, before the next is planned. */
+  override def beforeItsPlan(by: LayerSequence.Run): Unit =
+    if (bronze.emptied(by.spark, by.commits))
+      log.info(
+        s"the staging of ${source.id} in Silver had what a batch that is no longer planned " +
+          "left in it, and was emptied"
+      )
+
+  /** The batch that is written, as its read was given it: its rows are those that it staged. */
+  private def ofTheBatch(rows: LayerSequence.Rows): Option[ReadContext.Batch] =
+    Some(ReadContext.Batch(rows.run, rows.batch.id, rows.commits))
+
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
     val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
       case Right(rebuild: SilverPlan.Rebuild) =>
-        bronze.lastSnapshot(rows.batch.plan, session).foreach { last =>
+        bronze.lastSnapshot(rows.batch.plan, session, ofTheBatch(rows)).foreach { last =>
           warnedOf(rows, bronze.keys(rows.batch.plan, session), last)
         }
         // What a reconciliation marked is not in Bronze. A rebuild from a cursor keeps it:
@@ -106,7 +122,7 @@ final class SilverSequence private (
         )
       case Right(_: SilverPlan.Range) =>
         val keys = bronze.keys(rows.batch.plan, session)
-        val last = bronze.lastSnapshot(rows.batch.plan, session)
+        val last = bronze.lastSnapshot(rows.batch.plan, session, ofTheBatch(rows))
         last.foreach(warnedOf(rows, keys, _))
         writer.merge(
           rows.to,
@@ -302,7 +318,13 @@ object SilverSequence {
         new DeltaTableTransactions(spark),
         new BronzeVersions(spark, database),
         new BronzeRanges(spark),
-        itself
+        itself,
+        Some(
+          BronzeAsSource.Staging(
+            new Lake(lake, spark.sessionState.newHadoopConf()),
+            new PathTableLocator(lake).locate(Staging.table(source.id, Layer.Silver))
+          )
+        )
       ),
       itself.fold[RunKind](RunKind.Regular)(_ => RunKind.Reconcile),
       others

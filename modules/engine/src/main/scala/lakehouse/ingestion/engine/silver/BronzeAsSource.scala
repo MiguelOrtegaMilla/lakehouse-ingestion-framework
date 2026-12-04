@@ -20,8 +20,9 @@ import lakehouse.ingestion.engine.connector.{
   ReadResult,
   SourceChangedException
 }
-import lakehouse.ingestion.engine.delta.{DeltaTableTransactions, TableShape}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{broadcast, col, count, lit, to_json, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.{DataFrame, Encoders, SparkSession}
@@ -70,6 +71,8 @@ import org.slf4j.LoggerFactory
  * @param itself the source itself, as its connector reads it, for the run of a reconciliation
  *   of its deletes, whose batch reads the keys that the source has (ADR-0028 §8); none, for a
  *   run into Silver, which reads nothing of it
+ * @param staging where the rows of a batch are kept while it is written (`SilverStaging`); none,
+ *   outside a deployment, where a read keeps them nowhere
  */
 final class BronzeAsSource(
     of: Source,
@@ -78,7 +81,8 @@ final class BronzeAsSource(
     tables: DeltaTableTransactions,
     versions: BronzeVersions,
     changeData: BronzeRanges,
-    itself: Option[BoundSource] = None
+    itself: Option[BoundSource] = None,
+    staging: Option[BronzeAsSource.Staging] = None
 ) extends BoundSource(of) {
   import BronzeAsSource._
 
@@ -199,8 +203,62 @@ final class BronzeAsSource(
         planned = true
       )
     planned match {
+      case _: SilverPlan.Reconcile => keysOfTheSource(context)
+      case _ =>
+        kept(SilverChanges.from(rowsOf(plan, planned, context.spark, context.batch), of.id))
+    }
+  }
+
+  /**
+   * What the batch of a plan makes of its rows of Bronze (`SilverChanges.pass`): as it is staged,
+   * for a batch of a run in a deployment, and else as it is made here, of Bronze, each time it is
+   * gone over.
+   *
+   * A batch that is staged is not made again (`SilverStaging`): the table is asked before
+   * anything of Bronze is, and where it has the batch, nothing of Bronze is read, not even
+   * whether its range can still be read. The run says so, and which run staged the rows: it
+   * finishes the batch with them, whatever its own configuration would make of Bronze now.
+   *
+   * @throws SourceChangedException for a range that can no longer be read, of a batch that is
+   *   not staged
+   * @throws RunFailedException as `read`
+   */
+  private def rowsOf(
+      plan: Json,
+      planned: SilverPlan,
+      spark: SparkSession,
+      batch: Option[ReadContext.Batch]
+  ): DataFrame =
+    (staging, batch) match {
+      case (Some(where), Some(read)) =>
+        val kept = new SilverStaging(spark, where.lake, tables, read.commits)
+        val staged =
+          try
+            kept.stage(where.table, BatchWrite.Batch(read.run, of.id, read.id), plan)(
+              madeOf(planned, spark)
+            )
+          catch {
+            // What is said of the batch, and what has its class, as it is.
+            case said @ (_: SourceChangedException | _: RunFailedException) => throw said
+            // The rows of Bronze are read here, as they are staged: what Delta fails with is
+            // said as it is where they are written (`failure`).
+            case NonFatal(e) => throw failure(e).getOrElse(e)
+          }
+        if (!staged.byThisRun)
+          log.info(
+            s"${read.id} is finished with the rows that the run ${staged.by} staged at " +
+              s"${where.table.uri}, at its version ${staged.version}: nothing of Bronze is " +
+              "read, and they are as that run made them, by its configuration"
+          )
+        kept.rowsOf(where.table, staged)
+      case _ => madeOf(planned, spark)
+    }
+
+  /** What the batch of a plan makes of its rows of Bronze, read from Bronze. */
+  private def madeOf(planned: SilverPlan, spark: SparkSession): DataFrame =
+    planned match {
       case rebuild: SilverPlan.Rebuild =>
-        val images = imagesAt(rebuild.to, context.spark)
+        val images = imagesAt(rebuild.to, spark)
         rebuild.why.foreach(told(rebuild, _, images.schema))
         val schema = schemaOf(images)
         val byRun = versions.of(bronze, of.targets.bronze.table, of.id, rebuild.to)
@@ -211,7 +269,7 @@ final class BronzeAsSource(
               "ordered where the number of each batch puts it in its sequence (ADR-0028 §3)"
           )
         val version = unused(VersionColumn, images.columns.toSeq)
-        val changes = SilverChanges.of(
+        SilverChanges.pass(
           versioned(images, byRun.versions, version),
           version,
           of.id,
@@ -219,9 +277,6 @@ final class BronzeAsSource(
           key,
           snapshotsIn(rebuild, byRun.batches)
         )
-        kept(changes)
-
-      case _: SilverPlan.Reconcile => keysOfTheSource(context)
 
       case range: SilverPlan.Range =>
         val read = changesOf(range)
@@ -231,21 +286,35 @@ final class BronzeAsSource(
         // nothing of it away.
         val added = read.where(col(TableShape.ChangeTypeColumn) === Inserted)
         val images = added.select(columns.map(name => added(quoted(name))): _*)
-        kept(
-          SilverChanges.of(
-            added.select(
-              columns.map(name => added(quoted(name))) :+
-                added(TableShape.CommitVersionColumn).as(version): _*
-            ),
-            version,
-            of.id,
-            schemaOf(images),
-            key,
-            snapshotsIn(range, Map.empty)
-          )
+        SilverChanges.pass(
+          added.select(
+            columns.map(name => added(quoted(name))) :+
+              added(TableShape.CommitVersionColumn).as(version): _*
+          ),
+          version,
+          of.id,
+          schemaOf(images),
+          key,
+          snapshotsIn(range, Map.empty)
+        )
+
+      case _: SilverPlan.Reconcile =>
+        throw new IllegalStateException(
+          s"a reconciliation of $sequence reads the keys of its source, and nothing of Bronze"
         )
     }
-  }
+
+  /**
+   * Empties the staging of the source, where a batch left something in it: once its rows are in
+   * the table of Silver, and for what a batch that is no longer planned left.
+   *
+   * @return whether there was something to empty
+   */
+  def emptied(spark: SparkSession, commits: CommitContext): Boolean =
+    staging.exists { where =>
+      val kept = new SilverStaging(spark, where.lake, tables, commits)
+      kept.holdsSomething(where.table) && kept.clear(where.table)
+    }
 
   /**
    * The keys that the source has, as Silver has those of its rows, for a reconciliation of its
@@ -309,30 +378,29 @@ final class BronzeAsSource(
 
   /**
    * The snapshots of a full load that a batch reads, with the keys that their rows have as Silver
-   * has them (`SilverChanges.seenIn`): what the write of the batch marks the rows that the table
+   * has them (`SilverChanges.seenOf`): what the write of the batch marks the rows that the table
    * has of the source by, where they are not among the changes (ADR-0028 §8). None, for a source
    * that is no full load, and for a range in which no batch of the source was committed. The keys
-   * are read when they are asked for their rows, from the table of Bronze at the version of the
-   * plan: the rows of the snapshots of a range, and every row of the source for a rebuild.
+   * are those of what the batch made of its rows (`rowsOf`): of the rows that it staged, which
+   * are read when they are asked for, and nothing of Bronze again.
    *
+   * @param batch the batch that is written, as its read was given it
    * @throws RunFailedException as `read`, for a table that the configuration does not make
    *   into Silver
    */
-  def lastSnapshot(plan: Json, spark: SparkSession): Option[BronzeAsSource.LastSnapshot] = {
+  def lastSnapshot(
+      plan: Json,
+      spark: SparkSession,
+      batch: Option[ReadContext.Batch]
+  ): Option[BronzeAsSource.LastSnapshot] = {
     val planned = planOf(plan)
     snapshotsIn(
       planned,
       versions.of(bronze, of.targets.bronze.table, of.id, planned.to).batches
     ).map { snapshots =>
-      val images = imagesAt(planned.to, spark)
-      val read = planned match {
-        case _: SilverPlan.Range =>
-          images.where(col(EngineColumns.BatchSeq).isin(snapshots.batches.map(_.batch): _*))
-        case _: SilverPlan.Rebuild | _: SilverPlan.Reconcile => images
-      }
       BronzeAsSource.LastSnapshot(
         snapshots,
-        SilverChanges.seenIn(read, of.id, schemaOf(images), key, snapshots)
+        SilverChanges.seenOf(rowsOf(plan, planned, spark, batch), keys(plan, spark), snapshots)
       )
     }
   }
@@ -644,10 +712,18 @@ object BronzeAsSource {
   private val log = LoggerFactory.getLogger(classOf[BronzeAsSource])
 
   /**
+   * Where the rows of a batch of the source are kept while it is written.
+   *
+   * @param lake where every table written to must be
+   * @param table the staging of the source in Silver (`Staging.table`)
+   */
+  final case class Staging(lake: Lake, table: TableLocation)
+
+  /**
    * The snapshots of a full load that a batch has (ADR-0028 §8).
    *
    * @param seen the keys that their rows have, as Silver has them, with what the last says of
-   *   each (`SilverChanges.seenIn`)
+   *   each (`SilverChanges.seenOf`)
    */
   final case class LastSnapshot(snapshots: SilverChanges.Snapshots, seen: DataFrame) {
     def of: SilverChanges.Snapshot = snapshots.last

@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 import lakehouse.ingestion.core.config.Source
+import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild}
 import org.apache.spark.scheduler.{
   SparkListener,
@@ -17,14 +18,15 @@ import org.scalatest.matchers.should.Matchers
 
 /**
  * How many times a batch of Silver reads the rows of its source in Bronze, end to end: by the
- * service, real Delta through the coordinated LogStore and a real control plane.
+ * service, real Delta through the coordinated LogStore and a real control plane. Once: what a
+ * batch makes of its rows is made in one pass over them and staged (`SilverChanges`,
+ * `SilverStaging`), and what it counts, what it sets apart and what it writes are read from
+ * there. And not at all, for a batch that a run before staged and did not finish.
  *
- * A batch goes over what it reads once to count it, once more for the rows that it sets apart,
- * and again to write it; and each time the query is run, and the table of Bronze read, once:
- * what a batch makes of its rows is made in one pass over them (`SilverChanges`). The
- * rows that the tasks of the run read are counted as Spark counts them, and held against the
+ * The rows that the tasks of the run read are counted as Spark counts them, and held against the
  * rows that the batch reads of Bronze: a source of many rows of few keys, so that what the run
- * reads of the table of Silver and of the logs is a small part of one read of Bronze.
+ * reads of its staging, of the table of Silver and of the logs is a small part of one read of
+ * Bronze.
  */
 final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
 
@@ -95,26 +97,26 @@ final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with Silve
     (counts.rowsRead, counts.rowsWritten, counts.rowsRejected)
   }
 
-  test("the first batch of a source, a rebuild, reads Bronze twice: to count it, and to write it") {
+  test("the first batch of a source, a rebuild, reads Bronze once") {
     val source = orders()
     toBronze(source, "a.csv", file(0, bad = false))
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(0L))): Unit
-    } shouldBe 2L
+    } shouldBe 1L
     planOf(source, 1) shouldBe a[Rebuild]
   }
 
-  test("a rebuild that sets rows apart reads Bronze once more, for its quarantine") {
+  test("a rebuild that sets rows apart reads Bronze once: its quarantine is of what it staged") {
     val source = typed()
     toBronze(source, "a.csv", file(0, bad = true))
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(Rows / 100L))): Unit
-    } shouldBe 3L
+    } shouldBe 1L
   }
 
-  test("a range reads the rows that its versions added as often as a rebuild reads its table") {
+  test("a range reads the rows that its versions added once") {
     val source = typed()
     toBronze(source, "a.csv", file(0, bad = false))
     ingested(toSilver(source))
@@ -122,7 +124,23 @@ final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with Silve
 
     readsOf(Rows.toLong) {
       counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(Rows / 100L))): Unit
-    } shouldBe 3L
+    } shouldBe 1L
     planOf(source, 2) shouldBe a[Range]
+  }
+
+  Seq(FaultPoint.AfterRead, FaultPoint.AfterCounts, FaultPoint.AfterQuarantineWrite).foreach {
+    point =>
+      test(
+        s"a batch that a run staged, and left at $point, is finished with nothing read of Bronze"
+      ) {
+        val source = typed()
+        toBronze(source, "a.csv", file(0, bad = true))
+        dies(source, point)
+
+        readsOf(Rows.toLong) {
+          counted(source) shouldBe ((Some(Rows.toLong), Some(Keys.toLong), Some(Rows / 100L))): Unit
+        } shouldBe 0L
+        statuses(source) shouldBe Seq(1L -> "COMMITTED")
+      }
   }
 }

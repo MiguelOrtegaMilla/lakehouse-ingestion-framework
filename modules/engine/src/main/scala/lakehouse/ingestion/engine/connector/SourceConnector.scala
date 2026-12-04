@@ -7,9 +7,11 @@ import scala.reflect.ClassTag
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{ConnectorConfig, ConnectorKind, RelativePath, Source}
+import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
@@ -370,12 +372,27 @@ trait FileRegistry {
  *   a second and a third time (ADR-0023 §3): the run waits that long, or what is left of its
  *   budget of retries if that is less (ADR-0022 §5), and looks at its lease while it does. A read
  *   outside a run does not wait
+ * @param batch the batch that is read, for a read that keeps its rows in a table of the lake
+ *   while the batch is written, as that of what Bronze has of a source does (`SilverStaging`);
+ *   none, for a read outside a run, which keeps them nowhere
  */
 final case class ReadContext(
     spark: SparkSession,
     verify: () => Unit = () => (),
-    pause: FiniteDuration => Unit = _ => ()
+    pause: FiniteDuration => Unit = _ => (),
+    batch: Option[ReadContext.Batch] = None
 )
+
+object ReadContext {
+
+  /**
+   * The batch that a read is of.
+   *
+   * @param run the attempt that reads it, which need not be the run that planned it
+   * @param commits the context of that run, in which it commits to a table
+   */
+  final case class Batch(run: RunId, id: BatchId, commits: CommitContext)
+}
 
 /**
  * What a read gives: the rows of a plan, and how they may be gone over.

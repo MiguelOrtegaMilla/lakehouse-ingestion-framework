@@ -9,6 +9,7 @@ import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
+import org.apache.spark.sql.SparkSession
 
 /**
  * What the sequences of a source in a layer bring to the engine that runs them (ADR-0028 §1):
@@ -102,6 +103,22 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    *   fails with
    */
   def write(rows: LayerSequence.Rows): BatchWrite.Result
+
+  /**
+   * What a sequence does once the rows of a batch are in its table, before the batch is
+   * committed, and for a batch that a run before wrote and this one commits: nothing, but for a
+   * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
+   * then, under the lease of its run. A batch that is left planned after it has its rows in its
+   * table, and is committed with nothing read.
+   */
+  def afterItsRows(by: LayerSequence.Run): Unit = ()
+
+  /**
+   * What a sequence does before a batch of it is planned, where none is: nothing, but for a
+   * sequence that keeps the rows of a batch somewhere, which lets go of what a batch that is no
+   * longer planned left there.
+   */
+  def beforeItsPlan(by: LayerSequence.Run): Unit = ()
 }
 
 object LayerSequence {
@@ -121,6 +138,13 @@ object LayerSequence {
    * @param afterShape what a test does once the rows of an attempt of the write are shaped
    *   (`FaultHooks.afterShape`): nothing, outside tests
    */
+  /**
+   * The run that a sequence is run by, for what it does of its own beside its batches.
+   *
+   * @param commits the context of the run, in which it commits to a table
+   */
+  final case class Run(spark: SparkSession, commits: CommitContext)
+
   final case class Rows(
       to: TableLocation,
       run: RunId,
