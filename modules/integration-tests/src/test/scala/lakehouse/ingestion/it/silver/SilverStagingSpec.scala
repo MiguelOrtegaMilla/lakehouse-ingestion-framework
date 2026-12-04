@@ -13,6 +13,7 @@ import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lak
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.SilverStaging
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.TasksRun
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
 import org.apache.spark.sql.DataFrame
@@ -43,6 +44,9 @@ final class SilverStagingSpec
   private lazy val locator = new PathTableLocator(root)
   private lazy val lake = new Lake(root, spark.sessionState.newHadoopConf())
   private lazy val delta = new DeltaTableTransactions(spark)
+
+  /** In how many tasks, at the most, a session lists the files of a source. */
+  private val ListedIn = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
 
   /** A source of its own, and where its staging is. */
   private def source(): (SourceId, TableLocation) = {
@@ -172,6 +176,63 @@ final class SilverStagingSpec
     val staged = stagingOf(second).stage(table, second, plan(9))(made(0L, 5L))
     stagingOf(second).rowsOf(table, staged).count() shouldBe 5L
     stagingOf(second).holdsSomething(table) shouldBe true
+  }
+
+  test("a table is emptied in few tasks, with the session of the run as it was all the while") {
+    val (orders, table) = source()
+    val first = batch(orders, 1)
+    val staging = stagingOf(first)
+    staging.stage(table, first, plan(7))(made(0L, 100L))
+    val asItWas = spark.conf.get(ListedIn)
+    asItWas shouldBe "10000"
+
+    // What a thread that lists the files of a source in the session of the run would list them
+    // in, asked all the while the table is emptied.
+    val seen = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+    @volatile var emptying = true
+    val asking = new Thread(() =>
+      while (emptying) {
+        seen.add(spark.conf.get(ListedIn)): Unit
+        Thread.sleep(1)
+      }
+    )
+    asking.start()
+    val ran =
+      try TasksRun.during(spark)(staging.clear(table) shouldBe true: Unit)
+      finally {
+        emptying = false
+        asking.join()
+      }
+
+    info(s"the table was emptied, and its files deleted, in $ran tasks")
+    ran should be < 200L
+    seen.asScala.toSet shouldBe Set(asItWas)
+    spark.conf.get(ListedIn) shouldBe asItWas
+    dataFiles(table) shouldBe empty
+    staging.holdsSomething(table) shouldBe false
+  }
+
+  test("the commits that empty a table are of its run in the registry, and name no transaction") {
+    val (orders, table) = source()
+    val first = batch(orders, 1)
+    val staging = stagingOf(first)
+    staging.stage(table, first, plan(7))(made(0L, 100L))
+    val staged = versionOf(table.uri)
+
+    staging.clear(table) shouldBe true
+
+    val commits = DeltaLog.forTable(spark, table.uri).getChanges(staged + 1).toSeq
+    commits.map(_._2.collectFirst { case info: CommitInfo => info.operation }.value) shouldBe
+      Seq("WRITE", "VACUUM START", "VACUUM END")
+    // Whose they are is what the LogStore has of each, by the context of the thread that made
+    // it: the session that a commit is made in has no say in it.
+    commits.map { case (version, _) => entry(table.uri, version).runId } shouldBe
+      Seq.fill(3)(Some(first.run.uuid))
+    // The commits say no more of themselves than that: the one that takes the rows away, what
+    // it is, and those of the `VACUUM`, nothing; and none names the transaction of a batch.
+    commits.map(_._2.collectFirst { case info: CommitInfo => info.userMetadata }.flatten) shouldBe
+      Seq(Some("""{"staging":"emptied"}"""), None, None)
+    commits.flatMap(_._2.collect { case txn: SetTransaction => txn }) shouldBe empty
   }
 
   test("a batch whose rows were taken away is finished by no run: the table still says it has it") {

@@ -48,6 +48,10 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
  * A run empties after its batch, and never while it stages: a `VACUUM` with no retention takes
  * the files that no commit holds yet.
  *
+ * '''The `VACUUM` is run in a session of its own''' (`forItsVacuum`), for a setting that is of a
+ * session and that the `VACUUM` alone is to have: in how many tasks the files of the table are
+ * listed. The session of the run is not written to.
+ *
  * @param spark the session of the run, whose configuration names the LogStore
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches
@@ -155,10 +159,40 @@ final class SilverStaging(
         context.attribute {
           if (DeltaLog.forTable(spark, new Path(table.uri)).update().numOfFiles > 0)
             emptied(table, shape)
-          DeltaTable.forPath(spark, table.uri).vacuum(NoRetention): Unit
+          DeltaTable.forPath(forItsVacuum(), table.uri).vacuum(NoRetention): Unit
         }
         true
     }
+
+  /**
+   * The session that the `VACUUM` of a table is run in: one made of the session of the run, with
+   * its context of Spark, its LogStore and what Delta knows of each table, and a configuration of
+   * its own.
+   *
+   * Delta lists the files of a table in as many tasks as Spark lists the files of a source in at
+   * the most (`ListedIn`: 10,000, unless a session says otherwise), however few the table has: a
+   * table of one file is emptied in thousands of tasks, which take many times what the batch
+   * does (`DeltaStagingContractSpec`). Here it is listed in as many as the context runs at a
+   * time. The setting is of a session, and the session of the run is not given it, not even for
+   * the time of the `VACUUM`: whatever else lists files in that session meanwhile, as the read
+   * of a source does, would list them so.
+   *
+   * A session made so has what the session of the run was built with, and not what was set in
+   * it afterwards (`DeltaStagingContractSpec`). Every setting that the engine fixes is given to
+   * a session as it is built, the LogStore and that a `VACUUM` says in the log what it deletes
+   * before it deletes it among them: the `VACUUM` has both, and a run that lost its lease is
+   * refused as before. What is set afterwards is not handed on, and need not be: a `MERGE` sets
+   * the transaction of its commit and what the commit says of itself in the session of the run,
+   * for itself alone, and takes them off, and the commits of a `VACUUM` name no transaction and
+   * say nothing of themselves, here as there. They are of their run by the context of its
+   * thread, which is how the LogStore records them and holds them to its epoch; and the jobs of
+   * the `VACUUM` are stopped with the run, whose tag is of its thread too.
+   */
+  private def forItsVacuum(): SparkSession = {
+    val own = spark.newSession()
+    own.conf.set(ListedIn, spark.sparkContext.defaultParallelism.toString)
+    own
+  }
 
   private def emptied(table: TableLocation, shape: TableShape): Unit =
     spark
@@ -213,6 +247,12 @@ object SilverStaging {
 
   /** The hours that a `VACUUM` of the table keeps a file that the table no longer has. */
   private val NoRetention = 0.0
+
+  /**
+   * In how many tasks, at the most, Spark lists the files of a source, and Delta those of a
+   * table that it vacuums: of a session, and 10,000 where none says.
+   */
+  private val ListedIn = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
 
   /** What Delta calls the commit that ends a `VACUUM`. */
   private val EndOfAVacuum = "VACUUM END"

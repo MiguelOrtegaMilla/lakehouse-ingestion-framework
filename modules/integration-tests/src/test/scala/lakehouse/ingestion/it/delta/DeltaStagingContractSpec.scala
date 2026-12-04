@@ -7,7 +7,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import io.delta.tables.DeltaTable
-import lakehouse.ingestion.it.support.LocalSparkSuite
+import lakehouse.ingestion.it.support.{LocalSparkSuite, TasksRun}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
@@ -217,6 +217,50 @@ final class DeltaStagingContractSpec extends AnyFunSuite with Matchers with Loca
     version(path) - before shouldBe VacuumCommits + 1
   }
 
+  test("VACUUM lists a table of one file in as many tasks as a session lists a source in") {
+    spark.conf.getOption(ListedIn) shouldBe Some("10000")
+    val unsaid = staged("listed", NoRetention)
+    emptied(unsaid)
+    val byDefault = TasksRun.during(spark)(DeltaTable.forPath(spark, unsaid).vacuum(0.0): Unit)
+
+    val few = spark.newSession()
+    few.conf.set(ListedIn, "2")
+    val said = staged("listed_in_two", NoRetention)
+    emptied(said)
+    val inTwo = TasksRun.during(spark)(DeltaTable.forPath(few, said).vacuum(0.0): Unit)
+
+    info(s"a VACUUM of a table of one file ran $byDefault tasks, and $inTwo listed in two")
+    byDefault should be >= 10000L
+    inTwo should be < 100L
+    dataFiles(said) shouldBe empty
+    // The table that another session vacuumed is the same table to this one.
+    rows(0L, 10L).write
+      .format("delta")
+      .mode("overwrite")
+      .option("txnAppId", Sequence)
+      .option("txnVersion", 2L)
+      .save(said)
+    spark.read.format("delta").load(said).count() shouldBe 10L
+  }
+
+  test("a session made of another has what that one was built with, and its own from there on") {
+    // Built with: what every session of these suites is given as it is made, and no default.
+    val built = "spark.sql.shuffle.partitions"
+    spark.conf.get(built) shouldBe "2"
+    // Set afterwards, in the session alone.
+    val later = "spark.databricks.delta.commitInfo.userMetadata"
+    spark.conf.getOption(later) shouldBe None
+    spark.conf.set(later, "said by the first")
+    try {
+      val made = spark.newSession()
+      made.conf.get(built) shouldBe "2"
+      made.conf.getOption(later) shouldBe None
+      made.conf.set(ListedIn, "2")
+      spark.conf.get(ListedIn) shouldBe "10000"
+      made.sparkContext should be theSameInstanceAs spark.sparkContext
+    } finally spark.conf.unset(later)
+  }
+
   /** What Spark kept while `merge` ran, besides what Delta keeps of the state of a table. */
   private def keptWhile(merge: => Unit): Seq[String] = {
     val kept = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
@@ -275,6 +319,9 @@ object DeltaStagingContractSpec {
 
   /** A file that a commit takes away may be deleted at once. */
   private val NoRetention = "delta.deletedFileRetentionDuration" -> "interval 0 hours"
+
+  /** In how many tasks, at the most, a session lists the files of a source. */
+  private val ListedIn = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
 
   /** How many commits a `VACUUM` makes to the log of its table. */
   private val VacuumCommits = 2L
