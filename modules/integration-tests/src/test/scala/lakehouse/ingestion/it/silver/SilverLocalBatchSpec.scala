@@ -1,5 +1,7 @@
 package lakehouse.ingestion.it.silver
 
+import scala.concurrent.duration._
+
 import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
@@ -187,4 +189,71 @@ final class SilverLocalBatchSpec extends AnyFunSuite with Matchers with SilverRu
     ))
     inStaging shouldBe onDisk
   }
+  // ---------------------------------------------------------------------------------------------
+  // The copy on the disks of a run, let go and lost
+  // ---------------------------------------------------------------------------------------------
+
+  /** The copies of rows that Spark keeps, by the id of each, but for what Delta keeps of a table. */
+  private def keptBySpark(): Set[Int] =
+    spark.sparkContext.getRDDStorageInfo.toSeq
+      .filterNot(info => Option(info.name).exists(_.startsWith("Delta Table State")))
+      .map(_.id)
+      .toSet
+
+  test("a batch lets go of the rows that it kept on the disks of its run once they are in Silver") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")
+    val before = keptBySpark()
+    var whileWritten = Set.empty[Int]
+
+    ingested(
+      toSilver(
+        source,
+        hooks = hookAt(FaultPoint.AfterCounts)(_ => whileWritten = keptBySpark() -- before)
+      )
+    )
+
+    // One copy while the batch is written, and none of it once its rows are in their table: a
+    // command that goes on to the next batch leaves nothing of this one on its disks.
+    whileWritten should have size 1
+    (keptBySpark() & whileWritten) shouldBe empty
+    keeps(source, 1) shouldBe Keeps.Local
+    // Nothing of its staging was asked, which the source has none of.
+    isThere(stagingOf(source)) shouldBe false
+    silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")
+  }
+
+  test("a batch whose copy is lost fails as one to run again, and is made again by the run after") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")
+    val before = keptBySpark()
+    // The rows are gone from the disks before they are written, as with the executor that had
+    // them: at every attempt of the run, which tries again for a few seconds.
+    val losing = hookAt(FaultPoint.AfterCounts) { _ =>
+      (keptBySpark() -- before).foreach { id =>
+        spark.sparkContext.getPersistentRDDs.get(id).foreach(_.unpersist(blocking = true))
+      }
+    }
+    val short =
+      Profile.Retries(budget = 3.seconds, firstBackoff = 200.millis, maxBackoff = 500.millis)
+
+    val lost = failed(toSilver(source, hooks = losing, tries = short))
+
+    lost.failure shouldBe FailureClass.Transient
+    lost.message should include(
+      "kept on the disks of its run while it wrote them are no longer there"
+    )
+    lost.message should include("The batch stays planned")
+    statuses(source) shouldBe Seq(1L -> "PLANNED")
+    // Its table has no batch of it: nothing of the batch was written.
+    delta.lastVersion(silver(source), app(source)) shouldBe None
+
+    // The run after it makes the rows of Bronze again, under the number of the batch.
+    val (done, kept) = keptOnDisk(ingested(toSilver(source)))
+    kept shouldBe 1
+    done.batch shouldBe BatchId(app(source), BatchSeq.of(1).value)
+    statuses(source) shouldBe Seq(1L -> "COMMITTED")
+    silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")
+  }
+
 }

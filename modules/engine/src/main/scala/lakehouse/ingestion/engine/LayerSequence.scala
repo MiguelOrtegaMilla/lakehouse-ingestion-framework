@@ -117,10 +117,12 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * run whose count ran out with its rows written goes on to the commit of its batch, which is
    * the control plane's to refuse (ADR-0006).
    *
+   * @param batch the batch whose rows are in the table: its plan says how it kept them, where a
+   *   sequence keeps them one way or another
    * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease
    *   and has something to let go
    */
-  def afterItsRows(by: LayerSequence.Run): Unit = ()
+  def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit = ()
 
   /**
    * What a sequence does before a batch of it is planned, where none is: nothing, but for a
