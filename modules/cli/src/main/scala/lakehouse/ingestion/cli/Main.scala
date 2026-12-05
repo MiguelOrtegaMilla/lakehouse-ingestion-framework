@@ -308,9 +308,10 @@ object Main {
    * @param hooks what a run of the engine does at its fault points: nothing, but in the launcher
    *   of the tests that holds a process at one to kill it (P7.10). No argument of a command line
    *   sets them, and `main` gives none
-   * @param waits how long a writer of the LogStore waits at each of its points: none, but in the
-   *   launcher of the tests that holds a process inside a commit to kill it there (P7.10). Only
-   *   code gives them: a profile or a setting of Spark from outside that gives one is refused
+   * @param waits how long a writer of the LogStore waits at each of its points, in the commits
+   *   of one table: none, but in the launcher of the tests that holds a process inside a commit
+   *   to kill it there (P7.10). Only code gives them: a profile or a setting of Spark from
+   *   outside that gives one is refused
    */
   def run(
       args: Seq[String],

@@ -1361,14 +1361,20 @@ final class MainSpec
     val profile = ConfigLoader.loadProfile(runProfile("waits")).value.value
     val id = SourceId.parse("sales.returns").value
     val key = s"spark.hadoop.${FaultHooks.delayKey(FaultPoint.AfterInsert)}"
-    RunSession.engine(profile, id).keySet should not contain key
+    val table = s"spark.hadoop.${FaultHooks.TableKey}"
+    RunSession.engine(profile, id).keySet should contain noneOf (key, table)
 
-    val waiting = RunSession.engine(profile, id, Map(FaultPoint.AfterInsert -> 5.seconds))
+    // The waits are of the commits of one table, which the session is told with them.
+    val waits =
+      RunSession.WaitsIn("file:/lake/silver/returns", Map(FaultPoint.AfterInsert -> 5.seconds))
+    val waiting = RunSession.engine(profile, id, Some(waits))
     waiting(key) shouldBe "5000"
-    // Given by code, it is the engine's, and the session that has it has nothing from outside.
+    waiting(table) shouldBe "file:/lake/silver/returns"
+    (waiting -- Seq(key, table)) shouldBe RunSession.engine(profile, id)
+    // Given by code, they are the engine's, and the session that has them has nothing from outside.
     RunSession.foreign(waiting, waiting) shouldBe empty
-    // The same setting from anywhere else is refused, as it was: the guard of a profile holds.
-    RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key)
+    // The same settings from anywhere else are refused, as they were: the guard of a profile holds.
+    RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key, table)
   }
 
   test("run: a setting from outside the profile that a profile could not set is found") {

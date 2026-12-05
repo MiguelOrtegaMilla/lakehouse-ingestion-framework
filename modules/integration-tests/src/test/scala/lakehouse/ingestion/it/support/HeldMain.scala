@@ -5,9 +5,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.duration._
 
-import lakehouse.ingestion.cli.{Main, Stop}
+import lakehouse.ingestion.cli.{Main, RunSession, Stop}
 import lakehouse.ingestion.core.control.PlannedBatch
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
+import lakehouse.ingestion.logstore.coordination.TableUri
 import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
 
 /**
@@ -18,9 +19,11 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *  - `HeldMain --hold <point> -- <command line>`, at a point of the engine: the first time a run
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
  *    waits there for ever.
- *  - `HeldMain --wait-in <point> -- <command line>`, at a point of the LogStore, inside a commit:
- *    a writer waits there for `WaitInside`, and the LogStore says so the first time
- *    (`waitingIn`).
+ *  - `HeldMain --wait-in <point> --of <table> -- <command line>`, at a point of the LogStore,
+ *    inside a commit of the table at that path: a writer waits there for `WaitInside`, and the
+ *    LogStore says so the first time (`waitingIn`). The commits of the command to every other
+ *    table wait for nothing, whichever come first: a batch of Silver that stages its rows
+ *    commits them to its staging before anything else, and one that does not, does not.
  *  - `HeldMain --hold-after-shape -- <command line>`, in the window of ADR-0026: the first time
  *    that a write of the command has shaped its rows, before its transaction starts, the process
  *    says so (`heldAfterShape`), and waits there until its standard input is closed
@@ -43,12 +46,17 @@ object HeldMain {
   /** What the process says, and then the batch, once a write of it is held after its shape. */
   val heldAfterShape: String = "held after the shape of"
 
-  /** What the LogStore says the first time that a writer waits at the point. */
-  def waitingIn(point: LogStorePoint): String =
-    s"A writer waits ${WaitInside.toMillis} ms at ${point.key},"
+  /**
+   * What the LogStore says the first time that a writer waits at the point, which is in a commit
+   * of the table.
+   *
+   * @param table the key that the table is coordinated under
+   */
+  def waitingIn(point: LogStorePoint, table: TableUri): String =
+    s"A writer waits ${WaitInside.toMillis} ms at ${point.key} of a commit of $table,"
 
   def main(args: Array[String]): Unit = args.toList match {
-    case "--wait-in" :: name :: "--" :: command =>
+    case "--wait-in" :: name :: "--of" :: table :: "--" :: command =>
       val point = LogStorePoint.All
         .find(_.key == name)
         .getOrElse(
@@ -63,7 +71,7 @@ object HeldMain {
           System.err,
           sys.env.get,
           Stop.onSignals(System.err),
-          waits = Map(point -> WaitInside)
+          waits = Some(RunSession.WaitsIn(table, Map(point -> WaitInside)))
         )
       )
     case "--hold" :: name :: "--" :: command =>
@@ -97,7 +105,8 @@ object HeldMain {
       )
     case _ =>
       throw new IllegalArgumentException(
-        "usage: HeldMain --hold <point> -- <command line>, --wait-in <point> -- <command line>, " +
+        "usage: HeldMain --hold <point> -- <command line>, " +
+          "--wait-in <point> --of <table> -- <command line>, " +
           "or --hold-after-shape -- <command line>"
       )
   }

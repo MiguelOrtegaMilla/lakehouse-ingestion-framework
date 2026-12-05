@@ -24,7 +24,7 @@ import lakehouse.ingestion.it.silver.SilverFaultMatrixSpec.{finishAt, Finish, Ki
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles, HeldMain}
 import lakehouse.ingestion.logstore.TableIdentity
-import lakehouse.ingestion.logstore.coordination.PostgresCoordinationStore
+import lakehouse.ingestion.logstore.coordination.{PostgresCoordinationStore, TableUri}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path => HadoopPath}
@@ -59,7 +59,10 @@ import org.scalatest.matchers.should.Matchers
  * it is killed the test sees from outside what the commit has left: its entry in the
  * coordination database, complete or not, and its file in the log of the table. In the commit
  * of a `MERGE` to Silver; in that to the quarantine of Silver; and in the commit that gives a
- * table another partitioning, which is none of the batch (ADR-0028 §9).
+ * table another partitioning, which is none of the batch (ADR-0028 §9). The wait is of the
+ * commits of the table that the cell names, and the process says which table it waits in: a run
+ * commits to other tables too, and before that one where its batch stages its rows, and a cell
+ * is not to know which of them come first.
  *
  * '''Which cells.''' A cell takes two processes: every build runs three (`InEveryBuild`,
  * `InEveryBuildInside`), a range that is written and not committed, a reconciliation that is
@@ -419,15 +422,20 @@ final class KilledSilverRunSpec
    * the log of the table.
    */
   private def leftOf(uri: String, version: Long): (Option[Boolean], Boolean) = {
-    val entry = coordinationStore.entry(TableIdentity.of(new HadoopPath(uri), localFs), version)
+    val entry = coordinationStore.entry(keyOf(uri), version)
     val file = Paths.get(URI.create(uri)).resolve("_delta_log").resolve(f"$version%020d.json")
     (entry.map(_.complete), Files.exists(file))
   }
 
+  /** The key that a table is coordinated under, which the LogStore names it by. */
+  private def keyOf(uri: String): TableUri = TableIdentity.of(new HadoopPath(uri), localFs)
+
   /**
-   * The command of a cell, whose first commit is that of `version` of `table`, held inside it at
-   * `point` by a wait of the LogStore that the launcher of the tests gives it, and killed there
-   * once the commit has left what a writer there leaves.
+   * The command of a cell, whose first commit to `table` is that of `version`, held inside it at
+   * `point` by a wait of the LogStore that the launcher of the tests gives it for the commits of
+   * that table alone, and killed there once the process has said that it waits in a commit of
+   * the table and the commit has left what a writer there leaves. What the run commits to
+   * another table before it, as to its staging, waits for nothing.
    */
   private def killedInside(
       cell: Cell,
@@ -437,12 +445,12 @@ final class KilledSilverRunSpec
       finish: Finish
   ): Unit = {
     val process = CommandProcess.start(
-      Seq("--wait-in", point.key, "--") ++ cell.killed,
+      Seq("--wait-in", point.key, "--of", table.uri, "--") ++ cell.killed,
       files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
-    process.awaitPrinted(HeldMain.waitingIn(point), HoldWithin)
+    process.awaitPrinted(HeldMain.waitingIn(point, keyOf(table.uri)), HoldWithin)
     withClue(s"the commit of version $version of ${table.uri} at ${point.key}: ")(
       leftOf(table.uri, version) shouldBe leftAt(point)
     )
@@ -471,7 +479,7 @@ final class KilledSilverRunSpec
         finish.left,
       InEveryBuildInside.contains(point)
     ) {
-      // No row set apart: the first commit of the run is the merge into its table of Silver.
+      // No row set apart: the first commit of the run to its table of Silver is the merge.
       val ranged = cellOf(Kind.Range, clean = true)
       val table = silver(ranged.source)
       killedInside(ranged, table, versionAt(table) + 1, point, finish)
@@ -483,7 +491,7 @@ final class KilledSilverRunSpec
       s"to its quarantine ${Finish.Replayed.left}",
     inEveryBuild = false
   ) {
-    // A row set apart: the first commit of the run is to the quarantine of Silver, which it makes.
+    // A row set apart: the run makes the quarantine of Silver, by the first commit to it.
     val ranged = cellOf(Kind.Range)
     recoveryInside(LogTable.Quarantine, LogPoint.AfterInsert) shouldBe Recovery.Replay
     killedInside(ranged, silverQuarantine(ranged.source), 0L, LogPoint.AfterInsert, Finish.Replayed)

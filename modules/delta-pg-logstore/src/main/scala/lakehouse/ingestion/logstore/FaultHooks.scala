@@ -3,7 +3,9 @@ package lakehouse.ingestion.logstore
 import java.io.IOException
 import java.util.concurrent.atomic.{AtomicIntegerArray, AtomicLongArray}
 
+import lakehouse.ingestion.logstore.coordination.TableUri
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.slf4j.LoggerFactory
 
 /**
@@ -28,17 +30,26 @@ object FaultPoint {
   val All: Seq[FaultPoint] = Seq(BeforeInsert, AfterInsert, AfterPublish)
 }
 
-/** What a writer does when it reaches a fault point. Outside tests: nothing. */
+/** What a writer does when it reaches a fault point of a commit. Outside tests: nothing. */
 trait FaultHooks {
-  def at(point: FaultPoint): Unit
+
+  /** @param table the table whose commit the writer is in */
+  def at(point: FaultPoint, table: TableUri): Unit
 }
 
 object FaultHooks {
 
-  val Off: FaultHooks = _ => ()
+  val Off: FaultHooks = (_, _) => ()
 
   /** The setting that makes a writer wait at `point`; under Spark, with `spark.hadoop.` first. */
   def delayKey(point: FaultPoint): String = s"lakehouse.logstore.fault.${point.key}.delayMs"
+
+  /**
+   * The setting that keeps the waits to the commits of one table, which it names by its path,
+   * however it is spelled; under Spark, with `spark.hadoop.` first. Without it, every commit
+   * waits.
+   */
+  val TableKey: String = "lakehouse.logstore.fault.table"
 
   /**
    * The hooks a configuration selects. A configuration can only make a writer wait, which is
@@ -46,29 +57,38 @@ object FaultHooks {
    * separate JVMs (ADR-0004 §7.3), and how a test holds a process at a point to kill it there
    * (P7.10). Stopping or failing a writer takes a test's own hooks.
    *
-   * The first wait at each point is said, as it begins: a test that kills a writer in it knows
-   * from what the process printed that it is there. The waits after it are not, so that the many
-   * commits of a stress run do not fill its logs; a LogStore has hooks of its own.
+   * The waits are of every commit, or of the commits of one table, where the configuration
+   * names it (`TableKey`): a process commits to more tables than the one that a test kills it
+   * in, and to some of them first, and which of its commits comes first is not the test's to
+   * know.
+   *
+   * The first wait at each point is said, as it begins, with the table of its commit: a test
+   * that kills a writer in it knows from what the process printed that it is there. The waits
+   * after it are not, so that the many commits of a stress run do not fill its logs; a LogStore
+   * has hooks of its own.
    */
   @throws[IOException]
   def from(conf: Configuration): FaultHooks = {
     val delays = delaysIn(conf).toMap
-    val said = new AtomicIntegerArray(FaultPoint.All.size)
     if (delays.isEmpty) Off
-    else
-      point =>
-        delays.get(point).foreach { millis =>
+    else {
+      val only = tableIn(conf)
+      val said = new AtomicIntegerArray(FaultPoint.All.size)
+      (point, table) =>
+        delays.get(point).filter(_ => only.forall(_ == table)).foreach { millis =>
           if (said.compareAndSet(FaultPoint.All.indexOf(point), 0, 1))
             logger.warn(
-              "A writer waits {} ms at {}, as {} asks; the waits after it at that point are not " +
-                "said. Fault hooks are for tests only.",
+              "A writer waits {} ms at {} of a commit of {}, as {} asks; the waits after it at " +
+                "that point are not said. Fault hooks are for tests only.",
               millis,
               point.key,
+              table,
               delayKey(point)
             )
           Thread.sleep(millis)
           waits.incrementAndGet(FaultPoint.All.indexOf(point)): Unit
         }
+    }
   }
 
   private val logger = LoggerFactory.getLogger(classOf[FaultHooks])
@@ -96,4 +116,25 @@ object FaultHooks {
         point -> millis
       }
     }
+
+  /**
+   * The table whose commits alone wait, if the configuration names one: by the key that it is
+   * coordinated under, which every spelling of its path has (`TableIdentity`).
+   */
+  @throws[IOException]
+  def tableIn(conf: Configuration): Option[TableUri] =
+    tableNamedIn(conf).map { text =>
+      try {
+        val path = new Path(text)
+        TableIdentity.of(path, path.getFileSystem(conf))
+      } catch {
+        // A text that is no path, and a location that no table of this LogStore can be at.
+        case e @ (_: IllegalArgumentException | _: IOException) =>
+          throw new IOException(s"$TableKey must be the path of a table: ${e.getMessage}", e)
+      }
+    }
+
+  /** That table as the configuration names it, which a LogStore says when it is created. */
+  def tableNamedIn(conf: Configuration): Option[String] =
+    Option(conf.get(TableKey)).map(_.trim).filter(_.nonEmpty)
 }

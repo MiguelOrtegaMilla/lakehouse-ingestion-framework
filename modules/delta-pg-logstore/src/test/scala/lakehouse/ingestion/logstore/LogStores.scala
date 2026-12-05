@@ -47,5 +47,5 @@ object LogStores {
 
   /** Hooks that run `effect` each time a writer reaches `point`. */
   def at(point: FaultPoint)(effect: => Unit): Option[FaultHooks] =
-    Some(reached => if (reached == point) effect)
+    Some((reached, _) => if (reached == point) effect)
 }

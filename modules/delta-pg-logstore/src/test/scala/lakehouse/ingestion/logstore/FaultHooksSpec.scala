@@ -1,18 +1,39 @@
 package lakehouse.ingestion.logstore
 
 import java.io.IOException
+import java.nio.file.Files
 
+import lakehouse.ingestion.logstore.coordination.TableUri
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileSystem, Path}
+import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-final class FaultHooksSpec extends AnyFunSuite with Matchers {
+final class FaultHooksSpec
+    extends AnyFunSuite
+    with Matchers
+    with OptionValues
+    with ScratchDirectories {
+
+  private val fs = FileSystem.getLocal(new Configuration())
 
   private def millisOf(body: => Unit): Long = {
     val start = System.nanoTime()
     body
     (System.nanoTime() - start) / 1000000
   }
+
+  /** A table of the test's own, and where it is. */
+  private def newTable(): (TableUri, String) = {
+    val directory = Files.createDirectories(newDirectory().resolve("lake/orders"))
+    val path = new Path("file", null, directory.toString)
+    TableIdentity.of(path, fs) -> path.toString
+  }
+
+  /** How many waits at each point a configuration has caused in this JVM since `before`. */
+  private def countedSince(before: Seq[Long]): Seq[Long] =
+    FaultPoint.All.map(FaultHooks.waitsAt).zip(before).map { case (now, then) => now - then }
 
   test("a configuration without fault settings selects no hooks at all") {
     FaultHooks.from(new Configuration()) should be theSameInstanceAs FaultHooks.Off
@@ -25,34 +46,106 @@ final class FaultHooksSpec extends AnyFunSuite with Matchers {
       "lakehouse.logstore.fault.afterPublish.delayMs"
     )
 
+    val (table, _) = newTable()
     val conf = new Configuration()
     conf.setLong(FaultHooks.delayKey(FaultPoint.BeforeInsert), 120L)
     val hooks = FaultHooks.from(conf)
 
     // Measured with some slack: the sleep and this clock need not agree to the millisecond.
-    millisOf(hooks.at(FaultPoint.BeforeInsert)) should be >= 110L
+    millisOf(hooks.at(FaultPoint.BeforeInsert, table)) should be >= 110L
     // The other points are not delayed.
     millisOf {
-      hooks.at(FaultPoint.AfterInsert)
-      hooks.at(FaultPoint.AfterPublish)
+      hooks.at(FaultPoint.AfterInsert, table)
+      hooks.at(FaultPoint.AfterPublish, table)
     } should be < 100L
   }
 
   test("every wait that a configuration caused is counted, at its own point") {
+    val (table, _) = newTable()
     val conf = new Configuration()
     conf.setLong(FaultHooks.delayKey(FaultPoint.AfterInsert), 1L)
     val hooks = FaultHooks.from(conf)
     // The count is the JVM's: other tests wait too.
     val before = FaultPoint.All.map(FaultHooks.waitsAt)
 
-    (1 to 3).foreach(_ => FaultPoint.All.foreach(hooks.at))
+    (1 to 3).foreach(_ => FaultPoint.All.foreach(hooks.at(_, table)))
     // Hooks that a configuration did not select wait for nothing, and count nothing.
-    FaultPoint.All.foreach(FaultHooks.Off.at)
+    FaultPoint.All.foreach(FaultHooks.Off.at(_, table))
 
-    val counted = FaultPoint.All.map(FaultHooks.waitsAt).zip(before).map { case (now, then) =>
-      now - then
+    countedSince(before) shouldBe Seq(0L, 3L, 0L)
+  }
+
+  test("a configuration that names no table makes the commits of every table wait") {
+    val (one, _) = newTable()
+    val (another, _) = newTable()
+    val conf = new Configuration()
+    conf.setLong(FaultHooks.delayKey(FaultPoint.AfterInsert), 1L)
+    val hooks = FaultHooks.from(conf)
+    FaultHooks.tableIn(conf) shouldBe None
+    val before = FaultPoint.All.map(FaultHooks.waitsAt)
+
+    Seq(one, another, one).foreach(hooks.at(FaultPoint.AfterInsert, _))
+
+    countedSince(before) shouldBe Seq(0L, 3L, 0L)
+  }
+
+  test("a configuration that names a table makes the commits of that table wait, and no other") {
+    val (named, where) = newTable()
+    val (another, _) = newTable()
+    val conf = new Configuration()
+    conf.setLong(FaultHooks.delayKey(FaultPoint.BeforeInsert), 120L)
+    conf.set(FaultHooks.TableKey, where)
+    val hooks = FaultHooks.from(conf)
+    val before = FaultPoint.All.map(FaultHooks.waitsAt)
+
+    // The commits of another table come first, and wait for nothing.
+    millisOf((1 to 3).foreach(_ => hooks.at(FaultPoint.BeforeInsert, another))) should be < 100L
+    countedSince(before) shouldBe Seq(0L, 0L, 0L)
+
+    millisOf(hooks.at(FaultPoint.BeforeInsert, named)) should be >= 110L
+    countedSince(before) shouldBe Seq(1L, 0L, 0L)
+    // At the points that the configuration does not delay, its commits do not wait either.
+    millisOf(hooks.at(FaultPoint.AfterInsert, named)) should be < 100L
+  }
+
+  test("the table of a configuration is the one that its path reaches, however it is spelled") {
+    val (named, where) = newTable()
+    val local = where.stripPrefix("file:")
+
+    Seq(where, s"file://$local", local, s"$local/", s"  $local/../orders  ").foreach { spelled =>
+      val conf = new Configuration()
+      conf.set(FaultHooks.TableKey, spelled)
+
+      withClue(s"spelled '$spelled': ")(FaultHooks.tableIn(conf).value shouldBe named)
+      FaultHooks.tableNamedIn(conf).value shouldBe spelled.trim
     }
-    counted shouldBe Seq(0L, 3L, 0L)
+
+    // A table that is not there yet has its key already: a run makes its quarantine as it goes.
+    val later = new Configuration()
+    later.set(FaultHooks.TableKey, s"$local/../returns")
+    FaultHooks.tableIn(later).value.value should endWith("/lake/returns")
+
+    val none = new Configuration()
+    none.set(FaultHooks.TableKey, "  ")
+    FaultHooks.tableIn(none) shouldBe None
+    FaultHooks.tableNamedIn(none) shouldBe None
+  }
+
+  test("a table that no LogStore can coordinate is an error that names the setting") {
+    Seq("nowhere://bucket/lake/orders", "file://another-host/lake/orders").foreach { text =>
+      val conf = new Configuration()
+      conf.set(FaultHooks.TableKey, text)
+
+      val asked = the[IOException] thrownBy FaultHooks.tableIn(conf)
+      asked.getMessage should include("lakehouse.logstore.fault.table")
+
+      // Hooks that wait at no point are none, whatever table they name; those that wait are
+      // refused, and the commit that asks for them with them.
+      FaultHooks.from(conf) should be theSameInstanceAs FaultHooks.Off
+      conf.setLong(FaultHooks.delayKey(FaultPoint.AfterInsert), 1L)
+      val failure = the[IOException] thrownBy FaultHooks.from(conf)
+      failure.getMessage should include("lakehouse.logstore.fault.table")
+    }
   }
 
   test("the waits a configuration asks for can be listed, in the order of the protocol") {
