@@ -49,7 +49,9 @@ import org.slf4j.LoggerFactory
  * its versions added, which the change data gives the version of. Either reads what it was
  * planned to read whatever the table has by then, so a batch that is run again reads what it
  * read. A range that can no longer be read, as Delta reads it, is given up with nothing of it
- * written, and the next plan is a rebuild (ADR-0018, ADR-0028 §2).
+ * written, and the next plan is a rebuild (ADR-0018, ADR-0028 §2); unless its batch staged its
+ * rows before, which is finished with them, with nothing of Bronze read, and the rebuild is the
+ * plan of the batch after it.
  *
  * '''A table that has every batch rebuilt is warned of''' at every read: one whose change data
  * an operator set off, or with a column under a name that change data takes. The engine changes
@@ -396,11 +398,8 @@ final class BronzeAsSource(
 
   /**
    * Empties the staging of the source, where a batch left something in it: once its rows are in
-   * the table of Silver, and for what a batch that is no longer planned left.
-   *
-   * What is emptied is deleted, so the run is asked for its lease first, and only where there is
-   * something to empty: the LogStore refuses the commits of a run whose epoch another replaced,
-   * and nobody but the run knows that its own count ran out.
+   * the table of Silver, and for what a batch that is no longer planned left. The run is asked
+   * for its lease first, and only where there is something to empty (`SilverStaging.emptied`).
    *
    * @param verify stops a run that has lost its lease
    * @return whether there was something to empty
@@ -409,11 +408,7 @@ final class BronzeAsSource(
    */
   def emptied(spark: SparkSession, commits: CommitContext, verify: () => Unit): Boolean =
     staging.exists { where =>
-      val kept = new SilverStaging(spark, where.lake, tables, commits)
-      kept.holdsSomething(where.table) && {
-        verify()
-        kept.clear(where.table)
-      }
+      new SilverStaging(spark, where.lake, tables, commits).emptied(where.table, verify)
     }
 
   /**

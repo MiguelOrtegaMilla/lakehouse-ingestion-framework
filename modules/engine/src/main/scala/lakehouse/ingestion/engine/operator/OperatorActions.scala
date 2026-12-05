@@ -28,10 +28,11 @@ import lakehouse.ingestion.engine.control.{
   SourceStates
 }
 import lakehouse.ingestion.engine.delta.BatchLookup.Found
-import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions}
+import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.silver.SilverCursor
+import lakehouse.ingestion.engine.silver.{SilverCursor, SilverPlan, SilverStaging}
 import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, RunRetries}
+import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
 import org.slf4j.LoggerFactory
@@ -63,7 +64,9 @@ final class OperatorActions(
   private val locator = new PathTableLocator(lake)
   // The configuration that Delta hands the LogStore: where its coordination store is.
   private val hadoop = spark.sessionState.newHadoopConf()
-  private val lookup = new BatchLookup(new DeltaTableTransactions(spark), () => hadoop)
+  private val tables = new DeltaTableTransactions(spark)
+  private val lookup = new BatchLookup(tables, () => hadoop)
+  private val confinement = new Lake(lake, hadoop)
 
   /**
    * Gives up the batch of a sequence of `source` that is planned, if it is `seq` and the table
@@ -75,6 +78,14 @@ final class OperatorActions(
    * the configuration has the table of the source by now. A batch that it has is committed by the
    * next run, never given up. One whose table cannot be read is not given up either: whether its
    * rows are there is not known.
+   *
+   * A batch of Silver that stages its rows (`SilverPlan.Keeps`) has what it staged deleted
+   * first, under the lease of the action, which is asked for it before anything is deleted, and
+   * is given up after: the rows of a batch that is given up are deleted with it, and not when a
+   * run of the source comes next, which may be long after. An action that stops between the two
+   * leaves the batch planned with nothing staged, which no run finishes, and which the action,
+   * asked again, gives up. One that keeps its rows on the disks of its run staged nothing, and
+   * the staging is not asked.
    *
    * @param config the configuration that the run is recorded with. It is not compared with the
    *   one that the batch was planned under: giving up a batch planned under another is what the
@@ -168,6 +179,16 @@ final class OperatorActions(
               retried
             )
           case Found.NotWritten =>
+            // What a batch staged is deleted first, and the batch is given up after: never the
+            // other way round, which a run that stops between the two would leave as rows that
+            // nothing says are there.
+            val emptied = start.layer == Layer.Silver && staged(planned) &&
+              emptiedStaging(leased, source)
+            if (emptied)
+              log.info(
+                s"the run ${start.id} deleted what ${planned.id} staged at " +
+                  s"${stagingOf(source).uri}, and gives the batch up next"
+              )
             // Made for each time the transaction is, with the retries made by then.
             def end = RunEnd.Succeeded(retried.into(RunCounts.Nothing))
             if (leased.abandon(planned.id, request.reason, None, end)) {
@@ -175,7 +196,11 @@ final class OperatorActions(
                 s"asked by ${request.requestedBy}: ${request.reason}. ${table.uri} does " +
                 s"not have it, and $next plans the next batch from its " +
                 (if (start.backfill.isEmpty) "state as it is"
-                 else "progress as it is: the window of this one, again")
+                 else "progress as it is: the window of this one, again") +
+                (if (emptied)
+                   s". What it staged at ${stagingOf(source).uri} was deleted before it was " +
+                     "given up"
+                 else "")
               log.info(done)
               Outcome.Done(start.id, done)
             } else lost(start, LeaseLoss.TakenOver)
@@ -227,6 +252,10 @@ final class OperatorActions(
    * for a source with no state in Silver. The key of `hmac` is not read: the action is the way
    * on for a key that is lost. For a source whose deletes are found by its keys, the outcome
    * warns that it is to be reconciled after the next run.
+   *
+   * What a batch that is no longer planned left in the staging of the source is deleted, under
+   * the lease of the action, before the state is reset, as a run does before it plans
+   * (`SilverStaging`): a source that is reset and not run again keeps nothing of it.
    */
   def resetSilver(source: Source, config: ConfigVersion, request: OperatorRequest): Outcome = {
     val start = starting(source, config, RunKind.Reset, request, Layer.Silver)
@@ -308,6 +337,14 @@ final class OperatorActions(
                     .flatMap(last => ConfigVersion.breakingChanges(last.content, config))
                     .filter(SourceLayer.cannotFollow(_, start.layer))
                   val (ofTheWatermark, warnings) = said(before, after, through)
+                  // No batch is planned: what the staging holds is of none, and is deleted
+                  // while the action has the lease, which it gives up with the reset.
+                  val swept = start.layer == Layer.Silver && emptiedStaging(leased, source)
+                  if (swept)
+                    log.info(
+                      s"the staging of ${source.id} in Silver had what a batch that is no " +
+                        s"longer planned left in it, and the run ${start.id} deleted it"
+                    )
                   if (leased.reset(before, after, retried.into(RunCounts.Nothing))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
                       s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. " +
@@ -315,7 +352,11 @@ final class OperatorActions(
                       s"${before.lastCommitted.value + 1}. The configuration of this run is " +
                       "the one that later runs are compared with, and it lets " +
                       (if (through.isEmpty) "no breaking change through"
-                       else s"through: ${through.map(_.message).mkString("; ")}")
+                       else s"through: ${through.map(_.message).mkString("; ")}") +
+                      (if (swept)
+                         s". What a batch that is no longer planned left in the staging of the " +
+                           s"source at ${stagingOf(source).uri} was deleted"
+                       else "")
                     log.info(done)
                     warnings.foreach(warning => log.warn(warning))
                     Outcome.Done(start.id, done, warnings)
@@ -354,6 +395,35 @@ final class OperatorActions(
           }
       }
   }
+
+  /**
+   * Whether a batch of Silver stages its rows, as its plan says: one whose plan this engine
+   * cannot read is taken as one that does, and what the staging holds is deleted when it is
+   * given up.
+   */
+  private def staged(planned: PlannedBatch): Boolean =
+    !SilverPlan.keepsOf(planned.plan).contains(SilverPlan.Keeps.Local)
+
+  /**
+   * Deletes what the staging of `source` in Silver holds (`SilverStaging.emptied`), in the
+   * context of the run of the action and under the epoch of its lease, which is asked for first,
+   * and only where there is something to delete.
+   *
+   * @return whether there was something to delete
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for an action that lost its
+   *   lease, with the staging as it was
+   */
+  private def emptiedStaging(leased: LeasedRun, source: Source): Boolean = {
+    val start = leased.start
+    val commits =
+      CommitContext.forRun(start.id.uuid, WriterEpoch(start.leaseKey.value, leased.epoch.value))
+    new SilverStaging(spark, confinement, tables, commits)
+      .emptied(stagingOf(source), () => leased.verify())
+  }
+
+  /** The staging of `source` in Silver, where the lake of the profile has it. */
+  private def stagingOf(source: Source): TableLocation =
+    locator.locate(Staging.table(source.id, Layer.Silver))
 
   /**
    * The table of `source` in the layer of a run, for a batch that names none.
