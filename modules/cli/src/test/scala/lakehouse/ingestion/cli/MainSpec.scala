@@ -22,7 +22,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
-import lakehouse.ingestion.engine.delta.SchemaChange
+import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.logstore.coordination.CoordinationSettings
 import lakehouse.ingestion.logstore.{
@@ -664,6 +664,40 @@ final class MainSpec
     file.errors.head should include("roots/lake, is not a directory")
   }
 
+  test("run: a batch of another kind that is given up ends its run well, and the chain goes on") {
+    val orders = SourceId.parse("sales.orders").value
+    val run = RunId.generate()
+    val batch = BatchId(TxnAppId.of(orders, Layer.Silver), BatchSeq.First.next)
+    val left = Outcome.LeftToItsKind(run, batch, "it is a reconciliation, which reads keys")
+
+    RunCommand.exitOf(left) shouldBe 0
+    // Said on the error output, as what is to be looked at, and not as an error.
+    RunCommand.report(orders, left) shouldBe (
+      (
+        RunCommand.Stream.Err,
+        s"warning: The run $run of sales.orders gave up the batch $batch, with nothing of it " +
+          "written, and ended well: it is a reconciliation, which reads keys. The next run " +
+          "plans anew."
+      )
+    )
+
+    // The next run of the invocation plans as its first does: with no horizon.
+    val (out, err) = (new ByteArrayOutputStream, new ByteArrayOutputStream)
+    var asked = Vector.empty[Option[io.circe.Json]]
+    val code = Chain(
+      Chain.Limits(maxBatches = None, Stop.Never),
+      Chain.Words("The invocation of sales.orders", "batch", "batches", "and more.", "after."),
+      new PrintStream(out, true, UTF_8),
+      new PrintStream(err, true, UTF_8)
+    )(_ => ()) { horizon =>
+      asked :+= horizon
+      if (asked.size == 1) left else Outcome.NothingNew(RunId.generate())
+    }
+    code shouldBe 0
+    asked shouldBe Vector(None, None)
+    out.toString(UTF_8) should include("made 2 runs and committed 0 batches")
+  }
+
   test("run: each way a run ends has its code") {
     val run = RunId.generate()
     val batch =
@@ -681,6 +715,124 @@ final class MainSpec
     RunCommand.exitOf(failed(FailureClass.Permanent)) shouldBe 4
     RunCommand.exitOf(failed(FailureClass.Data)) shouldBe 5
     RunCommand.exitOf(failed(FailureClass.Internal)) shouldBe 70
+  }
+
+  /** `reconcile-deletes`, with the warnings of the profile left out of what it said. */
+  private def reconcileOf(profile: Path, sources: Path, source: String): Ran = {
+    val ran = run(
+      "reconcile-deletes",
+      "--profile",
+      profile.toString,
+      "--sources",
+      sources.toString,
+      "--source",
+      source
+    )
+    ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+  }
+
+  test("reconcile-deletes: a source and nothing else, or the command line is not one: 64") {
+    def reconcile(more: String*): Ran =
+      run(Seq("reconcile-deletes", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    reconcile().errors.head shouldBe "error: --source must be given"
+    reconcile("--source", "Sales.Orders").errors.head should startWith(
+      "error: --source must be words of lower-case letters"
+    )
+    // A reconciliation is of Silver alone, and is one batch: neither is said.
+    reconcile("--source", "sales.orders", "--layer", "silver").errors.head shouldBe
+      "error: '--layer' is not an option of this command"
+    reconcile("--source", "sales.orders", "--max-batches", "1").errors.head shouldBe
+      "error: '--max-batches' is not an option of this command"
+    Seq(
+      reconcile(),
+      reconcile("--source", "sales.orders", "--layer", "silver"),
+      reconcile("--source", "sales.orders", "--max-batches", "1")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    usage should include(
+      "lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory> --source <id>"
+    )
+    usage should include("the deletes were reconciled, or Silver has nothing of the source")
+  }
+
+  test("reconcile-deletes: what run --layer silver is refused for ends in 4, before any database") {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("reconcile")
+    val sources = runSources("reconcile")
+
+    val noSilver = reconcileOf(profile, sources, "sales.returns")
+    noSilver.exit shouldBe Main.Exit.Permanent
+    noSilver.errors shouldBe Seq(
+      "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+        "Silver of it to run",
+      "Nothing was reconciled."
+    )
+
+    // The key of the masks of the example is in a variable that this environment does not have.
+    val noKey = reconcileOf(profile, sources, "sales.orders")
+    noKey.exit shouldBe Main.Exit.Permanent
+    noKey.errors.head should include("masks.hmac_key")
+    noKey.errors.last shouldBe "Nothing was reconciled."
+    noKey.out shouldBe empty
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test("reconcile-deletes: a source that is disabled is not reconciled, and nothing is opened") {
+    val sources = runSources(
+      "reconcile-disabled",
+      "sales.orders" -> (_.replace("id: sales.orders\n", "id: sales.orders\nenabled: false\n"))
+    )
+    val ran =
+      reconcileOf(runProfile("reconcile-disabled", makeRoots = false), sources, "sales.orders")
+
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    ran.err shouldBe empty
+    ran.out.trim should startWith("The source sales.orders is disabled (enabled: false)")
+  }
+
+  test("reconcile-deletes: a reconciliation is said by its keys and its marks, and nothing to do") {
+    val orders = SourceId.parse("sales.orders").value
+    val run = RunId.generate()
+    val batch = BatchId(TxnAppId.of(orders, Layer.Silver), BatchSeq.First.next)
+    val counts = RunCounts(Some(3L), Some(1L), Some(0L), None)
+    val output = BatchOutput(RelativePath.parse("silver/sales/orders").value, Some(4L))
+
+    ReconcileDeletesCommand.report(orders, Outcome.NothingNew(run)) shouldBe (
+      (
+        RunCommand.Stream.Out,
+        s"The run $run of sales.orders found nothing to reconcile: Silver has no cursor of the " +
+          "source, since no batch of it was committed there or its state was reset, and a run " +
+          "of the source into Silver comes first. It ended well with no batch."
+      )
+    )
+    ReconcileDeletesCommand.report(
+      orders,
+      Outcome.Ingested(run, batch, Seq(output), counts, Outcome.Next.Ends)
+    ) shouldBe (
+      (
+        RunCommand.Stream.Out,
+        s"The run $run of sales.orders reconciled the deletes of the source by the batch " +
+          s"$batch: 3 keys of the source read, 1 row of Silver marked deleted or brought back, " +
+          "into silver/sales/orders at version 4."
+      )
+    )
+    // A count that the run did not make is not zero.
+    ReconcileDeletesCommand
+      .report(orders, Outcome.Ingested(run, batch, Nil, RunCounts.Nothing, Outcome.Next.Ends))
+      ._2 should endWith(
+      "an unknown number of keys of the source read, an unknown number of rows of Silver " +
+        "marked deleted or brought back, into no table."
+    )
+    // A batch of the source that a run before left, finished first: said as run says it.
+    val finished = Outcome.Ingested(run, batch, Seq(output), counts, Outcome.Next.Afresh)
+    ReconcileDeletesCommand.report(orders, finished) shouldBe RunCommand.report(orders, finished)
+    val rolled = Outcome.RolledForward(run, batch, Seq(output), counts)
+    ReconcileDeletesCommand.report(orders, rolled) shouldBe RunCommand.report(orders, rolled)
+    val skipped = Outcome.Skipped(run, RunId.generate(), Instant.EPOCH)
+    ReconcileDeletesCommand.report(orders, skipped) shouldBe RunCommand.report(orders, skipped)
   }
 
   test("abandon-batch: each way an operator's action ends has its code, and the usage says it") {
@@ -717,7 +869,7 @@ final class MainSpec
     )
     misnamed.exit shouldBe Main.Exit.Usage
     misnamed.errors.head should startWith("error: --backfill 'History' must be lower-case")
-    usage should include("--batch <n> --reason <text> [--backfill <id>]")
+    usage should include("--batch <n> --reason <text> [--backfill <id> | --layer <layer>]")
     usage should include("With --backfill, the chunk of that backfill that is planned, under")
     usage should include("or the backfill named is not there")
   }
@@ -856,6 +1008,106 @@ final class MainSpec
     usage should include("(--watermark <moment> | --forget-watermark")
     usage should include("the state was reset, the table was maintained, or what was asked")
     usage should include("reset: a batch is planned, the source has no state, or no such")
+  }
+
+  test("reset-state --layer silver forgets a cursor, and takes no way of a watermark: 64") {
+    def reset(more: String*): Ran =
+      run(
+        Seq(
+          "reset-state",
+          "--profile",
+          "p.yaml",
+          "--sources",
+          "conf/sources",
+          "--source",
+          "sales.orders",
+          "--reason",
+          "rekeyed"
+        ) ++ more: _*
+      )
+    Seq(
+      Seq("--keep-watermark") -> "--keep-watermark is given",
+      Seq(
+        "--forget-watermark",
+        "--keep-watermark"
+      ) -> "--forget-watermark and --keep-watermark are given",
+      Seq("--watermark", "2026-03-01T00:00:00Z") -> "--watermark is given"
+    ).foreach { case (ways, said) =>
+      withClue(ways.mkString(" ")) {
+        val ran = reset(Seq("--layer", "silver") ++ ways: _*)
+        ran.exit shouldBe Main.Exit.Usage
+        ran.errors.head shouldBe s"error: $said with --layer silver: the state of Silver is a " +
+          "cursor, which a reset forgets, and it has no watermark"
+        ran.out shouldBe empty
+      }
+    }
+    reset(
+      "--layer",
+      "gold"
+    ).errors.head shouldBe "error: --layer 'gold' must be one of bronze, silver"
+    // Of Bronze, as it was: one way of the watermark.
+    reset("--layer", "bronze").errors.head shouldBe
+      "error: one of --forget-watermark, --keep-watermark, --watermark must be given"
+    // A command line that is one: what it is refused for is its files.
+    reset("--layer", "silver").exit shouldBe Main.Exit.Permanent
+    usage should include("| --keep-watermark | --layer silver)")
+    usage should include("With --layer silver, the state of the source in Silver: its cursor")
+  }
+
+  test("abandon-batch --layer silver gives up a batch of Silver, which has no backfill: 64") {
+    def abandon(more: String*): Ran =
+      run(
+        Seq(
+          "abandon-batch",
+          "--profile",
+          "p.yaml",
+          "--sources",
+          "conf/sources",
+          "--source",
+          "sales.orders",
+          "--batch",
+          "2",
+          "--reason",
+          "the key is lost"
+        ) ++ more: _*
+      )
+    val both = abandon("--layer", "silver", "--backfill", "history-2024")
+    both.exit shouldBe Main.Exit.Usage
+    both.errors.head shouldBe "error: --backfill and --layer silver are given: a backfill is a " +
+      "sequence of Bronze, and Silver has none"
+    abandon("--layer", "silver", "--layer", "silver").errors.head shouldBe
+      "error: --layer is given twice"
+    abandon("--layer", "silver").exit shouldBe Main.Exit.Permanent
+    abandon("--layer", "bronze", "--backfill", "history-2024").exit shouldBe Main.Exit.Permanent
+    usage should include("[--backfill <id> | --layer <layer>]")
+    usage should include("With --layer silver, the batch of the source in Silver that is planned")
+  }
+
+  test("an action on Silver of a source with no table of Silver ends in 4, before any database") {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("silver-actions")
+    val sources = runSources("silver-actions")
+    def acted(command: String, source: String, more: String*): Ran = {
+      val ran = run(
+        Seq(command, "--profile", profile.toString, "--sources", sources.toString) ++
+          Seq("--source", source) ++ more: _*
+      )
+      ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+    }
+    val commands = Seq(
+      acted("reset-state", "sales.returns", "--layer", "silver", "--reason", "x"),
+      acted("abandon-batch", "sales.returns", "--layer", "silver", "--batch", "1", "--reason", "x")
+    )
+    commands.foreach { ran =>
+      ran.exit shouldBe Main.Exit.Permanent
+      ran.errors shouldBe Seq(
+        "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+          "Silver of it to act on",
+        "Nothing was changed."
+      )
+      ran.out shouldBe empty
+    }
+    SparkSession.getDefaultSession shouldBe empty
   }
 
   test(
@@ -1017,6 +1269,27 @@ final class MainSpec
     ) shouldBe line + " What its source changed of the table: missing amount; type widening " +
       "turned on for the table. Change data was turned on for the table, which the Silver of " +
       "its source reads it by."
+    // The partitioning that the rebuild of a table of one source gave it, writing every row of it
+    // again, is no change of its source's either: said apart, with what it was before, and after
+    // a column given another type by the rows.
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged
+          .copy(retyped = Vector(SchemaChange.Widening("amount", IntegerType, StringType))),
+        typeWideningTurnedOn = false,
+        repartitioned = Some(BatchWrite.Repartitioned(Seq("_source_id"), Seq("order_id", "day")))
+      )
+    ) shouldBe line + " What its source changed of the table: retyped amount (INT to STRING). " +
+      "The table was partitioned by (order_id, day) in place of (_source_id), in a commit of its " +
+      "own that wrote every row of it again."
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged,
+        typeWideningTurnedOn = false,
+        repartitioned = Some(BatchWrite.Repartitioned(Nil, Seq("id")))
+      )
+    ) shouldBe line + " The table was partitioned by (id) in place of nothing, in a commit of " +
+      "its own that wrote every row of it again."
   }
 
   test(
@@ -1058,6 +1331,8 @@ final class MainSpec
     engine("spark.sql.session.timeZone") shouldBe "UTC"
     engine("spark.sql.legacy.javaCharsets") shouldBe "true"
     engine("spark.databricks.delta.allFilesInCrc.enabled") shouldBe "false"
+    engine("spark.rdd.compress") shouldBe "true"
+    engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     // What a value of Silver is typed in: as Spark has both by default.
@@ -1086,14 +1361,20 @@ final class MainSpec
     val profile = ConfigLoader.loadProfile(runProfile("waits")).value.value
     val id = SourceId.parse("sales.returns").value
     val key = s"spark.hadoop.${FaultHooks.delayKey(FaultPoint.AfterInsert)}"
-    RunSession.engine(profile, id).keySet should not contain key
+    val table = s"spark.hadoop.${FaultHooks.TableKey}"
+    RunSession.engine(profile, id).keySet should contain noneOf (key, table)
 
-    val waiting = RunSession.engine(profile, id, Map(FaultPoint.AfterInsert -> 5.seconds))
+    // The waits are of the commits of one table, which the session is told with them.
+    val waits =
+      RunSession.WaitsIn("file:/lake/silver/returns", Map(FaultPoint.AfterInsert -> 5.seconds))
+    val waiting = RunSession.engine(profile, id, Some(waits))
     waiting(key) shouldBe "5000"
-    // Given by code, it is the engine's, and the session that has it has nothing from outside.
+    waiting(table) shouldBe "file:/lake/silver/returns"
+    (waiting -- Seq(key, table)) shouldBe RunSession.engine(profile, id)
+    // Given by code, they are the engine's, and the session that has them has nothing from outside.
     RunSession.foreign(waiting, waiting) shouldBe empty
-    // The same setting from anywhere else is refused, as it was: the guard of a profile holds.
-    RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key)
+    // The same settings from anywhere else are refused, as they were: the guard of a profile holds.
+    RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key, table)
   }
 
   test("run: a setting from outside the profile that a profile could not set is found") {

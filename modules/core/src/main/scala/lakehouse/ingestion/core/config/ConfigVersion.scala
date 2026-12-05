@@ -110,6 +110,12 @@ object ConfigVersion {
     // the profiles of before masks had a key keep their hash.
     "masks" -> some(profile.masks.hmacKey)(key =>
       Json.obj("hmac_key" -> Json.obj("secretRef" -> text(key.toString)))
+    ),
+    // Said only where it is not the default, so that the profiles of before it keep their hash.
+    // It says how a batch of Silver keeps its rows while it writes them, and nothing of what the
+    // rows are: no change of it is one that what was ingested cannot follow.
+    "silver" -> some(Option(profile.silver).filter(_ != Profile.Silver.Default))(silver =>
+      Json.obj("staging" -> Json.obj("from_rows" -> Json.fromLong(silver.stagingFromRows)))
     )
   )
 
@@ -213,7 +219,13 @@ object ConfigVersion {
       breaksBronze: Boolean,
       breaksSilver: Boolean
   ) {
-    def message: String = s"$field of the $of was $was and is $is: $consequence"
+    def message: String = s"$change: $consequence"
+
+    /**
+     * The field and its two values alone. The consequence is that of a source that ran on over
+     * what it has ingested, which a batch that is not committed yet need not have any of.
+     */
+    def change: String = s"$field of the $of was $was and is $is"
 
     /**
      * Whether what is ingested from now on goes to another table than the one that has what

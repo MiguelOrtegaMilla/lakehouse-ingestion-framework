@@ -3,7 +3,9 @@ package lakehouse.ingestion.it.silver
 import java.nio.file.Files
 import java.time.Instant
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source, TableLocation}
+import scala.collection.mutable
+
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
@@ -14,24 +16,56 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.Died
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.{EitherValues, OptionValues, Suite}
+import org.scalatest.{EitherValues, OptionValues, TestSuite, TestSuiteMixin}
 
 /**
  * What the specs of a run into Silver share: a source of files with a table of Silver, a batch
  * of it into Bronze, a run of it into Silver by the service that runs a source into Bronze, and
  * what the run left in the lake and in the control plane.
+ *
+ * '''Every test ends with the ledger''' of the sequence into Silver of each source that it ran
+ * there (`toSilver`), under the configuration of its last run, whatever the test asks
+ * (P10.11): what the control plane and the tables of Silver say of each other. It is asked once
+ * the test has passed, and of a source that no run holds the lease of: one that a test leaves
+ * with a run that died in the middle of a batch is in flight, and the ledger is of what is left
+ * once the next run has finished. A suite whose tests ask the ledger themselves, each of its own
+ * source, says so (`asksTheLedgerItself`).
  */
-trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues {
-  this: Suite with Matchers =>
+trait SilverRunsSuite
+    extends IngestionSuite
+    with OptionValues
+    with EitherValues
+    with TestSuiteMixin {
+  this: TestSuite with Matchers =>
 
-  /** A source of files with a table of Silver, of what a case says of it. */
+  /** The sources that the test that is running ran into Silver, as each was last configured. */
+  private val ranIntoSilver = mutable.LinkedHashMap.empty[SourceId, Source]
+
+  /** Whether every test of the suite asks the ledger of its sources, or breaks it by hand. */
+  protected def asksTheLedgerItself: Boolean = false
+
+  abstract override def withFixture(test: NoArgTest): org.scalatest.Outcome = {
+    ranIntoSilver.clear()
+    val outcome = super.withFixture(test)
+    if (outcome.isSucceeded && !asksTheLedgerItself)
+      ranIntoSilver.values.toSeq.filter(holderOfSilver(_).isEmpty).foreach(assertSilverLedger)
+    outcome
+  }
+
+  protected def holderOfSilver(of: Source): Option[RunId] =
+    database.run(Leases.find(_, LeaseKey.of(of.id, Layer.Silver))).flatMap(_.holder).map(_.run)
+
+  /** A source of files with a table of Silver, of what a case says of it: of CSV, unless said. */
   protected def orders(
       id: String = newSourceId().value,
       keys: String = "id",
       columns: String = "",
       rejected: String = "",
       bronzeTable: Option[String] = None,
-      more: String = ""
+      more: String = "",
+      format: String = "csv",
+      partitionBy: String = "[_source_id]",
+      silverTable: Option[String] = None
   ): Source = {
     val directory = id.replace('.', '_')
     Files.createDirectories(landingDirectory.resolve(directory))
@@ -39,7 +73,7 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       .load(
         s"$id.yaml",
         s"""id: $id
-           |connector: { type: file, path: $directory, format: csv }
+           |connector: { type: file, path: $directory, format: $format }
            |load: { mode: new_files }
            |keys: [$keys]
            |$more
@@ -47,7 +81,9 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
            |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
            |targets:
            |  bronze: { table: ${bronzeTable.getOrElse(s"bronze/${id.replace('.', '/')}")} }
-           |  silver: { table: silver/${id.replace('.', '/')}, partition_by: [_source_id] }
+           |  silver: { table: ${silverTable.getOrElse(
+            s"silver/${id.replace('.', '/')}"
+          )}, partition_by: $partitionBy }
            |""".stripMargin
       )
       .value
@@ -61,13 +97,27 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
     written.outputs.find(_.table == of.targets.bronze.table).value.version.value
   }
 
-  /** One run of the source into Silver. */
+  /**
+   * One run of the source into Silver.
+   *
+   * @param others the other sources of the configuration that name its table of Silver: none,
+   *   unless a case says so, as for a source whose table is its own
+   * @param tries for how long the run tries again: as the suite says, unless a case says otherwise
+   */
   protected def toSilver(
       of: Source,
       key: Option[MaskKey] = None,
-      hooks: FaultHooks = FaultHooks.Off
-  ): Outcome =
-    service(hooks).run(SilverSequence.of(of, key, spark, lakeRoot, database), versionOf(of), None)
+      hooks: FaultHooks = FaultHooks.Off,
+      others: Seq[SourceId] = Nil,
+      tries: Profile.Retries = retries
+  ): Outcome = {
+    ranIntoSilver.update(of.id, of)
+    service(hooks, tries = tries).run(
+      SilverSequence.of(of, others, key, spark, lakeRoot, database, stagesFrom),
+      versionOf(of),
+      None
+    )
+  }
 
   protected def silver(of: Source): TableLocation = locator.locate(of.targets.silver.value.table)
 
@@ -113,6 +163,13 @@ trait SilverRunsSuite extends IngestionSuite with OptionValues with EitherValues
       app(of).value
     ).map(row => (row(0).toLong, row(1)))
   }
+
+  /**
+   * From how many rows of Bronze a batch of the runs of a suite stages its rows: as a profile
+   * that says nothing has it, so that the batches of a few rows that a suite makes keep them on
+   * the disks of their run, unless the suite says otherwise.
+   */
+  protected def stagesFrom: Profile.Silver = Profile.Silver.Default
 
   /** A run of the source into Silver that dies at `point`, and whose lease then runs out. */
   protected def dies(of: Source, at: FaultPoint, key: Option[MaskKey] = None): Unit = {

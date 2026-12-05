@@ -1,5 +1,6 @@
 package lakehouse.ingestion.engine
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{ConfigVersion, Source}
 import lakehouse.ingestion.core.control.Layer
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
@@ -63,7 +64,9 @@ final class LayerSequenceSpec extends AnyFunSuite with Matchers with EitherValue
   test("a batch of Bronze with no rows writes nothing, and its point is after its commit") {
     val bronze = LayerSequence.bronze(bound)
 
-    bronze.writesNoRows shouldBe false
+    // Unless its plan is its source whole, which this connector says of none
+    // (`EmptySnapshotSpec`).
+    bronze.writesNoRows(Json.obj("of" -> Json.fromString("shop.orders"))) shouldBe false
     bronze.afterItsCommit shouldBe FaultPoint.AfterBronzeCommit
   }
 

@@ -6,11 +6,28 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{EngineColumns, Secret, Source}
+import lakehouse.ingestion.core.config.{
+  ConnectorKind,
+  EngineColumns,
+  FileConnector,
+  FileConnectorConfig,
+  Secret,
+  Source
+}
 import lakehouse.ingestion.core.control.{FailureClass, RunId}
 import lakehouse.ingestion.core.files.LandedFile
 import lakehouse.ingestion.core.config.RelativePath
-import lakehouse.ingestion.engine.connector.{FileRegistry, PlanContext, ReadContext, ReadResult}
+import lakehouse.ingestion.engine.connector.{
+  FileRegistry,
+  KeyReader,
+  PlanContext,
+  PlanOfAnotherKindException,
+  Progress,
+  ReadContext,
+  ReadResult,
+  SourceConnector,
+  SourceKeys
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
 import lakehouse.ingestion.engine.silver.{
@@ -26,6 +43,7 @@ import lakehouse.ingestion.it.support.CapturedLogs
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.lit
+import org.apache.spark.util.LongAccumulator
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -34,7 +52,8 @@ import org.scalatest.{EitherValues, OptionValues}
  * What the sequences of a source in Silver read (ADR-0028 §2, §3, §11, §13), on tables of
  * Bronze that runs of the engine wrote, with their control plane: the plan of a batch, the
  * changes that its read gives, the version of Bronze of each, and what is refused before a row
- * is read. Nothing of Silver is written here.
+ * is read; and the read of a reconciliation (§8), which is of the keys that the source has.
+ * Nothing of Silver is written here.
  */
 final class BronzeAsSourceSpec
     extends AnyFunSuite
@@ -421,6 +440,114 @@ final class BronzeAsSourceSpec
   test("a source with a column under hmac is not read with no key") {
     an[IllegalArgumentException] should be thrownBy reader(orders(columns = Masked), key = None)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // The read of a reconciliation (ADR-0028 §8)
+  // ---------------------------------------------------------------------------------------------
+
+  /** A reader of what Bronze has of a source that is given the source itself, by `keys`. */
+  private def reconciling(of: Source, keys: SourceOfKeys, key: Option[MaskKey] = None) =
+    new BronzeAsSource(
+      of,
+      key,
+      bronze(of),
+      delta,
+      new BronzeVersions(spark, database),
+      new BronzeRanges(spark),
+      keys.bind(of)
+    )
+
+  private def keysRead(reader: BronzeAsSource, plan: SilverPlan): ReadResult.Kept =
+    reader.read(plan.json, ReadContext(spark)) match {
+      case kept: ReadResult.Kept => kept
+      case other => fail(s"the keys of a source are kept, and this is $other")
+    }
+
+  test("a reconciliation reads the keys of its source once, as Silver has those of its rows") {
+    val source = orders(columns = "id: { silver: { type: long } }")
+    val head = versionOfBatch(source, "a.csv", "id,amount\n1,10\n2,20\n", anHourAgo)
+    val goneOver = spark.sparkContext.longAccumulator("keys gone over")
+    // As the source has them: one that Silver has, one that it has not, one that is no number,
+    // and one with nothing in it.
+    val keys = new SourceOfKeys(Seq("1", "3", "x", null), SaidAt, Some(goneOver))
+
+    val read = keysRead(reconciling(source, keys), SilverPlan.Reconcile(head, None))
+
+    // The source is read here, and kept: what is made of the keys after asks it nothing.
+    goneOver.value shouldBe 4L
+    read.asOf shouldBe Some(SaidAt)
+    read.unparsed shouldBe None
+    read.rows.schema.map(field => field.name -> field.dataType.sql) shouldBe Seq("id" -> "BIGINT")
+    read.rows.collect().map(_.getLong(0)).sorted.toSeq shouldBe Seq(1L, 3L)
+    read.rows.count() shouldBe 2
+    // What it counts of itself: the keys that it read, and those that tell a row of Silver.
+    read.counts.value.apply() shouldBe ReadResult.Counted(read = 4, rows = 2, unparsed = 0)
+    goneOver.value shouldBe 4L
+  }
+
+  test("the keys of a reconciliation are masked as the rows are, by the key of its plan") {
+    val source = orders(columns = "id: { silver: { mask: hmac } }")
+    val head = versionOfBatch(source, "a.csv", "id,amount\n1,10\n", anHourAgo)
+    val keys = new SourceOfKeys(Seq("1", "2"), SaidAt)
+    val plan = SilverPlan.Reconcile(head, Some(thisKey.fingerprint))
+
+    val read = keysRead(reconciling(source, keys, Some(thisKey)), plan)
+
+    read.rows.collect().map(_.getString(0)).sorted.toSeq shouldBe
+      Seq(thisKey.token("1"), thisKey.token("2")).sorted
+    // As the row of Silver of the same key has it.
+    val rebuilt = kept(source, planned(source, None, Some(thisKey)).value, Some(thisKey))
+    rebuilt.rows.select("id").collect().map(_.getString(0)).toSeq shouldBe Seq(thisKey.token("1"))
+
+    // Under another key every row would be one whose key the source does not have: refused.
+    val refused = refusal(keysRead(reconciling(source, keys, Some(anotherKey)), plan))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(thisKey.fingerprint.take(8))
+  }
+
+  test("the plan of a reconciliation is not read by a run that was not given the source itself") {
+    val source = orders()
+    val head = versionOfBatch(source, "a.csv", "id,amount\n1,10\n", anHourAgo)
+    val plan = SilverPlan.Reconcile(head, None)
+
+    // A run into Silver, which reads what Bronze has: it says so, and that is no failure.
+    val notRead = intercept[PlanOfAnotherKindException] {
+      reader(source, None).read(plan.json, ReadContext(spark))
+    }
+    notRead.summary should include(s"is a reconciliation of the deletes of ${source.id}")
+    notRead.summary should include("reconcile-deletes")
+
+    // A source whose connector reads no keys is not reconciled.
+    val refused =
+      refusal(keysRead(reconciling(source, new SourceOfKeys(Nil, SaidAt, reads = false)), plan))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage shouldBe
+      s"the connector of ${source.id} reads no keys of a source, or the source names none " +
+      "(keys), and its deletes are not reconciled without them. Nothing was read"
+  }
+
+  test("what a source fails with while its keys are gone over is its connector's to say") {
+    val source = orders()
+    val head = versionOfBatch(source, "a.csv", "id,amount\n1,10\n", anHourAgo)
+    val keys = new SourceOfKeys(Seq("1", SourceOfKeys.Breaks), SaidAt)
+
+    val failed = refusal(keysRead(reconciling(source, keys), SilverPlan.Reconcile(head, None)))
+
+    failed.failure shouldBe FailureClass.Transient
+    failed.getMessage shouldBe "the source of the test did not answer"
+  }
+
+  test("the commit of a reconciliation leaves the cursor of its sequence where it was") {
+    val source = orders(columns = Masked)
+    val plan = SilverPlan.Reconcile(7, Some(thisKey.fingerprint))
+
+    val progress = reader(source, Some(thisKey)).progress(plan.json)
+
+    progress.watermark.value shouldBe SilverCursor(7, Some(thisKey.fingerprint)).json
+    // It reads no version of Bronze, and takes no file.
+    (progress.inputs, progress.files) shouldBe ((None, None))
+    reader(source, Some(thisKey)).more(plan.json) shouldBe None
+  }
 }
 
 object BronzeAsSourceSpec {
@@ -428,5 +555,69 @@ object BronzeAsSourceSpec {
   private val NothingTaken = new FileRegistry {
     override def processed(directory: RelativePath, names: Seq[String]): Set[LandedFile] =
       Set.empty
+  }
+
+  /** What the source of a test said the time was before its keys were read. */
+  private val SaidAt = Instant.parse("2026-12-02T12:00:00.123456Z")
+
+  /**
+   * A source of files as a connector that reads its keys gives it: these keys, in a column `id`
+   * of text, at this time. It plans and reads no batch.
+   *
+   * @param goneOver counts each key that is read from the source, each time that it is
+   * @param reads whether the connector reads keys at all
+   */
+  final private class SourceOfKeys(
+      ids: Seq[String],
+      asOf: Instant,
+      goneOver: Option[LongAccumulator] = None,
+      reads: Boolean = true
+  ) extends SourceConnector[FileConnectorConfig] {
+
+    override val kind: ConnectorKind = FileConnector
+
+    private def none: Nothing = throw new UnsupportedOperationException("it reads keys alone")
+
+    override def plan(s: Source, c: FileConnectorConfig, context: PlanContext): Option[Json] = none
+
+    override def read(s: Source, c: FileConnectorConfig, plan: Json, r: ReadContext): ReadResult =
+      none
+
+    override def progress(s: Source, c: FileConnectorConfig, plan: Json): Progress = none
+
+    override def keyReader(source: Source, config: FileConnectorConfig): Option[KeyReader] =
+      Option.when(reads)(new KeyReader {
+        override def read(context: ReadContext): SourceKeys = {
+          val session = context.spark
+          import session.implicits._
+          val counter = goneOver
+          val rows = session.createDataset(ids).map { id =>
+            counter.foreach(_.add(1))
+            if (id == SourceOfKeys.Breaks) throw new SourceOfKeys.NoAnswer
+            id
+          }
+          SourceKeys(asOf, rows.toDF("id"))
+        }
+      })
+
+    override def failure(
+        source: Source,
+        config: FileConnectorConfig,
+        error: Throwable
+    ): Option[RunFailedException] =
+      Option.when(
+        Iterator
+          .iterate(error)(_.getCause)
+          .takeWhile(_ != null)
+          .exists(_.isInstanceOf[SourceOfKeys.NoAnswer])
+      )(RunFailedException.transient("the source of the test did not answer"))
+  }
+
+  private object SourceOfKeys {
+
+    /** The key at which the source of a test stops answering. */
+    val Breaks = "breaks"
+
+    final class NoAnswer extends RuntimeException("no answer")
   }
 }

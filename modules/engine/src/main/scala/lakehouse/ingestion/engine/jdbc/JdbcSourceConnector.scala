@@ -17,6 +17,7 @@ import lakehouse.ingestion.core.config.{
   JdbcConnectorConfig,
   Load,
   Profile,
+  SchemaPolicy,
   Secret,
   SecretResolver,
   Source,
@@ -33,13 +34,15 @@ import lakehouse.ingestion.core.watermark.{
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
+  KeyReader,
   PlanContext,
   Progress,
   RangePlanner,
   ReadContext,
   ReadNames,
   ReadResult,
-  SourceConnector
+  SourceConnector,
+  SourceKeys
 }
 import lakehouse.ingestion.engine.bronze.SchemaDecision
 import lakehouse.ingestion.engine.control.PostgresJdbc
@@ -205,13 +208,6 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     }
 
     val columns = columnsOf(source, config)
-    // Each column under its name in the read, as `kept` took it (`ReadNames`).
-    val inTheRead = ReadNames
-      .of(columns.map(_.name), source.schema.renames, oneColumnCaseAside = false)
-      .fold(
-        problem => throw new IllegalStateException(s"kept took a table that $problem"),
-        identity
-      )
     // A window that a run left planned is read from a table that may have changed since: by
     // a column that it still has, of a timestamp. Without the column there is nothing to
     // bound the rows by; under another type Spark would compare the values itself, over the
@@ -225,13 +221,105 @@ final class JdbcSourceConnector(secrets: SecretResolver)
         )
       }
     }
+    val rows = rowsOf(source, config, context.spark, columns, window, only = None)
+
+    val all = rows(FetchSize)
+    ReadResult.OnePass(
+      all,
+      probe = rows(1),
+      parts = Vector(ReadResult.Part.Whole(s"the table ${config.table}", all.schema))
+    )
+  }
+
+  /**
+   * The keys of a table are read as its rows are, the columns of the key alone (ADR-0028 §8):
+   * by the statement of a read of the table, on a connection opened as every other to a source,
+   * each column with the type that a read gives it and under the name that it has in Bronze, by
+   * the rule that the write renames by (`SchemaPolicy.renameOf`). A key with a date that is not
+   * finite fails the read, as a row with one fails its batch, and says so of the key.
+   *
+   * The source is asked first, on one connection, what its table is and what time it is: a
+   * table that Bronze cannot keep is refused as before a plan, and so is one without a column
+   * of the key.
+   */
+  override def keyReader(source: Source, config: JdbcConnectorConfig): Option[KeyReader] =
+    Option.when(source.keys.nonEmpty)(new KeyReader {
+      override def read(context: ReadContext): SourceKeys = {
+        val (said, clock) = asked(source, config) { database =>
+          (database.columns(config.table), database.clock())
+        }
+        val columns = kept(source, config, said)
+        val part = columns.map(_.name).toSet
+        val inBronze = columns.map { column =>
+          val renamed =
+            SchemaPolicy.renameOf(
+              source.schema.renames,
+              column.name,
+              part,
+              oneColumnCaseAside = false
+            )
+          column.name -> (renamed match {
+            case SchemaPolicy.Renamed.To(to, _) => to.value
+            case _ => column.name
+          })
+        }
+        val (absent, ofTheKey) = source.keys.partitionMap { key =>
+          inBronze
+            .find { case (_, as) => caseAside(as) == caseAside(key.value) }
+            .toRight(key.value)
+        }
+        if (absent.nonEmpty)
+          throw RunFailedException.permanent(
+            s"the table ${config.table} of ${where(source, config)} has no column that is " +
+              s"${absent.mkString(", ")} in Bronze, which the key of the source names (keys). " +
+              "Its columns are, as Bronze names them, " +
+              s"${inBronze.map { case (_, as) => Text.printable(as) }.mkString(", ")}. Nothing " +
+              "was read"
+          )
+        val rows = rowsOf(source, config, context.spark, columns, window = None, Some(ofTheKey))
+        SourceKeys(clock, rows(FetchSize))
+      }
+    })
+
+  /**
+   * How the rows of the table of a source are read: each column with the type that Bronze keeps
+   * it in, and a row with a date that is not finite refused, with its column named.
+   *
+   * @param columns the columns of the table, as the source said them and `kept` took them
+   * @param window the bounds of the rows; none, for every row of the table
+   * @param only the columns that are read, each by its name in the source and the name that it
+   *   is given; none, for every column, under its name in the read (`ReadNames`)
+   * @return the rows, read so many of them at a time. Nothing is read before they are gone over
+   */
+  private def rowsOf(
+      source: Source,
+      config: JdbcConnectorConfig,
+      spark: SparkSession,
+      columns: Seq[SourceColumn],
+      window: Option[WatermarkPlan],
+      only: Option[Seq[(String, String)]]
+  ): Int => DataFrame = {
+    // Each column under its name in the read, as `kept` took it (`ReadNames`).
+    val inTheRead = only.getOrElse(
+      ReadNames
+        .of(columns.map(_.name), source.schema.renames, oneColumnCaseAside = false)
+        .fold(
+          problem => throw new IllegalStateException(s"kept took a table that $problem"),
+          identity
+        )
+    )
     // As text: what the configuration says, and what the type of a column says.
     val named = config.textColumns.map(_.value).toSet
     val text = columns.filter { column =>
       named(column.name) || BronzeTypes.of(column) != BronzeTypes.AsSparkReads
     }
-    // A column that is read as text holds infinity as the source writes it.
-    val finite = columns.filter(BronzeTypes.mayBeInfinite).filterNot(column => named(column.name))
+    // A column that is read as text holds infinity as the source writes it. Of the columns
+    // that are read: the source is asked nothing of any other.
+    val those = only.map(_.map { case (name, _) => name }.toSet)
+    val finite = columns
+      .filter(BronzeTypes.mayBeInfinite)
+      .filterNot(column => named(column.name))
+      .filter(column => those.forall(_(column.name)))
     val flag = unusedName(columns, Flag)
     val table =
       if (finite.isEmpty) JdbcSql.table(config.table)
@@ -241,7 +329,7 @@ final class JdbcSourceConnector(secrets: SecretResolver)
     def rows(fetch: Int): DataFrame = {
       val read =
         try
-          load(context.spark, config.connection, resolver, table, text.map(_.name), fetch)
+          load(spark, config.connection, resolver, table, text.map(_.name), fetch)
         catch {
           // Spark asks for the columns when the read is made, on a connection of its own.
           case NonFatal(e) => throw failure(source, config, e).getOrElse(e)
@@ -256,7 +344,11 @@ final class JdbcSourceConnector(secrets: SecretResolver)
           // What a row of each column is refused with, by the place that the source gives.
           val refusals = array(finite.map { column =>
             val watermark = window.exists(_.column.value == column.name)
-            lit(JdbcFailures.Raised + infinite(source, config, column, watermark))
+            lit(
+              JdbcFailures.Raised +
+                (if (only.isEmpty) infinite(source, config, column, watermark)
+                 else infiniteKey(source, config, column))
+            )
           }: _*)
           inWindow
             .filter(
@@ -269,19 +361,14 @@ final class JdbcSourceConnector(secrets: SecretResolver)
             .drop(flag)
         }
       // Last, so that every filter is of the names of the source, as its statement is.
-      if (inTheRead.forall { case (name, as) => name == as }) checked
+      if (only.isEmpty && inTheRead.forall { case (name, as) => name == as }) checked
       else
         checked.select(inTheRead.map { case (name, as) =>
           if (name == as) col(quotedForSpark(name)) else col(quotedForSpark(name)).as(as)
         }: _*)
     }
 
-    val all = rows(FetchSize)
-    ReadResult.OnePass(
-      all,
-      probe = rows(fetch = 1),
-      parts = Vector(ReadResult.Part.Whole(s"the table ${config.table}", all.schema))
-    )
+    rows
   }
 
   /**
@@ -498,6 +585,9 @@ object JdbcSourceConnector {
 
   /** A name as Spark takes one, whatever it holds. */
   private def quotedForSpark(name: String): String = "`" + name.replace("`", "``") + "`"
+
+  /** A name as Spark and Delta compare names, and as a key is found among the columns of Bronze. */
+  private def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
 
   // ---------------------------------------------------------------------------------------------
   // A plan, and the window of one
@@ -751,13 +841,30 @@ object JdbcSourceConnector {
         s"infinity or -infinity in a row of the batch, which PostgreSQL has for a " +
         s"${column.typeName} and Spark has not: it would be written to Bronze as another " +
         "date, the last day of the year 9999 for infinity. Nothing of the batch was written. " +
-        (SqlIdentifier.parse(column.name) match {
-          case Right(_) =>
-            s"Add ${column.name} to connector.text_columns, and the column is read as text, " +
-              "each value as the source writes it"
-          case Left(_) =>
-            "connector.text_columns would have the column read as text, each value as the " +
-              "source writes it, and takes a name of letters, digits and underscores, which " +
-              "this one is not: read the table through a view that gives the column such a name"
-        })
+        asText(column)
+
+  /** What a key with a date that is not finite fails the read of the keys of a source with. */
+  private def infiniteKey(
+      source: Source,
+      config: JdbcConnectorConfig,
+      column: SourceColumn
+  ): String =
+    s"the column ${column.name} of the table ${config.table} of ${where(source, config)} has " +
+      s"infinity or -infinity in a row, which PostgreSQL has for a ${column.typeName} and Spark " +
+      "has not, and it is a column of the key of the source (keys): Spark would read it as " +
+      "another date, the last day of the year 9999 for infinity, and the key would be compared " +
+      "as one that the source does not have. No key was compared, and no row was marked. " +
+      asText(column)
+
+  /** The way out of a date that is not finite: its column read as text, where it can be named. */
+  private def asText(column: SourceColumn): String =
+    SqlIdentifier.parse(column.name) match {
+      case Right(_) =>
+        s"Add ${column.name} to connector.text_columns, and the column is read as text, " +
+          "each value as the source writes it"
+      case Left(_) =>
+        "connector.text_columns would have the column read as text, each value as the " +
+          "source writes it, and takes a name of letters, digits and underscores, which " +
+          "this one is not: read the table through a view that gives the column such a name"
+    }
 }

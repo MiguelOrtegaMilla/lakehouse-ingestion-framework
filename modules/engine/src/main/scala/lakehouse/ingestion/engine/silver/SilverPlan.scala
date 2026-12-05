@@ -37,6 +37,40 @@ object SilverPlan {
   private val Why = "why"
   private val RebuildKind = "rebuild"
   private val RangeKind = "range"
+  private val ReconcileKind = "reconcile"
+
+  /**
+   * How many rows of Bronze the batch of a plan reads, as the log of the table said when the
+   * batch was planned (`BronzeRanges`): a field of the document that is beside what the batch
+   * reads, and no part of it. A plan that does not say it is of a batch whose rows were not
+   * counted, or that was planned before plans said it.
+   */
+  val BronzeRows = "bronze_rows"
+
+  /** The document of a plan, with the rows of Bronze that its batch reads where they are known. */
+  def counted(plan: SilverPlan, bronzeRows: Option[Long]): Json = {
+    require(bronzeRows.forall(_ >= 0), s"a batch reads no $bronzeRows rows")
+    bronzeRows.fold(plan.json)(rows =>
+      plan.json.deepMerge(Json.obj(BronzeRows -> Json.fromLong(rows)))
+    )
+  }
+
+  /**
+   * The rows of Bronze that the plan of a document says its batch reads; none, where it does not
+   * say.
+   *
+   * @return why it is no plan: a count that is no whole number, or less than none
+   */
+  def bronzeRowsOf(plan: Json): Either[String, Option[Long]] =
+    plan.hcursor.downField(BronzeRows).focus.filterNot(_.isNull) match {
+      case None => Right(None)
+      case Some(value) =>
+        value.asNumber
+          .flatMap(_.toLong)
+          .filter(_ >= 0)
+          .map(Some(_))
+          .toRight(s"says a number of rows of Bronze that is none ($BronzeRows)")
+    }
 
   /**
    * A rebuild (ADR-0028 §9): all that Bronze has of the source at the version `to`, which takes
@@ -83,6 +117,23 @@ object SilverPlan {
         Cursor -> Json.fromLong(from),
         To -> Json.fromLong(to)
       ) ++
+        hmacKey.map(SilverCursor.HmacKey -> Json.fromString(_))
+    )
+  }
+
+  /**
+   * A reconciliation of the deletes of the source (ADR-0028 §8): the keys that the source has,
+   * read when the batch is run, against the rows that the table has of it. It names no range,
+   * and reads nothing of Bronze: run again, it reads the keys again, at the clock of then.
+   *
+   * @param to the cursor that the sequence had when the batch was planned, where its commit
+   *   leaves it: no version of Bronze is read
+   */
+  final case class Reconcile(to: Long, hmacKey: Option[String]) extends SilverPlan {
+    require(to >= 0, s"a table has no version $to")
+
+    override def json: Json = Json.fromFields(
+      Seq(Kind -> Json.fromString(ReconcileKind), Cursor -> Json.fromLong(to)) ++
         hmacKey.map(SilverCursor.HmacKey -> Json.fromString(_))
     )
   }
@@ -154,12 +205,72 @@ object SilverPlan {
   }
 
   /**
+   * How a batch keeps the rows that it makes of Bronze while it writes them: decided when the
+   * batch is planned, of the rows that its plan counted, and said by its document, beside what
+   * the batch reads. A run that finishes the batch keeps them as its plan says, whatever a
+   * profile says by then: the two ways cost a batch differently, and write the same.
+   *
+   * @param code as a plan has it
+   */
+  sealed abstract class Keeps(val code: String)
+
+  object Keeps {
+
+    /** In the staging of its source, where a run that finishes the batch reads them. */
+    case object Staged extends Keeps("staging")
+
+    /** In a copy on the disks of its run: a run that finishes the batch makes them again. */
+    case object Local extends Keeps("local")
+
+    val All: Seq[Keeps] = Seq(Staged, Local)
+
+    /**
+     * How a batch keeps its rows, with no I/O: staged from `stagingFromRows` rows of Bronze on,
+     * and where its rows were not counted, since a batch of any size may be one of those.
+     *
+     * @param bronzeRows the rows of Bronze that the plan of the batch counted; none, where it
+     *   counted none
+     * @param stagingFromRows from how many a batch stages them (`silver.staging.from_rows` of
+     *   the profile): with 0, every batch
+     */
+    def of(bronzeRows: Option[Long], stagingFromRows: Long): Keeps =
+      if (bronzeRows.exists(_ < stagingFromRows)) Local else Staged
+  }
+
+  /** The field of the document of a plan that says how its batch keeps its rows (`Keeps`). */
+  val KeepsField = "keeps"
+
+  /** The document of a plan, saying how its batch keeps its rows. */
+  def kept(document: Json, keeps: Keeps): Json =
+    document.deepMerge(Json.obj(KeepsField -> Json.fromString(keeps.code)))
+
+  /**
+   * How the plan of a document says its batch keeps its rows: staged, where it does not say,
+   * as every batch was before a plan said it.
+   *
+   * @return why it is no plan: a way that this version of the engine does not know
+   */
+  def keepsOf(plan: Json): Either[String, Keeps] =
+    plan.hcursor.downField(KeepsField).focus.filterNot(_.isNull) match {
+      case None => Right(Keeps.Staged)
+      case Some(value) =>
+        value.asString
+          .flatMap(code => Keeps.All.find(_.code == code))
+          .toRight(
+            s"keeps its rows in a way that this version of the engine does not know ($KeepsField)"
+          )
+    }
+
+  /**
    * The plan that a document is.
    *
    * @return why it is none: a document that this version of the engine did not write, or
    *   cannot run
    */
-  def of(plan: Json): Either[String, SilverPlan] = {
+  def of(plan: Json): Either[String, SilverPlan] =
+    bronzeRowsOf(plan).flatMap(_ => keepsOf(plan)).flatMap(_ => read(plan))
+
+  private def read(plan: Json): Either[String, SilverPlan] = {
     val at = plan.hcursor
     def to: Either[String, Long] =
       SilverCursor.versionOf(plan, To).flatMap(_.toRight(s"says no version of Bronze ($To)"))
@@ -182,6 +293,14 @@ object SilverPlan {
           key <- SilverCursor.hmacKeyOf(plan)
           _ <- Either.cond(from >= 0 && from < to, (), s"reads to $to from $from")
         } yield Range(from, to, key)
+      case ReconcileKind =>
+        for {
+          cursor <- SilverCursor
+            .versionOf(plan, Cursor)
+            .flatMap(_.toRight(s"says no version of Bronze that its sequence is at ($Cursor)"))
+          key <- SilverCursor.hmacKeyOf(plan)
+          _ <- Either.cond(cursor >= 0, (), s"is of a sequence at the version $cursor")
+        } yield Reconcile(cursor, key)
       case other => Left(s"is of the kind '$other', which this version of the engine does not run")
     }
   }
@@ -253,6 +372,30 @@ object SilverPlan {
           Right(Some(unreadable(from, to).fold[SilverPlan](Range(from, to, hmacKey)) { why =>
             Rebuild(to, Some(from), hmacKey, Some(why))
           }))
+      }
+  }
+
+  /**
+   * The plan of a reconciliation of a sequence (ADR-0028 §8), with no I/O: of where its last
+   * batch left it, and of the key that the run masks with. The keys that are read are masked to
+   * be compared with those of the rows that the sequence has: by the key that masked those, or
+   * not at all, since under another every row would be one whose key the source does not have.
+   *
+   * @param state the state of the sequence; none, before its first batch and after a reset
+   * @param hmacKey the fingerprint of the key of the run; none, for a source that masks with
+   *   none
+   * @return none, for a sequence with no state: Silver has no row of the source that a batch
+   *   of it left, and there is nothing to reconcile
+   */
+  def reconciliation(
+      state: Option[SilverCursor],
+      hmacKey: Option[String]
+  ): Either[Refused, Option[Reconcile]] = state match {
+    case None => Right(None)
+    case Some(cursor) =>
+      (cursor.hmacKey, hmacKey) match {
+        case (Some(had), Some(has)) if had != has => Left(Refused.KeyIsAnother(had, has))
+        case _ => Right(Some(Reconcile(cursor.bronzeVersion, hmacKey)))
       }
   }
 }

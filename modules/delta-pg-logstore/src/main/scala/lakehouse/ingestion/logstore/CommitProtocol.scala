@@ -124,7 +124,7 @@ final private[logstore] class CommitProtocol(
       base,
       marking.changesMetadata
     )
-    hooks.at(FaultPoint.BeforeInsert)
+    hooks.at(FaultPoint.BeforeInsert, log.table)
 
     // Repeated when it fails, because a lost reply says nothing about the INSERT. The claim's
     // temporary path is this attempt's alone, so the answer to a repeated claim is the truth:
@@ -132,7 +132,7 @@ final private[logstore] class CommitProtocol(
     val taking = retry(s"take version $version of ${log.table}")(store.take(claim))
     taking match {
       case TakeResult.Taken =>
-        hooks.at(FaultPoint.AfterInsert)
+        hooks.at(FaultPoint.AfterInsert, log.table)
         val entry = CommitEntry(
           log.table,
           version,
@@ -152,7 +152,7 @@ final private[logstore] class CommitProtocol(
               throw new CommitPublicationPendingException(log.table, version, e)
           }
         settle(log, published, entry, target)
-        hooks.at(FaultPoint.AfterPublish)
+        hooks.at(FaultPoint.AfterPublish, log.table)
         acknowledge(entry)
 
       case TakeResult.TakenBy(_) =>

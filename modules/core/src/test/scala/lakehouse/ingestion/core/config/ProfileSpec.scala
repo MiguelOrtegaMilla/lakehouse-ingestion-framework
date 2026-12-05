@@ -378,6 +378,17 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "engine: Delta logs the checksum of a table with each snapshot of it, and with this " +
         "on the checksum has the files of the table, each with values of its rows"
     )
+    settings("spark.rdd.compress") shouldBe Seq(
+      s"$File: spark.settings.spark.rdd.compress is set by the engine: what a batch keeps of " +
+        "the rows of a read, apart from their source, is kept on the local disk of Spark, and " +
+        "compressed in every session of a run"
+    )
+    settings("spark.databricks.delta.vacuum.logging.enabled") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.vacuum.logging.enabled is set by the " +
+        "engine: a VACUUM says in the log of its table what it is about to delete before it " +
+        "deletes it, which is what keeps a run that lost its lease from deleting the files of " +
+        "the run after it (ADR-0019)"
+    )
     // Off in every session of the engine, as by default; and under another case, as every key.
     Seq("spark.sql.caseSensitive", "spark.sql.CaseSensitive").foreach { key =>
       withClue(key)(
@@ -486,6 +497,28 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     written.foreach(_ should not include "5ad1c0ffee")
     errorsOf(masked("""{ hmac: { secretRef: "env:K" } }""")).head should
       startWith(s"$File: masks.hmac is not a field that is known here")
+  }
+
+  test("from how many rows a batch of Silver stages them is a number, a million unless said") {
+    def staged(silver: String): String = Valid + s"silver: $silver\n"
+    def fromRows(text: String): Long =
+      Profile.load(File, text).value.value.silver.stagingFromRows
+
+    fromRows(Valid) shouldBe 1000000L
+    fromRows(staged("{}")) shouldBe 1000000L
+    fromRows(staged("{ staging: {} }")) shouldBe 1000000L
+    // Every batch stages its rows.
+    fromRows(staged("{ staging: { from_rows: 0 } }")) shouldBe 0L
+    fromRows(staged("{ staging: { from_rows: 250000 } }")) shouldBe 250000L
+
+    Seq("-1", "1.5", "many", "3000000000").foreach { value =>
+      withClue(s"$value: ") {
+        errorsOf(staged(s"{ staging: { from_rows: $value } }")).head should
+          startWith(s"$File: silver.staging.from_rows ")
+      }
+    }
+    errorsOf(staged("{ staging: { rows: 5 } }")).head should
+      startWith(s"$File: silver.staging.rows is not a field that is known here")
   }
 
   test("a profile whose databases cannot be reached is validated all the same, and at once") {

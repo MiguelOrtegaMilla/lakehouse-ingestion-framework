@@ -12,9 +12,10 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverChanges, SilverSchema}
 import lakehouse.ingestion.it.support.{CapturedLogs, LocalSparkSuite}
 import org.apache.logging.log4j.Level
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.scalatest.EitherValues
+import org.scalatest.{EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -31,6 +32,7 @@ final class SilverChangesSpec
     extends AnyFunSuite
     with Matchers
     with EitherValues
+    with OptionValues
     with LocalSparkSuite {
 
   import SilverChangesSpec.Image
@@ -111,12 +113,15 @@ final class SilverChangesSpec
   private def changesOf(
       source: Source,
       images: DataFrame,
-      key: Option[MaskKey] = Some(masks)
+      key: Option[MaskKey] = Some(masks),
+      snapshots: Option[SilverChanges.Snapshots] = None
   ): SilverChanges = {
-    val ofBronze = StructType(images.schema.filterNot(_.name == Version))
-    val schema = SilverSchema.of(source, ofBronze).value
-    SilverChanges.of(images, Version, source.id, schema, key)
+    val schema = SilverSchema.of(source, ofBronze(images)).value
+    SilverChanges.of(images, Version, source.id, schema, key, snapshots)
   }
+
+  private def ofBronze(images: DataFrame): StructType =
+    StructType(images.schema.filterNot(_.name == Version))
 
   /** Rows as JSON, one a line, in an order of their own: a column with nothing is left out. */
   private def json(rows: DataFrame): Seq[String] = rows.toJSON.collect().toSeq.sorted
@@ -314,7 +319,8 @@ final class SilverChangesSpec
         SilverChanges.Counts.WithNoVersion -> 0,
         SilverChanges.Counts.WithNoOrder -> 0,
         SilverChanges.Counts.Changes -> 2,
-        SilverChanges.Counts.ChosenFor -> 0
+        SilverChanges.Counts.ChosenFor -> 0,
+        SilverChanges.Counts.NotInTheSnapshot -> 0
       )
     }
   }
@@ -609,6 +615,287 @@ final class SilverChangesSpec
       """{"order_id":2,"removed":false,"_source_order":"2026-03-05T11:00:00.000Z","_is_deleted":false}""",
       """{"order_id":3,"_source_order":"2026-03-05T10:00:00.000Z","_is_deleted":false}"""
     )
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The snapshots of a full load
+  // ---------------------------------------------------------------------------------------------
+
+  /** Rows of the snapshots of a full load: the key, the batch of Bronze, and a status. */
+  private def snapshots(images: Image*): DataFrame =
+    bronze("order_id" -> LongType, EngineColumns.BatchSeq -> LongType, "status" -> StringType)(
+      images: _*
+    )
+
+  /** Snapshots of a full load, each by its number in its sequence and the version of it. */
+  private def taken(batches: (Long, Long)*): Option[SilverChanges.Snapshots] =
+    SilverChanges.Snapshots.of(batches.map { case (batch, version) =>
+      SilverChanges.Snapshot(batch, version)
+    })
+
+  private def marks(changes: SilverChanges): Seq[String] =
+    json(changes.changes.select("order_id", "status", "_bronze_version", "_is_deleted"))
+
+  test("a key that the last snapshot does not have is a delete of its last image, as of it") {
+    val images = snapshots(
+      // The first snapshot, at the version 3, and the second, at 5.
+      at(1L, 1L, "placed")(3),
+      at(2L, 1L, "placed")(3),
+      at(1L, 2L, "shipped")(5),
+      at(3L, 2L, "placed")(5)
+    )
+
+    val changes = changesOf(source(), images, snapshots = taken(1L -> 3L, 2L -> 5L))
+
+    marks(changes) shouldBe Seq(
+      """{"order_id":1,"status":"shipped","_bronze_version":5,"_is_deleted":false}""",
+      // The row that it was, marked, as of the snapshot that does not have it.
+      """{"order_id":2,"status":"placed","_bronze_version":5,"_is_deleted":true}""",
+      """{"order_id":3,"status":"placed","_bronze_version":5,"_is_deleted":false}"""
+    )
+    // A full load has no order of the source, and a delete of it has none either.
+    changes.changes.where("_source_order IS NOT NULL").count() shouldBe 0
+    counted(changes)(SilverChanges.Counts.Changes) shouldBe 3
+    counted(changes)(SilverChanges.Counts.NotInTheSnapshot) shouldBe 1
+
+    // Given no snapshot, no key is a delete for one.
+    val unmarked = changesOf(source(), images)
+    marks(unmarked)(1) shouldBe
+      """{"order_id":2,"status":"placed","_bronze_version":3,"_is_deleted":false}"""
+    counted(unmarked)(SilverChanges.Counts.NotInTheSnapshot) shouldBe 0
+  }
+
+  test("a delete is as of the first snapshot after the last that had the key, whatever reads it") {
+    // Four snapshots: the key 2 is gone from the second on, the key 3 from the fourth.
+    val all = Seq(
+      at(1L, 1L, "a")(10),
+      at(2L, 1L, "b")(10),
+      at(3L, 1L, "c")(10),
+      at(1L, 2L, "a")(12),
+      at(3L, 2L, "c")(12),
+      at(1L, 3L, "a")(15),
+      at(3L, 3L, "c")(15),
+      at(1L, 4L, "a")(17)
+    )
+
+    // Read whole, as a rebuild reads them.
+    marks(
+      changesOf(
+        source(),
+        snapshots(all: _*),
+        snapshots = taken(1L -> 10L, 2L -> 12L, 3L -> 15L, 4L -> 17L)
+      )
+    ) shouldBe Seq(
+      """{"order_id":1,"status":"a","_bronze_version":17,"_is_deleted":false}""",
+      """{"order_id":2,"status":"b","_bronze_version":12,"_is_deleted":true}""",
+      """{"order_id":3,"status":"c","_bronze_version":17,"_is_deleted":true}"""
+    )
+    // Read as a range of the last two, the same deletes of what it has: the key 2 is in none of
+    // them, and the merge marks it, as of the first of them.
+    marks(
+      changesOf(
+        source(),
+        snapshots(all.filter(_.values(1) == 3L) ++ all.filter(_.values(1) == 4L): _*),
+        snapshots = taken(3L -> 15L, 4L -> 17L)
+      )
+    ) shouldBe Seq(
+      """{"order_id":1,"status":"a","_bronze_version":17,"_is_deleted":false}""",
+      """{"order_id":3,"status":"c","_bronze_version":17,"_is_deleted":true}"""
+    )
+  }
+
+  test("a snapshot of no rows marks every key, and the next that has a key brings it back") {
+    val images = Seq(at(1L, 1L, "placed")(1), at(2L, 1L, "placed")(1))
+
+    // The source had no row at the batch 2, a commit of its transaction alone at the version 2.
+    marks(
+      changesOf(source(), snapshots(images: _*), snapshots = taken(1L -> 1L, 2L -> 2L))
+    ) shouldBe Seq(
+      """{"order_id":1,"status":"placed","_bronze_version":2,"_is_deleted":true}""",
+      """{"order_id":2,"status":"placed","_bronze_version":2,"_is_deleted":true}"""
+    )
+    // And the key 1 again at the batch 3, at the version 4: the key 2 is gone since the batch 2.
+    marks(
+      changesOf(
+        source(),
+        snapshots(images :+ at(1L, 3L, "back")(4): _*),
+        snapshots = taken(1L -> 1L, 2L -> 2L, 3L -> 4L)
+      )
+    ) shouldBe Seq(
+      """{"order_id":1,"status":"back","_bronze_version":4,"_is_deleted":false}""",
+      """{"order_id":2,"status":"placed","_bronze_version":2,"_is_deleted":true}"""
+    )
+  }
+
+  test("a key of the last snapshot whose row is set apart for another column is no delete") {
+    val amounts = source(columns = "amount: { silver: { type: \"decimal(12,2)\" } }")
+    val changes = changesOf(
+      amounts,
+      bronze("order_id" -> LongType, EngineColumns.BatchSeq -> LongType, "amount" -> StringType)(
+        at(1L, 1L, "10.00")(3),
+        at(2L, 1L, "20.00")(3),
+        at(3L, 1L, "30.00")(3),
+        // The source has the key 1, with a value that Silver cannot take.
+        at(1L, 2L, "ten")(5),
+        // And the key 3, which is gone from the last.
+        at(3L, 2L, "thirty")(5),
+        // A row of no key says nothing of any.
+        at(null, 3L, "30.00")(7),
+        at(1L, 3L, "eleven")(7),
+        // Nor does a row of another source of the table, of the same number.
+        Image(Seq(2L, 3L, "20.00"), 7L, of = "shop.returns")
+      ),
+      snapshots = taken(1L -> 3L, 2L -> 5L, 3L -> 7L)
+    )
+
+    json(changes.changes.select("order_id", "amount", "_bronze_version", "_is_deleted")) shouldBe
+      Seq(
+        // Its last change is the last image that Silver could take, and is no delete.
+        """{"order_id":1,"amount":10.00,"_bronze_version":3,"_is_deleted":false}""",
+        """{"order_id":2,"amount":20.00,"_bronze_version":5,"_is_deleted":true}""",
+        // Gone after the last snapshot that had it, whether Silver took its row there or not.
+        """{"order_id":3,"amount":30.00,"_bronze_version":7,"_is_deleted":true}"""
+      )
+    changes.setApart.count() shouldBe 4
+    counted(changes)(SilverChanges.Counts.NotInTheSnapshot) shouldBe 2
+  }
+
+  test("a key that the last snapshot has, and that its column marks, is a delete by the column") {
+    val changes = changesOf(
+      source(deletes = "removed"),
+      bronze("order_id" -> LongType, EngineColumns.BatchSeq -> LongType, "removed" -> BooleanType)(
+        at(1L, 1L, false)(3),
+        at(2L, 1L, false)(3),
+        at(1L, 2L, true)(5)
+      ),
+      snapshots = taken(1L -> 3L, 2L -> 5L)
+    )
+
+    json(changes.changes.select("order_id", "removed", "_bronze_version", "_is_deleted")) shouldBe
+      Seq(
+        """{"order_id":1,"removed":true,"_bronze_version":5,"_is_deleted":true}""",
+        // Not marked by its column, and gone from the last snapshot.
+        """{"order_id":2,"removed":false,"_bronze_version":5,"_is_deleted":true}"""
+      )
+    counted(changes)(SilverChanges.Counts.NotInTheSnapshot) shouldBe 1
+  }
+
+  test("the keys of snapshots are those of Silver, of every row that has its key, with the last") {
+    val hidden = source(
+      columns = "order_id: { silver: { mask: hmac } }, " +
+        "amount: { silver: { type: \"decimal(12,2)\" } }"
+    )
+    val images =
+      bronze("order_id" -> StringType, EngineColumns.BatchSeq -> LongType, "amount" -> StringType)(
+        at("a", 2L, "1.00")(5),
+        at("a", 2L, "2.00")(5),
+        // Set apart for its amount, and of the last snapshot by its key.
+        at("b", 2L, "ten")(5),
+        // Of no key.
+        at(null, 2L, "1.00")(5),
+        // Of the snapshot before, alone, and of another source.
+        at("c", 1L, "1.00")(3),
+        Image(Seq("d", 2L, "1.00"), 5L, of = "shop.returns")
+      )
+    val schema = SilverSchema.of(hidden, ofBronze(images)).value
+
+    val snapshots = taken(1L -> 3L, 2L -> 5L)
+    val seen = SilverChanges.seenOf(
+      SilverChanges.pass(images, Version, hidden.id, schema, Some(masks), snapshots),
+      schema.keyNames,
+      snapshots.value
+    )
+
+    seen.columns.toSeq shouldBe
+      Seq("order_id", SilverChanges.Seen.InTheLast, SilverChanges.Seen.GoneAt)
+    seen
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getBoolean(1), Option(row.get(2))))
+      .sortBy(_._1) shouldBe Seq(
+      (masks.token("a"), true, None),
+      (masks.token("b"), true, None),
+      (masks.token("c"), false, Some(5L))
+    ).sortBy(_._1)
+    // As the changes have them.
+    changesOf(hidden, images).changes.where(s"order_id = '${masks.token("a")}'").count() shouldBe 1
+  }
+
+  test("the keys that a source has are those of its rows of Silver: typed, masked and named") {
+    // Bronze has the number as text, and Silver types it and hides the mail.
+    val hidden = source(
+      keys = "order_id, email",
+      columns = "order_id: { silver: { type: long } }, email: { silver: { mask: hmac } }"
+    )
+    val images = bronze("order_id" -> StringType, "email" -> StringType)(
+      at("7", "ana@example.com")(1),
+      at("8", "luis@example.com")(1)
+    )
+    val schema = SilverSchema.of(hidden, ofBronze(images)).value
+    // As a read of the source gives them: the type that the source has, a name in another case,
+    // a key that Silver has not, one with nothing in a column of it, and another.
+    def read(kind: DataType, ids: Any*): DataFrame = spark.createDataFrame(
+      ids
+        .zip(Seq("ana@example.com", "eva@example.com", "x@example.com", null))
+        .map { case (id, email) => Row(id, email) }
+        .asJava,
+      StructType(Seq(StructField("ORDER_ID", kind), StructField("email", StringType)))
+    )
+
+    val keys =
+      SilverChanges.keysOf(
+        read(IntegerType, 7, 9, null, 10),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
+
+    keys.columns.toSeq shouldBe Seq("order_id", "email", SilverChanges.Told)
+    keys.schema("order_id").dataType shouldBe LongType
+    def rowsOf(keys: DataFrame): Seq[(Option[Long], Option[String], Boolean)] =
+      keys
+        .collect()
+        .toSeq
+        .map(row =>
+          (Option(row.get(0)).map(_ => row.getLong(0)), Option(row.getString(1)), row.getBoolean(2))
+        )
+        .sortBy(_._1)
+    rowsOf(keys) shouldBe Seq(
+      (None, Some(masks.token("x@example.com")), false),
+      (Some(7L), Some(masks.token("ana@example.com")), true),
+      (Some(9L), Some(masks.token("eva@example.com")), true),
+      (Some(10L), None, false)
+    )
+    // One value with the key of the row of Silver that came of the same row of the source.
+    val ofSilver = changesOf(hidden, images).changes.select("order_id", "email")
+    keys
+      .where(col(SilverChanges.Told))
+      .drop(SilverChanges.Told)
+      .intersect(ofSilver)
+      .count() shouldBe 1
+
+    // A key that is no value of its type is the key of no row of Silver, which sets its row
+    // apart: as the text that Bronze has it as.
+    rowsOf(
+      SilverChanges.keysOf(
+        read(StringType, "7", "x9", "8"),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
+    ).map(row => (row._1, row._3)) shouldBe Seq((None, false), (Some(7L), true), (Some(8L), true))
+
+    // Rows that lack a column of the key are no keys of the source.
+    an[IllegalArgumentException] should be thrownBy
+      SilverChanges.keysOf(
+        read(IntegerType, 7).drop("email"),
+        hidden.id,
+        schema,
+        ofBronze(images),
+        Some(masks)
+      )
   }
 
   test("a date or a timestamp marks its row by having a value, and a text as its type says") {

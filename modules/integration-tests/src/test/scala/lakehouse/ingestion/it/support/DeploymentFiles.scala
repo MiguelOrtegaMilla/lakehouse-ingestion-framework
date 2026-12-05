@@ -63,13 +63,16 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   `retries.budget` says; for as long as by default, unless it is given
    * @param leases for how long a run holds a lease that it does not renew, as `leases.ttl` says;
    *   as long as by default, unless it is given
+   * @param silver what the profile says of the batches of Silver, as its section `silver` is
+   *   written; nothing, unless it is given
    */
   def profileFile(
       control: String = connection(Engine, pg.password(Engine)),
       coordination: String = connection("ingest_coordination", pg.password("ingest_coordination")),
       lake: Path = lake,
       retries: Option[String] = None,
-      leases: Option[String] = None
+      leases: Option[String] = None,
+      silver: Option[String] = None
   ): Path = {
     val file = Files.createTempFile(work, "profile-", ".yaml")
     Files.write(
@@ -84,6 +87,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
           s"retries: { budget: $budget, first_backoff: 200ms, max_backoff: 1s }"
         )}
          |${leases.fold("")(ttl => s"leases: { ttl: $ttl }")}
+         |${silver.fold("")(section => s"silver: $section")}
          |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
          |spark:
          |  master: "local[2]"
@@ -145,14 +149,26 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    * @param connection how its database is reached (`connection`)
    * @param load how, as it is written under `load`: whole, unless it is given
    * @param textColumns the columns that it reads as text
+   * @param silver the keys of its rows, for a source with a table of Silver of its own,
+   *   partitioned by source; none, for one with Bronze alone
+   * @param more whole lines of the file besides, as `deletes: { strategy: key_reconciliation }`
    */
   def tableSource(
       id: SourceId,
       table: String,
       connection: String,
       load: String = "{ mode: full }",
-      textColumns: Seq[String] = Nil
+      textColumns: Seq[String] = Nil,
+      silver: Seq[String] = Nil,
+      more: String = ""
   ): Source = {
+    val path = id.value.replace('.', '/')
+    // A source with Bronze alone is written as it always was.
+    val targets =
+      if (silver.isEmpty) s"targets: { bronze: { table: bronze/$path } }"
+      else
+        s"keys: [${silver.mkString(", ")}]\ntargets:\n  bronze: { table: bronze/$path }\n" +
+          s"  silver: { table: silver/$path, partition_by: [_source_id] }"
     val text =
       s"""id: $id
          |connector:
@@ -162,7 +178,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
          |  table: $table
          |  text_columns: [${textColumns.mkString(", ")}]
          |load: $load
-         |targets: { bronze: { table: bronze/${id.value.replace('.', '/')} } }
+         |$more
+         |$targets
          |""".stripMargin
     Files.write(sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
     Source.load(s"$id.yaml", text) match {

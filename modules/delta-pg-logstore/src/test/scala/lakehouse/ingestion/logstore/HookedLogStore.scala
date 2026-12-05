@@ -93,7 +93,7 @@ object HookedLogStore {
     actions.set(None)
   }
 
-  private val Hooks: FaultHooks = reached => {
+  private val Hooks: FaultHooks = (reached, _) => {
     val now = armed.get
     now.foreach { crash =>
       val ofThisCommit = Option(writing.get).exists(crash.of)

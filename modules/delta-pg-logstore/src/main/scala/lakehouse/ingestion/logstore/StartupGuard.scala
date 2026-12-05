@@ -187,6 +187,7 @@ object StartupGuard {
   private def faultHookProblem(conf: Configuration): Option[String] =
     try {
       FaultHooks.delaysIn(conf)
+      FaultHooks.tableIn(conf)
       None
     } catch { case e: IOException => Some(e.getMessage) }
 }

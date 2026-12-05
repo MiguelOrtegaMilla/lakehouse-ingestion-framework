@@ -20,7 +20,7 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.BatchAppend.{AlreadyThere, Appended}
+import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
@@ -94,7 +94,7 @@ final class QuarantineWriterSpec
     write(
       first,
       unparsed("returns/a.csv" -> "3", "returns/b.json" -> """{"id": 7, "broken""")
-    ) shouldBe Appended(0, conflicts = 0, rows = Some(2))
+    ) shouldBe Written(0, conflicts = 0, rows = Some(2))
 
     val written = read(table)
     written.schema.fields.map(field => field.name -> field.dataType).toSeq shouldBe Seq(
@@ -137,7 +137,7 @@ final class QuarantineWriterSpec
       ("in/a.json", "not json", "unparsed", null)
     ).toDF("_source_file", "_record", "_error_type", "_error_detail")
 
-    write(first, records) shouldBe Appended(0, conflicts = 0, rows = Some(3))
+    write(first, records) shouldBe Written(0, conflicts = 0, rows = Some(3))
 
     read(quarantineOf(source))
       .select("error_type", "error_detail", "raw_record")
@@ -156,7 +156,7 @@ final class QuarantineWriterSpec
     val source = newSource()
     val table = quarantineOf(source)
 
-    write(batch(source, 1), unparsed("returns/a.csv" -> "3")) shouldBe Appended(
+    write(batch(source, 1), unparsed("returns/a.csv" -> "3")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
@@ -171,7 +171,7 @@ final class QuarantineWriterSpec
     directory.getParent.getParent shouldBe lakeDirectory.resolve("_quarantine")
     read(table).count() shouldBe 1L
     spark.sql(s"SELECT raw_record FROM delta.`${table.uri}`").head().getString(0) shouldBe "3"
-    write(batch(source, 2), unparsed("returns/b.csv" -> "4")) shouldBe Appended(
+    write(batch(source, 2), unparsed("returns/b.csv" -> "4")) shouldBe Written(
       1,
       conflicts = 0,
       rows = Some(1)
@@ -184,7 +184,7 @@ final class QuarantineWriterSpec
     val source = newSource()
     val first = batch(source, 1)
     val records = unparsed("returns/a.csv" -> "3")
-    write(first, records) shouldBe Appended(0, conflicts = 0, rows = Some(1))
+    write(first, records) shouldBe Written(0, conflicts = 0, rows = Some(1))
 
     // The run that replays the batch, and the one that should have stopped.
     write(batch(source, 1), records) shouldBe AlreadyThere(Some(0))
@@ -273,7 +273,7 @@ final class QuarantineWriterSpec
     val source = newSource()
     val first = batch(source, 1)
     val data = locator.locate(RelativePath.parse(s"bronze/${source.value}").value)
-    write(first, unparsed("returns/a.csv" -> "3")) shouldBe Appended(
+    write(first, unparsed("returns/a.csv" -> "3")) shouldBe Written(
       0,
       conflicts = 0,
       rows = Some(1)
@@ -291,7 +291,7 @@ final class QuarantineWriterSpec
       SchemaPolicy.Default,
       Map.empty,
       Vector.empty
-    ) shouldBe Appended(0, conflicts = 0, rows = Some(1))
+    ) shouldBe Written(0, conflicts = 0, rows = Some(1))
     delta.lastVersion(data, first.id.app) shouldBe Some(1)
     read(quarantineOf(source)).count() shouldBe 1L
     read(data).count() shouldBe 1L

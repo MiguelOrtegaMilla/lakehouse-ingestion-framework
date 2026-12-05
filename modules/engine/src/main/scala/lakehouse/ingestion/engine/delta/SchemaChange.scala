@@ -16,6 +16,9 @@ import org.apache.spark.sql.types.{DataType, StructField}
  * @param rescuedData whether `_rescued_data` is added to the table, which a table of types has
  *   only once something has been rescued into it
  * @param within the same, of the fields within a column, by their paths (ADR-0027 §6)
+ * @param retyped the columns given a type that is no widening of theirs: by the rebuild of a
+ *   table of Silver that one source writes, which overwrites the table whole with the schema of
+ *   its rows (ADR-0028 §12). None, in a write of Bronze
  */
 final case class SchemaChange(
     added: Vector[StructField],
@@ -23,13 +26,20 @@ final case class SchemaChange(
     rescued: Vector[String],
     missing: Vector[String],
     rescuedData: Boolean,
-    within: SchemaChange.Within = SchemaChange.Within.Empty
+    within: SchemaChange.Within = SchemaChange.Within.Empty,
+    retyped: Vector[SchemaChange.Widening] = Vector.empty
 ) {
   import SchemaChange._
 
   /** Whether the table is changed: its write is the one that is to merge into its schema. */
   def changesTable: Boolean =
-    added.nonEmpty || widened.nonEmpty || rescuedData || within.changesTable
+    added.nonEmpty || widened.nonEmpty || rescuedData || within.changesTable || replacesSchema
+
+  /**
+   * Whether the write gives the table the schema of its rows (`overwriteSchema`), and does not
+   * merge into the one that it has: a column of another type, which no merge gives.
+   */
+  def replacesSchema: Boolean = retyped.nonEmpty
 
   /** Whether a type is widened, of a column or of a field within one. */
   def widens: Boolean = widened.nonEmpty || within.widened.nonEmpty
@@ -50,9 +60,11 @@ final case class SchemaChange(
       within.widened.map(w => s"${w.at.shown} (${typed(w.from)} to ${typed(w.to)})")
     val rescues = rescued.map(shown) ++ within.rescued.map(_.shown)
     val missings = missing.map(shown) ++ within.missing.map(_.shown)
+    val retypings = retyped.map(r => s"${shown(r.column)} (${typed(r.from)} to ${typed(r.to)})")
     Seq(
       Option.when(adds.nonEmpty)("added " + adds.mkString(", ")),
       Option.when(widenings.nonEmpty)("widened " + widenings.mkString(", ")),
+      Option.when(retypings.nonEmpty)("retyped " + retypings.mkString(", ")),
       Option.when(rescues.nonEmpty)("rescued " + rescues.mkString(", ")),
       Option.when(missings.nonEmpty)("missing " + missings.mkString(", ")),
       Option.when(rescuedData)("_rescued_data added")
@@ -61,7 +73,8 @@ final case class SchemaChange(
 
   /**
    * As a commit records it: these names, in this order. A change within a column is under
-   * `within`, which is there only where there is one: a commit with none is written as before.
+   * `within`, and a column given another type under `retyped`, each there only where there is
+   * one: a commit with neither is written as before.
    */
   def json: Json =
     Json.fromFields(
@@ -79,13 +92,23 @@ final case class SchemaChange(
         "rescued" -> Json.fromValues(rescued.map(Json.fromString)),
         "missing" -> Json.fromValues(missing.map(Json.fromString)),
         "rescued_data_added" -> Json.fromBoolean(rescuedData)
-      ) ++ Option.when(!within.isEmpty)("within" -> within.json)
+      ) ++ Option.when(!within.isEmpty)("within" -> within.json) ++
+        Option.when(retyped.nonEmpty)("retyped" -> Json.fromValues(retyped.map { r =>
+          Json.obj(
+            "name" -> Json.fromString(r.column),
+            "from" -> typeOf(r.from),
+            "to" -> typeOf(r.to)
+          )
+        }))
     )
 }
 
 object SchemaChange {
 
-  /** A column whose type is widened, from the type of the table to that of the read. */
+  /**
+   * A column whose type is changed, from the type of the table to that of the read: widened, or
+   * given another (`retyped`).
+   */
   final case class Widening(column: String, from: DataType, to: DataType)
 
   /** A step of a path within a column (ADR-0027 §6). */

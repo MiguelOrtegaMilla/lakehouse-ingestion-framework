@@ -20,7 +20,7 @@ import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
 }
 import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles, HeldMain}
 import lakehouse.ingestion.logstore.TableIdentity
-import lakehouse.ingestion.logstore.coordination.PostgresCoordinationStore
+import lakehouse.ingestion.logstore.coordination.{PostgresCoordinationStore, TableUri}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path => HadoopPath}
@@ -43,10 +43,11 @@ import org.scalatest.matchers.should.Matchers
  * (`RecoveryOracle`), which it says too; each row is in Bronze once, and the ledger holds.
  *
  * '''Inside a commit''', at a point of the LogStore, the process is held by the LogStore's own
- * wait at the point, which the launcher gives it by code, as no profile may, and which the
- * LogStore says the first time; before it is
- * killed, the test sees from outside that the commit has left what a writer there leaves: its
- * entry in the coordination database, complete or not, and its file in the log of the table.
+ * wait at the point, which the launcher gives it by code, as no profile may, for the commits of
+ * the table that the cell names, and which the LogStore says the first time, with the table;
+ * before it is killed, the test sees from outside that the commit has left what a writer there
+ * leaves: its entry in the coordination database, complete or not, and its file in the log of
+ * the table.
  *
  * '''Which points.''' A cell takes two processes, half a minute: CI runs a few
  * (`InEveryBuild`, `InEveryBuildInside`): a point before the data and one after it for files, a
@@ -186,17 +187,21 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
    * the log of the table.
    */
   private def leftOf(uri: String): (Option[Boolean], Boolean) = {
-    val entry = coordinationStore.entry(TableIdentity.of(new HadoopPath(uri), localFs), 0L)
+    val entry = coordinationStore.entry(keyOf(uri), 0L)
     val file = Paths.get(URI.create(uri)).resolve("_delta_log").resolve(f"${0L}%020d.json")
     (entry.map(_.complete), Files.exists(file))
   }
 
+  /** The key that a table is coordinated under, which the LogStore names it by. */
+  private def keyOf(uri: String): TableUri = TableIdentity.of(new HadoopPath(uri), localFs)
+
   /**
-   * A run of files whose first commit is to `table`, held inside it at `point` by a wait of the
-   * LogStore that the launcher of the tests gives it, and killed there once the commit has left
-   * what a writer there leaves: no entry before the insert, an entry that is not complete after it, and the
-   * file as well once it is published. A batch with a record rejected commits to its quarantine
-   * first; one with none, to Bronze alone.
+   * A run of files held inside its first commit to `table`, at `point`, by a wait of the
+   * LogStore that the launcher of the tests gives it for the commits of that table alone, and
+   * killed there once the process has said that it waits in a commit of the table and the
+   * commit has left what a writer there leaves: no entry before the insert, an entry that is
+   * not complete after it, and the file as well once it is published. A batch with a record
+   * rejected commits to its quarantine, and then to Bronze; one with none, to Bronze alone.
    */
   private def killedInside(table: LogTable, point: LogPoint): Unit = {
     val of = files.fileSource(newSourceId(), rejected = Some("0.5"))
@@ -207,12 +212,12 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
     files.drop(of, "a.csv", text): Unit
 
     val process = CommandProcess.start(
-      Seq("--wait-in", point.key, "--") ++ files.arguments(of),
+      Seq("--wait-in", point.key, "--of", target.uri, "--") ++ files.arguments(of),
       files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
-    process.awaitPrinted(HeldMain.waitingIn(point), HoldWithin)
+    process.awaitPrinted(HeldMain.waitingIn(point, keyOf(target.uri)), HoldWithin)
     withClue(s"the first commit to ${table.name} at ${point.key}: ")(
       leftOf(target.uri) shouldBe
         leftAt(point)

@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.ingestion
 import java.time.Instant
 
 import io.circe.Json
-import lakehouse.ingestion.core.control.{BatchStatus, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
 import lakehouse.ingestion.it.ingestion.IngestionLedger._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -515,5 +515,267 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
     rules(backfilled.copy(state = Some(State(reached(day(4)), 4, b3)))) shouldBe
       Set(Rule.StateNotOfLastBatch)
     rules(backfilled.copy(state = None)) shouldBe Set(Rule.StateNotOfLastBatch)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // A sequence of Silver (P10.11)
+  // -----------------------------------------------------------------------------------------------
+
+  private val S = "file:/lake/silver/s"
+  private val SQ = "file:/lake/_quarantine/silver/s"
+
+  private def cursor(at: Long) = Json.obj("bronze_version" -> Json.fromLong(at))
+
+  /** A batch of Silver, committed or not: what it reads says where its commit leaves the cursor. */
+  private def ofSilver(
+      seq: Long,
+      status: BatchStatus,
+      reads: Reads,
+      by: Option[RunId] = None,
+      outputs: Seq[Output] = Nil
+  ) = Batch(seq, status, S, by, outputs, watermark = Some(cursor(reads.to)), reads = Some(reads))
+
+  // The runs of the source into Silver. s1 made the table, of four rows. s2 merged a range of
+  // two rows, one of them a row of batch 1, set a row apart, and died; s3 rolled it forward. s4
+  // planned a reconciliation that was given up; s5 reconciled, and marked a row of batch 1. s6
+  // merged a range of two rows, one of them a row of batch 2.
+  private val s1, s2, s3, s4, s5, s6 = RunId.generate()
+
+  private val silver = Facts(
+    batches = Seq(
+      ofSilver(
+        1,
+        BatchStatus.Committed,
+        Reads(Reads.Rebuild, None, 3),
+        Some(s1),
+        Seq(Output(S, Some(0)))
+      ),
+      ofSilver(
+        2,
+        BatchStatus.Committed,
+        Reads(Reads.Range, Some(3), 5),
+        Some(s3),
+        Seq(Output(SQ, Some(0)), Output(S, Some(1)))
+      ),
+      ofSilver(3, BatchStatus.Abandoned, Reads.reconcile(5)),
+      ofSilver(4, BatchStatus.Committed, Reads.reconcile(5), Some(s5), Seq(Output(S, Some(2)))),
+      ofSilver(
+        5,
+        BatchStatus.Committed,
+        Reads(Reads.Range, Some(5), 6),
+        Some(s6),
+        Seq(Output(S, Some(3)))
+      )
+    ),
+    runs = Seq(
+      Run(s1, Some(1), RunStatus.Succeeded, Some(4)),
+      Run(s2, Some(2), RunStatus.Abandoned),
+      Run(s3, Some(2), RunStatus.Succeeded, Some(0)),
+      Run(s4, Some(3), RunStatus.Failed, kind = RunKind.Reconcile),
+      Run(s5, Some(4), RunStatus.Succeeded, Some(1), RunKind.Reconcile),
+      Run(s6, Some(5), RunStatus.Succeeded, Some(2))
+    ),
+    state = Some(State(Some(cursor(6)), 5, s6)),
+    taken = Set.empty,
+    data = Seq(
+      Table(
+        S,
+        Seq(Commit(0, Seq(1)), Commit(1, Seq(2)), Commit(2, Seq(4)), Commit(3, Seq(5))),
+        keptFrom = Some(0),
+        lastTxn = Some(5),
+        // Of the four rows of batch 1, batch 2 wrote one again and batch 4 another; of the two
+        // of batch 2, batch 5 wrote one again.
+        rows = Seq(
+          Rows(s1.toString, 1, 2),
+          Rows(s2.toString, 2, 1),
+          Rows(s5.toString, 4, 1),
+          Rows(s6.toString, 5, 2)
+        )
+      )
+    ),
+    quarantine = Table(
+      SQ,
+      Seq(Commit(0, Seq(2))),
+      keptFrom = Some(0),
+      lastTxn = Some(2),
+      rows = Seq(Rows(s2.toString, 2, 1))
+    ),
+    layer = Layer.Silver
+  )
+
+  // An operator gave up a range that s7 planned, and reset the state, by s8, which forgets the
+  // cursor. s9 made the rows of the source again, five of them, from all that Bronze had.
+  private val s7, s8, s9 = RunId.generate()
+
+  private val rebuilt = silver.copy(
+    batches = silver.batches ++ Seq(
+      ofSilver(6, BatchStatus.Abandoned, Reads(Reads.Range, Some(6), 7)),
+      ofSilver(
+        7,
+        BatchStatus.Committed,
+        Reads(Reads.Rebuild, None, 8),
+        Some(s9),
+        Seq(Output(S, Some(4)))
+      )
+    ),
+    runs = silver.runs ++ Seq(
+      Run(s7, Some(6), RunStatus.Failed),
+      Run(s8, None, RunStatus.Succeeded, kind = RunKind.Reset),
+      Run(s9, Some(7), RunStatus.Succeeded, Some(5))
+    ),
+    state = Some(State(Some(cursor(8)), 7, s9)),
+    data = silver.data.map { table =>
+      table.copy(
+        commits = table.commits :+ Commit(4, Seq(7)),
+        lastTxn = Some(7),
+        rows = Seq(Rows(s9.toString, 7, 5))
+      )
+    },
+    resets = Seq(Reset(s8, State(Some(cursor(6)), 5, s6), State(None, 5, s8)))
+  )
+
+  private def rowsOf(facts: Facts)(change: Seq[Rows] => Seq[Rows]): Facts =
+    table(facts)(t => t.copy(rows = change(t.rows)))
+
+  private def reading(facts: Facts, seq: Long, reads: Reads): Facts =
+    batch(facts, seq)(_.copy(reads = Some(reads)))
+
+  test("a sequence of Silver as it should be breaks no rule, with rows that later batches wrote") {
+    IngestionLedger.check(silver) shouldBe empty
+  }
+
+  test("a rebuild after a reset has no cursor, and a batch given up was planned before or after") {
+    IngestionLedger.check(rebuilt) shouldBe empty
+    // The batch given up, planned after the reset: a rebuild with no cursor.
+    IngestionLedger.check(reading(rebuilt, 6, Reads(Reads.Rebuild, None, 7))) shouldBe empty
+  }
+
+  test("a batch of Silver that was not planned from where its sequence was") {
+    // A gap, and a version read twice.
+    rules(reading(silver, 5, Reads(Reads.Range, Some(4), 6))) shouldBe Set(Rule.NotFromTheCursor)
+    rules(reading(silver, 2, Reads(Reads.Range, Some(4), 5))) shouldBe Set(Rule.NotFromTheCursor)
+    // A reconciliation at another cursor than that of its sequence, given up or not.
+    rules(reading(silver, 3, Reads.reconcile(3))) shouldBe Set(Rule.NotFromTheCursor)
+    // The first batch of a source, from a cursor that nothing left.
+    rules(reading(silver, 1, Reads(Reads.Rebuild, Some(1), 3))) shouldBe Set(Rule.NotFromTheCursor)
+    // After a reset: a batch that is committed, from the cursor that the reset forgot; and one
+    // that was given up, from neither that cursor nor none.
+    rules(reading(rebuilt, 7, Reads(Reads.Rebuild, Some(6), 8))) shouldBe
+      Set(Rule.NotFromTheCursor)
+    rules(reading(rebuilt, 6, Reads(Reads.Range, Some(5), 7))) shouldBe Set(Rule.NotFromTheCursor)
+  }
+
+  test("a rebuild with no cursor that no reset came before") {
+    // It is planned from no cursor where the sequence had one, and leaves rows of before it.
+    rules(reading(silver, 5, Reads(Reads.Rebuild, None, 6))) shouldBe
+      Set(Rule.NotFromTheCursor, Rule.RowsBeforeARebuild)
+  }
+
+  test("rows of the source under a batch before the last rebuild of their table") {
+    rules(rowsOf(rebuilt)(_ :+ Rows(s1.toString, 1, 1))) shouldBe Set(Rule.RowsBeforeARebuild)
+    // Under the rebuild itself, and under a batch after it, they are as they should be: a
+    // rebuild that is written and not committed took their place too.
+    val planned = batch(rebuilt, 7)(_.copy(status = BatchStatus.Planned, committedBy = None))
+      .copy(state = Some(State(None, 5, s8)))
+    rules(planned) shouldBe empty
+    rules(rowsOf(planned)(_ :+ Rows(s6.toString, 5, 1))) shouldBe Set(Rule.RowsBeforeARebuild)
+  }
+
+  test("a batch of Silver with more rows than its run wrote, or fewer with no batch after it") {
+    def of(run: RunId, count: Long)(rows: Seq[Rows]) =
+      rows.filterNot(_.run == run.toString) ++
+        Option.when(count > 0)(
+          Rows(run.toString, silver.runs.find(_.id == run).get.batch.get, count)
+        )
+
+    // More than it wrote, of a batch that later ones wrote rows of again.
+    rules(rowsOf(silver)(of(s1, 5))) shouldBe Set(Rule.RowsNotAsCounted)
+    // Fewer, and none, of the last batch, which no batch wrote a row of again.
+    rules(rowsOf(silver)(of(s6, 1))) shouldBe Set(Rule.RowsNotAsCounted)
+    rules(rowsOf(silver)(of(s6, 0))) shouldBe Set(Rule.RowsNotAsCounted)
+    rules(rowsOf(silver)(of(s6, 3))) shouldBe Set(Rule.RowsNotAsCounted)
+    // Fewer, and none, of a batch that one after it is in the table of: it took them.
+    rules(rowsOf(silver)(of(s1, 1))) shouldBe empty
+    rules(rowsOf(silver)(of(s5, 0))) shouldBe empty
+    // A batch that another run wrote is not asked of the run that committed it.
+    rules(rowsOf(silver)(of(s2, 7))) shouldBe empty
+  }
+
+  test("a key of the source in more than one row of its table of Silver") {
+    rules(table(silver)(_.copy(keysTwice = 2))) shouldBe Set(Rule.KeyTwice)
+  }
+
+  test("the state of a sequence of Silver is the cursor that the plan of its last batch leaves") {
+    rules(silver.copy(state = Some(State(Some(cursor(5)), 5, s6)))) shouldBe
+      Set(Rule.StateNotOfLastBatch)
+    // A reconciliation leaves the cursor where it was, and is the last batch of the state.
+    val reconciled = silver.copy(
+      batches = silver.batches.init,
+      runs = silver.runs.init,
+      state = Some(State(Some(cursor(5)), 4, s5)),
+      data = silver.data.map { table =>
+        table.copy(
+          commits = table.commits.init,
+          lastTxn = Some(4),
+          rows = Seq(Rows(s1.toString, 1, 2), Rows(s2.toString, 2, 2), Rows(s5.toString, 4, 1))
+        )
+      }
+    )
+    IngestionLedger.check(reconciled) shouldBe empty
+    rules(reconciled.copy(state = Some(State(Some(cursor(5)), 2, s3)))) shouldBe
+      Set(Rule.StateNotOfLastBatch)
+  }
+
+  test("a sequence of Bronze is held to no rule of Silver, and keeps the rows of every batch") {
+    rules(table(clean)(_.copy(keysTwice = 1))) shouldBe empty
+    // A row of a batch that is not there, with batches after it: in Bronze nothing wrote it
+    // again, and in Silver a later batch may have.
+    val fewer = rowsOf(clean)(_.map(rows => if (rows.batch == 1) rows.copy(count = 1) else rows))
+    rules(fewer) shouldBe Set(Rule.RowsNotAsCounted)
+    rules(fewer.copy(layer = Layer.Silver)) shouldBe empty
+  }
+
+  test("each violation of a sequence of Silver says what it found") {
+    IngestionLedger
+      .check(reading(silver, 5, Reads(Reads.Range, Some(4), 6)))
+      .map(_.message) shouldBe
+      Seq(
+        "batch 5, a range, was planned from the version 4 of Bronze, and its sequence was at " +
+          "the version 5 of Bronze"
+      )
+    IngestionLedger
+      .check(reading(rebuilt, 7, Reads(Reads.Rebuild, Some(6), 8)))
+      .map(_.message) shouldBe Seq(
+      "batch 7, a rebuild, was planned from the version 6 of Bronze, and its sequence was at " +
+        "the version 6 of Bronze, which a reset after batch 5 forgot"
+    )
+    IngestionLedger
+      .check(reading(silver, 1, Reads(Reads.Rebuild, Some(1), 3)))
+      .map(_.message) shouldBe
+      Seq(
+        "batch 1, a rebuild, was planned from the version 1 of Bronze, and its sequence was at " +
+          "no cursor"
+      )
+    IngestionLedger
+      .check(rowsOf(rebuilt)(_ :+ Rows(s1.toString, 1, 1)))
+      .map(_.message) shouldBe Seq(
+      s"1 rows of $S under the run $s1 and batch 1: batch 7 is a rebuild, which took the place " +
+        "of every row"
+    )
+    IngestionLedger
+      .check(rowsOf(silver)(_.map(r => if (r.batch == 1) r.copy(count = 5) else r)))
+      .map(_.message) shouldBe Seq(
+      s"the run $s1 wrote and committed batch 1, and says 4 rows written; $S has 5 under it, " +
+        "more than it wrote"
+    )
+    IngestionLedger
+      .check(rowsOf(silver)(_.filterNot(_.batch == 5)))
+      .map(_.message) shouldBe Seq(
+      s"the run $s6 wrote and committed batch 5, and says 2 rows written; $S has 0 under it, " +
+        "and no batch after it is in the table"
+    )
+    IngestionLedger.check(table(silver)(_.copy(keysTwice = 2))).map(_.message) shouldBe Seq(
+      s"$S has 2 keys of the source in more than one row"
+    )
   }
 }

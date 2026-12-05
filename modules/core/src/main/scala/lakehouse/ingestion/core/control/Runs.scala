@@ -120,6 +120,8 @@ final case class RunStart(
       backfill.fold("the regular sequence of its source")(id => s"the sequence of the backfill $id")
   )
 
+  require(kind.of(layer), s"a run of the kind $kind does not act on a sequence of $layer")
+
   /** The sequence that its batch belongs to: the regular one, or that of its backfill. */
   def txnAppId: TxnAppId =
     backfill.fold(TxnAppId.of(source, layer))(TxnAppId.backfill(source, layer, _))

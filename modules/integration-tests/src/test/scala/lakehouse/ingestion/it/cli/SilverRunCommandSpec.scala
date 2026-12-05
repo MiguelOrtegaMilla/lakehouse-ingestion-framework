@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 
 import lakehouse.ingestion.cli.{Main, RunSession}
-import lakehouse.ingestion.core.config.{Secret, Source}
+import lakehouse.ingestion.core.config.{Secret, Source, SourceId}
 import lakehouse.ingestion.engine.silver.MaskKey
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -21,7 +21,8 @@ import org.scalatest.{EitherValues, LoneElement}
 
 /**
  * The commands of a source in Silver from end to end, as an orchestrator and an operator start
- * them (ADR-0028 §1, §10, §11): `run --layer silver` and `quarantine --layer silver`, on a
+ * them (ADR-0028 §1, §10, §11, §13): `run --layer silver`, `quarantine --layer silver`,
+ * `reset-state --layer silver` and `abandon-batch --layer silver`, on a
  * profile and the sources of a deployment in files, a control plane that `migrate` made and a
  * lake on disk, with the exit code as all that each says to whoever started it (discovery
  * §14.1).
@@ -50,27 +51,61 @@ final class SilverRunCommandSpec
   private val WithTheKey = Map("INGEST_HMAC_KEY" -> KeyText)
   private val masks = MaskKey.of(new Secret(KeyText)).value
 
-  /** A source of CSV files with a table of Silver, written among those of the deployment. */
+  /**
+   * A source of CSV files with a table of Silver, written among those of the deployment.
+   *
+   * @param table its table of Silver: its own, unless said
+   * @param partitionBy what that table is partitioned by: nothing, unless said
+   */
   private def orders(
       columns: String = "",
       silver: Boolean = true,
-      rejected: String = ""
+      rejected: String = "",
+      table: Option[String] = None,
+      partitionBy: Option[String] = None,
+      enabled: Boolean = true
   ): Source = {
     val id = newSourceId()
     Files.createDirectories(files.directoryOf(id))
-    val text =
-      s"""id: $id
-         |connector: { type: file, path: ${files.directoryOf(id).getFileName}, format: csv }
-         |load: { mode: new_files }
-         |keys: [id]
-         |${if (columns.isEmpty) "" else s"columns: { $columns }"}
-         |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
-         |targets:
-         |  bronze: { table: bronze/${id.value.replace('.', '/')} }
-         |${if (silver) s"  silver: { table: silver/${id.value.replace('.', '/')} }" else ""}
-         |""".stripMargin
-    Files.write(files.sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
+    val text = sourceText(id, columns, silver, rejected, table, partitionBy, enabled)
+    Files.write(fileOf(id), text.getBytes(UTF_8))
     Source.load(s"$id.yaml", text).value.value
+  }
+
+  private def sourceText(
+      id: SourceId,
+      columns: String = "",
+      silver: Boolean = true,
+      rejected: String = "",
+      table: Option[String],
+      partitionBy: Option[String],
+      enabled: Boolean
+  ): String =
+    s"""id: $id
+       |${if (enabled) "" else "enabled: false"}
+       |connector: { type: file, path: ${files.directoryOf(id).getFileName}, format: csv }
+       |load: { mode: new_files }
+       |keys: [id]
+       |${if (columns.isEmpty) "" else s"columns: { $columns }"}
+       |${if (rejected.isEmpty) "" else s"quality: { max_rejected_ratio: $rejected }"}
+       |targets:
+       |  bronze: { table: bronze/${id.value.replace('.', '/')} }
+       |${if (silver)
+        s"  silver: { table: ${table.getOrElse(tableOf(id))}" +
+          s"${partitionBy.fold("")(by => s", partition_by: $by")} }"
+      else ""}
+       |""".stripMargin
+
+  private def tableOf(id: SourceId): String = s"silver/${id.value.replace('.', '/')}"
+
+  private def fileOf(id: SourceId): java.nio.file.Path = files.sources.resolve(s"$id.yaml")
+
+  /** The file of a source, written again as `change` has it: a configuration changed. */
+  private def reconfigured(of: Source)(change: String => String): Unit = {
+    val text = new String(Files.readAllBytes(fileOf(of.id)), UTF_8)
+    val changed = change(text)
+    changed should not be text
+    Files.write(fileOf(of.id), changed.getBytes(UTF_8)): Unit
   }
 
   private val Masked = "email: { silver: { mask: hmac } }"
@@ -102,6 +137,24 @@ final class SilverRunCommandSpec
   private def toSilver(of: Source, environment: Map[String, String] = WithTheKey): Ran =
     launch(of, "run", environment, "--layer", "silver")
 
+  /** `reset-state --layer silver`, with no key in its environment: it reads none. */
+  private def resetSilver(of: Source): Ran =
+    launch(of, "reset-state", Map.empty, "--layer", "silver", "--reason", "the source changed")
+
+  /** `abandon-batch --layer silver`, with no key in its environment: it reads none. */
+  private def abandonSilver(of: Source, batch: String): Ran =
+    launch(
+      of,
+      "abandon-batch",
+      Map.empty,
+      "--layer",
+      "silver",
+      "--batch",
+      batch,
+      "--reason",
+      "the key that masked it is lost"
+    )
+
   /** What an invocation said on its error output that is no warning. */
   private def said(ran: Ran): Seq[String] = ran.errors.filterNot(_.startsWith("warning: "))
 
@@ -127,7 +180,11 @@ final class SilverRunCommandSpec
   }
 
   /** The rows of the table of Silver of a source, read with a session of the test's own. */
-  private def silverOf(of: Source, columns: String*): Seq[Seq[String]] = {
+  private def silverOf(of: Source, columns: String*): Seq[Seq[String]] =
+    silverAt(tableOf(of.id), columns: _*)
+
+  /** The rows of a table of Silver, read with a session of the test's own. */
+  private def silverAt(table: String, columns: String*): Seq[Seq[String]] = {
     val scratch = Files.createTempDirectory("silver-command-read-")
     val settings = LocalSparkSuite.baseConf(scratch, "silver-command-read") ++
       CoordinationStores.sparkSettings(
@@ -141,7 +198,7 @@ final class SilverRunCommandSpec
     try
       session.read
         .format("delta")
-        .load(files.lake.resolve(s"silver/${of.id.value.replace('.', '/')}").toUri.toString)
+        .load(files.lake.resolve(table).toUri.toString)
         .selectExpr(columns.map(column => s"CAST($column AS STRING)"): _*)
         .collect()
         .toSeq
@@ -358,6 +415,163 @@ final class SilverRunCommandSpec
     silverOf(source, "id", "amount", "_batch_seq") shouldBe
       Seq(Seq("1", "10", "1"), Seq("2", "20", "1"), Seq("3", "30", "2"), Seq("5", "50", "3"))
     toSilver(source).out should include("found nothing new")
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The actions of an operator on Silver (P10.10)
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a type that changed ends the run in 4; after reset-state --layer silver it is given whole"
+  ) {
+    val source = orders(columns = "amount: { silver: { type: int } }")
+    drop(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.Ok
+
+    // Text now, which no widening of a number gives.
+    reconfigured(source)(_.replace("type: int", "type: string"))
+    val refused = toSilver(source)
+    refused.exit shouldBe Main.Exit.Permanent
+    refused.err should include("reset-state --layer silver")
+
+    val reset = resetSilver(source)
+    withClue(reset.err)(reset.exit shouldBe Main.Exit.Ok)
+    val rebuilt = toSilver(source)
+
+    // The rebuild writes the table whole, with the type of now, and its line says so.
+    withClue(rebuilt.err)(rebuilt.exit shouldBe Main.Exit.Ok)
+    rebuilt.out should include(
+      s"committed the batch ${source.id.value}/silver#2: 2 rows read, 2 written, 0 rejected"
+    )
+    rebuilt.out should include(
+      "What its source changed of the table: retyped amount (INT to STRING)."
+    )
+    silverOf(source, "id", "amount", "_batch_seq") shouldBe
+      Seq(Seq("1", "10", "2"), Seq("2", "20", "2"))
+    batchesOf(source, "silver") shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
+  }
+
+  test("a partitioning that changed is given to the table by the rebuild after a reset, and said") {
+    val source = orders()
+    drop(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.Ok
+
+    reconfigured(source)(
+      _.replace(
+        s"table: ${tableOf(source.id)} }",
+        s"table: ${tableOf(source.id)}, partition_by: [id] }"
+      )
+    )
+    toSilver(source).exit shouldBe Main.Exit.Permanent
+    resetSilver(source).exit shouldBe Main.Exit.Ok
+    val rebuilt = toSilver(source)
+
+    // Every row written again with the partitioning of now, which the line says, and then the
+    // rows of the rebuild.
+    withClue(rebuilt.err)(rebuilt.exit shouldBe Main.Exit.Ok)
+    rebuilt.out should include(
+      "The table was partitioned by (id) in place of nothing, in a commit of its own that " +
+        "wrote every row of it again."
+    )
+    silverOf(source, "id", "amount", "_batch_seq") shouldBe
+      Seq(Seq("1", "10", "2"), Seq("2", "20", "2"))
+  }
+
+  test("a key of hmac that is lost under a planned batch: abandon-batch, then reset-state, in 0") {
+    val source = orders(columns = s"$Masked, amount: { silver: { type: int } }", rejected = "0.4")
+    drop(source, "a.csv", "id,amount,email\n1,10,ana@example.com\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.Ok
+    // A range that sets apart more than the source allows: planned under the key, and left.
+    drop(source, "b.csv", "id,amount,email\n2,20,luis@example.com\n3,three,eva@example.com\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    toSilver(source).exit shouldBe Main.Exit.DataThreshold
+    batchesOf(source, "silver") shouldBe Seq("1" -> "COMMITTED", "2" -> "PLANNED")
+
+    // The key is lost: the run is refused, and names the batch to give up and the reset.
+    val another = "z" * 32
+    val withAnother = Map("INGEST_HMAC_KEY" -> another)
+    val refused = toSilver(source, withAnother)
+    refused.exit shouldBe Main.Exit.Permanent
+    refused.err should include("abandon-batch --layer silver")
+    refused.err should include("reset-state --layer silver")
+    // The reset is refused while the batch is planned; neither action reads a key.
+    val early = resetSilver(source)
+    early.exit shouldBe Main.Exit.Permanent
+    early.err should include("abandon-batch --layer silver")
+    val abandoned = abandonSilver(source, "2")
+    withClue(abandoned.err)(abandoned.exit shouldBe Main.Exit.Ok)
+    batchesOf(source, "silver") shouldBe Seq("1" -> "COMMITTED", "2" -> "ABANDONED")
+
+    // Refused again, by the fingerprint of the state, which names the reset alone.
+    val again = toSilver(source, withAnother)
+    again.exit shouldBe Main.Exit.Permanent
+    again.err should include("reset-state --layer silver")
+    val reset = resetSilver(source)
+    withClue(reset.err)(reset.exit shouldBe Main.Exit.Ok)
+
+    // The rebuild masks every row with the key of now, and the lost key is the one refused.
+    val rebuilt = toSilver(source, withAnother)
+    withClue(rebuilt.err)(rebuilt.exit shouldBe Main.Exit.Ok)
+    val now = MaskKey.of(new Secret(another)).value
+    silverOf(source, "id", "email") shouldBe Seq(
+      Seq("1", now.token("ana@example.com")),
+      Seq("2", now.token("luis@example.com"))
+    )
+    // Where a run plans a batch again, which it does with Bronze ahead of its cursor.
+    drop(source, "c.csv", "id,amount,email\n4,40,ines@example.com\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    val lost = toSilver(source)
+    lost.exit shouldBe Main.Exit.Permanent
+    lost.err should include("is not the one that masked the rows that Silver has")
+    toSilver(source, withAnother).exit shouldBe Main.Exit.Ok
+    (refused.out + refused.err + rebuilt.out + rebuilt.err) should
+      (not include another and not include KeyText)
+  }
+
+  test(
+    "a table of one source with rows of another ends its rebuild in 4, until it is named again"
+  ) {
+    val table = s"silver/shared/${newSourceId().value.replace('.', '_')}"
+    val ours = orders(table = Some(table), partitionBy = Some("[_source_id]"))
+    val theirs = orders(table = Some(table), partitionBy = Some("[_source_id]"))
+    drop(ours, "a.csv", "id,amount\n1,10\n")
+    drop(theirs, "t.csv", "id,amount\n7,70\n")
+    Seq(ours, theirs).foreach { of =>
+      toBronze(of).exit shouldBe Main.Exit.Ok
+      toSilver(of).exit shouldBe Main.Exit.Ok
+    }
+
+    // The other source leaves the configuration, and its rows stay in the table: the rebuild of
+    // ours, after a reset, would overwrite the whole table, and is refused.
+    Files.delete(fileOf(theirs.id))
+    resetSilver(ours).exit shouldBe Main.Exit.Ok
+    val refused = toSilver(ours)
+    refused.exit shouldBe Main.Exit.Permanent
+    refused.err should include(s"has a row of another source than ${ours.id.value}")
+    refused.err should include("name the table again in the configuration of the source")
+    // By the rows, and not by their order, which is that of the ids of the two sources, and
+    // each is made at random.
+    silverAt(table, "_source_id", "id") should contain theSameElementsAs
+      Seq(Seq(ours.id.value, "1"), Seq(theirs.id.value, "7"))
+
+    // Named again, disabled: the table is shared, and the rebuild overwrites the rows of ours.
+    Files.write(
+      fileOf(theirs.id),
+      sourceText(
+        theirs.id,
+        table = Some(table),
+        partitionBy = Some("[_source_id]"),
+        enabled = false
+      )
+        .getBytes(UTF_8)
+    )
+    val rebuilt = toSilver(ours)
+    withClue(rebuilt.err)(rebuilt.exit shouldBe Main.Exit.Ok)
+    silverAt(table, "_source_id", "id", "_batch_seq") should contain theSameElementsAs
+      Seq(Seq(ours.id.value, "1", "2"), Seq(theirs.id.value, "7", "1"))
   }
 
   test("quarantine --layer silver shows the rows of Bronze that Silver could not take") {

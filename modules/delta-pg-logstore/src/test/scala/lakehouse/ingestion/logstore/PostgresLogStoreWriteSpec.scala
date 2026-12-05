@@ -833,6 +833,28 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(0).value.complete shouldBe true
   }
 
+  test("a delay configured for the commits of one table makes those wait, and no other") {
+    val named = new Lake
+    val another = new Lake
+    val delayed = new Configuration(conf)
+    delayed.setLong(FaultHooks.delayKey(FaultPoint.AfterInsert), 300L)
+    delayed.set(FaultHooks.TableKey, named.location)
+    val waitsBefore = FaultHooks.waitsAt(FaultPoint.AfterInsert)
+
+    // The commits of the other table come first, as those of the staging of a batch do.
+    val writerOfAnother = LogStores.over(another.store, conf = delayed)
+    another.commit(0, writerOfAnother)(Creation)
+    another.commit(1, writerOfAnother)(append(1))
+    FaultHooks.waitsAt(FaultPoint.AfterInsert) shouldBe waitsBefore
+
+    val start = System.nanoTime()
+    named.commit(0, LogStores.over(named.store, conf = delayed))(Creation)
+
+    (System.nanoTime() - start) / 1000000 should be >= 290L
+    FaultHooks.waitsAt(FaultPoint.AfterInsert) shouldBe waitsBefore + 1
+    Seq(named.entry(0), another.entry(0), another.entry(1)).foreach(_.value.complete shouldBe true)
+  }
+
 }
 
 object PostgresLogStoreWriteSpec {

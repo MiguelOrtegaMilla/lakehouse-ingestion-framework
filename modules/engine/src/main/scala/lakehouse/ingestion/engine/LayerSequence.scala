@@ -2,12 +2,14 @@ package lakehouse.ingestion.engine
 
 import java.time.Instant
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, Source, TableLocation}
-import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, SourceLayer}
+import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
+import org.apache.spark.sql.SparkSession
 
 /**
  * What the sequences of a source in a layer bring to the engine that runs them (ADR-0028 §1):
@@ -50,11 +52,31 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   final def named: String = layer.name.capitalize
 
   /**
-   * Whether a batch with no rows is written all the same. In Bronze it is not: its table is
-   * not touched, and one that is not there is not made of no row. In Silver every batch is a
-   * commit of its table, which the cursor of its sequence moves by (ADR-0028 §6).
+   * The kind of the runs that plan the batches of what this reads: regular ones, but for what
+   * plans a reconciliation of the deletes of its source (ADR-0028 §8). A run of another kind
+   * finishes a batch that one of these left, and plans none of its own by it.
    */
-  def writesNoRows: Boolean
+  def kind: RunKind = RunKind.Regular
+
+  /**
+   * Whether a batch of a plan is written when it has no rows. In Silver every batch is a commit
+   * of its table, which the cursor of its sequence moves by (ADR-0028 §6). In Bronze, a plan
+   * that is its source whole when it is read (`BoundSource.wholeWhenRead`), a snapshot of a
+   * table: that the source had no row then is what Silver marks the rows of the source by
+   * (ADR-0028 §8). Any other batch of Bronze with no rows leaves its table as it is.
+   */
+  def writesNoRows(plan: Json): Boolean
+
+  /**
+   * Leaves a batch with no rows in the table, where `writesNoRows` says that it is written, once,
+   * as `write` does.
+   *
+   * @return how the batch came to be in the table, as its commit says; none, where it leaves
+   *   nothing there
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
+   *   fails with
+   */
+  def writeNoRows(rows: LayerSequence.Rows): Option[BatchWrite.Result]
 
   /**
    * The point of a run that is just after the rows of a batch are in the table, and before the
@@ -80,7 +102,34 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
    *   fails with
    */
-  def write(rows: LayerSequence.Rows): BatchAppend.Result
+  def write(rows: LayerSequence.Rows): BatchWrite.Result
+
+  /**
+   * What a sequence does once the rows of a batch are in its table, before the batch is
+   * committed, and for a batch that a run before wrote and this one commits: nothing, but for a
+   * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
+   * then, under the lease of its run. A batch that is left planned after it has its rows in its
+   * table, and is committed with nothing read.
+   *
+   * A sequence that deletes what it kept asks the run for its lease first (`Run.verify`), and
+   * only where there is something to delete: a run that lost its lease deletes nothing, and its
+   * batch is left planned for the run that has it. A sequence that keeps nothing asks nothing: a
+   * run whose count ran out with its rows written goes on to the commit of its batch, which is
+   * the control plane's to refuse (ADR-0006).
+   *
+   * @param batch the batch whose rows are in the table: its plan says how it kept them, where a
+   *   sequence keeps them one way or another
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease
+   *   and has something to let go
+   */
+  def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit = ()
+
+  /**
+   * What a sequence does before a batch of it is planned, where none is: nothing, but for a
+   * sequence that keeps the rows of a batch somewhere, which lets go of what a batch that is no
+   * longer planned left there, once the run is asked for its lease, as for `afterItsRows`.
+   */
+  def beforeItsPlan(by: LayerSequence.Run): Unit = ()
 }
 
 object LayerSequence {
@@ -100,6 +149,15 @@ object LayerSequence {
    * @param afterShape what a test does once the rows of an attempt of the write are shaped
    *   (`FaultHooks.afterShape`): nothing, outside tests
    */
+  /**
+   * The run that a sequence is run by, for what it does of its own beside its batches.
+   *
+   * @param commits the context of the run, in which it commits to a table
+   * @param verify stops a run that has lost its lease (`LeasedRun.verify`): what a sequence asks
+   *   before it deletes anything
+   */
+  final case class Run(spark: SparkSession, commits: CommitContext, verify: () => Unit)
+
   final case class Rows(
       to: TableLocation,
       run: RunId,
@@ -120,7 +178,21 @@ object LayerSequence {
 
   final private class Bronze(reads: BoundSource) extends LayerSequence(Layer.Bronze, reads) {
 
-    override val writesNoRows: Boolean = false
+    override def writesNoRows(plan: Json): Boolean = reads.wholeWhenRead(plan)
+
+    // A whole snapshot with no rows is a commit of its transaction alone, to a table that is
+    // there: no table is made of no row, and nothing of one is changed by none.
+    override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
+      Option
+        .when(writesNoRows(rows.batch.plan)) {
+          new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
+            .transactionAlone(
+              rows.to,
+              BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+              rows.read.rows.sparkSession
+            )
+        }
+        .flatten
 
     override val afterItsCommit: FaultPoint = FaultPoint.AfterBronzeCommit
 
@@ -136,7 +208,7 @@ object LayerSequence {
         "compared with"
 
     // A writer for each write: what a test does after the shape of its rows is of its batch.
-    override def write(rows: Rows): BatchAppend.Result =
+    override def write(rows: Rows): BatchWrite.Result =
       new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
         .write(
           rows.to,

@@ -212,6 +212,14 @@ final class StartupGuardSpec
     val delayed = goodConf()
     delayed.setLong(FaultHooks.delayKey(FaultPoint.AfterInsert), 50L)
     problems(delayed, lake) shouldBe empty
+
+    // The table that the waits are kept to is a setting of theirs, read as they are.
+    delayed.set(FaultHooks.TableKey, hadoop(lake.resolve("bronze/orders")).toString)
+    problems(delayed, lake) shouldBe empty
+    delayed.set(FaultHooks.TableKey, "nowhere://bucket/bronze/orders")
+    val ofTheTable = problems(delayed, lake)
+    ofTheTable should have size 1
+    ofTheTable.head should include("lakehouse.logstore.fault.table")
   }
 
   test("everything that is wrong is reported at once, and refuses the start") {

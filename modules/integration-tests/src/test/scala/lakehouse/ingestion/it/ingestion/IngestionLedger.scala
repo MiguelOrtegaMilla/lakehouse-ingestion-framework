@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.ingestion
 import java.time.Instant
 
 import io.circe.Json
-import lakehouse.ingestion.core.control.{BatchStatus, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
 
 /**
  * What the control plane, the tables of a source and `processed_file` must say of each other
@@ -32,6 +32,15 @@ import lakehouse.ingestion.core.control.{BatchStatus, RunId, RunKind, RunStatus}
  * (`IngestionLedgerSpec`): a check that cannot fail proves nothing. What reads the facts is
  * `IngestionSuite.ledgerOf`.
  *
+ * '''The sequence of a source into Silver''' (P10.11) is held to the same rules, with its
+ * table of Silver as the table of its data, and to what is its own (ADR-0028). A batch of it
+ * reads its table of Bronze from a cursor, and each was planned from where the sequence was: the
+ * cursor that the last batch committed before it left, or none, after a reset. A row of Silver is
+ * written again by each batch that changes it, under the number of that batch: a batch has in
+ * its table the rows that its run counted only until a later batch is there, and never more than
+ * those; and no row of the source is left under a batch before the last rebuild of the table,
+ * which takes the place of every one. And the source has one row for each of its keys.
+ *
  * A planned batch is not a fault: it is what a run that died leaves, and what the next run
  * recovers. Whether that run replays it or rolls it forward is decided by the table of its data
  * alone (ADR-0005 §3, step 2), so that table may have it or not, and its quarantine may have it
@@ -54,6 +63,7 @@ object IngestionLedger {
    * @param reprocessOf the batch whose files it reads again, for a batch of a reprocess
    * @param window the bounds of its plan, for a chunk of a backfill; none, for a plan that has
    *   none
+   * @param reads what its plan reads of the table of Bronze, for a batch of Silver
    */
   final case class Batch(
       seq: Long,
@@ -64,8 +74,35 @@ object IngestionLedger {
       watermark: Option[Json] = None,
       files: Set[TakenFile] = Set.empty,
       reprocessOf: Option[Long] = None,
-      window: Option[Window] = None
+      window: Option[Window] = None,
+      reads: Option[Reads] = None
   )
+
+  /**
+   * What a batch of Silver reads of the table of Bronze of its source, by its plan (ADR-0028
+   * §2): where the sequence was when it was planned, and where its commit leaves it.
+   *
+   * @param from the cursor that the batch was planned from; none, for a rebuild with no cursor,
+   *   the first of a source or the one after a reset
+   * @param to the cursor that its commit leaves
+   */
+  final case class Reads(kind: Reads.Kind, from: Option[Long], to: Long)
+
+  object Reads {
+
+    sealed abstract class Kind(val name: String)
+
+    /** All that Bronze has of the source at `to`, in place of the rows that the table has. */
+    case object Rebuild extends Kind("rebuild")
+
+    /** The changes of the versions after `from`, up to `to`. */
+    case object Range extends Kind("range")
+
+    /** The keys that the source has, and no version of Bronze: the cursor stays where it was. */
+    case object Reconcile extends Kind("reconciliation")
+
+    def reconcile(at: Long): Reads = Reads(Reconcile, Some(at), at)
+  }
 
   /** What a plan of a watermark reads: the rows after `lower`, and not after `upper`. */
   final case class Window(lower: Option[Instant], upper: Instant)
@@ -106,13 +143,16 @@ object IngestionLedger {
    *   is not there
    * @param lastTxn the last `txnVersion` of the sequence that Delta says the table has, which
    *   holds what the commits that are no longer kept had
+   * @param keysTwice how many keys of the source the table has in more than one row, for a table
+   *   of Silver
    */
   final case class Table(
       uri: String,
       commits: Seq[Commit] = Nil,
       keptFrom: Option[Long] = None,
       lastTxn: Option[Long] = None,
-      rows: Seq[Rows] = Nil
+      rows: Seq[Rows] = Nil,
+      keysTwice: Long = 0
   )
 
   /**
@@ -126,6 +166,7 @@ object IngestionLedger {
    *   configuration of the source names, with the commits and the rows of the sequence
    * @param resets the resets of the state, in the order they were made
    * @param backfill the backfill whose sequence it is; none, for the regular sequence
+   * @param layer the layer that the sequence writes
    */
   final case class Facts(
       batches: Seq[Batch],
@@ -136,7 +177,8 @@ object IngestionLedger {
       quarantine: Table,
       resets: Seq[Reset] = Nil,
       backfill: Option[Backfill] = None,
-      failed: Set[(TakenFile, Long)] = Set.empty
+      failed: Set[(TakenFile, Long)] = Set.empty,
+      layer: Layer = Layer.Bronze
   )
 
   sealed abstract class Rule(val name: String) {
@@ -167,6 +209,9 @@ object IngestionLedger {
     case object CommitterNotSucceeded extends Rule("CommitterNotSucceeded")
     case object ChunksNotTiled extends Rule("ChunksNotTiled")
     case object CompleteNotAsRead extends Rule("CompleteNotAsRead")
+    case object NotFromTheCursor extends Rule("NotFromTheCursor")
+    case object RowsBeforeARebuild extends Rule("RowsBeforeARebuild")
+    case object KeyTwice extends Rule("KeyTwice")
   }
 
   final case class Violation(rule: Rule, message: String) {
@@ -176,7 +221,8 @@ object IngestionLedger {
   /** Every way in which the facts disagree; none, for a source that is as it should be. */
   def check(facts: Facts): Seq[Violation] =
     tables(facts) ++ txns(facts) ++ rows(facts) ++ state(facts) ++ resets(facts) ++
-      files(facts) ++ failed(facts) ++ reprocesses(facts) ++ runs(facts) ++ backfill(facts)
+      files(facts) ++ failed(facts) ++ reprocesses(facts) ++ runs(facts) ++ backfill(facts) ++
+      silver(facts)
 
   // -----------------------------------------------------------------------------------------------
   // Batches and the commits of the tables
@@ -341,9 +387,11 @@ object IngestionLedger {
               groups.map(_.run).distinct.sorted.mkString(", ")
           )
       }
-      // The run that wrote and committed a batch counted its rows from the commit (P6.5).
+      // The run that wrote and committed a batch counted its rows from the commit (P6.5). In
+      // Bronze a row stays under the batch that wrote it; what a batch of Silver has under it
+      // is asked by a rule of its own.
       val counted =
-        if (!isData) Nil
+        if (!isData || facts.layer != Layer.Bronze) Nil
         else
           table.rows.groupBy(rows => (rows.batch, rows.run)).toSeq.sortBy(_._1).flatMap {
             case ((seq, run), groups) =>
@@ -597,4 +645,107 @@ object IngestionLedger {
       )
     )
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // A sequence of Silver
+  // -----------------------------------------------------------------------------------------------
+
+  private def silver(facts: Facts): Seq[Violation] =
+    if (facts.layer != Layer.Silver) Nil
+    else fromTheCursor(facts) ++ rebuilt(facts) ++ countedInSilver(facts) ++ keys(facts)
+
+  private def version(cursor: Option[Long]): String =
+    cursor.fold("no cursor")(at => s"the version $at of Bronze")
+
+  /**
+   * Each batch of Silver, whatever became of it, was planned from where its sequence was: the
+   * cursor that the last batch committed before it left, or none, before the first and after a
+   * reset, which forgets it (ADR-0028 §13). A reset is refused while a batch is planned, so a
+   * batch that is committed or planned came after every reset of the state that the batch
+   * before it left; one that was given up came before the reset, or after it.
+   */
+  private def fromTheCursor(facts: Facts): Seq[Violation] = {
+    val ordered = facts.batches.sortBy(_.seq)
+    ordered.flatMap { batch =>
+      batch.reads.flatMap { reads =>
+        val before =
+          ordered.filter(b => b.seq < batch.seq && b.status == BatchStatus.Committed).lastOption
+        val left = before.flatMap(_.reads).map(_.to)
+        val reset = facts.resets.exists(r => before.exists(_.seq == r.before.lastCommitted))
+        val was: Set[Option[Long]] =
+          if (!reset) Set(left)
+          else if (batch.status == BatchStatus.Abandoned) Set(left, None)
+          else Set(None)
+        Option.when(!was(reads.from))(
+          Violation(
+            Rule.NotFromTheCursor,
+            s"batch ${batch.seq}, a ${reads.kind.name}, was planned from ${version(reads.from)}, " +
+              s"and its sequence was at ${version(left)}" +
+              (if (reset) s", which a reset after batch ${before.fold(0L)(_.seq)} forgot" else "")
+          )
+        )
+      }
+    }
+  }
+
+  /** Whether a table has a batch: by a commit of it, or by what the control plane says. */
+  private def has(table: Table, batch: Batch): Boolean =
+    batch.target == table.uri &&
+      (batch.status == BatchStatus.Committed || holding(table, batch.seq).nonEmpty)
+
+  /**
+   * A rebuild takes the place of every row that its table has of the source (ADR-0028 §9): none
+   * is left under a batch before the last rebuild that the table has.
+   */
+  private def rebuilt(facts: Facts): Seq[Violation] = facts.data.flatMap { table =>
+    val last = facts.batches
+      .filter(batch => batch.reads.exists(_.kind == Reads.Rebuild) && has(table, batch))
+      .map(_.seq)
+      .maxOption
+    last.toSeq.flatMap { rebuild =>
+      table.rows.filter(_.batch < rebuild).sortBy(rows => (rows.batch, rows.run)).map { rows =>
+        Violation(
+          Rule.RowsBeforeARebuild,
+          s"${rows.count} rows of ${table.uri} under the run ${rows.run} and batch " +
+            s"${rows.batch}: batch $rebuild is a rebuild, which took the place of every row"
+        )
+      }
+    }
+  }
+
+  /**
+   * The run that wrote and committed a batch of Silver counted the rows that it wrote from the
+   * commit. Its table has them under the batch until a later batch is there, which writes again
+   * the rows that it changes, under its own number; and never more than those. A batch that
+   * another run wrote, and this one committed, is not asked: its rows are under that run.
+   */
+  private def countedInSilver(facts: Facts): Seq[Violation] = {
+    val runs = facts.runs.map(run => run.id -> run).toMap
+    for {
+      batch <- facts.batches.sortBy(_.seq)
+      if batch.status == BatchStatus.Committed
+      run <- batch.committedBy.toSeq
+      written <- runs.get(run).flatMap(_.rowsWritten).toSeq
+      table <- facts.data.find(_.uri == batch.target).toSeq
+      ofTheBatch = table.rows.filter(_.batch == batch.seq)
+      if ofTheBatch.forall(_.run == run.toString)
+      there = ofTheBatch.map(_.count).sum
+      later = facts.batches.exists(other => other.seq > batch.seq && has(table, other))
+      if there > written || (there < written && !later)
+    } yield Violation(
+      Rule.RowsNotAsCounted,
+      s"the run $run wrote and committed batch ${batch.seq}, and says $written rows written; " +
+        s"${table.uri} has $there under it" +
+        (if (later) ", more than it wrote" else ", and no batch after it is in the table")
+    )
+  }
+
+  /** A source has one row of Silver for each of its keys (ADR-0028 §3). */
+  private def keys(facts: Facts): Seq[Violation] =
+    facts.data.filter(_.keysTwice > 0).map { table =>
+      Violation(
+        Rule.KeyTwice,
+        s"${table.uri} has ${table.keysTwice} keys of the source in more than one row"
+      )
+    }
 }

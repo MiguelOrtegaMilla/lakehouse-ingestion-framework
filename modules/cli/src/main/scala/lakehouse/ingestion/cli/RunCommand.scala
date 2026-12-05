@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
+import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.control.DatabaseFailure
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
@@ -61,15 +62,7 @@ object RunCommand {
       hooks: FaultHooks = FaultHooks.Off,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
   ): Int = {
-    def service(ready: SourceCommand.Ready): IngestionService = new IngestionService(
-      ready.database,
-      connectors(ready.profile, secrets),
-      ready.spark,
-      ready.profile.lake.uri,
-      LeaseTiming(ready.profile.leases.ttl),
-      ready.profile.retries,
-      hooks = hooks
-    )
+    def service(ready: SourceCommand.Ready): IngestionService = serviceOf(ready, secrets, hooks)
     val limits = Chain.Limits(maxBatches, stop)
     layer match {
       case Layer.Bronze =>
@@ -108,10 +101,12 @@ object RunCommand {
           val sequence =
             SilverSequence.of(
               ready.source,
+              Configuration.writingTheSilverOf(ready.source, ready.sources),
               key,
               ready.spark,
               ready.profile.lake.uri,
-              ready.database
+              ready.database,
+              ready.profile.silver
             )
           runs(ready.source.id, OfBronze, limits, out, err) { horizon =>
             runsOf.run(sequence, ready.config, horizon)
@@ -120,6 +115,21 @@ object RunCommand {
     }
   }
 
+  /** The service that runs the source of a command, with the connectors of the application. */
+  private[cli] def serviceOf(
+      ready: SourceCommand.Ready,
+      secrets: SecretResolver,
+      hooks: FaultHooks
+  ): IngestionService = new IngestionService(
+    ready.database,
+    connectors(ready.profile, secrets),
+    ready.spark,
+    ready.profile.lake.uri,
+    LeaseTiming(ready.profile.leases.ttl),
+    ready.profile.retries,
+    hooks = hooks
+  )
+
   /**
    * What a run into Silver asks before anything else (ADR-0028 §1, §11): that its source has a
    * table of Silver, and the key of its masks, where it has a column under `hmac`.
@@ -127,7 +137,7 @@ object RunCommand {
    * @return the key, none for a source that masks with none; or why the command is refused,
    *   by the name of a field and of a reference, with nothing of a secret in it
    */
-  private def keyOf(
+  private[cli] def keyOf(
       profile: Profile,
       source: Source,
       secrets: SecretResolver
@@ -215,6 +225,8 @@ object RunCommand {
     case _: Outcome.NothingNew | _: Outcome.Ingested | _: Outcome.RolledForward => Main.Exit.Ok
     // What the source says to do with a file that cannot be read (ADR-0023 §5).
     case _: Outcome.FilesSkipped => Main.Exit.Ok
+    // A reconciliation that a run left planned is not a run into Silver's to read (ADR-0028 §8).
+    case _: Outcome.LeftToItsKind => Main.Exit.Ok
     case _: Outcome.Skipped => Main.Exit.SkippedLocked
     case _: Outcome.GivenUp => Main.Exit.Transient
     case Outcome.Failed(_, failure, _) =>
@@ -259,6 +271,11 @@ object RunCommand {
           "anew.")
       case Outcome.FilesSkipped(_, batch, skipped) =>
         Stream.Err -> skippedLines(run, s"the batch $batch", skipped)
+      // On the error output, as what is to be looked at: the run that left the batch did not
+      // do what it was started for.
+      case Outcome.LeftToItsKind(_, batch, reason) =>
+        Stream.Err -> (s"warning: $run gave up the batch $batch, with nothing of it written, " +
+          s"and ended well: ${Text.printable(reason)}. The next run plans anew.")
       case Outcome.Failed(_, failure, message) =>
         Stream.Err -> s"error: $run failed ($failure): ${Text.printable(message)}"
     }
@@ -280,10 +297,13 @@ object RunCommand {
         "without them.")).mkString("\n")
 
   /**
-   * What the batch did to its table of Bronze beyond its rows, after the rest of its line: what
-   * its source changed of the schema, as the commit of the rows records it, and type widening,
-   * where its write turned it on, which changes the protocol of the table (ADR-0025 §11). Names
-   * and types alone, each with nothing in it that ends the line (`SchemaChange.summary`).
+   * What the batch did to its table beyond its rows, after the rest of its line: what its source
+   * changed of the schema, as the commit of the rows records it, and type widening, where its
+   * write turned it on, which changes the protocol of the table (ADR-0025 §11); change data
+   * turned on for a table of Bronze; and the partitioning that the rebuild of a table of Silver
+   * that one source writes gave it, writing every row of it again, which an operator is to see
+   * with no log opened (ADR-0028 §9). Names and types alone, each with nothing in it that ends
+   * the line (`SchemaChange.summary`).
    */
   private[cli] def changedOf(changed: Outcome.TableChanged): String = {
     val ofItsSource =
@@ -294,7 +314,12 @@ object RunCommand {
       // Not of what the source changed: the table is read by its versions from here on.
       (if (changed.changeDataTurnedOn)
          " Change data was turned on for the table, which the Silver of its source reads it by."
-       else "")
+       else "") +
+      changed.repartitioned.fold("") { by =>
+        s" The table was partitioned by ${TableShape.partitioning(by.to)} in place of " +
+          s"${TableShape.partitioning(by.from)}, in a commit of its own that wrote every row of " +
+          "it again."
+      }
   }
 
   /** The tables that a batch was written to, each at its version, as a line ends with them. */

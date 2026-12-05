@@ -17,7 +17,9 @@ import org.scalatest.matchers.should.Matchers
 /**
  * The password of a source, from end to end (ADR-0013, discovery §17, P6.9): `run` in a process
  * of its own, as a deployment starts it, reads a table of a database once with its password and
- * once with one that the database refuses. Neither is anywhere that the run left something:
+ * once with one that the database refuses; and `reconcile-deletes`, in a process of its own too,
+ * reads the keys of a table with its password (P10.9). Neither is anywhere that a run left
+ * something:
  * what the process printed, the files of the lake, the configuration of the deployment, the
  * rows of the control plane and of the coordination of Delta, and the log of the server.
  *
@@ -59,10 +61,16 @@ final class SourcePasswordSpec extends AnyFunSuite with Matchers with ControlPla
     file
   }
 
-  private def run(of: Source): CommandProcess.Ended = {
+  private def run(of: Source): CommandProcess.Ended = inAProcess(files.arguments(of))
+
+  /** A reconciliation of the deletes of a source, which reads its keys (ADR-0028 §8). */
+  private def reconcile(of: Source): CommandProcess.Ended =
+    inAProcess("reconcile-deletes" +: files.arguments(of).tail)
+
+  private def inAProcess(arguments: Seq[String]): CommandProcess.Ended = {
     val log = files.newLog()
     val ended = CommandProcess
-      .start(files.arguments(of), log, jvm = Seq(s"-Dlog4j2.configurationFile=$logging"))
+      .start(arguments, log, jvm = Seq(s"-Dlog4j2.configurationFile=$logging"))
       .await()
     ended.copy(log = new String(Files.readAllBytes(log), UTF_8))
   }
@@ -100,7 +108,14 @@ final class SourcePasswordSpec extends AnyFunSuite with Matchers with ControlPla
     Using.resource(pg.connect("sales_owner", "sales")) { c =>
       Using.resource(c.createStatement()) { statement =>
         statement.execute("CREATE TABLE secrecy (id int, note text)")
-        statement.execute("INSERT INTO secrecy VALUES (1, 'a'), (2, 'b')"): Unit
+        statement.execute("INSERT INTO secrecy VALUES (1, 'a'), (2, 'b')")
+        statement.execute(
+          "CREATE TABLE secrecy_kept (id int PRIMARY KEY, note text, updated_at timestamptz)"
+        )
+        statement.execute(
+          "INSERT INTO secrecy_kept VALUES (1, 'a', now() - interval '1 hour'), " +
+            "(2, 'b', now() - interval '1 hour')"
+        ): Unit
       }
     }
     val password = pg.password("sales_ro")
@@ -117,11 +132,30 @@ final class SourcePasswordSpec extends AnyFunSuite with Matchers with ControlPla
       files.connection("sales_ro", refused, url = pg.jdbcUrl("sales"))
     )
 
+    // A source whose deletes are found by its keys, which a reconciliation reads by its own
+    // statement, once Silver has its rows and one of them is deleted at the source.
+    val kept = files.tableSource(
+      newSourceId(),
+      "public.secrecy_kept",
+      files.connection("sales_ro", password, url = pg.jdbcUrl("sales")),
+      load = "{ mode: incremental, watermark: { column: updated_at, safety_margin: 2s } }",
+      silver = Seq("id"),
+      more = "deletes: { strategy: key_reconciliation }"
+    )
+
     val done = run(read)
     val failed = run(notLetIn)
+    run(kept).exit shouldBe Main.Exit.Ok
+    inAProcess(files.arguments(kept) ++ Seq("--layer", "silver")).exit shouldBe Main.Exit.Ok
+    Using.resource(pg.connect("sales_owner", "sales")) { c =>
+      Using.resource(c.createStatement())(_.execute("DELETE FROM secrecy_kept WHERE id = 2")): Unit
+    }
+    val reconciled = reconcile(kept)
 
     withClue(done.log.takeRight(3000))(done.exit shouldBe Main.Exit.Ok)
     withClue(failed.log.takeRight(3000))(failed.exit shouldBe Main.Exit.Permanent)
+    withClue(reconciled.log.takeRight(3000))(reconciled.exit shouldBe Main.Exit.Ok)
+    reconciled.log should include("1 row of Silver marked deleted or brought back")
     // The processes logged at DEBUG, and wrote what a run writes.
     done.log should include(" DEBUG ")
     failed.log should include("password")
@@ -137,6 +171,7 @@ final class SourcePasswordSpec extends AnyFunSuite with Matchers with ControlPla
       (where, lines) <- Seq(
         "the log of the run that read" -> linesWith(secret, done.log),
         "the log of the run that was refused" -> linesWith(secret, failed.log),
+        "the log of the reconciliation" -> linesWith(secret, reconciled.log),
         "the files of the deployment" -> filesWith(secret, left).map(_.toString),
         "the control plane" -> linesWith(secret, dump),
         "the log of the server" -> linesWith(secret, pg.serverLog())

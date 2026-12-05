@@ -80,26 +80,41 @@ object BronzeVersions {
    *   row has it
    * @param placed how many batches that are committed were given the version that their
    *   number puts them at, for want of their own
+   * @param batches the version of each batch of the source that is in the table, found as that
+   *   of the rows of its runs is: by the log, by its record, or where its number puts it. A batch
+   *   with no rows has one, as a snapshot of no rows (ADR-0028 §8)
    */
-  final case class ByRun(versions: Map[String, Long], placed: Int)
+  final case class ByRun(
+      versions: Map[String, Long],
+      placed: Int,
+      batches: Map[BatchId, Long] = Map.empty
+  )
 
   /**
    * The run that a commit says it is of, where it is a commit of a batch of `source`: it says
    * so (`CommitMetadata`), and the transaction that Delta recorded with it is the batch that it
    * says. A commit that says anything else of itself, or nothing, is of no run.
    */
-  private[silver] def runOf(actions: Seq[Action], source: SourceId): Option[RunId] = {
+  private[silver] def runOf(actions: Seq[Action], source: SourceId): Option[RunId] =
+    saidBy(actions).collect { case (of, run) if of == source.value => run }
+
+  /**
+   * The source and the run of the batch that a commit is of, as the commit says and as the
+   * transaction that Delta recorded with it bears out; none, for a commit of no batch of the
+   * engine.
+   */
+  private[silver] def saidBy(actions: Seq[Action]): Option[(String, RunId)] = {
     val transactions = actions.collect { case SetTransaction(app, version, _) => app -> version }
     for {
       text <- actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
       said <- StoredJson.parse(text, SaidOfACommit).toOption.map(_.hcursor)
-      of <- said.get[String]("source_id").toOption if of == source.value
+      of <- said.get[String]("source_id").toOption
       app <- said.get[String]("txn_app_id").toOption
       seq <- said.get[Long]("batch_seq").toOption if transactions.contains(app -> seq)
       id <- said.get[String]("run_id").toOption
       uuid <- scala.util.Try(java.util.UUID.fromString(id)).toOption
       run <- RunId.of(uuid).toOption
-    } yield run
+    } yield (of, run)
   }
 
   // What a commit says of itself is a line of a few fields.
@@ -154,6 +169,8 @@ object BronzeVersions {
     }
     val committedAndPlaced =
       taken.filter(one => one.outputs.nonEmpty && !known.contains(one.batch)).map(_.batch).distinct
-    ByRun(versions, committedAndPlaced.size)
+    // A batch that is not committed has no rows in the table, and is none of its batches.
+    val committed = taken.filter(_.outputs.nonEmpty).map(_.batch).toSet
+    ByRun(versions, committedAndPlaced.size, known ++ placed.filter(one => committed(one._1)))
   }
 }

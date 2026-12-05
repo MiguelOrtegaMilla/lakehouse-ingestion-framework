@@ -1,8 +1,13 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+
+import scala.util.Try
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.engine.control.StoredJson
 
 /**
  * What a commit of the engine says of itself, in the `userMetadata` of the commit (ADR-0005 §3,
@@ -26,12 +31,17 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
  *   batch in the control plane
  * @param schema what the rows change of the schema of the table; said only where there is
  *   something to say
+ * @param sourceClock what the source said the time was when it was asked for what the rows of
+ *   the commit are made of, for the commit of a reconciliation (ADR-0028 §8): what it marks is
+ *   true of the source at that moment. Said only by a commit that has one
  */
 final case class CommitMetadata(
     run: RunId,
     source: SourceId,
     batch: BatchId,
-    schema: SchemaChange = SchemaChange.Unchanged
+    schema: SchemaChange = SchemaChange.Unchanged,
+    sourceClock: Option[Instant] = None,
+    plan: Option[String] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -42,7 +52,9 @@ final case class CommitMetadata(
         "source_id" -> Json.fromString(source.value),
         "txn_app_id" -> Json.fromString(batch.app.value),
         "batch_seq" -> Json.fromLong(batch.seq.value)
-      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json)
+      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json) ++
+        sourceClock.map(at => "source_clock" -> Json.fromString(at.toString)) ++
+        plan.map(of => "plan" -> Json.fromString(of))
     )
     .noSpaces
 }
@@ -51,4 +63,35 @@ object CommitMetadata {
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"
+
+  /**
+   * What a commit says that its source said the time was (`sourceClock`), where it says it as
+   * the engine writes it. It is asked of the commit that holds the transaction of a batch alone,
+   * which a run of its sequence wrote under its lease: any other commit of a table says of
+   * itself what its writer likes, and is not asked.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def sourceClockOf(text: String): Option[Instant] =
+    StoredJson
+      .parse(text, Said)
+      .toOption
+      .flatMap(_.hcursor.get[String]("source_clock").toOption)
+      .flatMap(said => Try(Instant.parse(said)).toOption)
+
+  /** What a commit says its rows were made of: the fingerprint of the plan of its batch. */
+  def planOf(text: String): Option[String] =
+    StoredJson.parse(text, Said).toOption.flatMap(_.hcursor.get[String]("plan").toOption)
+
+  /** The run that a commit says wrote it. */
+  def runOf(text: String): Option[RunId] =
+    StoredJson
+      .parse(text, Said)
+      .toOption
+      .flatMap(_.hcursor.get[String]("run_id").toOption)
+      .flatMap(said => Try(java.util.UUID.fromString(said)).toOption)
+      .flatMap(RunId.of(_).toOption)
+
+  // What a commit says of itself is a line of a few fields.
+  private val Said = StoredJson.Limits.copy(maxCodePoints = 64 * 1024, maxDepth = 8)
 }

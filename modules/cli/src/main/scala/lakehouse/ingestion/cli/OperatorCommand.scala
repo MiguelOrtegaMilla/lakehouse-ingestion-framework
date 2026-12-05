@@ -5,7 +5,7 @@ import java.nio.file.Path
 
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ConnectorKind, SecretResolver, SourceId}
-import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming}
+import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.Outcome
 
@@ -14,12 +14,17 @@ import lakehouse.ingestion.engine.operator.OperatorActions.Outcome
  * (`SourceCommand`), but for the connector of the source and the landing zone, which an operator
  * does not read, and on a source that is disabled, which an operator acts on; then the action,
  * what is said of how it ended, and its code (discovery §14.1).
+ *
+ * An action on the sequence of a source in Silver is refused for a source with no table of
+ * Silver before anything is opened, with no run recorded (4), as `run --layer silver` is. The key
+ * of `hmac` is not read: an action is the way on for a key that is lost (ADR-0028 §13).
  */
 private[cli] object OperatorCommand {
 
   /**
    * @param lease whose lease the action takes, as a line says it of a run that holds it: that
    *   of the source, or of the backfill whose sequence the action is on
+   * @param layer the layer of the sequence that the action is on
    */
   def apply(
       profilePath: Path,
@@ -28,9 +33,10 @@ private[cli] object OperatorCommand {
       secrets: SecretResolver,
       out: PrintStream,
       err: PrintStream,
-      lease: String = "the source"
+      lease: String = "the source",
+      layer: Layer = Layer.Bronze
   )(act: (OperatorActions, SourceCommand.Ready) => Outcome): Int =
-    SourceCommand(
+    SourceCommand.prepared[Unit](
       profilePath,
       sourcesPath,
       id,
@@ -39,8 +45,18 @@ private[cli] object OperatorCommand {
       err,
       reads = false,
       operator = true,
-      done = "changed"
-    ) { ready =>
+      done = "changed",
+      waits = RunSession.NoWaits,
+      before = (_, source) =>
+        Either.cond(
+          layer == Layer.Bronze || source.targets.silver.nonEmpty,
+          (),
+          Seq(
+            s"the source ${source.id.value} has no table of Silver (targets.silver): there is " +
+              "no Silver of it to act on"
+          )
+        )
+    ) { (ready, _) =>
       val actions = new OperatorActions(
         ready.database,
         ready.spark,
@@ -65,6 +81,12 @@ private[cli] object OperatorCommand {
       }
       exitOf(outcome)
     }
+
+  /** The lease of the regular sequence of a source in a layer, as a line says it. */
+  def leaseOf(layer: Layer): String = layer match {
+    case Layer.Bronze => "the source"
+    case Layer.Silver => "the source in Silver"
+  }
 
   /** The code of an operator's action, by how it ended (discovery §14.1). */
   def exitOf(outcome: Outcome): Int = outcome match {

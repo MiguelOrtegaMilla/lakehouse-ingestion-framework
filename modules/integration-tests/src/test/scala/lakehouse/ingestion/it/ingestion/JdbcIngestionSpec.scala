@@ -831,6 +831,77 @@ final class JdbcIngestionSpec
     assertLedger(followed)
   }
 
+  test("the first window of a source is not finished under another watermark column") {
+    changesTable("held")
+    stamped("held", 1, "a", Day.plus(1, ChronoUnit.HOURS))
+    asOwner { c =>
+      execute(c, "ALTER TABLE held ADD COLUMN seen_at timestamptz NOT NULL DEFAULT now()")
+    }
+    val settings = "safety_margin: 1h, start: \"2026-01-01T00:00:00Z\""
+    val held = watermarkSource("public.held", watermark = settings, range = Some("1d"))
+    val id = held.id.value
+    val first = batchId(held, 1)
+    // The source has committed nothing: it has no state that a configuration is compared with.
+    // Its plan names the column of its window, and its connector reads it under no other, nor
+    // says what it left under another: what is new is that the run is refused as one of Silver
+    // is, before its connector is asked anything, and is told the ways on.
+    dies(held, FaultPoint.AfterPlan)
+    val byAnotherColumn = watermarkSource(
+      "public.held",
+      id = id,
+      column = "seen_at",
+      watermark = settings,
+      range = Some("1d")
+    )
+
+    def refused(): String = {
+      val outcome = failed(launch(byAnotherColumn, reading()))
+      outcome.failure shouldBe FailureClass.Permanent
+      outcome.message should include(
+        s"the configuration of $id changed since the run ${batchOf(first).plannedBy} planned " +
+          s"the batch $first, in a way that the batch cannot follow: load.watermark.column of " +
+          "the source was updated_at and is seen_at."
+      )
+      outcome.message should include(
+        "give the source the configuration that the batch was planned under, which is in " +
+          s"control.config_snapshot under the hash ${versionOf(held).hash}, and run it again"
+      )
+      outcome.message should include("Nothing was read or written, and the batch is as it was")
+      batchesOf(held) shouldBe Seq((1L, "PLANNED"))
+      stateOf(held) shouldBe None
+      holderOf(held) shouldBe None
+      outcome.message
+    }
+
+    // Not written: the configuration of its plan, or given up, by a command of Bronze.
+    refused() should include(
+      s"abandon-batch --source $id --batch 1 --reason <text>, and then run --source $id."
+    )
+    hasABatch(held) shouldBe false
+
+    // Written, by a run under the configuration of its plan that dies before its commit: the
+    // batch is no operator's to give up, and the run names no command that would.
+    dies(held, FaultPoint.AfterBronzeCommit)
+    hasABatch(held) shouldBe true
+    val written = refused()
+    written should include(
+      s"Its rows are in ${bronze(held).uri} already, and a batch whose rows are written is " +
+        "committed, never given up: the one way on is to give the source the configuration"
+    )
+    written should not include "--batch 1"
+    written should include("reset-state")
+
+    launch(held, reading()) shouldBe a[Outcome.RolledForward]
+
+    // From its commit on, the change is one that what was ingested cannot follow.
+    batchesOf(held) shouldBe Seq((1L, "COMMITTED"))
+    failed(launch(byAnotherColumn, reading())).message should include(
+      "load.watermark.column of the source was updated_at and is seen_at: the watermark " +
+        "that is stored is a value of the old column"
+    )
+    assertLedger(held)
+  }
+
   test("a window that a run left is not read from a table whose column changed since") {
     changesTable("altered")
     stamped("altered", 1, "a", Day.plus(1, ChronoUnit.HOURS))

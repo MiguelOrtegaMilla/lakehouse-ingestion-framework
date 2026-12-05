@@ -24,7 +24,8 @@ final case class Profile(
     retries: Profile.Retries,
     leases: Profile.Leases,
     spark: Profile.Spark,
-    masks: Profile.Masks
+    masks: Profile.Masks,
+    silver: Profile.Silver
 )
 
 object Profile {
@@ -122,6 +123,41 @@ object Profile {
     val Default: Masks = Masks(hmacKey = None)
   }
 
+  /**
+   * What a batch of Silver does by its size, which is of the place and not of a source.
+   *
+   * A batch keeps the rows that it makes of Bronze while it writes them: in the staging of its
+   * source, a table of the lake, which a run that finishes the batch reads in place of Bronze;
+   * or in a copy on the disks of its run, which is made again by the run that finishes it. The
+   * staging costs a batch a few commits and a deletion of files, some seconds whatever its
+   * size: many times what a small batch takes, and a small part of a large one, which is the
+   * one that is worth not making again.
+   *
+   * @param stagingFromRows how many rows of Bronze a batch reads, as its plan says, from which
+   *   it stages its rows: a batch of fewer keeps them on the disks of its run. With 0, every
+   *   batch stages them. A batch whose rows were not counted stages them, whatever this says
+   */
+  final case class Silver(stagingFromRows: Long)
+
+  object Silver {
+
+    /**
+     * A million rows: from where the staging costs a batch under a fifth more than keeping its
+     * rows on the disks of its run, and making the batch again takes fifteen seconds or more.
+     *
+     * What the staging buys a batch is not being made again: the run that finishes it reads none
+     * of its rows of Bronze, and its rows are on no disk of an executor. It is not the faster
+     * way. Measured on one machine, with a local disk and two cores, a batch that kept its rows
+     * on the disks of its run took less at every size, up to three million rows: the staging
+     * cost it between 65 % and 184 % more below a million rows, 19 % more at a million and 17 %
+     * more at three million, where the two were within what one run differs from the next.
+     *
+     * On object storage a commit and a deletion of files cost more, and an executor is lost
+     * more often: the value for a deployment is measured there.
+     */
+    val Default: Silver = Silver(stagingFromRows = 1000000L)
+  }
+
   final case class Leases(ttl: FiniteDuration)
 
   object Leases {
@@ -183,7 +219,18 @@ object Profile {
         _.obj(_.orElse("ttl", Leases.Default.ttl)(_.duration(10.seconds, 1.day)).map(Leases.apply))
       ),
       top.required("spark")(_.obj(spark)),
-      top.orElse("masks", Masks.Default)(_.obj(_.optional("hmac_key")(_.secret).map(Masks.apply)))
+      top.orElse("masks", Masks.Default)(_.obj(_.optional("hmac_key")(_.secret).map(Masks.apply))),
+      top.orElse("silver", Silver.Default)(
+        _.obj(
+          _.orElse("staging", Silver.Default)(
+            _.obj(
+              _.orElse("from_rows", Silver.Default.stagingFromRows)(
+                _.integer(0, Int.MaxValue).map(_.toLong)
+              ).map(Silver.apply)
+            )
+          )
+        )
+      )
     ).mapN(Profile.apply)
   }
 
@@ -315,6 +362,26 @@ object Profile {
     val FilesInChecksum = "spark.databricks.delta.allFilesInCrc.enabled"
 
     /**
+     * Whether Spark compresses what it keeps of the rows of a read, apart from their source, on
+     * the local disk of the process that keeps them. It is on in every session of the engine:
+     * what a batch keeps so is kept on disk alone (`Dataset.localCheckpoint`, with
+     * `StorageLevel.DISK_ONLY`), as the rows are written, one after another, and unpacked they
+     * take several times the space of their files. It is a setting of the context of Spark, read
+     * when a session starts: it is set here and nowhere else.
+     */
+    val RddCompress = "spark.rdd.compress"
+
+    /**
+     * Whether a `VACUUM` of Delta says in the log of its table what it is about to delete, in a
+     * commit, before it deletes it, and that it has, after. It is on in every session of the
+     * engine, as Delta has it by default: the commit goes through the LogStore under the epoch
+     * of the run, so that a run that lost its lease has it refused, and deletes nothing
+     * (`PostgresLogStoreVacuumSpec`). With it off, a `VACUUM` would write nothing that the
+     * LogStore sees, and delete the files that the run after it had not committed yet.
+     */
+    val VacuumLogged = "spark.databricks.delta.vacuum.logging.enabled"
+
+    /**
      * Whether a session tells the names of columns apart by their case. It is off in every
      * session of the engine, as it is by default, and as Delta tells the columns of a table
      * apart: the policy of a schema matches names case aside (ADR-0025 §5, §6), and the rows of
@@ -433,6 +500,17 @@ object Profile {
         "is set by the engine: Delta logs the checksum of a table with each snapshot of it, " +
           "and with this on the checksum has the files of the table, each with values of its rows"
       )
+    else if (is(EngineSpark.RddCompress))
+      Some(
+        "is set by the engine: what a batch keeps of the rows of a read, apart from their " +
+          "source, is kept on the local disk of Spark, and compressed in every session of a run"
+      )
+    else if (is(EngineSpark.VacuumLogged))
+      Some(
+        "is set by the engine: a VACUUM says in the log of its table what it is about to " +
+          "delete before it deletes it, which is what keeps a run that lost its lease from " +
+          "deleting the files of the run after it (ADR-0019)"
+      )
     else if (is(TransactionRetentionDefault))
       Some(
         "would give every table that Delta makes the property delta.setTransactionRetentionDuration. " +
@@ -448,7 +526,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark, _) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

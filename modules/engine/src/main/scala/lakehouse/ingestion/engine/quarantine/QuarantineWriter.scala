@@ -6,7 +6,7 @@ import java.time.Instant
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, Quarantine, RunId}
 import lakehouse.ingestion.engine.connector.ReadResult
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.functions.{col, lit}
@@ -34,7 +34,7 @@ final case class QuarantineBatch(run: RunId, source: SourceId, id: BatchId, quar
  * (`unparsed`), and there is no detail. The technical validations that say more come with the
  * classification of errors (P8).
  *
- * '''The write is the one that every table of a batch has''' (`BatchAppend`): an append under
+ * '''The write is the one that every table of a batch has''' (`BatchWrite`): an append under
  * the number of the batch, which Delta takes once, inside the context of the run. The
  * quarantine of a batch is written before its data, so a batch whose data is in its table has
  * its quarantine written.
@@ -54,7 +54,7 @@ final case class QuarantineBatch(run: RunId, source: SourceId, id: BatchId, quar
  */
 final class QuarantineWriter(lake: Lake, tables: DeltaTableTransactions, context: CommitContext) {
 
-  private val appends = new BatchAppend(lake, tables, context)
+  private val writes = new BatchWrite(lake, tables, context)
 
   /**
    * @param unparsed the records that a read set apart (`ReadResult.unparsed`): the file of
@@ -62,22 +62,22 @@ final class QuarantineWriter(lake: Lake, tables: DeltaTableTransactions, context
    *   could not be parsed. Records that are rows of Bronze say the version that brought each
    *   (`_bronze_version`), which their quarantine keeps in a column more
    *   (`Quarantine.BronzeVersion`): that of a layer whose records say none has no such column
-   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `BatchAppend.append`
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `BatchWrite.append`
    */
   def write(
       table: TableLocation,
       batch: QuarantineBatch,
       unparsed: DataFrame
-  ): BatchAppend.Result = {
+  ): BatchWrite.Result = {
     def said(column: String, otherwise: Column): Column =
       if (unparsed.columns.contains(column)) col(column).cast(StringType) else otherwise
     val ofBronze = unparsed.columns.contains(EngineColumns.BronzeVersion)
     val version = Option.when(ofBronze)(
       col(EngineColumns.BronzeVersion).cast(LongType).as(Quarantine.BronzeVersion)
     )
-    appends.append(
+    writes.append(
       table,
-      BatchAppend.Written(batch.run, batch.source, batch.id),
+      BatchWrite.Batch(batch.run, batch.source, batch.id),
       unparsed.select(
         Seq(
           lit(batch.run.toString).as(Quarantine.RunId),

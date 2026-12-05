@@ -11,9 +11,10 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 /**
  * The runs of an invocation (discovery §17, P6.10): one, and another after it for as long as the
  * batch that it committed says that there is more, within what the first plan of the invocation
- * saw, or once a run gave its batch up for files that its source skips. Each is a whole run, with its lease and its batch. The chain stops at `--max-batches`, and
- * before a run once a signal has asked it to; its code is that of its last run (`exitOf`), or
- * 128 + the signal if it asked before the first.
+ * saw, or once a run gave its batch up for files that its source skips, or for being of
+ * another kind of run than its own (ADR-0028 §8). Each is a whole run, with its lease and its
+ * batch. The chain stops at `--max-batches`, and before a run once a signal has asked it to; its
+ * code is that of its last run (`exitOf`), or 128 + the signal if it asked before the first.
  *
  * What a run is, and what is said of each, is the command's: the regular runs of a source for
  * `run`, the chunks of a backfill for `backfill`.
@@ -95,6 +96,10 @@ private[cli] object Chain {
             // the next run plans without them, against what this one was given (ADR-0023 §5).
             // Each such run takes a file out of what any plan can take, so the chain ends.
             case _: Outcome.FilesSkipped => Some(horizon)
+            // The batch of another kind of run was given up, and nothing committed: the next
+            // run plans what this invocation is for, as its first (ADR-0028 §8). The batch that
+            // was given up is planned no more, so the chain does not meet it again.
+            case _: Outcome.LeftToItsKind => Some(None)
             case _ => None
           }
           more match {

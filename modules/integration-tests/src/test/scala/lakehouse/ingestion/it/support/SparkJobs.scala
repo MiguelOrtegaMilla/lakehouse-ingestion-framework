@@ -10,7 +10,8 @@ import org.apache.spark.scheduler.{
   JobSucceeded,
   SparkListener,
   SparkListenerJobEnd,
-  SparkListenerJobStart
+  SparkListenerJobStart,
+  SparkListenerTaskEnd
 }
 import org.apache.spark.sql.SparkSession
 
@@ -121,4 +122,49 @@ object HeardJobs {
 
   private val OwnTag = "heard-"
   private val SettleNanos = 30L * 1000 * 1000 * 1000
+}
+
+/**
+ * How many tasks Spark ran while something was done, for the tests that hold a piece of work to
+ * a number of them. A listener hears of a task some time after it ended, and in the order in
+ * which things happened: a job of its own is run afterwards and heard to end, before the tasks
+ * are counted.
+ */
+object TasksRun {
+
+  private val OwnTag = "tasks-run-"
+  private val SettleNanos = 30L * 1000 * 1000 * 1000
+
+  /** The tasks that ended while `work` was done, in any session of the context of `spark`. */
+  def during(spark: SparkSession)(work: => Unit): Long = {
+    val context = spark.sparkContext
+    val tag = s"$OwnTag${UUID.randomUUID()}"
+    val ended = new AtomicLong
+    val own = new AtomicLong(-1L)
+    @volatile var heard = false
+    val listener = new SparkListener {
+      override def onJobStart(job: SparkListenerJobStart): Unit = {
+        val tags = Option(job.properties).flatMap(p => Option(p.getProperty(HeardJobs.JobTags)))
+        if (tags.exists(_.split(',').contains(tag))) own.set(job.jobId.toLong)
+      }
+      override def onTaskEnd(task: SparkListenerTaskEnd): Unit = { ended.incrementAndGet(): Unit }
+      override def onJobEnd(job: SparkListenerJobEnd): Unit =
+        if (job.jobId.toLong == own.get()) heard = true
+    }
+    context.addSparkListener(listener)
+    try {
+      work
+      context.addJobTag(tag)
+      try context.parallelize(Seq(1), 1).count(): Unit
+      finally context.removeJobTag(tag)
+      val deadline = System.nanoTime() + SettleNanos
+      while (!heard) {
+        if (System.nanoTime() > deadline)
+          throw new IllegalStateException("the listener did not hear of a job that ended")
+        Thread.sleep(10)
+      }
+      // But for the one task of the job that was run to hear the others.
+      ended.get() - 1
+    } finally context.removeSparkListener(listener)
+  }
 }

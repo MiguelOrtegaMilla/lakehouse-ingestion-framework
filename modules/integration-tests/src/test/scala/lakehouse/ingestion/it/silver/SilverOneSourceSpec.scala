@@ -1,0 +1,111 @@
+package lakehouse.ingestion.it.silver
+
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
+import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
+import lakehouse.ingestion.engine.operator.OperatorActions
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.scalatest.Assertion
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * The table of Silver that the configuration gives to one source, end to end (ADR-0028 §9, §12,
+ * §13): its rebuild overwrites the whole table, so a change of the configuration that no
+ * overwrite of the rows of one source could follow, another type of a column or another
+ * partitioning, is made by the rebuild after a reset; and the rebuild is refused where the table
+ * has rows of another source, which it would take away. By the service, on real tables through
+ * the coordinated LogStore, with a real control plane and the actions of an operator.
+ */
+final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+
+  private lazy val actions =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+
+  private val asked = OperatorRequest.of("ops.oncall", "the source changed in Silver").value
+
+  /** A reset of the state of the source in Silver, done. */
+  private def reset(of: Source): Assertion =
+    actions.resetSilver(of, versionOf(of), asked) shouldBe a[OperatorActions.Outcome.Done]
+
+  private def silverOf(of: Source): DataFrame = spark.read.format("delta").load(silver(of).uri)
+
+  private def operations(of: Source): Seq[String] =
+    DeltaLog.forTable(spark, silver(of).uri).getChanges(0L).toSeq.flatMap { case (_, actions) =>
+      actions.collectFirst { case info: CommitInfo => info.operation }
+    }
+
+  test("a type that the configuration changes is given to the table by the rebuild after a reset") {
+    val typed = orders(columns = "amount: { silver: { type: int } }")
+    val first = toBronze(typed, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(typed))
+    silverOf(typed).schema("amount").dataType shouldBe IntegerType
+
+    // Text now, which no widening of a number gives: refused, as any change of the type of a
+    // column is, until a reset; and the rebuild after it writes the table whole, with the type.
+    val text = orders(id = typed.id.value, columns = "amount: { silver: { type: string } }")
+    failed(toSilver(text)).failure shouldBe FailureClass.Permanent
+    reset(text)
+    val rebuilt = ingested(toSilver(text))
+
+    rebuilt.changed.schema.retyped shouldBe
+      Vector(SchemaChange.Widening("amount", IntegerType, StringType))
+    rebuilt.changed.typeWideningTurnedOn shouldBe false
+    silverOf(text).schema("amount").dataType shouldBe StringType
+    silverRows(text) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
+    // One commit, which overwrote the table.
+    versionAt(silver(text)) shouldBe 1L
+    toSilver(text) shouldBe a[Outcome.NothingNew]
+  }
+
+  test("a partitioning that the configuration changes is given to the table first, after a reset") {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(source))
+
+    val byKey = orders(id = source.id.value, partitionBy = "[id]")
+    failed(toSilver(byKey)).failure shouldBe FailureClass.Permanent
+    reset(byKey)
+    val rebuilt = ingested(toSilver(byKey))
+
+    // A commit that writes every row again with the partitioning of now, and then the rows of
+    // the rebuild.
+    DeltaLog.forTable(spark, silver(byKey).uri).update().metadata.partitionColumns shouldBe
+      Seq("id")
+    operations(byKey) shouldBe Seq("WRITE", "WRITE", "WRITE")
+    // The run says it, with what the table was partitioned by before.
+    rebuilt.changed.repartitioned shouldBe
+      Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
+    rebuilt.changed.schema.isEmpty shouldBe true
+    versionAt(silver(byKey)) shouldBe 2L
+    silverRows(byKey) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
+  }
+
+  test("the rebuild of a table of one source is refused where it has rows of another source") {
+    val own = orders()
+    val table = s"silver/${own.id.value.replace('.', '/')}"
+    // Another source that wrote the table: one that the configuration had, and has no longer.
+    val gone = orders(silverTable = Some(table))
+    val theirs = toBronze(gone, "g.csv", "id,amount\n7,70\n")
+    ingested(toSilver(gone, others = Seq(own.id)))
+
+    toBronze(own, "a.csv", "id,amount\n1,10\n")
+    val refused = failed(toSilver(own))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(s"has a row of another source than ${own.id.value}")
+    refused.message should include("name the table again in the configuration of the source")
+    silverRows(gone) shouldBe Seq(("7", "70", theirs, 1L))
+    silverOf(own).where(s"${EngineColumns.SourceId} = '${own.id.value}'").count() shouldBe 0L
+
+    // Named again by the configuration, the table is shared: the rebuild overwrites the rows of
+    // its source alone.
+    ingested(toSilver(own, others = Seq(gone.id)))
+    silverRows(gone) shouldBe Seq(("7", "70", theirs, 1L))
+    silverRows(own).map(_._1) shouldBe Seq("1")
+  }
+}
