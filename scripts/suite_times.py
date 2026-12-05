@@ -12,19 +12,26 @@ took, so that the groups can be made again when they drift:
     name of its class, and as many as fit, the longest first;
   - on its standard output, a line for each suite.
 
+With a budget, it says besides when the suites took more than it, as a warning on the job: a
+group that grows is seen there before it takes the time that its job has, and not when the job
+is cut. It is a warning and no failure, since the same suites take longer on some runners than
+on others.
+
 It reads every TEST-*.xml under the directories that it is given. A suite with no report did not
 run, and a directory with none is not an error: the job that called it may have failed before
 its tests.
 
-Usage: scripts/suite_times.py <directory>...
+Usage: scripts/suite_times.py [--budget <seconds>] <directory>...
 """
 
+import argparse
 import glob
 import os
 import sys
 import xml.etree.ElementTree as ET
 
 TITLE = "Time of each suite"
+OVER_BUDGET_TITLE = "Suites over their budget"
 
 # What GitHub keeps of the message of a notice, and room for what says how many were left out.
 NOTICE_LIMIT = 4096
@@ -81,12 +88,23 @@ def notice(found, limit=NOTICE_LIMIT):
     return "\n".join(said)
 
 
+def over_budget(found, budget):
+    """What says that the suites took more than their budget, or None if they did not."""
+    total = sum(seconds for seconds, _, _ in found)
+    if budget is None or total <= budget:
+        return None
+    return (
+        f"{len(found)} suites took {total:.1f} s, more than the {budget:.1f} s that they have: "
+        "share the suites between the parts again, by the time of each"
+    )
+
+
 def escaped(text):
     """Text as the message of a command of a workflow takes it: one line."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-def main(directories):
+def main(directories, budget=None):
     found = suites(directories)
     if not found:
         print("no report of a suite under " + ", ".join(directories))
@@ -94,6 +112,9 @@ def main(directories):
     said = lines(found)
     print("\n".join(said))
     print(f"::notice title={TITLE}::" + escaped(notice(found)))
+    over = over_budget(found, budget)
+    if over:
+        print(f"::warning title={OVER_BUDGET_TITLE}::" + escaped(over))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:
@@ -101,8 +122,29 @@ def main(directories):
     return 0
 
 
+def positive_seconds(text):
+    """A budget: a number of seconds over zero."""
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = 0.0
+    if not 0.0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"not a number of seconds over zero: {text}")
+    return seconds
+
+
+def arguments(given):
+    """The directories and the budget of a command line; a line that is not one ends in 2."""
+    parser = argparse.ArgumentParser(
+        prog="scripts/suite_times.py",
+        usage="scripts/suite_times.py [--budget <seconds>] <directory>...",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--budget", type=positive_seconds, default=None)
+    parser.add_argument("directories", nargs="+")
+    parsed = parser.parse_args(given)
+    return parsed.directories, parsed.budget
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
-        sys.exit(2)
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(*arguments(sys.argv[1:])))

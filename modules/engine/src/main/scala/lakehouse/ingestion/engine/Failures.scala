@@ -129,7 +129,7 @@ object Failures {
       case _: CoordinationSchemaException =>
         refused(". The schema is brought to its version by the command migrate")
       // A write that names the version its rows were shaped against shapes them again when the
-      // LogStore refuses it for that (`BatchAppend`, ADR-0026). One that comes here may pass once
+      // LogStore refuses it for that (`BatchWrite`, ADR-0026). One that comes here may pass once
       // the table is left alone, as the run tries it again.
       case _: TableChangedSinceBaseException =>
         Some(
@@ -162,7 +162,7 @@ object Failures {
           )
         )
       // The write of a batch shapes its rows again against the table as it is now, and refuses
-      // for good one that the policy of its source does not take (`BatchAppend`, ADR-0025 §10).
+      // for good one that the policy of its source does not take (`BatchWrite`, ADR-0025 §10).
       // One that comes here may pass once the table is left alone, as the run tries it again.
       case _: MetadataChangedException | _: ProtocolChangedException =>
         Some(
@@ -173,7 +173,7 @@ object Failures {
           )
         )
       // Two writers of one sequence: what the lease of a source is there to prevent. The write
-      // of a batch asks its table whether the other wrote the batch (`BatchAppend`).
+      // of a batch asks its table whether the other wrote the batch (`BatchWrite`).
       case _: ConcurrentTransactionException =>
         Some(
           RunFailedException.permanent(

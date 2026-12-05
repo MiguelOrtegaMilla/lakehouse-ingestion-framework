@@ -352,16 +352,20 @@ final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngest
       }
     }
 
-    // The table is emptied. Its batch writes nothing, and is committed with no output: the last
-    // snapshot in Bronze is still the one before. Nothing in Bronze says that its rows are gone;
-    // Silver is to learn of it from the control plane (discovery §20, P10).
+    // The table is emptied. Its batch is the table whole, with no row: a commit of its
+    // transaction alone, with no file, which says to Silver that the rows of the source are gone
+    // (ADR-0028 §8). The snapshots before it are as they were.
     val emptied = emptying(Rounds, day(Rounds), table)
     write(emptied, name, ownersConnection).close()
     asOwner(readBack(_, name)) shouldBe empty
+    val before = DeltaTable.forPath(spark, bronze(orders).uri).history(1).head().getLong(0)
 
-    val last = readBy(orders, Vector.empty)
+    val last = ingested(launch(orders, reading()))
 
     last.batch shouldBe batchId(orders, Rounds.toLong)
+    (last.counts.rowsRead, last.counts.rowsWritten, last.counts.rowsRejected) shouldBe
+      ((Some(0L), Some(0L), Some(0L)))
+    last.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, before + 1))
     batchOf(last.batch).status shouldBe BatchStatus.Committed
     batches(orders) shouldBe expected
     assertLedger(orders)

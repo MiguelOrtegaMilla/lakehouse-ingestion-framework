@@ -1,5 +1,7 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+
 import scala.annotation.tailrec
 
 import io.delta.exceptions.{
@@ -15,7 +17,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.DeltaTableFeatureException
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, raise_error}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, DataFrameWriter, Row}
 import org.slf4j.LoggerFactory
@@ -41,6 +43,18 @@ import org.slf4j.LoggerFactory
  * table that is not partitioned by `_source_id` it reads the files of every source, and a write
  * of another at once fails it, as a conflict that its run tries again
  * (`DeltaReplaceWhereContractSpec`).
+ *
+ * '''Rows in place of every row of a table that their source alone writes are one commit''' too,
+ * an overwrite of the whole table, which may give the table the schema of its rows. It is
+ * refused, for good, where the table has a row of another source: what refuses it is read by
+ * its own transaction, when it is run, so that a row of another source committed before the
+ * overwrite starts is seen, and one committed after it fails it as a conflict, and is seen when
+ * it is written again. A check of the table apart from the write would leave out a row
+ * committed between the two, which the overwrite would take away without a word (P10.10). A
+ * table that is partitioned another way than the write says is first given that partitioning,
+ * in a commit of its own that writes every row of the table again, read whole: Delta does not
+ * let an overwrite that changes the partitioning of its table read it by a column that
+ * partitioned it before (`DeltaReplaceWhereContractSpec`).
  *
  * '''Rows are merged into those that the table has of their source by one `MERGE`''' (ADR-0028
  * §4, §7): a row given takes the place of the row of its key where it is after it, and one whose
@@ -99,13 +113,13 @@ import org.slf4j.LoggerFactory
  * @param afterShape what a test does once the rows of an attempt are shaped, before the write
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
  */
-final class BatchAppend(
+final class BatchWrite(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => ()
 ) {
-  import BatchAppend._
+  import BatchWrite._
 
   /**
    * Appends rows that are the same whatever the table is, and change nothing of it: those of a
@@ -119,7 +133,7 @@ final class BatchAppend(
    */
   def append(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       rows: DataFrame,
       properties: Map[String, String] = Map.empty
   ): Result = writeOf(table, batch, properties, shapedAgainstTheTable = false)(_ => Shaped(rows))
@@ -143,13 +157,15 @@ final class BatchAppend(
    */
   def appendShaped(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       properties: Map[String, String],
       changeData: Boolean = false
   )(
       shape: Option[StructType] => Shaped
   ): Result =
-    writeOf(table, batch, properties, shapedAgainstTheTable = true, changeData = changeData)(shape)
+    writeOf(table, batch, properties, shapedAgainstTheTable = true, changeData = changeData) {
+      now => shape(now.map(_.schema))
+    }
 
   /**
    * Writes rows in place of those that the table has of the source of the batch: all of them,
@@ -158,15 +174,16 @@ final class BatchAppend(
    * @param partitionBy the columns that the table is partitioned by, if this write makes it. A
    *   table that is there is partitioned as it is, and one that is partitioned another way
    *   refuses the write
-   * @param shape as for `appendShaped`
+   * @param shape as for `appendShaped`, given the table as it is when the attempt starts: its
+   *   partitioning with its schema
    * @throws RunFailedException as `appendShaped`
    */
   def inPlaceOfItsSource(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       partitionBy: Seq[String],
       properties: Map[String, String] = Map.empty
-  )(shape: Option[StructType] => Shaped): Result =
+  )(shape: Option[TableShape] => Shaped): Result =
     writeOf(
       table,
       batch,
@@ -174,6 +191,53 @@ final class BatchAppend(
       shapedAgainstTheTable = true,
       Way.InPlaceOfItsSource(partitionBy)
     )(shape)
+
+  /**
+   * Writes rows in place of every row of a table that the source of the batch alone writes
+   * (ADR-0028 §9): an overwrite of the whole table, refused where the table has a row of another
+   * source, by what its own transaction reads. Rows whose shape gives a column another type
+   * (`SchemaChange.replacesSchema`) give the table the schema of their rows. A table that is
+   * partitioned another way is first given the partitioning of the write, in a commit of its own
+   * that writes every row of the table again.
+   *
+   * @param partitionBy the columns that the table is to be partitioned by
+   * @param refusal what the write is refused with where the table has a row of another source:
+   *   why, and the way on, with nothing in it that ends a line
+   * @param shape as for `inPlaceOfItsSource`
+   * @throws RunFailedException as `appendShaped`, and a permanent failure for a table that has a
+   *   row of another source
+   */
+  def inPlaceOfTheTable(
+      table: TableLocation,
+      batch: Batch,
+      partitionBy: Seq[String],
+      refusal: String
+  )(shape: Option[TableShape] => Shaped): Result =
+    writeOf(
+      table,
+      batch,
+      Map.empty,
+      shapedAgainstTheTable = true,
+      Way.Whole(partitionBy, refusal)
+    )(shape)
+
+  /**
+   * Writes rows in place of all that the table has, with the schema that they have, whatever the
+   * table had: what a table that holds the rows of one batch at a time is written by, the
+   * staging of a batch (`Staging`). One commit, under the transaction of the batch, which takes
+   * away every row that the table had and gives it the columns of these. The rows are not
+   * shaped against the table, and name no version of it; and they are not asked for where the
+   * table has the batch already.
+   *
+   * @param properties as for `append`
+   * @param rows the rows, with what their commit says of them: asked at every attempt, and never
+   *   where the table has the batch
+   * @throws RunFailedException as `appendShaped`
+   */
+  def inPlaceOfAll(table: TableLocation, batch: Batch, properties: Map[String, String])(
+      rows: => Shaped
+  ): Result =
+    writeOf(table, batch, properties, shapedAgainstTheTable = false, Way.InPlaceOfAll)(_ => rows)
 
   /**
    * Merges rows into those that the table has of the source of the batch (ADR-0028 §4): each row
@@ -187,11 +251,11 @@ final class BatchAppend(
    * @throws IllegalStateException for rows that widen a column of the table, which no merge
    *   does, and for a session that names a transaction already
    */
-  def merged(table: TableLocation, batch: Written, how: Merge)(
+  def merged(table: TableLocation, batch: Batch, how: Merge)(
       shape: Option[StructType] => Shaped
   ): Result =
-    writeOf(table, batch, Map.empty, shapedAgainstTheTable = true, Way.ByMerge(how)) { against =>
-      val shaped = shape(against)
+    writeOf(table, batch, Map.empty, shapedAgainstTheTable = true, Way.ByMerge(how)) { now =>
+      val shaped = shape(now.map(_.schema))
       // Type widening is turned on for rows that widen, and a `MERGE` that is not told to evolve
       // would cast them to the type of the table, with whatever does not fit lost.
       if (shaped.change.widens)
@@ -209,12 +273,12 @@ final class BatchAppend(
    */
   private def writeOf(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
       way: Way = Way.Append,
       changeData: Boolean = false
-  )(shape: Option[StructType] => Shaped): Result = {
+  )(shape: Option[TableShape] => Shaped): Result = {
     require(
       context.runId == batch.run.uuid,
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
@@ -243,8 +307,8 @@ final class BatchAppend(
   @tailrec
   private def attempts(
       table: TableLocation,
-      batch: Written,
-      shape: Option[StructType] => Shaped,
+      batch: Batch,
+      shape: Option[TableShape] => Shaped,
       properties: Map[String, String],
       shapedAgainstTheTable: Boolean,
       way: Way,
@@ -262,7 +326,13 @@ final class BatchAppend(
       val now = tables.shapeOf(table)
       val against = now.map(_.schema)
       val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
-      val shaped = shape(against)
+      val shaped = shape(now)
+      // The schema of the rows is given to the table only by an overwrite of the whole table.
+      if (shaped.change.replacesSchema && !way.isInstanceOf[Way.Whole])
+        throw new IllegalStateException(
+          s"the rows of ${batch.id} give the table at ${table.uri} another schema, and they are " +
+            "not written in place of every row of it"
+        )
       afterShape()
       // A column of the rows under a name that change data takes, which the table does not have,
       // case aside. A table that keeps change data has one only under another case, as an
@@ -295,16 +365,31 @@ final class BatchAppend(
           )
           properties
         }
-      // Type widening is turned on only for rows that widen a column, which needs a table. Not
-      // where turning change data on lost to another writer: the table is looked at again.
+      // Type widening is turned on only for rows that widen a column, which needs a table, and
+      // that do not give the table their schema. Not where turning change data on lost to another
+      // writer: the table is looked at again.
       val widening =
         if (feed.exists(_ != Turning.AsItIs)) None
-        else now.filter(_ => shaped.change.widens).map(typeWideningFor(table, batch, shaped, _))
-      (feed, widening) match {
+        else
+          now
+            .filter(_ => shaped.change.widens && !shaped.change.replacesSchema)
+            .map(typeWideningFor(table, batch, shaped, _))
+      // A table that an overwrite of the whole table finds partitioned another way is given the
+      // partitioning of the write first, after every other change of its own.
+      val repartitioning = way match {
+        case whole: Way.Whole if Seq(feed, widening).flatten.forall(_ == Turning.AsItIs) =>
+          now
+            .filterNot(there =>
+              TableShape.samePartitioning(there.partitionColumns, whole.partitionBy)
+            )
+            .map(repartitionFor(table, batch, whole, shaped, _))
+        case _ => None
+      }
+      (feed, widening, repartitioning) match {
         // Turned on by this write, in a commit of its own: the rows are shaped again against the
         // table that it left. Named against the version before it, their commit would be refused
         // for the change that this one made.
-        case (Some(Turning.TurnedOn), _) =>
+        case (Some(Turning.TurnedOn), _, _) =>
           attempts(
             table,
             batch,
@@ -316,7 +401,7 @@ final class BatchAppend(
             conflicts,
             turned.copy(changeData = true)
           )
-        case (_, Some(Turning.TurnedOn)) =>
+        case (_, Some(Turning.TurnedOn), _) =>
           attempts(
             table,
             batch,
@@ -328,9 +413,25 @@ final class BatchAppend(
             conflicts,
             turned.copy(typeWidening = true)
           )
+        case (_, _, Some(Turning.TurnedOn)) =>
+          attempts(
+            table,
+            batch,
+            shape,
+            properties,
+            shapedAgainstTheTable,
+            way,
+            changeData,
+            conflicts,
+            turned.copy(repartitioned = way match {
+              case whole: Way.Whole =>
+                now.map(there => Repartitioned(there.partitionColumns, whole.partitionBy))
+              case _ => None
+            })
+          )
         case _ =>
-          val lost = Seq(feed, widening).flatten.collectFirst { case Turning.Lost(conflict) =>
-            conflict
+          val lost = Seq(feed, widening, repartitioning).flatten.collectFirst {
+            case Turning.Lost(conflict) => conflict
           }
           lost.orElse(attempt(table, batch, shaped, against, base, made, way)) match {
             case None =>
@@ -344,15 +445,16 @@ final class BatchAppend(
               }
               way match {
                 case _: Way.ByMerge =>
-                  Merged(commit.version, conflicts, commit.rows, shaped.change)
+                  Merged(commit.version, conflicts, commit.rows, shaped.change, commit.rowsGiven)
                 case _: Way.ByWriter =>
-                  Appended(
+                  Written(
                     commit.version,
                     conflicts,
                     commit.rows,
                     shaped.change,
                     turned.typeWidening,
-                    turned.changeData
+                    turned.changeData,
+                    turned.repartitioned
                   )
               }
 
@@ -417,7 +519,7 @@ final class BatchAppend(
    */
   private def changeDataFor(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       shape: TableShape
   ): Turning = {
@@ -465,6 +567,72 @@ final class BatchAppend(
     }
   }
 
+  /**
+   * The rows of an overwrite of the whole table, with what refuses it where the table has a row
+   * of another source than that of the batch: a read of the table by the overwrite, which Delta
+   * makes when the overwrite is run, by its transaction (`DeltaReplaceWhereContractSpec`), and
+   * which raises the refusal for the first such row that it finds. It adds no row: where it
+   * finds none, it is a read of the files of other sources, which a table partitioned by
+   * `_source_id` has none of.
+   */
+  private def guarded(
+      table: TableLocation,
+      batch: Batch,
+      shaped: Shaped,
+      whole: Way.Whole
+  ): DataFrame = {
+    val others = shaped.rows.sparkSession.read
+      .format("delta")
+      .load(table.uri)
+      .where(!(col(EngineColumns.SourceId) <=> lit(batch.source.value)))
+      .limit(1)
+    shaped.rows.union(others.select(shaped.rows.schema.fields.toSeq.map { field =>
+      raise_error(lit(Raised + whole.refusal)).cast(field.dataType).as(field.name)
+    }: _*))
+  }
+
+  /**
+   * Gives a table that a batch overwrites whole the partitioning of the write, where it has
+   * another: in a commit of its own before that of the rows, an overwrite of the whole table with
+   * every row that it has, read whole and as it is, of every source, under the schema that it
+   * has, which Delta asks of another partitioning (`overwriteSchema`). It takes no row away. It is
+   * made inside the context of the run and named against the version of `shape` (ADR-0026), as
+   * type widening is turned on, and the rows of the batch are then shaped again, against a table
+   * of their partitioning. Delta does not let an overwrite that changes the partitioning of its
+   * table read it by a column that partitioned it before, which the overwrite of the rows does to
+   * find a row of another source (`DeltaReplaceWhereContractSpec`).
+   */
+  private def repartitionFor(
+      table: TableLocation,
+      batch: Batch,
+      whole: Way.Whole,
+      shaped: Shaped,
+      shape: TableShape
+  ): Turning =
+    try {
+      context.basedOn(table.uri, shape.version) {
+        shaped.rows.sparkSession.read
+          .format("delta")
+          .load(table.uri)
+          .write
+          .format("delta")
+          .mode("overwrite")
+          .partitionBy(whole.partitionBy: _*)
+          .option("overwriteSchema", "true")
+          .save(table.uri)
+      }
+      log.info(
+        s"the table at ${table.uri} was partitioned by ${TableShape.partitioning(whole.partitionBy)} in " +
+          s"place of ${TableShape.partitioning(shape.partitionColumns)} by the run ${batch.run}, for " +
+          s"${batch.id}, which overwrites it whole: in a commit of its own, which writes every " +
+          "row of the table again"
+      )
+      Turning.TurnedOn
+    } catch {
+      case e @ (_: ProtocolChangedException | _: MetadataChangedException) => Turning.Lost(e)
+      case e: Exception if changedSinceBase(e) => Turning.Lost(e)
+    }
+
   /** Columns by their names, with nothing in them that ends a line. */
   private def columns(names: Seq[String]): String =
     (if (names.size == 1) "the column " else "the columns ") +
@@ -485,7 +653,7 @@ final class BatchAppend(
    */
   private def typeWideningFor(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       shape: TableShape
   ): Turning = shape.typeWidening match {
@@ -551,7 +719,7 @@ final class BatchAppend(
    */
   private def attempt(
       table: TableLocation,
-      batch: Written,
+      batch: Batch,
       shaped: Shaped,
       against: Option[StructType],
       base: Option[Long],
@@ -562,17 +730,31 @@ final class BatchAppend(
       inContext(table, base) {
         way match {
           case writer: Way.ByWriter =>
-            writer
-              .of(shaped.rows.write.format("delta"), batch.source)
+            val rows = writer match {
+              case whole: Way.Whole if against.nonEmpty => guarded(table, batch, shaped, whole)
+              case _ => shaped.rows
+            }
+            val told = writer
+              .of(rows.write.format("delta"), batch.source)
               .option("txnAppId", batch.id.app.value)
               .option("txnVersion", batch.id.seq.value)
               .option(
                 CommitMetadata.WriteOption,
-                CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+                CommitMetadata(
+                  batch.run,
+                  batch.source,
+                  batch.id,
+                  shaped.change,
+                  shaped.sourceClock,
+                  shaped.plan
+                ).text
               )
-              // On only where the shape changes the table: Delta merges nothing that it did not
-              // decide, a byte or a short that it would widen to an int by itself among them.
-              .option("mergeSchema", shaped.change.changesTable.toString)
+            // The schema of the rows, only where the shape gives a column another type, which an
+            // overwrite of the whole table alone is given; else a merge into the schema of the
+            // table, on only where the shape changes the table: Delta merges nothing that it did
+            // not decide, a byte or a short that it would widen to an int by itself among them.
+            (if (shaped.change.replacesSchema) told.option("overwriteSchema", "true")
+             else told.option("mergeSchema", shaped.change.changesTable.toString))
               // Delta takes an option that is a property of a table for one of the table that the
               // write makes, and for nothing of a table that is there.
               .options(properties)
@@ -582,6 +764,10 @@ final class BatchAppend(
       }
       None
     } catch {
+      // What refuses an overwrite of the whole table, read by its transaction: a row of another
+      // source. Nothing was committed.
+      case e: Exception if raisedBy(e).nonEmpty =>
+        throw RunFailedException.permanent(raisedBy(e).getOrElse(""), e)
       case e @ (_: ConcurrentTransactionException | _: ProtocolChangedException |
           _: MetadataChangedException) =>
         Some(e)
@@ -632,9 +818,10 @@ final class BatchAppend(
    *
    * '''Every column of the rows is given by its name''', to a row that is changed and to one that
    * is added, and nothing by `*`: the rows are those of their shape, which has every column of
-   * the table. The `MERGE` is told to evolve the schema only where the shape adds a column, which
-   * is then added in the commit of the rows (ADR-0028 §12): told always, Delta would decide what
-   * the shape did not.
+   * the table, and every field within one. The `MERGE` is told to evolve the schema only where the
+   * shape adds a column, or a field within one (ADR-0027), which is then added in the commit of
+   * the rows (ADR-0028 §12): told always, Delta would decide what the shape did not. Not told, it
+   * refuses a field more within a struct (`DeltaMergeContractSpec`).
    *
    * '''The transaction and what the commit says''' are set on the session just before the
    * `MERGE` is run, and taken off when it returns: committed, skipped because the table had it,
@@ -642,7 +829,7 @@ final class BatchAppend(
    *
    * @throws IllegalStateException for a session that has one of the settings already
    */
-  private def merge(table: TableLocation, batch: Written, shaped: Shaped, how: Merge): Unit = {
+  private def merge(table: TableLocation, batch: Batch, shaped: Shaped, how: Merge): Unit = {
     val session = shaped.rows.sparkSession
     def ofTheTable(name: String): Column = col(s"${Merge.Table}.${quoted(name)}")
     def ofTheRows(name: String): Column = col(s"${Merge.Given}.${quoted(name)}")
@@ -658,12 +845,14 @@ final class BatchAppend(
       .update(values)
       .whenNotMatched()
       .insert(values)
-    val statement = if (shaped.change.added.nonEmpty) clauses.withSchemaEvolution() else clauses
+    val adds = shaped.change.added.nonEmpty || shaped.change.within.added.nonEmpty
+    val statement = if (adds) clauses.withSchemaEvolution() else clauses
 
     val settings = Seq(
       TransactionApp -> batch.id.app.value,
       TransactionVersion -> batch.id.seq.value.toString,
-      SaidByCommits -> CommitMetadata(batch.run, batch.source, batch.id, shaped.change).text
+      SaidByCommits ->
+        CommitMetadata(batch.run, batch.source, batch.id, shaped.change, shaped.sourceClock).text
     )
     val set = settings.map(_._1).filter(session.conf.getOption(_).nonEmpty)
     if (set.nonEmpty)
@@ -679,9 +868,9 @@ final class BatchAppend(
   }
 }
 
-object BatchAppend {
+object BatchWrite {
 
-  private val log = LoggerFactory.getLogger(classOf[BatchAppend])
+  private val log = LoggerFactory.getLogger(classOf[BatchWrite])
 
   /** What the name of a property of a table of Delta starts with. */
   val TableProperty = "delta."
@@ -691,16 +880,16 @@ object BatchAppend {
    *
    * @param run the attempt that writes it, which need not be the run that planned it
    */
-  final case class Written(run: RunId, source: SourceId, id: BatchId)
+  final case class Batch(run: RunId, source: SourceId, id: BatchId)
 
   /**
    * How rows are merged into those that a table has of their source.
    *
    * @param keys the columns that, with the source, say which row of the table a row given is of
-   * @param after whether a row given is after the row that the table has of its key, and takes
-   *   its place: a condition on the two, which names a column of the row of the table under
-   *   `Merge.Table` and one of the row given under `Merge.Given`. A row given whose key the
-   *   table does not have is added, whatever this says
+   * @param after whether a row given takes the place of the row that the table has of its key:
+   *   for a change, whether it is after it. A condition on the two, which names a column of the
+   *   row of the table under `Merge.Table` and one of the row given under `Merge.Given`. A row
+   *   given whose key the table does not have is added, whatever this says
    */
   final case class Merge(keys: Seq[String], after: Column) {
     require(keys.nonEmpty, "rows are merged by a key")
@@ -759,6 +948,23 @@ object BatchAppend {
           .partitionBy(partitionBy: _*)
           .option("replaceWhere", s"${EngineColumns.SourceId} = '${source.value}'")
     }
+
+    /** In place of all that the table has, with the schema of the rows. */
+    case object InPlaceOfAll extends ByWriter {
+      override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
+        writer.mode("overwrite").option("overwriteSchema", "true")
+    }
+
+    /**
+     * In place of every row of the table, which the source alone writes.
+     *
+     * @param partitionBy what the table is partitioned by
+     * @param refusal what the write is refused with where the table has a row of another source
+     */
+    final case class Whole(partitionBy: Seq[String], refusal: String) extends ByWriter {
+      override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
+        writer.mode("overwrite").partitionBy(partitionBy: _*)
+    }
   }
 
   /** How a batch came to be in a table. */
@@ -776,15 +982,27 @@ object BatchAppend {
    *   commit of its own before that of its rows, which changes the protocol of the table
    * @param changeDataTurnedOn whether this write turned change data on for a table that was
    *   there, in a commit of its own before that of its rows, which changes its protocol too
+   * @param repartitioned the partitioning that this write, an overwrite of the whole table, gave
+   *   the table in place of the one it had, in a commit of its own before that of its rows that
+   *   wrote every row again; none, where it gave it none
    */
-  final case class Appended(
+  final case class Written(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
       change: SchemaChange = SchemaChange.Unchanged,
       typeWideningTurnedOn: Boolean = false,
-      changeDataTurnedOn: Boolean = false
+      changeDataTurnedOn: Boolean = false,
+      repartitioned: Option[Repartitioned] = None
   ) extends Result
+
+  /**
+   * A table given another partitioning, by the columns of each, in their order.
+   *
+   * @param from what it was partitioned by
+   * @param to what it is partitioned by
+   */
+  final case class Repartitioned(from: Seq[String], to: Seq[String])
 
   /**
    * This write committed the batch, by a merge.
@@ -795,12 +1013,16 @@ object BatchAppend {
    *   it: not those given, of which one that is not after the row of its key changes nothing;
    *   none, if the commit does not say
    * @param change what the rows of the attempt that committed changed of the table
+   * @param rowsGiven how many rows the commit says that the merge was given: those of the shape,
+   *   and with them any that the shape read from the table itself; none, if the commit does not
+   *   say
    */
   final case class Merged(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
-      change: SchemaChange = SchemaChange.Unchanged
+      change: SchemaChange = SchemaChange.Unchanged,
+      rowsGiven: Option[Long] = None
   ) extends Result
 
   /**
@@ -809,8 +1031,27 @@ object BatchAppend {
    * @param rows computed by the write
    * @param change what they change of the table, which the commit records: the write merges into
    *   the schema of the table only where it changes it
+   * @param sourceClock the moment of the source that the rows are true of, where they are of
+   *   one, which the commit records with them (`CommitMetadata.sourceClock`)
+   * @param plan the fingerprint of the plan that the rows were made of, where the commit is to
+   *   say it: that of the staging of a batch (`CommitMetadata.plan`)
    */
-  final case class Shaped(rows: DataFrame, change: SchemaChange = SchemaChange.Unchanged)
+  final case class Shaped(
+      rows: DataFrame,
+      change: SchemaChange = SchemaChange.Unchanged,
+      sourceClock: Option[Instant] = None,
+      plan: Option[String] = None
+  )
+
+  /**
+   * This write committed the batch, by the merge of a reconciliation (ADR-0028 §8).
+   *
+   * @param version the version of the table at which the batch is
+   * @param conflicts how many times the write was made again because the table had changed
+   * @param rows how many rows the commit says that the merge changed: those that it marked,
+   *   and those that it brought back; none, if the commit does not say
+   */
+  final case class Reconciled(version: Long, conflicts: Int, rows: Option[Long]) extends Result
 
   /**
    * The table was at this batch of its sequence already, or beyond it, and nothing was written.
@@ -841,12 +1082,42 @@ object BatchAppend {
     final case class Lost(conflict: Throwable) extends Turning
   }
 
-  /** What a write turned on for its table, in commits of their own before that of its rows. */
-  final private case class Turned(typeWidening: Boolean, changeData: Boolean)
+  /**
+   * What a write turned on for its table, or changed of it, in commits of their own before that
+   * of its rows.
+   */
+  final private case class Turned(
+      typeWidening: Boolean,
+      changeData: Boolean,
+      repartitioned: Option[Repartitioned]
+  )
 
   private object Turned {
-    val Nothing: Turned = Turned(typeWidening = false, changeData = false)
+    val Nothing: Turned = Turned(typeWidening = false, changeData = false, repartitioned = None)
   }
+
+  /**
+   * What the message of the refusal that an overwrite of the whole table raises starts with
+   * (`raise_error`): the failure is then that refusal, with what it says after this.
+   */
+  private val Raised = "lakehouse-ingestion, an overwrite of the whole table: "
+
+  /** Spark's condition for an error that a query raised itself. */
+  private val UserRaised = "USER_RAISED_EXCEPTION"
+
+  /** The refusal that an overwrite of the whole table raised, in whatever Spark wrapped it. */
+  private def raisedBy(failure: Throwable): Option[String] =
+    Iterator
+      .iterate(failure)(_.getCause)
+      .takeWhile(_ != null)
+      .take(MaxCauses)
+      .collectFirst {
+        case spark: SparkThrowable if spark.getCondition == UserRaised =>
+          Option(spark.getMessageParameters).flatMap(p => Option(p.get("errorMessage")))
+      }
+      .flatten
+      .filter(_.startsWith(Raised))
+      .map(_.stripPrefix(Raised))
 
   /**
    * Whether the LogStore refused a commit of a write for its base (ADR-0026), in whatever Delta

@@ -34,7 +34,7 @@ import org.scalatest.matchers.should.Matchers
  *
  * These are characterisation tests, as those of `DeltaSchemaContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is made as the engine makes one of Bronze, by
- * an append, and is appended to as `BatchAppend` appends, by a write of a `DataFrame`. What a
+ * an append, and is appended to as `BatchWrite` appends, by a write of a `DataFrame`. What a
  * range that crosses a widening of a type gives is in `DeltaSchemaContractSpec`. An upgrade that
  * changes one of these facts fails here, with the name of the assumption that it breaks
  * (ADR-0014, upgrade procedure).

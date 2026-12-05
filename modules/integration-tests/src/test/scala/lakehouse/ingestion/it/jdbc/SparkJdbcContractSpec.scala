@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, LocalSparkSuite}
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
@@ -25,7 +26,8 @@ import org.scalatest.time.{Millis, Seconds, Span}
 
 /**
  * What Spark 4.1's JDBC source and the PostgreSQL driver do with a read of a table: the facts
- * that the JDBC connector is built on (discovery §17, P6).
+ * that the JDBC connector is built on (discovery §17, P6), and how often a `MERGE` of Delta
+ * asks the server for the rows of a read that it is given (P10.9).
  *
  * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are. No code
  * of the engine is in them. Each pins a behaviour that the connector relies on, or one that it
@@ -410,6 +412,89 @@ final class SparkJdbcContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A MERGE of rows made of a read
+  // ---------------------------------------------------------------------------------------------
+
+  test("a MERGE of rows made of a read reads them twice, unless Delta keeps them, as it does") {
+    val read = Portal -> """SELECT "id" FROM many  WHERE ("id" IS NOT NULL)"""
+    // Left to itself, and told to keep them always, Delta keeps the rows that a MERGE is given
+    // before it reads them: the server is asked once. Told to keep none, the MERGE reads them
+    // for the rows that they match and again for what it writes, and the server is asked twice:
+    // two reads of a table that others write, which need not say the same.
+    Seq("auto" -> Seq(read), "all" -> Seq(read), "none" -> Seq(read, read)).foreach {
+      case (kept, asked) =>
+        withClue(s"with $MaterializeSource = $kept: ") {
+          spark.conf.set(MaterializeSource, kept)
+          try {
+            val path = tablePath(s"missing-$kept")
+            val keys = jdbc("many", "fetchsize" -> "20").select("id")
+            val since = logMark()
+            markMissing(path, keys)
+
+            goneOf(path) shouldBe Seq(11, 12)
+            afterAllOf(since)
+            statementsSince(since, "many").map(s => (s.kind, s.sql)) shouldBe asked
+          } finally spark.conf.unset(MaterializeSource)
+        }
+    }
+  }
+
+  test("rows of a read that Spark keeps are asked for once, whatever is then made of them") {
+    val path = tablePath("missing-kept")
+    val since = logMark()
+    val keys = jdbc("many", "fetchsize" -> "20").select("id").localCheckpoint(eager = true)
+    afterAllOf(since)
+    statementsSince(since, "many").map(s => (s.kind, s.sql)) shouldBe Seq(
+      Run -> "SELECT * FROM many WHERE 1=0",
+      Portal -> """SELECT "id" FROM many"""
+    )
+
+    // The MERGE, and a second one of the same rows, ask the server nothing.
+    val kept = logMark()
+    markMissing(path, keys)
+    goneOf(path) shouldBe Seq(11, 12)
+    markMissing(path, keys)
+    afterAllOf(kept)
+    statementsSince(kept, "many") shouldBe empty
+  }
+
+  /**
+   * A table of Delta with the ids 8 to 12, and a `MERGE` into it of its rows whose id is not
+   * among `keys`, marked: rows that are read from the table by what the `MERGE` is given, and
+   * that are what they are by a read of the server.
+   */
+  private def markMissing(path: String, keys: DataFrame): Unit = {
+    val session = spark
+    import session.implicits._
+    if (!DeltaTable.isDeltaTable(spark, path))
+      (8 to 12).map(id => (id, false)).toDF("id", "gone").write.format("delta").save(path)
+    val table = spark.read.format("delta").load(path)
+    val missing = table
+      .join(keys, table("id") === keys("id"), "left_anti")
+      .withColumn("gone", lit(true))
+    DeltaTable
+      .forPath(spark, path)
+      .as("t")
+      .merge(missing.as("s"), "t.id = s.id")
+      .whenMatched()
+      .updateAll()
+      .execute(): Unit
+  }
+
+  private def goneOf(path: String): Seq[Int] =
+    ids(spark.read.format("delta").load(path).where(col("gone")))
+
+  /**
+   * Waits until the server has logged every statement made before this: one of another table
+   * is made now, and the log has them in the order in which they were run.
+   */
+  private def afterAllOf(mark: Int): Unit = {
+    jdbc("canary").collect(): Unit
+    eventually(statementsSince(mark, "canary").map(_.kind) should contain(Run))
+    ()
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -497,6 +582,9 @@ object SparkJdbcContractSpec {
   private val DatabaseZone = "America/New_York"
 
   private val StatementTimeout = "2s"
+
+  /** Whether a `MERGE` of Delta keeps the rows that it is given before it reads them. */
+  private val MaterializeSource = "spark.databricks.delta.merge.materializeSource"
 
   private val Injection = "'; DROP TABLE canary; --"
   private val BackslashInjection = "\\'; DROP TABLE canary; --"

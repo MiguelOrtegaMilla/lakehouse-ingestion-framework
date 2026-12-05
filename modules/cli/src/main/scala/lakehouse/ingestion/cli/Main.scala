@@ -35,6 +35,9 @@ import org.slf4j.LoggerFactory
  *    password is in no profile: the command is told where it is;
  *  - `run` runs one source into Bronze, a batch a run, as an orchestrator starts it, or into
  *    Silver, of what Bronze has of it (`--layer silver`, ADR-0028 §1; `RunCommand`);
+ *  - `reconcile-deletes` holds what Silver has of a source to the keys that the source has, and
+ *    marks deleted the rows whose keys it no longer has: a run of its own kind, which whoever
+ *    schedules the source starts as it starts `run` (ADR-0028 §8; `ReconcileDeletesCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -122,15 +125,17 @@ object Main {
        |       lakehouse-ingestion migrate --profile <file> --password <reference> [--user <role>]
        |       lakehouse-ingestion run --profile <file> --sources <directory> --source <id>
        |                               [--layer <layer>] [--max-batches <n>]
+       |       lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory>
+       |                               --source <id>
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
-       |                               [--backfill <id>]
+       |                               [--backfill <id> | --layer <layer>]
        |       lakehouse-ingestion reprocess --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |       lakehouse-ingestion reset-state --profile <file> --sources <directory>
        |                               --source <id> --reason <text>
        |                               (--watermark <moment> | --forget-watermark
-       |                                | --keep-watermark)
+       |                                | --keep-watermark | --layer silver)
        |       lakehouse-ingestion backfill --profile <file> --sources <directory>
        |                               --source <id> --backfill <id> --from <moment>
        |                               --to <moment> [--chunk <duration>] --reason <text>
@@ -156,13 +161,22 @@ object Main {
        |              what its table of Bronze has: the rows of the source are made again, one
        |              for each key, with its types and its masks. The key of the masks is read
        |              before anything else is, and no command runs both layers.
+       |  reconcile-deletes  Finds what the source of a table deleted by its keys
+       |              (deletes.strategy: key_reconciliation): reads the keys that the source
+       |              has, and nothing else, and marks deleted the rows of its table of Silver
+       |              whose keys it no longer has, as of its clock less the safety margin of
+       |              its load, and brings back those that are marked and whose keys it has.
+       |              A run of its own, under the lease of the Silver of the source, which
+       |              finishes first a batch that a run left planned. Started as run is, at the
+       |              pace that the deletes of the source need.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
        |              the source. It is a run of its own, under the lease of the source, that
        |              records who asked for it (the user of the process) and why. With
        |              --backfill, the chunk of that backfill that is planned, under its lease:
-       |              the next run of the backfill reads its window again.
+       |              the next run of the backfill reads its window again. With --layer silver,
+       |              the batch of the source in Silver that is planned, under its lease.
        |  reprocess   Reads the files of a committed batch of a source again, into the table
        |              that its configuration names now, as a batch of its own whose run says
        |              who asked and why. The files stay taken by the batch that took them.
@@ -170,7 +184,11 @@ object Main {
        |              and its configuration as it is now is the one that later runs are
        |              compared with, which lets a change through that a run refuses. The
        |              numbers of its batches go on, and the files it took stay taken. A run of
-       |              its own, as abandon-batch is.
+       |              its own, as abandon-batch is. With --layer silver, the state of the
+       |              source in Silver: its cursor is forgotten, with the fingerprint of the key
+       |              that masked its rows, and the next run into Silver makes them all again
+       |              from Bronze, under the configuration and with the key of now. The key is
+       |              not read.
        |  backfill    Reads the range (from, to] of the watermark column of a source: the rows
        |              whose watermark is from exactly are not read, and those at to are. It is
        |              read on a sequence of its own, a chunk a run, beside the regular runs of
@@ -198,9 +216,10 @@ object Main {
        |  --profile   the file of the profile, as conf/app/local.yaml
        |  --sources   the directory of the sources, one .yaml file for each, as conf/sources
        |  --source    the id of the source to run, as sales.returns
-       |  --layer     run, quarantine: the layer, one of ${Layer.All
+       |  --layer     run, quarantine, abandon-batch, reset-state: the layer, one of ${Layer.All
         .map(_.name)
-        .mkString(", ")}; bronze unless said
+        .mkString(", ")};
+       |              bronze unless said
        |  --password  where the password of that role is, and never the password itself:
        |              env:NAME or file:/run/secrets/name
        |  --user      migrate: the role that owns the schemas, $Migrator unless said;
@@ -243,7 +262,8 @@ object Main {
        |
        |exit codes: 0 the configuration is valid, the schemas are at their version, the run
        |              ended well (a batch committed, nothing new, or a source that is
-       |              disabled), the backfill ended well (chunks committed, or it is
+       |              disabled), the deletes were reconciled, or Silver has nothing of the
+       |              source to reconcile, the backfill ended well (chunks committed, or it is
        |              complete), the batch was given up or reprocessed, the state was reset,
        |              the table was maintained, or what was asked of a quarantine was shown,
        |              were it nothing;
@@ -256,7 +276,8 @@ object Main {
        |              reason that running again does not mend, the batch was not given up:
        |              none is planned, another is, or its table has it, or the backfill named
        |              is not there, or the state was not reset: a batch is planned, the source
-       |              has no state, or no such watermark, or the batch was not reprocessed: it
+       |              has no state, or no such watermark, or the source has no table of Silver
+       |              that an action of --layer silver is on, or the batch was not reprocessed: it
        |              was not committed, read no files, or another is planned, or the backfill
        |              was refused: its source reads no range, it has no chunk, to has not
        |              settled, its id has another range or chunk, or its configuration changed
@@ -268,8 +289,9 @@ object Main {
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
        |              has it whole;
-       |            128 + n run or backfill was stopped by the signal n before its first run:
-       |              nothing was run. One stopped after a run ends in the code of its last""".stripMargin
+       |            128 + n run, reconcile-deletes or backfill was stopped by the signal n before
+       |              its first run: nothing was run. One stopped after a run ends in the code
+       |              of its last""".stripMargin
 
   def main(args: Array[String]): Unit =
     sys.exit(run(args.toSeq, System.out, System.err, sys.env.get, Stop.onSignals(System.err)))
@@ -286,9 +308,10 @@ object Main {
    * @param hooks what a run of the engine does at its fault points: nothing, but in the launcher
    *   of the tests that holds a process at one to kill it (P7.10). No argument of a command line
    *   sets them, and `main` gives none
-   * @param waits how long a writer of the LogStore waits at each of its points: none, but in the
-   *   launcher of the tests that holds a process inside a commit to kill it there (P7.10). Only
-   *   code gives them: a profile or a setting of Spark from outside that gives one is refused
+   * @param waits how long a writer of the LogStore waits at each of its points, in the commits
+   *   of one table: none, but in the launcher of the tests that holds a process inside a commit
+   *   to kill it there (P7.10). Only code gives them: a profile or a setting of Spark from
+   *   outside that gives one is refused
    */
   def run(
       args: Seq[String],
@@ -371,12 +394,32 @@ object Main {
           )
         case Left(problem) => usage(problem, err)
       }
+    case "reconcile-deletes" :: options =>
+      val asked = for {
+        found <- parse(options, Set("--profile", "--sources", "--source"))
+        source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+      } yield (found("--profile"), found("--sources"), source)
+      asked match {
+        case Right((profile, sources, source)) =>
+          ReconcileDeletesCommand.run(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            hooks,
+            waits
+          )
+        case Left(problem) => usage(problem, err)
+      }
     case "abandon-batch" :: options =>
       val asked = for {
         found <- parse(
           options,
           Set("--profile", "--sources", "--source", "--batch", "--reason"),
-          optional = Set("--backfill")
+          optional = Set("--backfill", "--layer")
         )
         source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
         batch <- batchOf(found("--batch"))
@@ -389,10 +432,17 @@ object Main {
               .left
               .map(reason => s"--backfill '${shown(text)}' $reason")
         }
+        layer <- layerOf(found.get("--layer"))
+        _ <- Either.cond(
+          backfill.isEmpty || layer == Layer.Bronze,
+          (),
+          "--backfill and --layer silver are given: a backfill is a sequence of Bronze, and " +
+            "Silver has none"
+        )
         request <- OperatorRequest.of(operator, found("--reason"))
-      } yield (found("--profile"), found("--sources"), source, batch, backfill, request)
+      } yield (found("--profile"), found("--sources"), source, batch, backfill, layer, request)
       asked match {
-        case Right((profile, sources, source, batch, backfill, request)) =>
+        case Right((profile, sources, source, batch, backfill, layer, request)) =>
           AbandonBatchCommand.run(
             Paths.get(profile),
             Paths.get(sources),
@@ -402,7 +452,8 @@ object Main {
             SecretResolver(environment),
             out,
             err,
-            backfill
+            backfill,
+            layer
           )
         case Left(problem) => usage(problem, err)
       }
@@ -435,31 +486,45 @@ object Main {
         found <- parse(
           options,
           Set("--profile", "--sources", "--source", "--reason"),
-          optional = Set("--watermark"),
+          optional = Set("--watermark", "--layer"),
           flags = modes - "--watermark"
         )
         source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
-        to <- modes.filter(found.contains).toSeq.sorted match {
-          case Seq("--watermark") =>
-            Timestamps
-              .parse(found("--watermark"))
-              .map(WatermarkReset.At(_))
-              .left
-              .map(reason => s"--watermark '${shown(found("--watermark"))}' $reason")
-          case Seq("--forget-watermark") => Right(WatermarkReset.Forget)
-          case Seq("--keep-watermark") => Right(WatermarkReset.Keep)
-          case Seq() => Left(s"one of ${modes.toSeq.sorted.mkString(", ")} must be given")
-          case more => Left(s"${more.mkString(" and ")} are given: one of them is")
+        layer <- layerOf(found.get("--layer"))
+        named = modes.filter(found.contains).toSeq.sorted
+        reset <- layer match {
+          // The state of Silver is a cursor, which a reset forgets: it has no watermark.
+          case Layer.Silver =>
+            Either.cond(
+              named.isEmpty,
+              ResetStateCommand.Reset.OfSilver,
+              s"${named.mkString(" and ")} ${if (named.size == 1) "is" else "are"} given with " +
+                "--layer silver: the state of Silver is a cursor, which a reset forgets, and it " +
+                "has no watermark"
+            )
+          case Layer.Bronze =>
+            (named match {
+              case Seq("--watermark") =>
+                Timestamps
+                  .parse(found("--watermark"))
+                  .map(WatermarkReset.At(_))
+                  .left
+                  .map(reason => s"--watermark '${shown(found("--watermark"))}' $reason")
+              case Seq("--forget-watermark") => Right(WatermarkReset.Forget)
+              case Seq("--keep-watermark") => Right(WatermarkReset.Keep)
+              case Seq() => Left(s"one of ${modes.toSeq.sorted.mkString(", ")} must be given")
+              case more => Left(s"${more.mkString(" and ")} are given: one of them is")
+            }).map(ResetStateCommand.Reset.OfBronze(_))
         }
         request <- OperatorRequest.of(operator, found("--reason"))
-      } yield (found("--profile"), found("--sources"), source, to, request)
+      } yield (found("--profile"), found("--sources"), source, reset, request)
       asked match {
-        case Right((profile, sources, source, to, request)) =>
+        case Right((profile, sources, source, reset, request)) =>
           ResetStateCommand.run(
             Paths.get(profile),
             Paths.get(sources),
             source,
-            to,
+            reset,
             request,
             SecretResolver(environment),
             out,

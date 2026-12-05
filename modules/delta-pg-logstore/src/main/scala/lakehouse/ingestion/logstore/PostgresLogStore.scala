@@ -36,7 +36,8 @@ import org.slf4j.LoggerFactory
  * JVM's shared coordination store; a wrong setting fails that commit, not the constructor.
  *
  * '''Fault hooks.''' The one thing the constructor does say, at WARN and every time, is which
- * fault hooks the configuration turns on. They are for tests, and slow every commit down.
+ * fault hooks the configuration turns on. They are for tests, and slow every commit down, or
+ * every commit of the one table that the configuration keeps them to.
  *
  * '''Attribution.''' A commit written inside a `CommitContext` records the run it is for in
  * its entry, next to the instance that wrote it, and tells the context of each version it
@@ -213,21 +214,27 @@ object PostgresLogStore {
   }
 
   /**
-   * Says which fault hooks `conf` turns on, one warning for each. A setting that cannot be read
-   * is announced too, and fails the first commit, not the creation of the LogStore.
+   * Says which fault hooks `conf` turns on, one warning for each, and the table whose commits
+   * alone they are of, as `conf` names it, if it names one. A setting that cannot be read is
+   * announced too, and fails the first commit, not the creation of the LogStore; a table that
+   * cannot be one is found by the first commit, which it fails.
    */
   private def warnOfConfiguredFaults(conf: Configuration): Unit =
-    try
+    try {
+      val commits = FaultHooks.tableNamedIn(conf).fold("every commit") { table =>
+        s"every commit of the table at $table (${FaultHooks.TableKey})"
+      }
       FaultHooks.delaysIn(conf).foreach { case (point, millis) =>
         logger.warn(
-          "Fault hook on by configuration: every commit waits {} ms at {} ({}). " +
+          "Fault hook on by configuration: {} waits {} ms at {} ({}). " +
             "Fault hooks are for tests only.",
+          commits,
           millis,
           point.key,
           FaultHooks.delayKey(point)
         )
       }
-    catch {
+    } catch {
       case e: IOException =>
         logger.warn(
           "A fault hook setting cannot be used, and every commit will fail on it: {}",

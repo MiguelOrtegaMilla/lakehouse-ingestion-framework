@@ -20,6 +20,7 @@ import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.connector.{
   ConnectorRegistry,
   PlanContext,
+  PlanOfAnotherKindException,
   Progress,
   RangePlanner,
   ReadContext,
@@ -38,7 +39,7 @@ import lakehouse.ingestion.engine.control.{
   ProcessedFiles,
   SourceStates
 }
-import lakehouse.ingestion.engine.delta.{BatchAppend, DeltaTableTransactions, Lake, SchemaChange}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, SchemaChange}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
@@ -89,6 +90,13 @@ import org.slf4j.LoggerFactory
  *  - ''What is compared with is the configuration of the run that last advanced the state'',
  *    and not that of the last run, which may be one that was refused for this very change. A
  *    source that has committed nothing has nothing to break.
+ *  - ''A batch that a run left planned is finished under the configuration that it was planned
+ *    under'', by the same changes of each layer, against the configuration of the run that
+ *    planned it. It is what holds the first batch of a source, which has no state to be
+ *    compared with: what it set apart, and what was kept or written of its rows, are of the
+ *    configuration of its plan. The run says each change and the ways on: that configuration
+ *    again, or, for a batch whose rows are not in its table, giving it up (`abandon-batch`),
+ *    so that the next is planned under the configuration of now.
  *  - ''Only what Bronze cannot follow.'' A key, or the table of Silver and its partitioning,
  *    change nothing of what was ingested: they are for a run into Silver to refuse (P10).
  *  - ''Nothing lets such a change through yet'': the way on is the configuration that the
@@ -98,7 +106,10 @@ import org.slf4j.LoggerFactory
  * and no record. Its files are recorded as taken by the commit, and no table is made nor given
  * a version: a table is made by the first batch that has rows, with the columns of its source.
  * A table made from an empty batch would have the columns of the engine alone, and the next
- * batch could not be appended to it.
+ * batch could not be appended to it. But for a batch that reads its source whole, a snapshot of
+ * a table: with no rows it is a commit of its transaction alone, to a table that is there, which
+ * says to Silver that the source had none (ADR-0028 §8). And a batch of Silver is a commit of its
+ * table whatever it has (ADR-0028 §6).
  *
  * '''Rows that are read from their source each time are gone over once'''
  * (`ReadResult.OnePass`): a table of a database. They are not counted before they are written,
@@ -258,6 +269,10 @@ final class IngestionService(
    * @param horizon as for a run into Bronze
    */
   def run(sequence: LayerSequence, config: ConfigVersion, horizon: Option[Json]): Outcome = {
+    require(
+      sequence.kind == RunKind.Regular,
+      s"what plans the batches of a run of the kind ${sequence.kind} is not run as a regular one"
+    )
     val source = sequence.source
     val start = RunStart(
       RunId.generate(),
@@ -270,6 +285,42 @@ final class IngestionService(
     )
 
     held(start, sequence, config, horizon)(_.run())
+  }
+
+  /**
+   * Reconciles once the deletes of the source of `sequence` (ADR-0028 §8), by a run of the kind
+   * `reconcile` on the regular sequence of the source in its layer, under its lease, so that no
+   * batch of the source is written beside it: one batch, which holds the rows that the layer
+   * has of the source to the keys that the source has, and leaves the state of the sequence
+   * where it was. It is no action of an operator: whoever schedules the source runs it.
+   *
+   * A batch that a run left planned is finished first, as a run of the source finishes it, and
+   * this run then plans none: the next one reconciles. A reconciliation that a run left planned
+   * and not written reads its keys again, at the clock of then. A sequence with no state has
+   * nothing to reconcile, and the run ends well with no batch.
+   *
+   * It is refused, as a permanent failure with nothing planned, for what a run of the source is
+   * refused for, for a source whose deletes are not found by its keys, and for one whose
+   * connector reads none.
+   *
+   * @param sequence what plans a reconciliation, reads the keys of the source and writes what
+   *   they say (`LayerSequence.kind`)
+   */
+  def reconcile(sequence: LayerSequence, config: ConfigVersion): Outcome = {
+    require(
+      sequence.kind == RunKind.Reconcile,
+      s"what plans the batches of a run of the kind ${sequence.kind} plans no reconciliation"
+    )
+    val start = RunStart(
+      RunId.generate(),
+      sequence.source.id,
+      sequence.layer,
+      RunKind.Reconcile,
+      Application.instance,
+      Application.version,
+      config.hash
+    )
+    held(start, sequence, config, None)(_.run())
   }
 
   /**
@@ -881,6 +932,8 @@ final class IngestionService(
 
     /** Plans the next batch of the source, and ingests it. */
     private def planNext(): Outcome = {
+      // No batch is planned: nothing that one kept of its rows is of a batch any more.
+      sequence.beforeItsPlan(asItsRun)
       val state = database.run(SourceStates.find(_, source.id, start.layer))
       val context = PlanContext(clock.instant(), state.flatMap(_.watermark), leased, horizon)
       bound.plan(context) match {
@@ -914,7 +967,10 @@ final class IngestionService(
             "the lake of the profile) and run it again"
         )
       }
-      Recovery.of(Some(left), table, tables) match {
+      val found = Recovery.of(Some(left), table, tables)
+      // Before the batch is committed as it is written, or anything of it is read.
+      heldToItsPlan(left, written = found.isInstanceOf[Recovery.RollForward])
+      found match {
         case Recovery.RollForward(batch) =>
           log.info(
             s"the run ${start.id} found ${batch.id}, which the run ${batch.plannedBy} planned, " +
@@ -928,6 +984,86 @@ final class IngestionService(
           )
           ingest(left)
       }
+    }
+
+    /**
+     * Refuses a configuration that changed since the batch that a run left planned was planned,
+     * in a way that its layer cannot follow: the changes that `heldToWhatWasIngested` refuses,
+     * against the configuration of the run that planned the batch.
+     *
+     * That one holds a run to what its source has committed, and a source that has committed
+     * nothing in its layer has nothing there to be held to: its first batch, left planned, was
+     * finished under whatever configuration the next run came with. The records that it had set
+     * apart were then of one configuration and its rows of another, where its rows are made
+     * again; and where they were kept, or written already, they were of the one and the state
+     * that their commit advances of the other, which no later run could tell.
+     *
+     * A batch that this run planned itself, at an attempt before this one, is under its own.
+     *
+     * @param written whether the rows of the batch are in its table, which says the ways on: a
+     *   batch that is written is committed, and no operator gives it up
+     * @throws RunFailedException a permanent failure, with each such change and the ways on:
+     *   the configuration of before, and giving the batch up where it is not written. Nothing
+     *   was read or written
+     */
+    private def heldToItsPlan(left: PlannedBatch, written: Boolean): Unit =
+      if (left.plannedBy != start.id) {
+        val planned = database.run(ConfigSnapshots.ofRun(_, left.plannedBy)).getOrElse {
+          throw new IllegalStateException(
+            s"the run ${left.plannedBy}, which planned the batch ${left.id}, is not in the " +
+              "control plane with its configuration"
+          )
+        }
+        val broken =
+          if (planned.hash == config.hash) Vector.empty
+          else
+            ConfigVersion.breakingChanges(planned.content, config).filter(sequence.cannotFollow)
+        if (broken.nonEmpty) {
+          val before = "give the source the configuration that the batch was planned under, " +
+            s"which is in control.config_snapshot under the hash ${planned.hash}, and run it again"
+          val waysOn =
+            if (written)
+              s"Its rows are in ${table.uri} already, and a batch whose rows are written is " +
+                s"committed, never given up: the one way on is to $before, which commits the " +
+                "batch with nothing read. The change is then one that what was ingested " +
+                s"cannot follow${sequence.otherWayOn}"
+            else
+              s"There are two ways on. To finish the batch as it was planned, $before. To " +
+                "make its rows again under the configuration of now, give the batch up and " +
+                "run the source again, each with the --profile and the --sources of this " +
+                s"command: ${givingUp(left)}, and then $again. The batch after it reads again what " +
+                "this one would have read; the records that this one set apart stay in the " +
+                "quarantine as those of a batch that was given up, which the command " +
+                "quarantine leaves out"
+          throw RunFailedException.permanent(
+            s"the configuration of ${source.id} changed since the run ${left.plannedBy} " +
+              s"planned the batch ${left.id}, in a way that the batch cannot follow: " +
+              s"${broken.map(_.change).mkString("; ")}. A batch is finished under the " +
+              "configuration that it was planned under: what it set apart and what was kept " +
+              "or written of its rows were made under that one, and its commit would say " +
+              "that the source was ingested under this one. Nothing was read or written, " +
+              s"and the batch is as it was. $waysOn"
+          )
+        }
+      }
+
+    /** The option that names the sequence of this run, to a command that takes a batch of it. */
+    private def ofItsSequence: String =
+      start.backfill.fold(start.layer match {
+        case Layer.Bronze => ""
+        case Layer.Silver => " --layer silver"
+      })(id => s" --backfill $id")
+
+    /** The command that gives `batch` up, but for where its profile and its sources are. */
+    private def givingUp(batch: PlannedBatch): String =
+      s"abandon-batch --source ${source.id} --batch ${batch.id.seq} --reason <text>$ofItsSequence"
+
+    /** The command of this run, but for where its profile and its sources are. */
+    private def again: String = start.kind match {
+      case RunKind.Backfill =>
+        s"backfill --source ${source.id}$ofItsSequence, with the range that it was created with"
+      case RunKind.Reconcile => s"reconcile-deletes --source ${source.id}"
+      case _ => s"run --source ${source.id}$ofItsSequence"
     }
 
     /**
@@ -947,6 +1083,8 @@ final class IngestionService(
       // This run read nothing, which it knows. What the batch wrote, and what of it was
       // rejected, were counted by the run that did, if it got to say so: not by this one.
       val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
+      // And what the run that wrote it kept of its rows, and did not get to let go.
+      sequence.afterItsRows(asItsRun)
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
@@ -960,7 +1098,9 @@ final class IngestionService(
           retried.into(read),
           progress.files,
           last,
-          progress.inputs
+          progress.inputs,
+          // What the run that wrote a reconciliation was told the time was, as its commit says.
+          tables.commit(table, batch.id).flatMap(_.sourceClock)
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}, rolled forward${completed(last)}")
@@ -1004,13 +1144,15 @@ final class IngestionService(
       val context = ReadContext(
         spark,
         verify = () => leased.verify(),
-        pause = wait => retried.pause(wait, leased.lost.isEmpty && !leased.ending): Unit
+        pause = wait => retried.pause(wait, leased.lost.isEmpty && !leased.ending): Unit,
+        batch = Some(ReadContext.Batch(start.id, batch.id, commits))
       )
       val read =
         try Right(bound.read(batch.plan, context))
         catch {
           case changed: SourceChangedException => Left(changed)
           case cannot: UnreadableFilesException => Left(cannot)
+          case another: PlanOfAnotherKindException => Left(another)
         }
       read match {
         case Left(failed) =>
@@ -1023,6 +1165,7 @@ final class IngestionService(
           failed match {
             case changed: SourceChangedException => giveUp(batch, changed)
             case cannot: UnreadableFilesException => skip(batch, progress, cannot)
+            case another: PlanOfAnotherKindException => leave(batch, another)
             case other => throw other
           }
         case Right(kept: ReadResult.Kept) => finish(batch, progress, kept)
@@ -1045,19 +1188,15 @@ final class IngestionService(
       // The probe is a job of Spark, and a statement at the source: neither is for a run that
       // has lost its lease.
       leased.verify()
-      // One row of it is taken. A batch with none writes nothing, and its table is not touched.
+      // One row of it is taken. A batch with none leaves in its table what its sequence says,
+      // and the source is not asked again.
       val some = overItsRows(read.probe.head(1).nonEmpty)
       hooks.at(FaultPoint.AfterCounts, batch)
 
-      val data = Option.when(some) {
-        leased.verify()
+      val data =
         // The one pass over the rows. Nothing was counted, so the commit is held to nothing.
-        val written = this.written(table, batch, counted = None) {
-          overItsRows(sequence.write(rowsOf(batch, readAt, read)))
-        }
-        hooks.at(sequence.afterItsCommit, batch)
-        written
-      }
+        if (some) Some(writeOf(batch, counted = None)(sequence.write(rowsOf(batch, readAt, read))))
+        else ofNoRows(batch, readAt, read)
 
       // Rows of such a source are never records to parse: none of them is rejected.
       val known = RunCounts(rowsRejected = Some(0L), bytesRead = progress.bytes)
@@ -1098,6 +1237,10 @@ final class IngestionService(
         case NonFatal(failed) => throw bound.failure(failed).getOrElse(failed)
       }
 
+    /** This run, for what its sequence does of its own beside its batches. */
+    private def asItsRun: LayerSequence.Run =
+      LayerSequence.Run(spark, commits, () => leased.verify())
+
     /**
      * The commit of a batch that is written: step 7.
      *
@@ -1110,9 +1253,16 @@ final class IngestionService(
         progress: Progress,
         outputs: Vector[BatchOutput],
         written: RunCounts,
-        data: Option[Written]
+        data: Option[Written],
+        asOf: Option[Instant] = None
     ): Outcome = {
       val readByThisRun = data.forall(_.byThisRun)
+      // What the source said the time was before the keys of a reconciliation were read: as this
+      // run was told, for a batch that it wrote; as the commit of the batch says, for one that
+      // another writer of the sequence wrote from keys of its own.
+      val sourceClock =
+        if (readByThisRun) asOf
+        else asOf.flatMap(_ => tables.commit(table, batch.id).flatMap(_.sourceClock))
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
       // As in `rollForward`: the counts are made for each time the commit is, and once it is.
@@ -1124,7 +1274,8 @@ final class IngestionService(
           retried.into(written),
           progress.files,
           last,
-          progress.inputs
+          progress.inputs,
+          sourceClock
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}${completed(last)}")
@@ -1196,16 +1347,17 @@ final class IngestionService(
       if (source.quality.exceededBy(rejected = unparsed, read = ofTheRead.read))
         tooManyRejected(batch, withWrites(counted, apart.toSeq))
       else {
-        // A batch with no rows writes nothing to Bronze, and its table is not touched. One of
-        // Silver is a commit of its table whatever it has (`LayerSequence.writesNoRows`).
-        val data = Option.when(rows > 0 || sequence.writesNoRows) {
-          leased.verify()
-          val written = this.written(table, batch, counted = Some(rows)) {
-            overItsRows(sequence.write(rowsOf(batch, readAt, read)))
-          }
-          hooks.at(sequence.afterItsCommit, batch)
-          written
-        }
+        val data =
+          if (rows > 0)
+            Some(writeOf(batch, counted = Some(rows))(sequence.write(rowsOf(batch, readAt, read))))
+          else ofNoRows(batch, readAt, read)
+        // The rows are in their table: what the sequence kept of them while it wrote is let
+        // go, under the lease, before the batch is committed. A run that dies from here on
+        // leaves a batch that its table has, which is committed with nothing read. The lease
+        // is not asked for here: a sequence that deletes what it kept asks, and one that kept
+        // nothing leaves the batch to its commit, which a run whose count ran out still makes
+        // if the control plane has its lease as its own.
+        overItsRows(sequence.afterItsRows(asItsRun))
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))
@@ -1216,9 +1368,41 @@ final class IngestionService(
           counted.copy(rowsWritten = data.fold(Option(0L))(_.rows)),
           apart.toSeq ++ data
         )
-        commit(batch, progress, outputs, counts, data)
+        commit(batch, progress, outputs, counts, data, read.asOf)
       }
     }
+
+    /**
+     * Writes a batch to the table of its sequence, once the lease is looked at a last time.
+     *
+     * @param counted as for `written`
+     */
+    private def writeOf(batch: PlannedBatch, counted: Option[Long])(
+        write: => BatchWrite.Result
+    ): Written = {
+      leased.verify()
+      val done = this.written(table, batch, counted)(overItsRows(write))
+      hooks.at(sequence.afterItsCommit, batch)
+      done
+    }
+
+    /**
+     * What a batch with no rows leaves in the table of its sequence (`LayerSequence.writesNoRows`):
+     * a batch of Silver is a commit of its table whatever it has (ADR-0028 §6), and in Bronze a
+     * snapshot of its source whole, with no row, is a commit of its transaction alone, to a table
+     * that is there (ADR-0028 §8). Any other leaves the table as it is, and none is made of it.
+     */
+    private def ofNoRows(batch: PlannedBatch, readAt: Instant, read: ReadResult): Option[Written] =
+      Option
+        .when(sequence.writesNoRows(batch.plan)) {
+          leased.verify()
+          overItsRows(sequence.writeNoRows(rowsOf(batch, readAt, read))).map { result =>
+            val done = this.written(table, batch, counted = Some(0L))(result)
+            hooks.at(sequence.afterItsCommit, batch)
+            done
+          }
+        }
+        .flatten
 
     /** The rows of a batch as the write of its sequence is given them, with what it writes by. */
     private def rowsOf(batch: PlannedBatch, readAt: Instant, read: ReadResult): LayerSequence.Rows =
@@ -1241,7 +1425,7 @@ final class IngestionService(
      *   did: the commit is held to it, and a difference is said
      */
     private def written(to: TableLocation, batch: PlannedBatch, counted: Option[Long])(
-        write: => BatchAppend.Result
+        write: => BatchWrite.Result
     ): Written = {
       // What the rows changed of the table, as their commit records it (ADR-0025 §11).
       def recorded(change: SchemaChange, version: Long): Unit =
@@ -1251,7 +1435,15 @@ final class IngestionService(
               s"changed of the table: ${change.summary}"
           )
       write match {
-        case BatchAppend.Appended(version, conflicts, rows, change, widening, changeData) =>
+        case BatchWrite.Written(
+              version,
+              conflicts,
+              rows,
+              change,
+              widening,
+              changeData,
+              repartitioned
+            ) =>
           recorded(change, version)
           rows match {
             case None =>
@@ -1274,13 +1466,15 @@ final class IngestionService(
             byThisRun = true,
             conflicts,
             rows,
-            Outcome.TableChanged(change, widening, changeData)
+            Outcome.TableChanged(change, widening, changeData, repartitioned)
           )
         // The changes of a batch, merged into the rows that the table has (ADR-0028 §4): what the
         // commit counts is the rows that it added or changed, and a change that is not after the
         // row of its key is none of them. The run counted the changes, and the commit is not held
-        // to that count.
-        case BatchAppend.Merged(version, conflicts, rows, change) =>
+        // to that count. A merge is given, besides the changes, the rows of the table that the
+        // last snapshot of a full load does not have, which it reads and marks (ADR-0028 §8):
+        // they are the rows that the commit says it was given and the run did not count.
+        case BatchWrite.Merged(version, conflicts, rows, change, rowsGiven) =>
           recorded(change, version)
           rows match {
             case None =>
@@ -1290,12 +1484,24 @@ final class IngestionService(
                   "not known. A session of the engine has Delta say it"
               )
             case Some(said) =>
-              counted.filter(_ != said).foreach { changes =>
+              val marked = for {
+                all <- rowsGiven
+                changes <- counted
+              } yield all - changes
+              marked.filter(_ > 0).foreach { gone =>
                 log.info(
-                  s"of the $changes changes of ${batch.id}, the commit at version $version of " +
-                    s"${to.uri} added or changed $said rows: the others are not after the row " +
-                    "that the table has of their key, and changed nothing"
+                  s"the merge of ${batch.id} into ${to.uri} marked deleted $gone rows that the " +
+                    "table had of the source as there, and that the last snapshot of the source " +
+                    "in Bronze does not have"
                 )
+              }
+              counted.map(_ + marked.filter(_ > 0).getOrElse(0L)).filter(_ != said).foreach {
+                changes =>
+                  log.info(
+                    s"of the $changes changes of ${batch.id}, the commit at version $version of " +
+                      s"${to.uri} added or changed $said rows: the others are not after the " +
+                      "row that the table has of their key, and changed nothing"
+                  )
               }
           }
           Written(
@@ -1305,8 +1511,19 @@ final class IngestionService(
             rows,
             Outcome.TableChanged(change, typeWideningTurnedOn = false)
           )
+        // The merge of a reconciliation (ADR-0028 §8): what its commit counts is the rows that
+        // it marked or brought back, which the write said before it made it. The run counted
+        // the keys that it read, and the commit is not held to that count.
+        case BatchWrite.Reconciled(version, conflicts, rows) =>
+          if (rows.isEmpty)
+            log.warn(
+              s"the commit of ${batch.id} at version $version of ${to.uri} does not say how " +
+                "many rows it marked or brought back, and what the run wrote there is recorded " +
+                "as not known. A session of the engine has Delta say it"
+            )
+          Written(Some(version), byThisRun = true, conflicts, rows)
         // A run before this one wrote it: the quarantine of a batch that is run again.
-        case BatchAppend.AlreadyThere(version) =>
+        case BatchWrite.AlreadyThere(version) =>
           if (version.isEmpty)
             log.warn(
               s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
@@ -1375,6 +1592,34 @@ final class IngestionService(
           )
           if (leased.abandon(batch.id, changed.summary, Some(changedDetail(changed)), end))
             Outcome.GivenUp(start.id, batch.id, changed.summary)
+          else fenced(start, "another run holds it")
+      }
+
+    /**
+     * Gives up a batch whose plan is not this run's to read, if its table does not have it: the
+     * reconciliation that a run left planned, found by a run of the source into Silver, which
+     * reads nothing of the source itself (ADR-0028 §8). The run succeeds: nothing is wrong with
+     * the source or with it, and the next run plans what this one is for. A reconciliation names
+     * nothing that the next one does not read anew.
+     */
+    private def leave(batch: PlannedBatch, another: PlanOfAnotherKindException): Outcome =
+      Recovery.of(Some(batch), table, tables) match {
+        case Recovery.RollForward(_) =>
+          throw new IllegalStateException(
+            s"the plan of ${batch.id} is not this run's to read, and the table at ${table.uri} " +
+              "has the batch: another writer of this sequence wrote it. Nothing was given up, " +
+              "and nothing was changed: the run after this one recovers the batch as the table " +
+              s"says. Why it is not read: ${another.summary}"
+          )
+        case _ =>
+          log.warn(
+            s"${batch.id} was given up, with nothing of it written, and the next run plans " +
+              s"anew: ${another.summary}"
+          )
+          // Made for each time the transaction is, with the retries made by then.
+          def end = RunEnd.Succeeded(retried.into(RunCounts(rowsWritten = Some(0L))))
+          if (leased.abandon(batch.id, another.summary, None, end))
+            Outcome.LeftToItsKind(start.id, batch.id, another.summary)
           else fenced(start, "another run holds it")
       }
 
@@ -1480,15 +1725,19 @@ object IngestionService {
      * changed of the schema, and what of the read went elsewhere, as the commit of the rows
      * records it (`SchemaChange`); and whether it turned type widening on for the table, or
      * change data, for the Silver of its source (ADR-0028 §2), each in a commit of its own,
-     * which changes the protocol of the table. Nothing, for a batch with no rows, and for one
-     * that another writer of its sequence wrote, whose change was that writer's to make.
+     * which changes the protocol of the table; and the partitioning that the rebuild of a table
+     * of Silver that one source writes gave it, in a commit of its own that wrote every row of
+     * it again (ADR-0028 §9). Nothing, for a batch with no rows, and for one that another writer
+     * of its sequence wrote, whose change was that writer's to make.
      */
     final case class TableChanged(
         schema: SchemaChange,
         typeWideningTurnedOn: Boolean,
-        changeDataTurnedOn: Boolean = false
+        changeDataTurnedOn: Boolean = false,
+        repartitioned: Option[BatchWrite.Repartitioned] = None
     ) {
-      def isEmpty: Boolean = schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn
+      def isEmpty: Boolean =
+        schema.isEmpty && !typeWideningTurnedOn && !changeDataTurnedOn && repartitioned.isEmpty
     }
 
     object TableChanged {
@@ -1555,6 +1804,13 @@ object IngestionService {
         batch: BatchId,
         skipped: Seq[UnreadableFilesException.Unreadable]
     ) extends Outcome
+
+    /**
+     * The batch that a run before this one left planned is not this run's to read, and was
+     * given up with nothing of it written: a reconciliation, found by a run of the source into
+     * Silver (ADR-0028 §8). The run succeeded, and the next run plans what this one is for (0).
+     */
+    final case class LeftToItsKind(run: RunId, batch: BatchId, reason: String) extends Outcome
 
     /** The run failed, with the class that says what to do next (3, 4 or 5). */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

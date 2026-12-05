@@ -83,28 +83,43 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in three parts side by side that take about as long. Stress runs are
-  # tagged and left out (`sbt stress`).
+  # Delta and real files, in six parts side by side. Stress runs are tagged and left out
+  # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 3)
+    name: Integration tests (${{ matrix.part }} of 6)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2, 3, 4, 5, 6]
     env:
-      # The suites of the first two parts, by their whole names, as `testOnly` takes them. The
-      # heaviest are shared between the two, each part about a third of what the tests take, by
-      # the times of each suite that the jobs publish (scripts/suite_times.py). A part costs
-      # besides about 1.5 s for each of its suites, which starts and stops what it needs, and
-      # the third, which has most of them, is the lighter in what its suites report. The third
+      # The suites of the first five parts, by their whole names, as `testOnly` takes them. The
+      # heaviest are shared between them, by the times of each suite that the jobs publish
+      # (scripts/suite_times.py), so that no part comes near the time that a job has. A part
+      # costs besides about a second for each of its suites, which starts and stops what it
+      # needs, and a minute and a half of sbt and of the compilation of the tests. The sixth
       # part is every other suite: one added to the module runs there without being listed, and
-      # a name here that is no longer a suite runs nothing, and leaves its suite to the third.
+      # a name here that is no longer a suite runs nothing, and leaves its suite to the sixth.
+      #
+      # A part is shared by the longest time that each of its suites has taken on a runner, and
+      # not by the times of one build: the same suites, of the same commit, take from a quarter
+      # to two fifths longer on some runners than on others, and a job gets one or the other. By
+      # those times no part takes more than 19 of the 30 minutes of its job; and the sixth, which
+      # is the one that grows with a suite that nobody lists, is the lightest. The step that
+      # publishes the times warns when the suites of a part took more than their budget, and the
+      # parts are then shared again: a part that is cut at the time of its job ends as
+      # cancelled, as a build that a push replaces does, and is not seen.
+      #
+      # The third and the fourth are of Silver (P10.11): the matrix of faults of a run into
+      # Silver, which is the longest suite, with its ledger and the runs into Bronze killed with
+      # -9; and the writers of Silver at once, in one JVM and in two processes, and its commands
+      # killed with -9, with three other suites of Silver. The fifth is the longest of the
+      # suites that the part of every other suite had, which a job on a slower runner did not
+      # end in its time.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
-        lakehouse.ingestion.it.ingestion.KilledRunSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
         lakehouse.ingestion.it.ingestion.LostAnswerSpec
@@ -128,6 +143,29 @@ jobs:
         lakehouse.ingestion.it.logstore.DeltaLogStoreContractSpec
         lakehouse.ingestion.it.ingestion.QuarantineReaderSpec
         lakehouse.ingestion.it.control.LeaseFencingSpec
+      PART_3: >-
+        lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
+        lakehouse.ingestion.it.silver.SilverLedgerSpec
+        lakehouse.ingestion.it.ingestion.KilledRunSpec
+      PART_4: >-
+        lakehouse.ingestion.it.silver.SilverFanInSpec
+        lakehouse.ingestion.it.silver.SilverConflictSpec
+        lakehouse.ingestion.it.silver.KilledSilverRunSpec
+        lakehouse.ingestion.it.silver.SilverEquivalenceSpec
+        lakehouse.ingestion.it.silver.FullLoadDeletesSpec
+        lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
+      PART_5: >-
+        lakehouse.ingestion.it.cli.RunCommandSpec
+        lakehouse.ingestion.it.delta.DeltaMergeContractSpec
+        lakehouse.ingestion.it.silver.ReconcileDeletesSpec
+        lakehouse.ingestion.it.cli.SilverRunCommandSpec
+        lakehouse.ingestion.it.delta.DeltaSchemaContractSpec
+        lakehouse.ingestion.it.cli.SourcePasswordSpec
+        lakehouse.ingestion.it.delta.DeltaReplaceWhereContractSpec
+        lakehouse.ingestion.it.silver.SilverMergeSpec
+        lakehouse.ingestion.it.bronze.BronzeWriterSpec
+        lakehouse.ingestion.it.silver.SilverRangesSpec
+        lakehouse.ingestion.it.silver.SilverRebuildSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,13 +180,18 @@ jobs:
           case "$PART" in
             1) suites="$PART_1" ;;
             2) suites="$PART_2" ;;
-            3) suites="* $(printf -- '-%s ' $PART_1 $PART_2)" ;;
+            3) suites="$PART_3" ;;
+            4) suites="$PART_4" ;;
+            5) suites="$PART_5" ;;
+            6) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5)" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
+      # The budget of a part: 20 minutes of suites. The heaviest takes about 16 on a slower
+      # runner, and a job is cut at about 26, with what it takes to set up and to compile.
       - name: Time of each suite
         if: always()
-        run: python3 -I scripts/suite_times.py modules/*/target/test-reports
+        run: python3 -I scripts/suite_times.py --budget 1200 modules/*/target/test-reports
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,7 +203,7 @@ jobs:
 
   # The check that main requires, under the name that it had when it was one job. It runs
   # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
-  # result of the integration tests is that of their three parts: success only if each is): a
+  # result of the integration tests is that of their six parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:

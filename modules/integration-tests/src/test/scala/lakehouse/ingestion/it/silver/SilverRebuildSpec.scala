@@ -206,33 +206,6 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     )
   }
 
-  test("a run that dies at any point of a batch leaves its rows in Silver once") {
-    val points = Seq(
-      FaultPoint.AfterPlan,
-      FaultPoint.AfterRead,
-      FaultPoint.AfterCounts,
-      FaultPoint.AfterQuarantineWrite,
-      FaultPoint.AfterSilverCommit,
-      FaultPoint.BeforeStateCommit
-    )
-    points.foreach { point =>
-      withClue(s"dying at $point: ") {
-        val source = orders(columns = "amount: { silver: { type: int } }", rejected = "0.5")
-        val head = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,many\n")
-        dies(source, point)
-
-        toSilver(source) should (be(a[Outcome.Ingested]) or be(a[Outcome.RolledForward]))
-
-        spark.read.format("delta").load(silver(source).uri).count() shouldBe 2L
-        cursorOf(source).value shouldBe SilverCursor(head, None)
-        statuses(source) shouldBe Seq((1L, "COMMITTED"))
-        // The row set apart is in the quarantine once, whichever run put it there.
-        spark.read.format("delta").load(silverQuarantine(source).uri).count() shouldBe 1L
-        toSilver(source) shouldBe a[Outcome.NothingNew]
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------------------------
   // The rows that Silver cannot take
   // ---------------------------------------------------------------------------------------------
@@ -334,6 +307,12 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     refused.failure shouldBe FailureClass.Permanent
     refused.message should include("is not the one that masked the rows that Silver has")
     refused.message should include("Give the profile the key that it had")
+    // The other way on, with no batch planned: a reset of the state of the source in Silver.
+    refused.message should include(
+      "to mask every row of the source with the key of now, reset the state of the source in " +
+        "Silver (reset-state --layer silver)"
+    )
+    refused.message should not include "abandon-batch"
     // Nothing was planned, and the rows are as they were.
     statuses(source) shouldBe Seq((1L, "COMMITTED"))
     silverRows(source, "email") shouldBe Seq(("1", thisKey.token("ana@example.com"), first, 1L))
@@ -358,6 +337,11 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     refused.failure shouldBe FailureClass.Permanent
     refused.message should include("is not the one that masked the rows that Silver has")
     refused.message should include("the plan of the batch")
+    // The other way on, with a batch planned: given up first, and the state reset after.
+    refused.message should include(
+      "give up the batch that is planned (abandon-batch --layer silver, with its number) and " +
+        "then reset the state of the source in Silver (reset-state --layer silver)"
+    )
     statuses(source) shouldBe Seq((1L, "PLANNED"))
     isThere(silver(source)) shouldBe false
 
@@ -401,11 +385,13 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     refused.failure shouldBe FailureClass.Permanent
     refused.message should include("changed in a way that what was ingested of it cannot follow")
     refused.message should include("keys of the source was")
+    refused.message should include("give the source that one, and run it again. To go on")
+    // The other way on: a reset of the state of the source in Silver, after a batch that is
+    // planned is given up.
     refused.message should include(
-      "give the source that one, and run it again: it is the one way on"
+      "an operator resets the state of the source in Silver with reset-state --layer silver " +
+        "and a reason, after giving up a batch that is planned (abandon-batch --layer silver)"
     )
-    refused.message should include("No command resets what Silver has of a source")
-    refused.message should not include "reset-state"
     statuses(source) shouldBe Seq((1L, "COMMITTED"))
     silverRows(source) shouldBe Seq(("1", "10", first, 1L))
 

@@ -4,19 +4,22 @@ import java.io.FileNotFoundException
 
 import scala.annotation.tailrec
 
-import lakehouse.ingestion.core.config.TableLocation
+import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.silver.SilverPlan.Unreadable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.Metadata
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, Literal}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, RemoveFile}
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
 /**
  * The ranges of versions of a table of Bronze as change data (ADR-0028 §2): whether one can be
- * read so, and its read.
+ * read so, and its read; and how many rows of a source a range has, and the table whole at a
+ * version, as its log says before any is read.
  *
  * '''A range is read as Delta reads it''' (`DeltaChangeDataContractSpec`,
  * `DeltaSchemaContractSpec`): every version with the schema of the table as it is when the read
@@ -31,7 +34,12 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
  * '''What is used of Delta that is not its API''', as for `BronzeVersions`: `DeltaLog.getChanges`,
  * the commits of a log from a version on, from the first that the log keeps; and
  * `DeltaLog.getSnapshotAt`, the table as it was at a version, which is what Delta reads the
- * first version of a range by.
+ * first version of a range by. For the rows that are counted: the actions of a commit, with
+ * what a file says of its records (`AddFile.numLogicalRecords`, of its statistics, less the rows
+ * that a deletion vector marks), and the files that a filter does not leave out of a snapshot
+ * (`Snapshot.filesForScan`), which is how Delta itself skips the files of a read. `BronzeRangesSpec`
+ * holds each count to what a read of the same rows has, on tables written as the engine writes
+ * them, compacted, deleted from by an operator, with deletion vectors, and with no statistics.
  *
  * @param spark the session of the run, whose configuration names the LogStore
  */
@@ -50,24 +58,80 @@ final class BronzeRanges(spark: SparkSession) {
       from: Long,
       to: Long,
       latest: TableShape
-  ): Option[Unreadable] =
-    if (TableShape.changeDataColumnsIn(latest.schema).nonEmpty) Some(Unreadable.NamedColumn)
-    else if (latest.changeData == TableShape.Setting.Off) Some(Unreadable.ChangeDataOff)
+  ): Option[Unreadable] = ranged(table, from, to, latest, counted = None).unreadable
+
+  /**
+   * What the versions of a table after `from`, up to `to`, are to a batch that would read them:
+   * why they cannot be read as change data, as `unreadable` says it, and how many rows of
+   * `source` their change data has, where the log says so. Both of one pass over the commits
+   * of the range, which reads no file of rows.
+   *
+   * The rows are counted of what each commit says of its files (`rowsOf`), so the count is of
+   * a range of appends of the engine alone, which is what a table of Bronze is made of. It is
+   * what says how a batch keeps its rows while it is written, and nothing of what the batch
+   * reads: a range that is not counted is read as any other.
+   */
+  def read(
+      table: TableLocation,
+      source: SourceId,
+      from: Long,
+      to: Long,
+      latest: TableShape
+  ): Read = ranged(table, from, to, latest, counted = Some(source))
+
+  private def ranged(
+      table: TableLocation,
+      from: Long,
+      to: Long,
+      latest: TableShape,
+      counted: Option[SourceId]
+  ): Read =
+    if (TableShape.changeDataColumnsIn(latest.schema).nonEmpty) Read.not(Unreadable.NamedColumn)
+    else if (latest.changeData == TableShape.Setting.Off) Read.not(Unreadable.ChangeDataOff)
     else {
       val log = DeltaLog.forTable(spark, new Path(table.uri))
       try
-        metadataOf(log, from + 1, to).fold[Option[Unreadable]](Some(Unreadable.LogCleaned)) {
-          within =>
+        walked(log, from + 1, to, counted).fold(Read.not(Unreadable.LogCleaned)) {
+          case (within, rows) =>
             val all = log.getSnapshotAt(from + 1).metadata +: within
-            if (all.exists(m => !keepsChangeData(m))) Some(Unreadable.ChangeDataNotOn)
+            if (all.exists(m => !keepsChangeData(m))) Read.not(Unreadable.ChangeDataNotOn)
             else if (all.exists(m => typesDiffer(m.schema, latest.schema)))
-              Some(Unreadable.TypeChanged)
-            else None
+              Read.not(Unreadable.TypeChanged)
+            else Read(None, rows)
         }
       catch {
-        case _: FileNotFoundException => Some(Unreadable.LogCleaned)
+        case _: FileNotFoundException => Read.not(Unreadable.LogCleaned)
       }
     }
+
+  /**
+   * How many rows a read of the whole table at the version `to` has of `source`, at the most:
+   * those of the files that the table has at that version, but for the files whose statistics
+   * say that they have no row of the source (the least and the greatest value of the column
+   * of the source of a row, or the value of the partition, where the table is partitioned by
+   * it). A file with rows of several sources is counted whole, and so is one that keeps no
+   * statistics of that column, as Delta keeps them of the first columns of a table alone: the
+   * count is then more than the rows, and never less.
+   *
+   * It runs a query over the files of the table, as Delta has them at that version, and reads
+   * no file of rows.
+   *
+   * @return why they are not counted, for a table where a file does not say how many it has
+   */
+  def rowsAt(table: TableLocation, source: SourceId, to: Long): Either[String, Long] = {
+    val snapshot = DeltaLog.forTable(spark, new Path(table.uri)).getSnapshotAt(to)
+    DataTypeUtils
+      .toAttributes(snapshot.metadata.schema)
+      .find(_.name == EngineColumns.SourceId)
+      .toRight(s"the table has no column ${EngineColumns.SourceId}")
+      .flatMap { ofARow =>
+        // With the number of records of each file, which Delta leaves out unless it is asked.
+        val files = snapshot
+          .filesForScan(Seq(EqualTo(ofARow, Literal(source.value))), keepNumRecords = true)
+          .files
+        recordsOf(files).left.map(why => s"the version $to $why")
+      }
+  }
 
   /**
    * The changes of the versions of a table after `from`, up to `to`: every row that a commit of
@@ -86,24 +150,100 @@ final class BronzeRanges(spark: SparkSession) {
 object BronzeRanges {
 
   /**
-   * The metadata of the commits from `first` to `last` that change it, in their order; none,
-   * where the log does not keep each of them.
+   * What a range of versions is to a batch that would read it.
+   *
+   * @param unreadable why it cannot be read as change data; none, where it can
+   * @param rows how many rows of the source its change data has; or why they are not counted,
+   *   as for a range that is not read as change data, and for one that was not asked
    */
-  private def metadataOf(log: DeltaLog, first: Long, last: Long): Option[Vector[Metadata]] = {
+  final case class Read(unreadable: Option[Unreadable], rows: Either[String, Long])
+
+  object Read {
+    def not(why: Unreadable): Read = Read(Some(why), Left("it is not read as change data"))
+  }
+
+  /**
+   * The metadata of the commits from `first` to `last` that change it, in their order, and how
+   * many rows of `counted` their change data has, or why that is not known (`rowsOf`); none,
+   * where the log does not keep each of them.
+   *
+   * @param counted the source whose rows are counted; none, where no count is asked for
+   */
+  private def walked(
+      log: DeltaLog,
+      first: Long,
+      last: Long,
+      counted: Option[SourceId]
+  ): Option[(Vector[Metadata], Either[String, Long])] = {
     // Delta lists the log here, from the first commit that it keeps at `first` or after it, and
     // reads each when the iterator is asked for it.
     val commits = log.getChanges(first)
     @tailrec
-    def next(expected: Long, found: Vector[Metadata]): Option[Vector[Metadata]] =
-      if (expected > last) Some(found)
+    def next(
+        expected: Long,
+        found: Vector[Metadata],
+        rows: Either[String, Long]
+    ): Option[(Vector[Metadata], Either[String, Long])] =
+      if (expected > last) Some((found, rows))
       else if (!commits.hasNext) None
       else {
         val (version, actions) = commits.next()
         if (version != expected) None
-        else next(expected + 1, found ++ actions.collect { case m: Metadata => m })
+        else {
+          val more = counted.fold[Either[String, Long]](Left("no count was asked for")) { of =>
+            rowsOf(actions, of).left.map(why => s"the version $version $why")
+          }
+          next(
+            expected + 1,
+            found ++ actions.collect { case m: Metadata => m },
+            for { sum <- rows; these <- more } yield sum + these
+          )
+        }
       }
-    next(first, Vector.empty)
+    next(first, Vector.empty, Right(0L))
   }
+
+  /**
+   * How many rows of `source` the change data of a commit has, of what the commit says of
+   * itself and of its files; or why that is not known.
+   *
+   *  - A commit that changes no row has none: one that makes the table or changes what it says
+   *    of itself, and one that writes again the rows that the table had, as a compaction does.
+   *  - A commit of a batch of the engine (`BronzeVersions.saidBy`) appends the rows of its
+   *    batch, each with its source: those of the files that it adds, for a batch of `source`,
+   *    and none for one of another source of the table.
+   *  - Any other commit that changes rows is not counted, nor is a file that does not say how
+   *    many records it has: what an operator deleted or updated, and what a writer that keeps
+   *    no statistics wrote.
+   */
+  private[silver] def rowsOf(actions: Seq[Action], source: SourceId): Either[String, Long] = {
+    val added = actions.collect { case file: AddFile if file.dataChange => file }
+    val takesAway = actions.exists {
+      case file: RemoveFile => file.dataChange
+      case _: AddCDCFile => true
+      case _ => false
+    }
+    if (added.isEmpty && !takesAway) Right(0L)
+    else
+      BronzeVersions.saidBy(actions) match {
+        case None => Left("changes rows, and is the commit of no batch of the engine")
+        case Some(_) if takesAway =>
+          Left("is of a batch of the engine and takes rows away, which no batch of Bronze does")
+        case Some((of, _)) if of != source.value => Right(0L)
+        case Some(_) => recordsOf(added)
+      }
+  }
+
+  /** The records of some files, as their statistics count them, less those marked as deleted. */
+  private def recordsOf(files: Seq[AddFile]): Either[String, Long] =
+    files.foldLeft[Either[String, Long]](Right(0L)) { (sum, file) =>
+      for {
+        counted <- sum
+        records <- file.numLogicalRecords.toRight(
+          "has a file that does not say how many records it has"
+        )
+      } yield counted + records
+    }
 
   private def keepsChangeData(metadata: Metadata): Boolean =
     TableShape.Setting.of(metadata.configuration, TableShape.ChangeDataProperty) ==

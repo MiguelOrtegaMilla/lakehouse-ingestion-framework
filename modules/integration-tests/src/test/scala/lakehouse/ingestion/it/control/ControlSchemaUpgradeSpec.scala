@@ -156,8 +156,8 @@ final class ControlSchemaUpgradeSpec
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // And V7 to V9 on top of them: the engine works on the schema that it was built for.
-    ran.lines.head shouldBe s"control: version 9, 3 migrations applied (${pg.jdbcUrl(Database)})"
+    // And V7 to V10 on top of them: the engine works on the schema that it was built for.
+    ran.lines.head shouldBe s"control: version 10, 4 migrations applied (${pg.jdbcUrl(Database)})"
     as(Engine) { c =>
       ControlSchema.verify(c) shouldBe Right(())
 
@@ -186,6 +186,12 @@ final class ControlSchemaUpgradeSpec
         found.start.backfill shouldBe None
         found.start.request.value.reason shouldBe s"what an operator did: $kind"
       }
+      // V10: every run of before says who asked and why exactly when it did, as it was taken.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_run " +
+          "WHERE (run_kind = 'regular') <> (reason IS NULL)"
+      ) shouldBe Seq(Seq("0"))
       val reprocess = Batches.find(c, BatchId(committed.app, BatchSeq.First.next)).value
       reprocess.kind shouldBe RunKind.Reprocess
       reprocess.reprocessOf shouldBe Some(BatchSeq.First)

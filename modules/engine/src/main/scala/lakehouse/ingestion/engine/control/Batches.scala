@@ -1,7 +1,7 @@
 package lakehouse.ingestion.engine.control
 
 import java.sql.{Connection, ResultSet, SQLException}
-import java.time.OffsetDateTime
+import java.time.{Instant, OffsetDateTime, ZoneOffset}
 import java.util.UUID
 
 import scala.util.Using
@@ -28,7 +28,8 @@ object Batches {
     """txn_app_id, batch_seq, source_id, layer, run_kind, plan::text AS plan, status,
       |planned_by_run, planned_at, committed_by_run, committed_at, outputs::text AS outputs,
       |abandoned_by_run, abandoned_at, abandon_reason, abandon_detail::text AS abandon_detail,
-      |target_table, reprocess_of, input_bronze_versions::text AS input_bronze_versions""".stripMargin
+      |target_table, reprocess_of, input_bronze_versions::text AS input_bronze_versions,
+      |source_clock""".stripMargin
 
   /**
    * The batch of a sequence that is planned and not committed. There is one at most: the next
@@ -232,6 +233,8 @@ object Batches {
   /**
    * Marks a planned batch as committed by `run`, with what it wrote.
    *
+   * @param sourceClock what the source said the time was before the keys of a reconciliation
+   *   were read (ADR-0028 §8); none, for any other batch
    * @return false if the batch was not planned: it was committed already, or given up
    */
   @throws[SQLException]
@@ -240,14 +243,15 @@ object Batches {
       batch: BatchId,
       run: RunId,
       outputs: Seq[BatchOutput],
-      inputs: Option[Json] = None
+      inputs: Option[Json] = None,
+      sourceClock: Option[Instant] = None
   ): Boolean = {
     inputs.foreach(readable("input_bronze_versions", _))
     Using.resource(
       connection.prepareStatement(
         """UPDATE control.ingestion_batch
           |   SET status = 'COMMITTED', committed_by_run = ?, committed_at = now(),
-          |       outputs = ?::jsonb, input_bronze_versions = ?::jsonb
+          |       outputs = ?::jsonb, input_bronze_versions = ?::jsonb, source_clock = ?
           | WHERE txn_app_id = ? AND batch_seq = ? AND status = 'PLANNED'""".stripMargin
       )
     ) { statement =>
@@ -257,8 +261,12 @@ object Batches {
         case Some(read) => statement.setString(3, read.noSpaces)
         case None => statement.setNull(3, java.sql.Types.VARCHAR)
       }
-      statement.setString(4, batch.app.value)
-      statement.setLong(5, batch.seq.value)
+      sourceClock match {
+        case Some(said) => statement.setObject(4, OffsetDateTime.ofInstant(said, ZoneOffset.UTC))
+        case None => statement.setNull(4, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
+      }
+      statement.setString(5, batch.app.value)
+      statement.setLong(6, batch.seq.value)
       statement.executeUpdate() == 1
     }
   }
@@ -453,7 +461,8 @@ object Batches {
       reprocessOf = Option(row.getObject("reprocess_of", classOf[java.lang.Long]))
         .map(seq => known("reprocess_of", BatchSeq.of(seq.longValue))),
       inputs = Option(row.getString("input_bronze_versions"))
-        .map(stored(id, "input_bronze_versions", _))
+        .map(stored(id, "input_bronze_versions", _)),
+      sourceClock = instant("source_clock")
     )
   }
 

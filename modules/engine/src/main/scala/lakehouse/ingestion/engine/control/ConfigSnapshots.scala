@@ -6,7 +6,7 @@ import scala.util.Using
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{ConfigVersion, SourceId}
-import lakehouse.ingestion.core.control.{Layer, TxnAppId}
+import lakehouse.ingestion.core.control.{Layer, RunId, TxnAppId}
 
 /**
  * The configurations that runs ran with (ADR-0007): each stored once, under its hash, and never
@@ -100,6 +100,23 @@ object ConfigSnapshots {
         |  JOIN control.config_snapshot snapshot ON snapshot.config_hash = run.config_hash
         | WHERE backfill.txn_app_id = ?""".stripMargin
     )(_.setString(1, backfill.value))
+
+  /**
+   * The configuration that a run ran with. For the run that planned a batch, it is what the
+   * configuration of the run that finishes the batch is compared with: a batch is finished
+   * under the configuration that it was planned under (`IngestionService`).
+   *
+   * @return none for a run that there is not
+   */
+  @throws[SQLException]
+  def ofRun(connection: Connection, run: RunId): Option[Stored] =
+    one(
+      connection,
+      """SELECT snapshot.config_hash, snapshot.content::text
+        |  FROM control.ingestion_run run
+        |  JOIN control.config_snapshot snapshot ON snapshot.config_hash = run.config_hash
+        | WHERE run.run_id = ?""".stripMargin
+    )(_.setObject(1, run.uuid))
 
   private def one(connection: Connection, sql: String)(
       bind: java.sql.PreparedStatement => Unit

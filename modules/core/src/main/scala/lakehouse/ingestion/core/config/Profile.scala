@@ -315,6 +315,26 @@ object Profile {
     val FilesInChecksum = "spark.databricks.delta.allFilesInCrc.enabled"
 
     /**
+     * Whether Spark compresses what it keeps of the rows of a read, apart from their source, on
+     * the local disk of the process that keeps them. It is on in every session of the engine:
+     * what a batch keeps so is kept on disk alone (`Dataset.localCheckpoint`, with
+     * `StorageLevel.DISK_ONLY`), as the rows are written, one after another, and unpacked they
+     * take several times the space of their files. It is a setting of the context of Spark, read
+     * when a session starts: it is set here and nowhere else.
+     */
+    val RddCompress = "spark.rdd.compress"
+
+    /**
+     * Whether a `VACUUM` of Delta says in the log of its table what it is about to delete, in a
+     * commit, before it deletes it, and that it has, after. It is on in every session of the
+     * engine, as Delta has it by default: the commit goes through the LogStore under the epoch
+     * of the run, so that a run that lost its lease has it refused, and deletes nothing
+     * (`PostgresLogStoreVacuumSpec`). With it off, a `VACUUM` would write nothing that the
+     * LogStore sees, and delete the files that the run after it had not committed yet.
+     */
+    val VacuumLogged = "spark.databricks.delta.vacuum.logging.enabled"
+
+    /**
      * Whether a session tells the names of columns apart by their case. It is off in every
      * session of the engine, as it is by default, and as Delta tells the columns of a table
      * apart: the policy of a schema matches names case aside (ADR-0025 §5, §6), and the rows of
@@ -432,6 +452,17 @@ object Profile {
       Some(
         "is set by the engine: Delta logs the checksum of a table with each snapshot of it, " +
           "and with this on the checksum has the files of the table, each with values of its rows"
+      )
+    else if (is(EngineSpark.RddCompress))
+      Some(
+        "is set by the engine: what a batch keeps of the rows of a read, apart from their " +
+          "source, is kept on the local disk of Spark, and compressed in every session of a run"
+      )
+    else if (is(EngineSpark.VacuumLogged))
+      Some(
+        "is set by the engine: a VACUUM says in the log of its table what it is about to " +
+          "delete before it deletes it, which is what keeps a run that lost its lease from " +
+          "deleting the files of the run after it (ADR-0019)"
       )
     else if (is(TransactionRetentionDefault))
       Some(

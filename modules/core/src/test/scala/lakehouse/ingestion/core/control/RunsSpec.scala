@@ -58,12 +58,13 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
   private def starting(
       kind: RunKind,
       request: Option[OperatorRequest],
-      backfill: Option[BackfillId] = None
+      backfill: Option[BackfillId] = None,
+      layer: Layer = Layer.Bronze
   ) =
     RunStart(
       RunId.generate(),
       SourceId.parse("sales.orders").value,
-      Layer.Bronze,
+      layer,
       kind,
       InstanceId.of("host", 1, started),
       "0.1.0",
@@ -86,6 +87,26 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
 
     an[IllegalArgumentException] should be thrownBy starting(RunKind.Reset, None)
     an[IllegalArgumentException] should be thrownBy starting(RunKind.Regular, Some(moved))
+  }
+
+  test("a reconciliation is a run of the regular sequence of its source in Silver, and no other") {
+    def reconciling(
+        request: Option[OperatorRequest] = None,
+        backfill: Option[BackfillId] = None
+    ) = starting(RunKind.Reconcile, request, backfill, Layer.Silver)
+
+    // Under the lease of the runs of the source into Silver, so that no range is merged beside
+    // it (ADR-0028 §8).
+    val start = reconciling()
+    start.leaseKey.value shouldBe "sales.orders/silver"
+    start.txnAppId.value shouldBe "sales.orders/silver"
+
+    val ofBronze = the[IllegalArgumentException] thrownBy starting(RunKind.Reconcile, None)
+    ofBronze.getMessage shouldBe
+      "requirement failed: a run of the kind reconcile does not act on a sequence of bronze"
+    // It is no action of an operator, and reads no range on a sequence of its own.
+    an[IllegalArgumentException] should be thrownBy reconciling(Some(asked))
+    an[IllegalArgumentException] should be thrownBy reconciling(backfill = Some(history))
   }
 
   test("a run of a backfill takes the lease and the sequence of its backfill") {

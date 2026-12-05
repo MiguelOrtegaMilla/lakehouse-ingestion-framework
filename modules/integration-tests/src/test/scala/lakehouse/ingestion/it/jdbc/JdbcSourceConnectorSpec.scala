@@ -113,7 +113,8 @@ final class JdbcSourceConnectorSpec
       load: String = "{ mode: full }",
       password: String = "env:SALES_RO_PASSWORD",
       textColumns: Seq[String] = Nil,
-      schema: String = ""
+      schema: String = "",
+      keys: Seq[String] = Nil
   ): Source =
     Source
       .load(
@@ -129,6 +130,7 @@ final class JdbcSourceConnectorSpec
            |  table: $table
            |  text_columns: [${textColumns.mkString(", ")}]
            |load: $load
+           |keys: [${keys.mkString(", ")}]
            |targets: { bronze: { table: bronze/test/read } }
            |${if (schema.isEmpty) "" else s"schema: { $schema }"}
            |""".stripMargin
@@ -1204,6 +1206,165 @@ final class JdbcSourceConnectorSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // The keys that a source has (ADR-0028 §8)
+  // ---------------------------------------------------------------------------------------------
+
+  private def keysOf(of: Source): SourceKeys = bound(of).keyReader.value.read(ReadContext(spark))
+
+  /** The statements that asked the source for rows of `table`, after `mark`, with a cursor. */
+  private def rowsStatements(mark: Int, table: String): Seq[String] =
+    statementsSince(mark)
+      .filter(statement => statement.kind == "portal" && statement.sql.contains(s""""$table""""))
+      .map(_.sql)
+
+  test("the keys of a source are read by one statement of its key alone, after its clock") {
+    val lines = source("public.lines", keys = Seq("order_id", "line"))
+    val mark = logMark()
+    val before = clockOfTheSource()
+
+    val keys = keysOf(lines)
+
+    // The source is asked what its table is and what time it is, and no row of it: nothing is
+    // read before the keys are gone over.
+    val after = clockOfTheSource()
+    withClue(s"the source said ${keys.asOf}, between $before and $after: ") {
+      keys.asOf.isBefore(before.minusSeconds(5)) shouldBe false
+      keys.asOf.isAfter(after.plusSeconds(5)) shouldBe false
+    }
+    keys.rows.schema.map(field => field.name -> field.dataType) shouldBe
+      Seq("order_id" -> IntegerType, "line" -> IntegerType)
+    eventually {
+      everyStatementSince(mark).filterNot(sql =>
+        sql.contains("pg_catalog.") || sql.startsWith("SET ")
+      ) shouldBe Seq(
+        """SELECT * FROM "public"."lines" WHERE 1=0""",
+        "SELECT CURRENT_TIMESTAMP",
+        // Spark asks for the columns again, when the read is made.
+        """SELECT * FROM "public"."lines" WHERE 1=0"""
+      )
+    }
+
+    // Gone over, they are one statement with a cursor, of the columns of the key and of no
+    // other, each name quoted: the keys of one moment of the table.
+    val read = logMark()
+    keys.rows.collect().map(row => (row.getInt(0), row.getInt(1))).sorted.toSeq shouldBe
+      Seq((1, 1), (1, 2), (2, 1))
+    eventually {
+      rowsStatements(read, "lines") shouldBe Seq(
+        """SELECT "order_id","line" FROM "public"."lines""""
+      )
+    }
+    // And they are read again each time that they are gone over: whoever compares anything
+    // with them keeps them first.
+    keys.rows.count() shouldBe 3
+    eventually(rowsStatements(read, "lines") should have size 2)
+  }
+
+  test("a column of a key has its name in Bronze, and the type that a read of the source gives") {
+    // A column that Bronze has under another name, by a rename, and one that is read as text.
+    val lines = source(
+      "public.lines",
+      keys = Seq("sku_code", "line"),
+      textColumns = Seq("line"),
+      schema = "renames: { Sku: sku_code }"
+    )
+    val mark = logMark()
+
+    val keys = keysOf(lines)
+
+    keys.rows.schema.map(field => field.name -> field.dataType) shouldBe
+      Seq("sku_code" -> StringType, "line" -> StringType)
+    keys.rows.collect().map(row => (row.getString(0), row.getString(1))).sorted.toSeq shouldBe
+      Seq(("a", "1"), ("b", "2"), ("c", "1"))
+    eventually {
+      rowsStatements(mark, "lines") shouldBe Seq("""SELECT "Sku","line" FROM "public"."lines"""")
+    }
+    // The types of a read, as Bronze keeps them: a number with its scale.
+    keysOf(source("public.lines", keys = Seq("amount"))).rows.schema.map(_.dataType) shouldBe
+      Seq(DecimalType(10, 2))
+    // A key is found among the columns of Bronze as Silver finds it, case aside, and is given
+    // under the name that Bronze has.
+    keysOf(source("public.lines", keys = Seq("ORDER_ID"))).rows.columns shouldBe Array("order_id")
+  }
+
+  test("a key that a transaction has not committed is not among the keys, and is once it has") {
+    val pending = source("public.pending", keys = Seq("id"))
+    val keys = keysOf(pending)
+
+    Using.resource(pg.connect("sales_owner", "sales")) { open =>
+      open.setAutoCommit(false)
+      execute(open, "INSERT INTO pending VALUES (3)")
+      // The read has no part in the transaction, and does not wait for it.
+      idsOf(keys.rows) shouldBe Seq(1, 2)
+      open.commit()
+    }
+    try idsOf(keys.rows) shouldBe Seq(1, 2, 3)
+    finally
+      Using.resource(pg.connect("sales_owner", "sales"))(
+        execute(_, "DELETE FROM pending WHERE id = 3")
+      )
+  }
+
+  test("a key with a date that is not finite fails the read; a date of another column does not") {
+    // `valid_to` holds infinity, and is no column of the key: the source is asked nothing of it.
+    val mark = logMark()
+    keysOf(source("public.lines", keys = Seq("order_id"))).rows.collect() should have length 3
+    eventually {
+      rowsStatements(mark, "lines") shouldBe Seq("""SELECT "order_id" FROM "public"."lines"""")
+    }
+
+    val byDate = source("public.lines", keys = Seq("line", "valid_to"))
+    val failed = failureOf(byDate)(keysOf(byDate).rows.collect())
+    // Said of the key, and of what was not done for it: no batch read it, and it is of no table.
+    failed.failure shouldBe FailureClass.Permanent
+    failed.getMessage shouldBe
+      s"the column valid_to of the table public.lines of ${where(byDate)} has infinity or " +
+      "-infinity in a row, which PostgreSQL has for a date and Spark has not, and it is a " +
+      "column of the key of the source (keys): Spark would read it as another date, the last " +
+      "day of the year 9999 for infinity, and the key would be compared as one that the " +
+      "source does not have. No key was compared, and no row was marked. Add valid_to to " +
+      "connector.text_columns, and the column is read as text, each value as the source " +
+      "writes it"
+    // Read as text, it is a key as the source writes it, as it is a value of Bronze.
+    val asText =
+      source("public.lines", keys = Seq("line", "valid_to"), textColumns = Seq("valid_to"))
+    keysOf(asText).rows
+      .collect()
+      .map(row => (row.getInt(0), row.getString(1)))
+      .sorted
+      .toSeq shouldBe
+      Seq((1, "2027-01-01"), (1, "infinity"), (2, "2027-01-01"))
+  }
+
+  test("the keys of a table that has not a column of its key, or is not there, are not read") {
+    val lines =
+      source("public.lines", keys = Seq("order_id", "sku"), schema = "renames: { Sku: sku_code }")
+    val mark = logMark()
+
+    val refused = intercept[RunFailedException](keysOf(lines))
+
+    // `Sku` is `sku_code` in Bronze, where Silver looks for the key: the key names no column.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage shouldBe
+      s"the table public.lines of ${where(lines)} has no column that is sku in Bronze, which " +
+      "the key of the source names (keys). Its columns are, as Bronze names them, order_id, " +
+      "line, sku_code, amount, valid_to. Nothing was read"
+    val gone = source("public.nowhere", keys = Seq("id"))
+    intercept[RunFailedException](keysOf(gone)).failure shouldBe FailureClass.Permanent
+    // A table that Bronze cannot keep is refused as before a plan of it.
+    intercept[RunFailedException](
+      keysOf(source("public.alike", keys = Seq("id")))
+    ).getMessage should
+      include("differ only in their case")
+    Thread.sleep(300)
+    rowsStatements(mark, "lines") shouldBe empty
+  }
+
+  test("a source that names no key has no keys to read") {
+    bound(source("public.lines")).keyReader shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -1369,6 +1530,14 @@ object JdbcSourceConnectorSpec {
     "CREATE TABLE ever (id int NOT NULL, updated_at timestamptz NOT NULL)",
     """INSERT INTO ever VALUES (1, '2026-11-01 10:30:00+00'), (2, 'infinity'),
       |(3, '-infinity')""".stripMargin,
+    // A table with a key of two columns, a column whose name has a capital, a number with a
+    // scale, and a date that is infinity in a row.
+    """CREATE TABLE lines (order_id int NOT NULL, line int NOT NULL, "Sku" text,
+      |amount numeric(10,2), valid_to date)""".stripMargin,
+    """INSERT INTO lines VALUES (1, 1, 'a', 1.50, '2027-01-01'), (1, 2, 'b', 2.50, '2027-01-01'),
+      |(2, 1, 'c', 3.50, 'infinity')""".stripMargin,
+    "CREATE TABLE pending (id int NOT NULL)",
+    "INSERT INTO pending VALUES (1), (2)",
     "CREATE TABLE kept_from_the_reader (id int)",
     "REVOKE ALL ON kept_from_the_reader FROM sales_ro"
   )

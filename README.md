@@ -98,7 +98,7 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 9, 9 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 10, 10 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
@@ -135,7 +135,7 @@ public.orders was changed at moments after 2026-11-25T23:28:10Z and up to 2026-1
 The run 01a2150b-f7bb-… of sales.orders committed the batch sales.orders/bronze#13: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 12.
 ```
 
-The 14 rows are the 9 orders that are new, one of them updated again before it was read, and the 5 that were there and changed. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice. A deleted order is not seen by a load by a column, which is what the reconciliation of keys in Silver is for.
+The 14 rows are the 9 orders that are new, one of them updated again before it was read, and the 5 that were there and changed. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice. A deleted order is not seen by a load by a column, which is what the reconciliation of keys in Silver is for: `reconcile-deletes --source sales.orders` reads the keys of the table, and marks deleted in Silver the orders that it no longer has ([Running it](docs/operations/running-a-source.md#deletes-found-by-the-keys-of-a-source-reconcile-deletes)).
 
 **A stretch of history, beside the regular load.** A backfill reads a range of the same column on a sequence of its own, with its own lease, so the regular runs of the source neither wait for it nor are moved by it:
 

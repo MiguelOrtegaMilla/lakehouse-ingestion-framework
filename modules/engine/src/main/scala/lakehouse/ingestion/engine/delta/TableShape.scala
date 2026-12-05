@@ -1,5 +1,6 @@
 package lakehouse.ingestion.engine.delta
 
+import lakehouse.ingestion.core.Text
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -10,18 +11,28 @@ import org.apache.spark.sql.types.StructType
  * @param version the version of the snapshot: what the commit of the write names as its base,
  *   and is refused for where a commit after it may have changed the table (ADR-0026)
  * @param changeData what the table says of `delta.enableChangeDataFeed`
+ * @param partitionColumns the columns that the table is partitioned by, in their order
  */
 final case class TableShape(
     schema: StructType,
     typeWidening: TableShape.TypeWidening,
     version: Long,
-    changeData: TableShape.Setting
+    changeData: TableShape.Setting,
+    partitionColumns: Seq[String]
 )
 
 object TableShape {
 
   /** The base that a write names where there was no table: the version before the first. */
   val NoTable: Long = -1L
+
+  /** Whether a table is partitioned by these columns, in this order, case aside. */
+  def samePartitioning(there: Seq[String], written: Seq[String]): Boolean =
+    there.size == written.size && there.zip(written).forall { case (a, b) => a.equalsIgnoreCase(b) }
+
+  /** Columns that a table is partitioned by, as a line says them: none, or each by its name. */
+  def partitioning(columns: Seq[String]): String =
+    if (columns.isEmpty) "nothing" else columns.map(Text.printable).mkString("(", ", ", ")")
 
   /** The property of a table of Delta that lets a write widen the type of a column. */
   val TypeWideningProperty = "delta.enableTypeWidening"

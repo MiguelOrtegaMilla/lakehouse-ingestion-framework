@@ -29,6 +29,29 @@ final class CommitMetadataSpec
     CommitMetadata.WriteOption shouldBe "userMetadata"
   }
 
+  test(
+    "the commit of a reconciliation says what its source said the time was, to the microsecond"
+  ) {
+    // ADR-0028 §8: what it marks is true of the source at that moment. Last, after what every
+    // commit says, and by no commit that has none.
+    val asked = java.time.Instant.parse("2026-12-02T12:00:00.123456Z")
+    CommitMetadata(run, source, batch, sourceClock = Some(asked)).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,""" +
+      """"source_clock":"2026-12-02T12:00:00.123456Z"}"""
+    CommitMetadata(run, source, batch).text should not include "source_clock"
+
+    // Read back from the commit that holds the transaction of a batch, as it was said; and
+    // none, from one that says none, that is no line of the engine, or whose clock is no moment.
+    CommitMetadata.sourceClockOf(
+      CommitMetadata(run, source, batch, sourceClock = Some(asked)).text
+    ) shouldBe Some(asked)
+    CommitMetadata.sourceClockOf(CommitMetadata(run, source, batch).text) shouldBe None
+    CommitMetadata.sourceClockOf("the notes of an operator") shouldBe None
+    CommitMetadata.sourceClockOf("""{"source_clock":"yesterday"}""") shouldBe None
+    CommitMetadata.sourceClockOf("""{"source_clock":7}""") shouldBe None
+  }
+
   test("the largest number of a batch and the longest id of a source are said whole") {
     val longest = SourceId.parse("s" * SourceId.MaxBytes).value
     val app = TxnAppId.of(longest, Layer.Silver)

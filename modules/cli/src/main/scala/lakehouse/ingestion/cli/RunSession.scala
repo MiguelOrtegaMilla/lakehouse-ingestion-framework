@@ -25,6 +25,10 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - any charset of the JDK for a reader of CSV, so that windows-1252 is read (ADR-0024 §2);
  *  - the checksums of Delta written without the files of their table, so that no snapshot of a
  *    table is logged with values of its rows (`Profile.EngineSpark.FilesInChecksum`);
+ *  - what a batch keeps of the rows of a read, on the local disk of Spark, compressed
+ *    (`Profile.EngineSpark.RddCompress`);
+ *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
+ *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`);
  *  - `PostgresLogStore` for the scheme of the lake, so that every commit to a table of the lake
  *    is coordinated (ADR-0004);
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
@@ -79,10 +83,11 @@ object RunSession {
   /**
    * The settings that the engine gives the session, whatever the profile says.
    *
-   * @param waits how long a writer of the LogStore waits at each of its points: none, but in a
-   *   launcher of the tests that holds a process inside a commit to kill it there (P7.10). They
-   *   are the engine's to give, and only code gives them: a profile, a system property of the
-   *   JVM, `spark-defaults.conf` or `--conf` that gives one is refused (`foreign`)
+   * @param waits how long a writer of the LogStore waits at each of its points, in the commits
+   *   of one table: none, but in a launcher of the tests that holds a process inside a commit to
+   *   kill it there (P7.10). They are the engine's to give, and only code gives them: a profile,
+   *   a system property of the JVM, `spark-defaults.conf` or `--conf` that gives one is refused
+   *   (`foreign`)
    */
   def engine(
       profile: Profile,
@@ -103,19 +108,33 @@ object RunSession {
       Profile.EngineSpark.TimeParserPolicy -> "CORRECTED",
       Profile.EngineSpark.TimestampType -> "TIMESTAMP_LTZ",
       Profile.EngineSpark.FilesInChecksum -> "false",
+      Profile.EngineSpark.RddCompress -> "true",
+      Profile.EngineSpark.VacuumLogged -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>
       s"spark.hadoop.$key" -> value
-    } ++ waits.map { case (point, wait) =>
-      s"spark.hadoop.${FaultHooks.delayKey(point)}" -> wait.toMillis.toString
+    } ++ waits.toSeq.flatMap { in =>
+      (s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) +:
+        in.at.toSeq.map { case (point, wait) =>
+          s"spark.hadoop.${FaultHooks.delayKey(point)}" -> wait.toMillis.toString
+        }
     }
   }
 
-  /** How long a writer of the LogStore waits at each of its points that it waits at. */
-  type LogStoreWaits = Map[FaultPoint, FiniteDuration]
+  /**
+   * The waits of the writers of the LogStore inside the commits of one table: a run commits to
+   * more tables than the one that a test kills it in, and those commits wait for nothing.
+   *
+   * @param table where the table is, however it is spelled
+   * @param at how long a writer waits at each of the points that it waits at
+   */
+  final case class WaitsIn(table: String, at: Map[FaultPoint, FiniteDuration])
+
+  /** The waits of the writers of the LogStore of a session, if they wait at all. */
+  type LogStoreWaits = Option[WaitsIn]
 
   /** No wait at any point: what every process but a launcher of the tests has. */
-  val NoWaits: LogStoreWaits = Map.empty
+  val NoWaits: LogStoreWaits = None
 
   /**
    * The settings that a session has and that neither its profile nor the engine gave it, and

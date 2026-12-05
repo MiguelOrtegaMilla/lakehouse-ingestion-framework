@@ -766,7 +766,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       snapshot(c)
       // A backfill on its own sequence; an abandonment on either; every other kind on the
       // regular one, as the model has it (RunKind.ofRegular, ofBackfills).
-      RunKind.All.foreach { kind =>
+      // In Bronze: a reconciliation is of Silver alone, and has a test of its own (V10).
+      RunKind.All.filter(_.of(Layer.Bronze)).foreach { kind =>
         if (kind.ofRegular) runOn(c, source, regular, kind)()
         if (kind.ofBackfills) runOn(c, source, history, kind)()
       }
@@ -877,6 +878,135 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
             )
           ) shouldBe "batch_of_a_sequence_of_its_kind"
         }
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Reconciliations (V10, ADR-0028 §8)
+  // -----------------------------------------------------------------------------------------------
+
+  test("a reconciliation is a run and a batch of the regular sequence of its source in Silver") {
+    val source = newSource()
+    val (ofSilver, ofBronze) = (s"$source/silver", s"$source/bronze")
+    val history = s"$source/silver/backfill/history-2024"
+    val silver = "layer" -> text(Layer.Silver)
+    as(Engine) { c =>
+      snapshot(c)
+      // It says neither who asked for it nor why: whoever schedules the source runs it.
+      val run = runOn(c, source, ofSilver, RunKind.Reconcile)(silver)
+      query(
+        c,
+        "SELECT run_kind, coalesce(requested_by, 'nobody'), coalesce(reason, 'none') " +
+          "FROM control.ingestion_run WHERE run_id = ?",
+        run.uuid
+      ) shouldBe Seq(Seq("reconcile", "nobody", "none"))
+      val notRuns = Seq[(String, Seq[(String, String)], String)](
+        ("one that says who asked and why", silver +: Asked, "asked_for_iff_an_operator_action"),
+        (
+          "one of Bronze",
+          Seq("txn_app_id" -> text(ofBronze)),
+          "run_that_reconciles_is_of_silver"
+        ),
+        (
+          "one on the sequence of a backfill",
+          Seq(silver, "txn_app_id" -> text(history)),
+          "run_of_a_sequence_of_its_kind"
+        )
+      )
+      notRuns.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, ofSilver, RunKind.Reconcile)(columns: _*)) shouldBe constraint
+        }
+      }
+
+      // Its batch is of its kind, beside those of the runs of the source into Silver: the next
+      // number of one sequence.
+      val regular = runOn(c, source, ofSilver, RunKind.Regular)(silver)
+      insertBatch(c, source, 1, regular)(silver, "txn_app_id" -> text(ofSilver))
+      update(
+        c,
+        s"UPDATE control.ingestion_batch SET $Committed, committed_by_run = ? " +
+          "WHERE txn_app_id = ? AND batch_seq = 1",
+        regular.uuid,
+        ofSilver
+      ) shouldBe 1
+      val reconciliation = Seq(
+        silver,
+        "txn_app_id" -> text(ofSilver),
+        "run_kind" -> text(RunKind.Reconcile)
+      )
+      insertBatch(c, source, 2, run)(reconciliation: _*)
+      query(
+        c,
+        "SELECT batch_seq::text, run_kind FROM control.ingestion_batch WHERE txn_app_id = ? " +
+          "ORDER BY batch_seq",
+        ofSilver
+      ) shouldBe Seq(Seq("1", "regular"), Seq("2", "reconcile"))
+      // And the run of the source that finds it planned gives it up, as a run of its sequence.
+      update(
+        c,
+        s"UPDATE control.ingestion_batch SET $Abandoned, abandoned_by_run = ? " +
+          "WHERE txn_app_id = ? AND batch_seq = 2",
+        regular.uuid,
+        ofSilver
+      ) shouldBe 1
+
+      // What the source said the time was is of a reconciliation that is committed, written by
+      // the engine with its commit, and of no other batch.
+      val said = "source_clock" -> "now()"
+      val notSaid = Seq[(String, RunId, Seq[(String, String)])](
+        ("a reconciliation that is planned", run, reconciliation :+ said),
+        (
+          "a batch of another kind that is committed",
+          regular,
+          Seq(
+            silver,
+            "txn_app_id" -> text(ofSilver),
+            "status" -> "'COMMITTED'",
+            "committed_at" -> "now()",
+            "committed_by_run" -> text(regular),
+            "outputs" -> """'{"silver/t": 4}'::jsonb""",
+            said
+          )
+        )
+      )
+      notSaid.foreach { case (what, by, columns) =>
+        withClue(s"of $what: ") {
+          violated(insertBatch(c, source, 3, by)(columns: _*)) shouldBe
+            "source_clock_of_a_reconciliation_that_is_committed"
+        }
+      }
+      insertBatch(c, source, 3, run)(reconciliation: _*)
+      update(
+        c,
+        s"UPDATE control.ingestion_batch SET $Committed, committed_by_run = ?, " +
+          "source_clock = '2026-12-02T12:00:00.123456Z' WHERE txn_app_id = ? AND batch_seq = 3",
+        run.uuid,
+        ofSilver
+      ) shouldBe 1
+      query(
+        c,
+        "SELECT (source_clock AT TIME ZONE 'UTC')::text FROM control.ingestion_batch " +
+          "WHERE txn_app_id = ? AND batch_seq = 3",
+        ofSilver
+      ) shouldBe Seq(Seq("2026-12-02 12:00:00.123456"))
+
+      val inBronze = runOn(c, source, ofBronze, RunKind.Regular)()
+      withClue("a batch of the kind in Bronze: ") {
+        violated(
+          insertBatch(c, source, 1, inBronze)("run_kind" -> text(RunKind.Reconcile))
+        ) shouldBe "batch_that_reconciles_is_of_silver"
+      }
+      val chunks = runOn(c, source, history, RunKind.Backfill)(silver)
+      withClue("a batch of the kind on the sequence of a backfill: ") {
+        violated(
+          insertBatch(c, source, 1, chunks)(
+            silver,
+            "txn_app_id" -> text(history),
+            "run_kind" -> text(RunKind.Reconcile)
+          )
+        ) shouldBe "batch_of_a_sequence_of_its_kind"
       }
     }
   }

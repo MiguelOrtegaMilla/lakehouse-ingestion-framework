@@ -199,6 +199,25 @@ final class ConfigSnapshotsSpec extends AnyFunSuite with Matchers with ControlPl
     ofState(orders) shouldBe None
   }
 
+  test(
+    "the configuration of a run is the one that it ran with, whatever its source ran with after"
+  ) {
+    val orders = source(newSourceId().value)
+    val changed = source(orders.id.value, otherWatermark)
+    // It need not have ended well, nor have advanced anything: a run that planned a batch and
+    // died is the one that a batch is held to.
+    val first = ran(orders, Some(RunEnd.Failed(FailureClass.Transient, "it died")))
+    val second = ran(changed, Some(RunEnd.Succeeded()))
+    advancedBy(second, seq = 1)
+
+    val ofTheFirst = database.run(ConfigSnapshots.ofRun(_, first.id)).value
+    ofTheFirst.hash shouldBe versionOf(orders).hash
+    ofTheFirst.content shouldBe versionOf(orders).content
+    database.run(ConfigSnapshots.ofRun(_, second.id)).value.hash shouldBe versionOf(changed).hash
+
+    database.run(ConfigSnapshots.ofRun(_, RunId.generate())) shouldBe None
+  }
+
   test("the configuration to compare with is that of the run that last advanced the state") {
     val orders = source(newSourceId().value)
     val changed = source(orders.id.value, otherWatermark)

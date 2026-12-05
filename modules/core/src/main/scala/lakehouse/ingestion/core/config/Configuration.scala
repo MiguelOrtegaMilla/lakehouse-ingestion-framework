@@ -13,6 +13,21 @@ final case class Configuration(profile: Profile, sources: Vector[Source])
 
 object Configuration {
 
+  /**
+   * The other sources among `sources` that name the table of Silver of `source`, disabled ones
+   * among them: a source that is disabled keeps its rows in the table (ADR-0028 §9). None, for a
+   * source with no table of Silver, and for one whose table the configuration gives to it alone,
+   * which its rebuild overwrites whole.
+   */
+  def writingTheSilverOf(source: Source, sources: Seq[Source]): Vector[SourceId] =
+    source.targets.silver.toVector.flatMap { silver =>
+      sources.toVector
+        .filter { other =>
+          other.id != source.id && other.targets.silver.exists(_.table == silver.table)
+        }
+        .map(_.id)
+    }
+
   /** A file of configuration: its name, for the errors, and what is written in it. */
   final case class File(name: String, text: String)
 

@@ -109,7 +109,7 @@ object BackfillCommand {
    */
   private def said(outcome: Outcome, record: BackfillRecord): Boolean = outcome match {
     case _: Outcome.Ingested | _: Outcome.RolledForward | _: Outcome.GivenUp |
-        _: Outcome.FilesSkipped =>
+        _: Outcome.FilesSkipped | _: Outcome.LeftToItsKind =>
       true
     case _: Outcome.Failed => record.createdBy == outcome.run
     case _: Outcome.NothingNew | _: Outcome.Skipped => false
@@ -197,6 +197,12 @@ object BackfillCommand {
       // A backfill reads a range of a table, and no file: here for the match alone.
       case Outcome.FilesSkipped(_, batch, skipped) =>
         Seq(RunCommand.Stream.Err -> RunCommand.skippedLines(run, chunk(batch), skipped))
+      // Nor does a backfill, whose chunks are all of its own kind, find a batch of another.
+      case Outcome.LeftToItsKind(_, batch, reason) =>
+        Seq(
+          RunCommand.Stream.Err -> (s"warning: $run gave up ${chunk(batch)}, with nothing of " +
+            s"it written, and ended well: ${Text.printable(reason)}. The next run plans anew.")
+        )
       case Outcome.Failed(_, failure, message) =>
         Seq(RunCommand.Stream.Err -> s"error: $run failed ($failure): ${Text.printable(message)}")
     }

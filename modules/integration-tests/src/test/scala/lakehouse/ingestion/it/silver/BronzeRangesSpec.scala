@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit
 import scala.util.Try
 
 import io.circe.Json
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.SchemaPolicy.OnTypeChange
 import lakehouse.ingestion.core.config.{EngineColumns, RelativePath, SchemaPolicy, Source}
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
@@ -20,7 +21,7 @@ import lakehouse.ingestion.engine.connector.{
   ReadResult,
   SourceChangedException
 }
-import lakehouse.ingestion.engine.delta.{BatchAppend, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.{BatchWrite, Lake, TableShape}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{
   BronzeAsSource,
@@ -108,7 +109,7 @@ final class BronzeRangesSpec
         Vector.empty,
         changeData = withSilver
       ) match {
-      case done: BatchAppend.Appended => done.version
+      case done: BatchWrite.Written => done.version
       case other => fail(s"the batch was not written: $other")
     }
   }
@@ -351,6 +352,166 @@ final class BronzeRangesSpec
     failure.getMessage should include(bronze(source).uri)
     // Nothing else is said of: what Spark does not say is let through as it is.
     reader(source).failure(new IllegalStateException("something else")) shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The rows of a batch, counted of the log of the table before they are read
+  // ---------------------------------------------------------------------------------------------
+
+  private lazy val ranges = new BronzeRanges(spark)
+
+  /** The document of the plan of the next batch of a sequence at `cursor`, or with none. */
+  private def document(of: Source, cursor: Option[Long]): Json =
+    reader(of).plan(PlanContext(Now, cursor.map(SilverCursor(_, None).json), NothingTaken)).value
+
+  private def ofItsSource(of: Source): String = s"${EngineColumns.SourceId} = '${of.id.value}'"
+
+  /** The rows of a source that a read of the versions after `from`, up to `to`, has. */
+  private def readOf(of: Source, from: Long, to: Long): Long =
+    ranges.changesOf(bronze(of), from, to).where(ofItsSource(of)).count()
+
+  /** The rows of a source that a read of its table whole has, at a version. */
+  private def wholeOf(of: Source, at: Long): Long =
+    spark.read
+      .format("delta")
+      .option("versionAsOf", at)
+      .load(bronze(of).uri)
+      .where(ofItsSource(of))
+      .count()
+
+  private def head(of: Source): Long = DeltaLog.forTable(spark, bronze(of).uri).update().version
+
+  test("the rows of a range are counted of its commits, and are those that its read has") {
+    val source = orders()
+    val other = orders(table = Some(source.targets.bronze.table))
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    toBronze(source, 2, rows("2" -> "20", "3" -> "30"))
+    // Of another source of the table; and of no batch, the rows that the table had, compacted.
+    toBronze(other, 1, rows("7" -> "70", "8" -> "80", "9" -> "90"))
+    DeltaTable.forPath(spark, bronze(source).uri).optimize().executeCompaction()
+    val last = toBronze(source, 3, rows("4" -> "40", "5" -> "50", "6" -> "60"))
+    val shape = delta.shapeOf(bronze(source)).value
+
+    ranges.read(bronze(source), source.id, first, last, shape) shouldBe
+      BronzeRanges.Read(None, Right(5L))
+    readOf(source, first, last) shouldBe 5L
+    ranges.read(bronze(source), other.id, first, last, shape).rows shouldBe Right(3L)
+    readOf(other, first, last) shouldBe 3L
+
+    // The plan of the batch says them, beside what it reads.
+    val plan = document(source, Some(first))
+    SilverPlan.of(plan).value shouldBe Range(first, last, None)
+    SilverPlan.bronzeRowsOf(plan).value shouldBe Some(5L)
+  }
+
+  test("a range with a commit of no batch is not counted, and is planned as any other") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10", "2" -> "20"))
+    toBronze(source, 2, rows("3" -> "30"))
+    // An operator deletes a row: a commit that changes rows, and says nothing of a batch.
+    DeltaTable.forPath(spark, bronze(source).uri).delete("id = '1'")
+    val last = head(source)
+    val shape = delta.shapeOf(bronze(source)).value
+
+    val read = ranges.read(bronze(source), source.id, first, last, shape)
+    read.unreadable shouldBe None
+    read.rows.left.value shouldBe
+      s"the version $last changes rows, and is the commit of no batch of the engine"
+
+    val (plan, logged) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
+      document(source, Some(first))
+    )
+    SilverPlan.of(plan).value shouldBe Range(first, last, None)
+    plan shouldBe Range(first, last, None).json
+    logged.map(_.message).filter(_.contains("are not counted before it reads them")) should
+      have size 1
+    logged.map(_.message).mkString should include(s"the version $last changes rows")
+  }
+
+  test("a batch whose files do not say how many records they have is not counted") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    // A writer that keeps no statistics of its files, as a session may be told.
+    val collect = "spark.databricks.delta.stats.collect"
+    val before = spark.conf.getOption(collect)
+    spark.conf.set(collect, "false")
+    val last =
+      try toBronze(source, 2, rows("2" -> "20"))
+      finally before.fold(spark.conf.unset(collect))(spark.conf.set(collect, _))
+    val why = s"the version $last has a file that does not say how many records it has"
+
+    ranges
+      .read(bronze(source), source.id, first, last, delta.shapeOf(bronze(source)).value)
+      .rows shouldBe
+      Left(why)
+    ranges.rowsAt(bronze(source), source.id, last) shouldBe Left(why)
+    // The table of before it is counted.
+    ranges.rowsAt(bronze(source), source.id, first) shouldBe Right(1L)
+    SilverPlan.bronzeRowsOf(document(source, None)).value shouldBe None
+  }
+
+  test("the rows of a rebuild are those of the files that may have a row of its source") {
+    val source = orders()
+    val other = orders(table = Some(source.targets.bronze.table))
+    val first = toBronze(source, 1, rows("1" -> "10", "2" -> "20"))
+    toBronze(other, 1, rows("7" -> "70", "8" -> "80", "9" -> "90"))
+    val last = toBronze(source, 2, rows("3" -> "30"))
+
+    // Each file is of one batch, and says the source of its rows: the count is the rows.
+    ranges.rowsAt(bronze(source), source.id, last) shouldBe Right(3L)
+    wholeOf(source, last) shouldBe 3L
+    ranges.rowsAt(bronze(source), other.id, last) shouldBe Right(3L)
+    wholeOf(other, last) shouldBe 3L
+    // At a version of before, the files that the table had then.
+    ranges.rowsAt(bronze(source), source.id, first) shouldBe Right(2L)
+    ranges.rowsAt(bronze(source), other.id, first) shouldBe Right(0L)
+
+    // The first plan of a source reads the table whole, and says its rows.
+    val plan = document(source, None)
+    SilverPlan.of(plan).value shouldBe Rebuild(last, None, None)
+    SilverPlan.bronzeRowsOf(plan).value shouldBe Some(3L)
+
+    // What an operator deleted is not counted, where the file is written again and where its
+    // rows are marked as deleted in it.
+    DeltaTable.forPath(spark, bronze(source).uri).delete("id = '2'")
+    ranges.rowsAt(bronze(source), source.id, head(source)) shouldBe Right(2L)
+    spark.sql(
+      s"ALTER TABLE delta.`${bronze(source).uri}` " +
+        "SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    DeltaTable.forPath(spark, bronze(source).uri).delete("id = '8'")
+    val marked = head(source)
+    DeltaLog
+      .forTable(spark, bronze(source).uri)
+      .update()
+      .allFiles
+      .collect()
+      .count(_.deletionVector != null) shouldBe 1
+    ranges.rowsAt(bronze(source), other.id, marked) shouldBe Right(2L)
+    wholeOf(other, marked) shouldBe 2L
+    ranges.rowsAt(bronze(source), source.id, marked) shouldBe Right(2L)
+  }
+
+  test("a table that says the source of a row of no file is counted whole, and never short") {
+    // More columns than Delta keeps statistics of, before those of the engine.
+    def wide(ids: String*): DataFrame =
+      rows(ids.map(id => id -> "1"): _*)
+        .selectExpr(Seq("id", "amount") ++ (1 to 40).map(n => s"'x' AS c$n"): _*)
+    val source = orders()
+    val other = orders(table = Some(source.targets.bronze.table))
+    toBronze(source, 1, wide("1", "2"))
+    val last = toBronze(other, 1, wide("7", "8", "9"))
+
+    // No file says the least and the greatest source of its rows, and none is left out: the
+    // rows of the other source are counted with its own.
+    ranges.rowsAt(bronze(source), source.id, last) shouldBe Right(5L)
+    wholeOf(source, last) shouldBe 2L
+    ranges.rowsAt(bronze(source), other.id, last) shouldBe Right(5L)
+    // A range is counted of its commits, which say their source: the rows, whatever the table.
+    ranges
+      .read(bronze(source), other.id, 0L, last, delta.shapeOf(bronze(source)).value)
+      .rows shouldBe
+      Right(3L)
   }
 }
 
