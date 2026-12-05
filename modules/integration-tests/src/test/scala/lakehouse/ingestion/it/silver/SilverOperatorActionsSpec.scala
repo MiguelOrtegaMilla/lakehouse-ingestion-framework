@@ -256,7 +256,7 @@ final class SilverOperatorActionsSpec extends AnyFunSuite with Matchers with Sil
     toSilver(source) shouldBe a[Outcome.RolledForward]
   }
 
-  test("a batch that keeps its rows on the disks of its run is given up with no staging asked") {
+  test("a batch that keeps its rows on the disks of its run is given up, no staging made") {
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n")
     dies(source, FaultPoint.AfterRead)

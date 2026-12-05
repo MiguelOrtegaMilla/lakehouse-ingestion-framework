@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.operator
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.util.control.NonFatal
 
@@ -30,7 +31,7 @@ import lakehouse.ingestion.engine.control.{
 import lakehouse.ingestion.engine.delta.BatchLookup.Found
 import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.silver.{SilverCursor, SilverPlan, SilverStaging}
+import lakehouse.ingestion.engine.silver.{SilverCursor, SilverStaging}
 import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, RunRetries}
 import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
@@ -79,13 +80,14 @@ final class OperatorActions(
    * next run, never given up. One whose table cannot be read is not given up either: whether its
    * rows are there is not known.
    *
-   * A batch of Silver that stages its rows (`SilverPlan.Keeps`) has what it staged deleted
-   * first, under the lease of the action, which is asked for it before anything is deleted, and
-   * is given up after: the rows of a batch that is given up are deleted with it, and not when a
-   * run of the source comes next, which may be long after. An action that stops between the two
-   * leaves the batch planned with nothing staged, which no run finishes, and which the action,
-   * asked again, gives up. One that keeps its rows on the disks of its run staged nothing, and
-   * the staging is not asked.
+   * A batch of Silver has the staging of its source swept first, wherever its directory is
+   * there, under the lease of the action, which is asked for it before anything is deleted, and
+   * is given up after (`SilverStaging.swept`): what the batch staged, and the files that a write
+   * of it that stopped before its commit left, are deleted with it, and not when a run of the
+   * source comes next, which may be long after. An action that stops between the two leaves the
+   * batch planned with nothing staged, which no run finishes, and which the action, asked again,
+   * gives up; one that lost its lease there says so, and what it deleted, in place of saying
+   * that nothing was changed.
    *
    * @param config the configuration that the run is recorded with. It is not compared with the
    *   one that the batch was planned under: giving up a batch planned under another is what the
@@ -110,7 +112,10 @@ final class OperatorActions(
       starting(source, config, RunKind.Abandon, request, layer).copy(backfill = backfill)
     // What runs next on the sequence: it commits a batch that its table has, or plans anew.
     val next = backfill.fold(nextRunOf(layer))(id => s"the next run of the backfill $id")
-    held(start, config) { (leased, retried) =>
+    // What the action deleted before the transaction that gives the batch up, at any of its
+    // attempts: said where it ends with its lease lost, in place of that nothing was changed.
+    val deleted = new AtomicReference[Option[String]](None)
+    held(start, config, () => deleted.get) { (leased, retried) =>
       val missing =
         backfill.filter(id => database.run(Backfills.find(_, source.id, start.layer, id)).isEmpty)
       missing match {
@@ -121,19 +126,24 @@ final class OperatorActions(
               "give up, and nothing was changed",
             retried
           )
-        case None => givenUp(leased, retried, source, seq, request, next)
+        case None => givenUp(leased, retried, source, seq, request, next, deleted)
       }
     }
   }
 
-  /** The planned batch of the sequence of the run, given up if it is `seq` and not written. */
+  /**
+   * The planned batch of the sequence of the run, given up if it is `seq` and not written.
+   *
+   * @param deleted what the action has deleted, once it has
+   */
   private def givenUp(
       leased: LeasedRun,
       retried: RunRetries,
       source: Source,
       seq: BatchSeq,
       request: OperatorRequest,
-      next: String
+      next: String,
+      deleted: AtomicReference[Option[String]]
   ): Outcome = {
     val start = leased.start
     leased.planned() match {
@@ -179,16 +189,27 @@ final class OperatorActions(
               retried
             )
           case Found.NotWritten =>
-            // What a batch staged is deleted first, and the batch is given up after: never the
-            // other way round, which a run that stops between the two would leave as rows that
-            // nothing says are there.
-            val emptied = start.layer == Layer.Silver && staged(planned) &&
-              emptiedStaging(leased, source)
-            if (emptied)
-              log.info(
-                s"the run ${start.id} deleted what ${planned.id} staged at " +
-                  s"${stagingOf(source).uri}, and gives the batch up next"
-              )
+            // What the staging holds is deleted first, and the batch is given up after: never
+            // the other way round, which a run that stops between the two would leave as rows
+            // that nothing says are there.
+            if (start.layer == Layer.Silver) {
+              val staging = stagingOf(source)
+              val files = sweptStaging(leased, source)
+              if (files > 0) {
+                log.info(
+                  s"the run ${start.id} deleted what the staging of ${source.id} at " +
+                    s"${staging.uri} held ($files files), and gives ${planned.id} up next"
+                )
+                deleted.set(
+                  Some(
+                    s"What the staging of the source at ${staging.uri} held was deleted, and " +
+                      s"the batch ${planned.id} was not given up: it is planned still. Give it " +
+                      s"up again (abandon-batch --source ${source.id} --batch ${planned.id.seq} " +
+                      "--reason <text> --layer silver)"
+                  )
+                )
+              }
+            }
             // Made for each time the transaction is, with the retries made by then.
             def end = RunEnd.Succeeded(retried.into(RunCounts.Nothing))
             if (leased.abandon(planned.id, request.reason, None, end)) {
@@ -197,13 +218,13 @@ final class OperatorActions(
                 s"not have it, and $next plans the next batch from its " +
                 (if (start.backfill.isEmpty) "state as it is"
                  else "progress as it is: the window of this one, again") +
-                (if (emptied)
-                   s". What it staged at ${stagingOf(source).uri} was deleted before it was " +
-                     "given up"
-                 else "")
+                deleted.get.fold("")(_ =>
+                  s". What the staging of the source at ${stagingOf(source).uri} held was " +
+                    "deleted before the batch was given up"
+                )
               log.info(done)
               Outcome.Done(start.id, done)
-            } else lost(start, LeaseLoss.TakenOver)
+            } else lost(start, LeaseLoss.TakenOver, deleted.get)
         }
     }
   }
@@ -253,9 +274,10 @@ final class OperatorActions(
    * on for a key that is lost. For a source whose deletes are found by its keys, the outcome
    * warns that it is to be reconciled after the next run.
    *
-   * What a batch that is no longer planned left in the staging of the source is deleted, under
-   * the lease of the action, before the state is reset, as a run does before it plans
-   * (`SilverStaging`): a source that is reset and not run again keeps nothing of it.
+   * The staging of the source is swept, wherever its directory is there, under the lease of the
+   * action and before the state is reset (`SilverStaging.swept`): what a batch that is no longer
+   * planned left there, and the files that a write that stopped before its commit left, are
+   * deleted, so that a source that is reset and not run again keeps nothing there.
    */
   def resetSilver(source: Source, config: ConfigVersion, request: OperatorRequest): Outcome = {
     val start = starting(source, config, RunKind.Reset, request, Layer.Silver)
@@ -300,8 +322,11 @@ final class OperatorActions(
       request: OperatorRequest
   )(
       watermark: SourceState => Either[String, Option[Json]]
-  )(said: (SourceState, Option[Json], Seq[BreakingChange]) => (String, Seq[String])): Outcome =
-    held(start, config) { (leased, retried) =>
+  )(said: (SourceState, Option[Json], Seq[BreakingChange]) => (String, Seq[String])): Outcome = {
+    // What the action deleted before the transaction that resets the state, at any of its
+    // attempts: said where it ends with its lease lost, in place of that nothing was changed.
+    val deleted = new AtomicReference[Option[String]](None)
+    held(start, config, () => deleted.get) { (leased, retried) =>
       leased.planned() match {
         case Some(planned) =>
           refuse(
@@ -339,12 +364,23 @@ final class OperatorActions(
                   val (ofTheWatermark, warnings) = said(before, after, through)
                   // No batch is planned: what the staging holds is of none, and is deleted
                   // while the action has the lease, which it gives up with the reset.
-                  val swept = start.layer == Layer.Silver && emptiedStaging(leased, source)
-                  if (swept)
-                    log.info(
-                      s"the staging of ${source.id} in Silver had what a batch that is no " +
-                        s"longer planned left in it, and the run ${start.id} deleted it"
-                    )
+                  if (start.layer == Layer.Silver) {
+                    val staging = stagingOf(source)
+                    val files = sweptStaging(leased, source)
+                    if (files > 0) {
+                      log.info(
+                        s"the run ${start.id} deleted what the staging of ${source.id} at " +
+                          s"${staging.uri} held ($files files), of no batch that is planned"
+                      )
+                      deleted.set(
+                        Some(
+                          s"What the staging of the source at ${staging.uri} held, of no batch " +
+                            s"that is planned, was deleted, and the state of ${start.txnAppId} " +
+                            "was not reset: ask again"
+                        )
+                      )
+                    }
+                  }
                   if (leased.reset(before, after, retried.into(RunCounts.Nothing))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
                       s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. " +
@@ -353,18 +389,19 @@ final class OperatorActions(
                       "the one that later runs are compared with, and it lets " +
                       (if (through.isEmpty) "no breaking change through"
                        else s"through: ${through.map(_.message).mkString("; ")}") +
-                      (if (swept)
-                         s". What a batch that is no longer planned left in the staging of the " +
-                           s"source at ${stagingOf(source).uri} was deleted"
-                       else "")
+                      deleted.get.fold("")(_ =>
+                        s". What the staging of the source at ${stagingOf(source).uri} held, of " +
+                          "no batch that is planned, was deleted"
+                      )
                     log.info(done)
                     warnings.foreach(warning => log.warn(warning))
                     Outcome.Done(start.id, done, warnings)
-                  } else lost(start, LeaseLoss.TakenOver)
+                  } else lost(start, LeaseLoss.TakenOver, deleted.get)
               }
           }
       }
     }
+  }
 
   /** The watermark that a reset leaves, or why it cannot. */
   private def watermarkOf(
@@ -397,28 +434,20 @@ final class OperatorActions(
   }
 
   /**
-   * Whether a batch of Silver stages its rows, as its plan says: one whose plan this engine
-   * cannot read is taken as one that does, and what the staging holds is deleted when it is
-   * given up.
-   */
-  private def staged(planned: PlannedBatch): Boolean =
-    !SilverPlan.keepsOf(planned.plan).contains(SilverPlan.Keeps.Local)
-
-  /**
-   * Deletes what the staging of `source` in Silver holds (`SilverStaging.emptied`), in the
-   * context of the run of the action and under the epoch of its lease, which is asked for first,
-   * and only where there is something to delete.
+   * Deletes all that the staging of `source` in Silver holds (`SilverStaging.swept`), whatever
+   * its log says, in the context of the run of the action and under the epoch of its lease,
+   * which is asked for first, wherever the directory of the staging is there.
    *
-   * @return whether there was something to delete
+   * @return how many files were deleted
    * @throws lakehouse.ingestion.engine.control.LeaseLostException for an action that lost its
    *   lease, with the staging as it was
    */
-  private def emptiedStaging(leased: LeasedRun, source: Source): Boolean = {
+  private def sweptStaging(leased: LeasedRun, source: Source): Long = {
     val start = leased.start
     val commits =
       CommitContext.forRun(start.id.uuid, WriterEpoch(start.leaseKey.value, leased.epoch.value))
     new SilverStaging(spark, confinement, tables, commits)
-      .emptied(stagingOf(source), () => leased.verify())
+      .swept(stagingOf(source), () => leased.verify())
   }
 
   /** The staging of `source` in Silver, where the lake of the profile has it. */
@@ -466,8 +495,15 @@ final class OperatorActions(
    * before it makes it again, within the same budget.
    * A failure that nothing knows the class of ends the run as `internal`, with its lease given
    * up (ADR-0022 §3); a fatal error of the JVM is let through, with the lease left to run out.
+   *
+   * @param changed what the action changed before the transaction that ends it, by the time it
+   *   is asked: said by an action that lost its lease, in place of that nothing was changed
    */
-  private def held(start: RunStart, config: ConfigVersion)(
+  private def held(
+      start: RunStart,
+      config: ConfigVersion,
+      changed: () => Option[String]
+  )(
       body: (LeasedRun, RunRetries) => Outcome
   ): Outcome = {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
@@ -483,8 +519,9 @@ final class OperatorActions(
             }
           }
         catch {
-          case gone: LeaseLostException => stopped(leased, gone.loss, retried)
-          case NonFatal(_) if leased.lost.nonEmpty => stopped(leased, leased.lost.get, retried)
+          case gone: LeaseLostException => stopped(leased, gone.loss, retried, changed())
+          case NonFatal(_) if leased.lost.nonEmpty =>
+            stopped(leased, leased.lost.get, retried, changed())
           // The transaction that ends the action gave no answer, and it could not learn within
           // its budget whether it was committed (ADR-0022 §6).
           case failure @ Failures.Known(classed)
@@ -492,7 +529,7 @@ final class OperatorActions(
             unsettled(leased, classed, failure)
           // One that says its class, or one that the classifier knows.
           case Failures.Known(classed) =>
-            fail(leased, classed.failure, classed.getMessage, retried)
+            fail(leased, classed.failure, classed.getMessage, retried, changed())
           // What nothing classified: a mistake of the application (ADR-0022 §3).
           case NonFatal(unclassified) =>
             log.error(
@@ -500,7 +537,13 @@ final class OperatorActions(
                 "mistake of the application",
               unclassified
             )
-            fail(leased, FailureClass.Internal, Failures.unclassified(unclassified), retried)
+            fail(
+              leased,
+              FailureClass.Internal,
+              Failures.unclassified(unclassified),
+              retried,
+              changed()
+            )
           case fatal: Throwable =>
             // A fatal error of the JVM: the lease runs out, as that of a process that died.
             leased.close()
@@ -563,19 +606,22 @@ final class OperatorActions(
   /**
    * Ends the run as failed, with its lease given up, and says so. A control plane that has the
    * run ended already ended it for a run that took the lease over: the action lost its lease.
+   *
+   * @param changed what the action changed before, said if it lost its lease
    */
   private def fail(
       leased: LeasedRun,
       failure: FailureClass,
       message: String,
-      retried: RunRetries
+      retried: RunRetries,
+      changed: Option[String] = None
   ): Outcome = {
     val start = leased.start
     val told =
       try Right(leased.finish(RunEnd.Failed(failure, message, retried.into(RunCounts.Nothing))))
       catch { case NonFatal(untold) => Left(untold) }
     told match {
-      case Right(false) => lost(start, LeaseLoss.TakenOver)
+      case Right(false) => lost(start, LeaseLoss.TakenOver, changed)
       case Right(true) =>
         log.error(s"the run ${start.id} of ${start.source} failed ($failure): $message")
         Outcome.Failed(start.id, failure, message)
@@ -591,8 +637,17 @@ final class OperatorActions(
     }
   }
 
-  /** Ends a run that lost its lease: it changed nothing, and running again later may do. */
-  private def stopped(leased: LeasedRun, loss: LeaseLoss, retried: RunRetries): Outcome = {
+  /**
+   * Ends a run that lost its lease: running again later may do what it did not.
+   *
+   * @param changed what it changed before, if anything
+   */
+  private def stopped(
+      leased: LeasedRun,
+      loss: LeaseLoss,
+      retried: RunRetries,
+      changed: Option[String]
+  ): Outcome = {
     loss match {
       case LeaseLoss.TakenOver => leased.close()
       case _: LeaseLoss.NotRenewed =>
@@ -601,12 +656,16 @@ final class OperatorActions(
         try leased.finish(end): Unit
         catch { case NonFatal(_) => () }
     }
-    lost(leased.start, loss)
+    lost(leased.start, loss, changed)
   }
 
-  private def lost(start: RunStart, loss: LeaseLoss): Outcome = {
+  /**
+   * How a run that lost its lease ended: with nothing changed, or with what it changed before
+   * the transaction that would have ended it.
+   */
+  private def lost(start: RunStart, loss: LeaseLoss, changed: Option[String]): Outcome = {
     val message = s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}. " +
-      "Nothing was changed"
+      changed.getOrElse("Nothing was changed")
     log.error(message)
     Outcome.Failed(start.id, FailureClass.Transient, message)
   }
