@@ -5,7 +5,7 @@ import lakehouse.ingestion.core.config.{EngineColumns, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.silver.SilverCursor
+import lakehouse.ingestion.engine.silver.{SilverCursor, SilverPlan}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
@@ -275,6 +275,23 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
       .load(silver(source).uri)
       .where(s"${EngineColumns.IsDeleted}")
       .count() shouldBe 0L
+  }
+
+  test("the plan of a batch says the rows of Bronze that its run then reads") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")
+
+    // The first batch of a source reads its table whole, and the one after it a range.
+    val whole = ingested(toSilver(source))
+    planOf(source, 1) shouldBe a[Rebuild]
+    SilverPlan.bronzeRowsOf(batch(source, 1).plan) shouldBe Right(Some(3L))
+    whole.counts.rowsRead shouldBe Some(3L)
+
+    toBronze(source, "b.csv", "id,amount\n3,31\n4,40\n", anHourAgo.plusSeconds(60))
+    val ranged = ingested(toSilver(source))
+    planOf(source, 2) shouldBe a[Range]
+    SilverPlan.bronzeRowsOf(batch(source, 2).plan) shouldBe Right(Some(2L))
+    ranged.counts.rowsRead shouldBe Some(2L)
   }
 }
 
