@@ -213,7 +213,13 @@ object ConfigVersion {
       breaksBronze: Boolean,
       breaksSilver: Boolean
   ) {
-    def message: String = s"$field of the $of was $was and is $is: $consequence"
+    def message: String = s"$change: $consequence"
+
+    /**
+     * The field and its two values alone. The consequence is that of a source that ran on over
+     * what it has ingested, which a batch that is not committed yet need not have any of.
+     */
+    def change: String = s"$field of the $of was $was and is $is"
 
     /**
      * Whether what is ingested from now on goes to another table than the one that has what
