@@ -146,6 +146,24 @@ final class SilverStaging(
     }
 
   /**
+   * Empties the table where a batch left something in it (`holdsSomething`, `clear`).
+   *
+   * What is emptied is deleted, so the run is asked for its lease first, and only where there is
+   * something to empty: the LogStore refuses the commits of a run whose epoch another replaced,
+   * and nobody but the run knows that its own count ran out.
+   *
+   * @param verify stops a run that has lost its lease
+   * @return whether there was something to empty
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease,
+   *   with the table as it was
+   */
+  def emptied(table: TableLocation, verify: () => Unit): Boolean =
+    holdsSomething(table) && {
+      verify()
+      clear(table)
+    }
+
+  /**
    * Empties the table and deletes its files, inside the context of the run. For a batch that is
    * committed or given up, and for what a run that died left: never for a batch that is planned.
    *

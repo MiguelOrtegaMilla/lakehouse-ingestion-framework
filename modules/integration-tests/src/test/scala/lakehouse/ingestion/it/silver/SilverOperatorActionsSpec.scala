@@ -1,5 +1,8 @@
 package lakehouse.ingestion.it.silver
 
+import java.net.URI
+import java.nio.file.{Files, Paths}
+
 import lakehouse.ingestion.core.config.{ConnectorKind, Secret, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
@@ -8,7 +11,7 @@ import lakehouse.ingestion.engine.control.{LeasedRun, SourceStates}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
-import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor}
+import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.TakenAtItsWord
 import org.scalatest.funsuite.AnyFunSuite
@@ -251,6 +254,22 @@ final class SilverOperatorActionsSpec extends AnyFunSuite with Matchers with Sil
     )
     statuses(source) shouldBe Seq((1L, "PLANNED"))
     toSilver(source) shouldBe a[Outcome.RolledForward]
+  }
+
+  test("a batch that keeps its rows on the disks of its run is given up with no staging asked") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n")
+    dies(source, FaultPoint.AfterRead)
+    SilverPlan.keepsOf(batch(source, 1).plan) shouldBe Right(SilverPlan.Keeps.Local)
+
+    val givenUp = done(abandon(source, 1))
+
+    givenUp.message should endWith("plans the next batch from its state as it is")
+    statuses(source) shouldBe Seq((1L, "ABANDONED"))
+    // It staged nothing, and nothing of a staging was made for it.
+    val staging = locator.locate(Staging.table(source.id, Layer.Silver))
+    Files.exists(Paths.get(URI.create(staging.uri))) shouldBe false
+    ingested(toSilver(source)).batch.seq.value shouldBe 2L
   }
 
   test("a batch of Silver is given up only if it is the one planned") {

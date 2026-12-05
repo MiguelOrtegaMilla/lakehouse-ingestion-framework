@@ -36,6 +36,11 @@ import org.scalatest.matchers.should.Matchers
  *
  * What is emptied is deleted, so a run that lost its lease empties nothing: its batch is left
  * planned and staged for the run that has the lease, which finishes it.
+ *
+ * An operator who gives a batch up (`abandon-batch --layer silver`) has what it staged deleted
+ * first, and the batch given up after: an action that stops between the two leaves a batch that
+ * no run finishes, and that the action, asked again, gives up. A reset of the state of a source
+ * in Silver deletes what a batch that is no longer planned left there.
  */
 final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
 
@@ -78,6 +83,41 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
 
   private def typed(rejected: String, id: String = newSourceId().value): Source =
     orders(id = id, columns = "amount: { silver: { type: int } }", rejected = rejected)
+
+  private lazy val actions =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+
+  private val asked = OperatorRequest.of("ops.oncall", "its rows are to be made again").value
+
+  private def abandon(of: Source, seq: Long): OperatorActions.Outcome =
+    actions.abandon(of, versionOf(of), BatchSeq.of(seq).value, asked, layer = Layer.Silver)
+
+  private def done(outcome: OperatorActions.Outcome): OperatorActions.Outcome.Done =
+    outcome match {
+      case done: OperatorActions.Outcome.Done => done
+      case other => fail(s"the action was not done: $other")
+    }
+
+  /**
+   * Gives the batch `seq` of a source in Silver up in the control plane alone, by a run of the
+   * test that holds the lease of Silver, with nothing asked of the staging: what the staging
+   * holds is then of no batch that is planned.
+   */
+  private def givenUpInTheControlPlane(of: Source, seq: Long): Unit = {
+    val run = LeasedRun
+      .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
+      .value
+    run.abandon(
+      BatchId(app(of), BatchSeq.of(seq).value),
+      "given up by the test",
+      None,
+      RunEnd.Succeeded()
+    ) shouldBe true: Unit
+  }
+
+  /** As the superuser: what the role of the engine may do in the control plane. */
+  private def privilege(statement: String): Unit =
+    asSuperuser(_.createStatement().execute(statement): Unit)
 
   test("a batch stages its rows, and its staging is emptied once they are in Silver") {
     val source = orders()
@@ -195,21 +235,12 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     emptyAndDeleted(source)
   }
 
-  test("what a batch that was given up left is emptied before the next batch is planned") {
+  test("what a batch that is no longer planned left is emptied before the next batch is planned") {
     val strict = typed(rejected = "0.1")
     toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
     failed(toSilver(strict)).failure shouldBe FailureClass.Data
-    val actions =
-      new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
-    val asked = OperatorRequest.of("ops.oncall", "its rows are to be made again").value
-    actions.abandon(
-      strict,
-      versionOf(strict),
-      BatchSeq.of(1).value,
-      asked,
-      layer = Layer.Silver
-    ) shouldBe
-      a[OperatorActions.Outcome.Done]
+    givenUpInTheControlPlane(strict, 1)
+    staged(strict) shouldBe 3L
 
     val lenient = typed(rejected = "0.9", id = strict.id.value)
     val (_, logged) =
@@ -218,5 +249,112 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     logged.map(_.message).filter(_.contains("left in it, and was emptied")) should have size 1
     statuses(lenient) shouldBe Seq(1L -> "ABANDONED", 2L -> "COMMITTED")
     emptyAndDeleted(lenient)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // abandon-batch and reset-state --layer silver
+  // ---------------------------------------------------------------------------------------------
+
+  test("a batch that an operator gives up has what it staged deleted first") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+    staged(strict) shouldBe 3L
+
+    val (givenUp, logged) =
+      CapturedLogs.under(classOf[OperatorActions].getName, Level.INFO)(done(abandon(strict, 1)))
+
+    givenUp.message should include(s"the batch ${app(strict)}#1 was given up by the run")
+    givenUp.message should endWith(
+      s"its state as it is. What it staged at ${staging(strict).uri} was deleted before it was " +
+        "given up"
+    )
+    logged.map(_.message) should contain(
+      s"the run ${givenUp.run} deleted what ${app(strict)}#1 staged at ${staging(strict).uri}, " +
+        "and gives the batch up next"
+    )
+    statuses(strict) shouldBe Seq(1L -> "ABANDONED")
+    holderOfSilver(strict) shouldBe None
+    // Its rows and their files are gone with it: the commit that staged them, the one that took
+    // them away, and the VACUUM that deleted their files.
+    emptyAndDeleted(strict)
+    operations(strict) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
+
+    // The next run has nothing to empty before it plans, and makes the rows again of Bronze.
+    val lenient = typed(rejected = "0.9", id = strict.id.value)
+    val (_, planned) =
+      CapturedLogs.under(classOf[SilverSequence].getName, Level.INFO)(ingested(toSilver(lenient)))
+    planned.map(_.message).filter(_.contains("left in it, and was emptied")) shouldBe empty
+    statuses(lenient) shouldBe Seq(1L -> "ABANDONED", 2L -> "COMMITTED")
+    silverRows(lenient, value = "id").map(_._1) shouldBe Seq("1", "3")
+    emptyAndDeleted(lenient)
+  }
+
+  test("an abandon that stops between deleting what a batch staged and giving it up is redone") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+
+    // The role of the engine can no longer give a batch up: the action deletes what the batch
+    // staged, and the transaction that gives it up is refused.
+    privilege("REVOKE UPDATE (abandoned_by_run) ON control.ingestion_batch FROM ingest_control")
+    val stopped =
+      try abandon(strict, 1)
+      finally
+        privilege("GRANT UPDATE (abandoned_by_run) ON control.ingestion_batch TO ingest_control")
+
+    stopped match {
+      case OperatorActions.Outcome.Failed(run, FailureClass.Permanent, message) =>
+        message should include("(SQLState 42501)")
+        (runOf(run).start.kind, runOf(run).status) shouldBe ((RunKind.Abandon, RunStatus.Failed))
+      case other => fail(s"the action did not stop: $other")
+    }
+    holderOfSilver(strict) shouldBe None
+    // What it staged is deleted, and the batch is planned still.
+    emptyAndDeleted(strict)
+    statuses(strict) shouldBe Seq(1L -> "PLANNED")
+
+    // No run finishes it, and the run says the way on.
+    val lenient = typed(rejected = "0.9", id = strict.id.value)
+    val refused = failed(toSilver(lenient))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(
+      s"the rows that ${app(strict)}#1 staged at ${staging(strict).uri} cannot be used"
+    )
+    refused.message should include(
+      "Give it up (abandon-batch --layer silver, with its number), again if it was given up before"
+    )
+    statuses(lenient) shouldBe Seq(1L -> "PLANNED")
+
+    // Asked again, the action has nothing to delete, and gives the batch up.
+    val givenUp = done(abandon(lenient, 1))
+    givenUp.message should not include "was deleted"
+    statuses(lenient) shouldBe Seq(1L -> "ABANDONED")
+    ingested(toSilver(lenient)).batch.seq.value shouldBe 2L
+    silverRows(lenient, value = "id").map(_._1) shouldBe Seq("1", "3")
+    emptyAndDeleted(lenient)
+  }
+
+  test("a reset of Silver deletes what a batch that is no longer planned left in the staging") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(strict))
+    toBronze(strict, "b.csv", "id,amount\n2,ten\n3,30\n", anHourAgo.plusSeconds(60))
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+    givenUpInTheControlPlane(strict, 2)
+    staged(strict) shouldBe 2L
+
+    val reset = done(actions.resetSilver(strict, versionOf(strict), asked))
+
+    reset.message should endWith(
+      ". What a batch that is no longer planned left in the staging of the source at " +
+        s"${staging(strict).uri} was deleted"
+    )
+    emptyAndDeleted(strict)
+    statuses(strict) shouldBe Seq(1L -> "COMMITTED", 2L -> "ABANDONED")
+    cursorOf(strict) shouldBe None
+    // With nothing left there, a reset says nothing of it.
+    done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
+      "was deleted"
   }
 }
