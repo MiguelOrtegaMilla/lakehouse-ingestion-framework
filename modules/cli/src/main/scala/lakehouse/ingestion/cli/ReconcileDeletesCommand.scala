@@ -60,6 +60,7 @@ object ReconcileDeletesCommand {
         ready.spark,
         ready.profile.lake.uri,
         ready.database,
+        ready.profile.silver,
         RunCommand.connectors(ready.profile, secrets).bind(ready.source)
       )
       Chain(

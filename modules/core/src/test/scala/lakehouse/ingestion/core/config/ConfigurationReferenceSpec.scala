@@ -107,6 +107,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  master: "local[2]"
       |  settings: { spark.sql.shuffle.partitions: 4 }
       |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
+      |silver: { staging: { from_rows: 250000 } }
       |""".stripMargin
 
   private val FullJdbcSource =
@@ -204,6 +205,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
     )
     profileFields should contain("databases.control.tls.root_certificate")
     profileFields should contain("masks.hmac_key.secretRef")
+    profileFields should contain("silver.staging.from_rows")
     sourceFields should contain allOf (
       "owner",
       "load.max_batch_range",

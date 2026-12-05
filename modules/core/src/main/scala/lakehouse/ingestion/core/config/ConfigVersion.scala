@@ -110,6 +110,12 @@ object ConfigVersion {
     // the profiles of before masks had a key keep their hash.
     "masks" -> some(profile.masks.hmacKey)(key =>
       Json.obj("hmac_key" -> Json.obj("secretRef" -> text(key.toString)))
+    ),
+    // Said only where it is not the default, so that the profiles of before it keep their hash.
+    // It says how a batch of Silver keeps its rows while it writes them, and nothing of what the
+    // rows are: no change of it is one that what was ingested cannot follow.
+    "silver" -> some(Option(profile.silver).filter(_ != Profile.Silver.Default))(silver =>
+      Json.obj("staging" -> Json.obj("from_rows" -> Json.fromLong(silver.stagingFromRows)))
     )
   )
 

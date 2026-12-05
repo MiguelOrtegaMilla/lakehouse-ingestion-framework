@@ -105,7 +105,8 @@ object RunCommand {
               key,
               ready.spark,
               ready.profile.lake.uri,
-              ready.database
+              ready.database,
+              ready.profile.silver
             )
           runs(ready.source.id, OfBronze, limits, out, err) { horizon =>
             runsOf.run(sequence, ready.config, horizon)

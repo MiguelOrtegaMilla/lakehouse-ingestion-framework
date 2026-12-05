@@ -205,12 +205,70 @@ object SilverPlan {
   }
 
   /**
+   * How a batch keeps the rows that it makes of Bronze while it writes them: decided when the
+   * batch is planned, of the rows that its plan counted, and said by its document, beside what
+   * the batch reads. A run that finishes the batch keeps them as its plan says, whatever a
+   * profile says by then: the two ways cost a batch differently, and write the same.
+   *
+   * @param code as a plan has it
+   */
+  sealed abstract class Keeps(val code: String)
+
+  object Keeps {
+
+    /** In the staging of its source, where a run that finishes the batch reads them. */
+    case object Staged extends Keeps("staging")
+
+    /** In a copy on the disks of its run: a run that finishes the batch makes them again. */
+    case object Local extends Keeps("local")
+
+    val All: Seq[Keeps] = Seq(Staged, Local)
+
+    /**
+     * How a batch keeps its rows, with no I/O: staged from `stagingFromRows` rows of Bronze on,
+     * and where its rows were not counted, since a batch of any size may be one of those.
+     *
+     * @param bronzeRows the rows of Bronze that the plan of the batch counted; none, where it
+     *   counted none
+     * @param stagingFromRows from how many a batch stages them (`silver.staging.from_rows` of
+     *   the profile): with 0, every batch
+     */
+    def of(bronzeRows: Option[Long], stagingFromRows: Long): Keeps =
+      if (bronzeRows.exists(_ < stagingFromRows)) Local else Staged
+  }
+
+  /** The field of the document of a plan that says how its batch keeps its rows (`Keeps`). */
+  val KeepsField = "keeps"
+
+  /** The document of a plan, saying how its batch keeps its rows. */
+  def kept(document: Json, keeps: Keeps): Json =
+    document.deepMerge(Json.obj(KeepsField -> Json.fromString(keeps.code)))
+
+  /**
+   * How the plan of a document says its batch keeps its rows: staged, where it does not say,
+   * as every batch was before a plan said it.
+   *
+   * @return why it is no plan: a way that this version of the engine does not know
+   */
+  def keepsOf(plan: Json): Either[String, Keeps] =
+    plan.hcursor.downField(KeepsField).focus.filterNot(_.isNull) match {
+      case None => Right(Keeps.Staged)
+      case Some(value) =>
+        value.asString
+          .flatMap(code => Keeps.All.find(_.code == code))
+          .toRight(
+            s"keeps its rows in a way that this version of the engine does not know ($KeepsField)"
+          )
+    }
+
+  /**
    * The plan that a document is.
    *
    * @return why it is none: a document that this version of the engine did not write, or
    *   cannot run
    */
-  def of(plan: Json): Either[String, SilverPlan] = bronzeRowsOf(plan).flatMap(_ => read(plan))
+  def of(plan: Json): Either[String, SilverPlan] =
+    bronzeRowsOf(plan).flatMap(_ => keepsOf(plan)).flatMap(_ => read(plan))
 
   private def read(plan: Json): Either[String, SilverPlan] = {
     val at = plan.hcursor

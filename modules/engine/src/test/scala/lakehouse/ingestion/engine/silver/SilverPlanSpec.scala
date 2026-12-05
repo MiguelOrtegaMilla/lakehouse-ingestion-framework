@@ -295,4 +295,61 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     an[IllegalArgumentException] should be thrownBy SilverPlan.counted(range, Some(-1L))
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // How a batch keeps its rows while it writes them
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a batch stages its rows from as many as its profile says, and where they were not counted"
+  ) {
+    import SilverPlan.Keeps
+    Seq(
+      // (the rows that its plan counted, from how many a batch stages them) -> how it keeps them
+      (Some(0L), 1000000L) -> Keeps.Local,
+      (Some(999999L), 1000000L) -> Keeps.Local,
+      (Some(1000000L), 1000000L) -> Keeps.Staged,
+      (Some(5000000L), 1000000L) -> Keeps.Staged,
+      // Not counted: a batch of any size may be one of those.
+      (None, 1000000L) -> Keeps.Staged,
+      (None, 0L) -> Keeps.Staged,
+      // With 0, every batch stages them, one of no rows too.
+      (Some(0L), 0L) -> Keeps.Staged,
+      (Some(10L), 0L) -> Keeps.Staged,
+      (Some(10L), 11L) -> Keeps.Local
+    ).foreach { case ((rows, from), keeps) =>
+      withClue(s"$rows rows, staged from $from: ")(Keeps.of(rows, from) shouldBe keeps)
+    }
+  }
+
+  test(
+    "the document of a plan says how its batch keeps its rows, and one that does not is staged"
+  ) {
+    import SilverPlan.Keeps
+    val range = Range(7, 12, Some(ThisKey))
+    val counted = SilverPlan.counted(range, Some(10L))
+
+    SilverPlan.kept(counted, Keeps.Local) shouldBe
+      counted.deepMerge(Json.obj("keeps" -> Json.fromString("local")))
+    SilverPlan.kept(counted, Keeps.Staged) shouldBe
+      counted.deepMerge(Json.obj("keeps" -> Json.fromString("staging")))
+    Keeps.All.foreach { keeps =>
+      val said = SilverPlan.kept(counted, keeps)
+      SilverPlan.keepsOf(said).value shouldBe keeps
+      // What the batch reads is the plan, however it keeps its rows.
+      SilverPlan.of(said).value shouldBe range
+      SilverPlan.bronzeRowsOf(said).value shouldBe Some(10L)
+    }
+    // A plan of before plans said it: every batch staged its rows.
+    SilverPlan.keepsOf(range.json).value shouldBe Keeps.Staged
+    SilverPlan.keepsOf(Reconcile(7, None).json).value shouldBe Keeps.Staged
+
+    Seq(Json.fromString("memory"), Json.fromInt(1), Json.True).foreach { way =>
+      val document = range.json.deepMerge(Json.obj("keeps" -> way))
+      withClue(s"${way.noSpaces}: ") {
+        SilverPlan.keepsOf(document).left.value should include("(keeps)")
+        SilverPlan.of(document).left.value should include("(keeps)")
+      }
+    }
+  }
+
 }

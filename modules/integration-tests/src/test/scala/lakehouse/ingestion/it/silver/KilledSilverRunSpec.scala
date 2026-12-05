@@ -13,6 +13,7 @@ import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
   recoveryAt,
@@ -88,13 +89,31 @@ final class KilledSilverRunSpec
 
   // The runs of this JVM that make a cell ready are of the configuration of the deployment, as
   // the commands are: a run of another would be one whose configuration changed.
-  private lazy val deployed: Profile =
-    Profile
-      .load("profile.yaml", new String(Files.readAllBytes(files.validProfile), UTF_8))
-      .value
-      .value
+  private def loaded(profile: Path): Profile =
+    Profile.load("profile.yaml", new String(Files.readAllBytes(profile), UTF_8)).value.value
+
+  // How the batches of a cell keep their rows is what the profile of its commands says: on the
+  // disks of their run, as a profile that says nothing has batches of a few rows, or staged,
+  // every one. A process is killed inside a commit in a deployment of each.
+  private lazy val stagingProfile: Path =
+    files.profileFile(silver = Some("{ staging: { from_rows: 0 } }"))
+  private lazy val ofEachWay: Map[Boolean, Profile] =
+    Map(false -> loaded(files.validProfile), true -> loaded(stagingProfile))
+  private var everyBatchStaged = false
+
+  private def profileOfTheCell: Path = if (everyBatchStaged) stagingProfile else files.validProfile
+  private def deployed: Profile = ofEachWay(everyBatchStaged)
+
+  /** A cell in a deployment whose batches keep their rows one way. */
+  private def keeping(staged: Boolean)(body: => Unit): Unit = {
+    everyBatchStaged = staged
+    try body
+    finally everyBatchStaged = false
+  }
+
   override protected def versionOf(source: Source): ConfigVersion =
     ConfigVersion.of(deployed, source)
+  override protected def stagesFrom: Profile.Silver = deployed.silver
 
   private lazy val actions =
     new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
@@ -137,10 +156,12 @@ final class KilledSilverRunSpec
   }
 
   /** The command line of a run of a source of the deployment into Silver. */
-  private def intoSilver(of: Source): Seq[String] = files.arguments(of) ++ Seq("--layer", "silver")
+  private def intoSilver(of: Source): Seq[String] =
+    files.arguments(of, profileOfTheCell) ++ Seq("--layer", "silver")
 
   /** That of a reconciliation of its deletes. */
-  private def reconciling(of: Source): Seq[String] = "reconcile-deletes" +: files.arguments(of).tail
+  private def reconciling(of: Source): Seq[String] =
+    "reconcile-deletes" +: files.arguments(of, profileOfTheCell).tail
 
   /** A source of CSV files with a table of Silver, written among those of the deployment. */
   private def deployedSource(
@@ -451,6 +472,12 @@ final class KilledSilverRunSpec
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
     process.awaitPrinted(HeldMain.waitingIn(point, keyOf(table.uri)), HoldWithin)
+    // The batch that the process is in keeps its rows the way of its deployment.
+    val planned = statuses(cell.source).last._1
+    withClue(s"the batch $planned of ${cell.source.id}: ")(
+      SilverPlan.keepsOf(batch(cell.source, planned).plan) shouldBe
+        Right(if (everyBatchStaged) SilverPlan.Keeps.Staged else SilverPlan.Keeps.Local)
+    )
     withClue(s"the commit of version $version of ${table.uri} at ${point.key}: ")(
       leftOf(table.uri, version) shouldBe leftAt(point)
     )
@@ -472,40 +499,50 @@ final class KilledSilverRunSpec
     )(killedAt(kind, point))
   }
 
-  for (point <- LogPoint.All) {
+  // Inside a commit, in a deployment of each way: a batch that stages its rows commits them to
+  // its staging before anything else, and one that keeps them on the disks of its run commits
+  // to no table before the one of its cell.
+  for ((kept, staged) <- Ways; point <- LogPoint.All) {
     val finish = finishAt(Kind.Range, recoveryInside(LogTable.Bronze, point))
     cell(
-      s"${Kind.Range.name}: its command killed with -9 at $point of its commit to Silver " +
-        finish.left,
+      s"${Kind.Range.name}, $kept: its command killed with -9 at $point of its commit to " +
+        s"Silver ${finish.left}",
       InEveryBuildInside.contains(point)
-    ) {
+    )(keeping(staged) {
       // No row set apart: the first commit of the run to its table of Silver is the merge.
       val ranged = cellOf(Kind.Range, clean = true)
       val table = silver(ranged.source)
       killedInside(ranged, table, versionAt(table) + 1, point, finish)
-    }
+    })
   }
 
-  cell(
-    s"${Kind.Range.name}: its command killed with -9 at ${LogPoint.AfterInsert} of its commit " +
-      s"to its quarantine ${Finish.Replayed.left}",
-    inEveryBuild = false
-  ) {
-    // A row set apart: the run makes the quarantine of Silver, by the first commit to it.
-    val ranged = cellOf(Kind.Range)
-    recoveryInside(LogTable.Quarantine, LogPoint.AfterInsert) shouldBe Recovery.Replay
-    killedInside(ranged, silverQuarantine(ranged.source), 0L, LogPoint.AfterInsert, Finish.Replayed)
-  }
+  for ((kept, staged) <- Ways)
+    cell(
+      s"${Kind.Range.name}, $kept: its command killed with -9 at ${LogPoint.AfterInsert} of " +
+        s"its commit to its quarantine ${Finish.Replayed.left}",
+      inEveryBuild = false
+    )(keeping(staged) {
+      // A row set apart: the run makes the quarantine of Silver, by the first commit to it.
+      val ranged = cellOf(Kind.Range)
+      recoveryInside(LogTable.Quarantine, LogPoint.AfterInsert) shouldBe Recovery.Replay
+      killedInside(
+        ranged,
+        silverQuarantine(ranged.source),
+        0L,
+        LogPoint.AfterInsert,
+        Finish.Replayed
+      )
+    })
 
   // The commit that gives the table its partitioning is none of the batch: killed in it, durable
   // or not, the run leaves a batch that its table does not have, which the next run makes on the
   // table as that commit left it.
-  for (point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterInsert)) {
+  for ((kept, staged) <- Ways; point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterInsert)) {
     cell(
-      "a rebuild that gives its table another partitioning: its command killed with -9 at " +
-        s"$point of the commit that writes every row again ${Finish.Replayed.left}",
+      s"a rebuild that gives its table another partitioning, $kept: its command killed with " +
+        s"-9 at $point of the commit that writes every row again ${Finish.Replayed.left}",
       inEveryBuild = false
-    ) {
+    )(keeping(staged) {
       val rebuilt = repartitioning()
       val table = silver(rebuilt.source)
       val first = versionAt(table)
@@ -513,7 +550,7 @@ final class KilledSilverRunSpec
       // One commit that wrote every row again, of the run that was killed or of the one after
       // it, and then that of the rows.
       (versionAt(table) shouldBe first + 2): Unit
-    }
+    })
   }
 }
 
@@ -555,6 +592,13 @@ object KilledSilverRunSpec {
 
   /** The variable of the environment that runs every cell. */
   private val EveryPoint = "LAKEHOUSE_IT_KILL_EVERY_POINT"
+
+  /**
+   * How the batches of a deployment keep their rows, as a cell says it, and whether its profile
+   * has every batch stage them.
+   */
+  private val Ways: Seq[(String, Boolean)] =
+    Seq("its rows on the disks of its run" -> false, "its rows staged" -> true)
 
   /** A heap for each of the processes, which run one at a time, beside the JVM of the tests. */
   private val Heap = "768m"

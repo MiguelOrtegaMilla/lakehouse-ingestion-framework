@@ -63,13 +63,16 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   `retries.budget` says; for as long as by default, unless it is given
    * @param leases for how long a run holds a lease that it does not renew, as `leases.ttl` says;
    *   as long as by default, unless it is given
+   * @param silver what the profile says of the batches of Silver, as its section `silver` is
+   *   written; nothing, unless it is given
    */
   def profileFile(
       control: String = connection(Engine, pg.password(Engine)),
       coordination: String = connection("ingest_coordination", pg.password("ingest_coordination")),
       lake: Path = lake,
       retries: Option[String] = None,
-      leases: Option[String] = None
+      leases: Option[String] = None,
+      silver: Option[String] = None
   ): Path = {
     val file = Files.createTempFile(work, "profile-", ".yaml")
     Files.write(
@@ -84,6 +87,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
           s"retries: { budget: $budget, first_backoff: 200ms, max_backoff: 1s }"
         )}
          |${leases.fold("")(ttl => s"leases: { ttl: $ttl }")}
+         |${silver.fold("")(section => s"silver: $section")}
          |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
          |spark:
          |  master: "local[2]"

@@ -1,11 +1,12 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.config.{ConnectorKind, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, Profile, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
+import lakehouse.ingestion.engine.silver.SilverPlan
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -36,6 +37,24 @@ final class SilverPlannedBatchSpec
     with SilverRunsSuite {
 
   private val Typed = "amount: { silver: { type: int } }"
+
+  // What holds a batch to the configuration of its plan is of neither way of keeping its rows:
+  // one that stages them would be finished with rows of the other configuration, and one that
+  // keeps them on the disks of its run would make them again under this one.
+  private var from = Profile.Silver.Default
+  override protected def stagesFrom: Profile.Silver = from
+
+  /** A case, for a batch that keeps its rows each way. */
+  private def onEachWay(name: String)(body: => Any): Unit =
+    Seq(
+      "kept on the disks of its run" -> Profile.Silver.Default,
+      "staged" -> Profile.Silver(stagingFromRows = 0L)
+    ).foreach { case (how, silver) =>
+      test(s"$name, $how") {
+        from = silver
+        body
+      }
+    }
 
   /** What the run is refused for: the type of a column of Silver, which makes other rows. */
   private val TheChange =
@@ -77,6 +96,9 @@ final class SilverPlannedBatchSpec
     failed(toSilver(typed)).failure shouldBe FailureClass.Data
     statuses(typed) shouldBe Seq(1L -> "PLANNED")
     setApart(typed) shouldBe Seq(1L)
+    // The batch keeps its rows the way of the case.
+    SilverPlan.keepsOf(batch(typed, 1).plan) shouldBe
+      Right(SilverPlan.Keeps.of(Some(3L), from.stagingFromRows))
     typed
   }
 
@@ -101,7 +123,9 @@ final class SilverPlannedBatchSpec
     refused.message
   }
 
-  test("the first batch of a source is not finished under a configuration that makes other rows") {
+  onEachWay(
+    "the first batch of a source is not finished under a configuration that makes other rows"
+  ) {
     val id = newSourceId().value
     val typed = stoppedForItsRows(id)
 
@@ -135,7 +159,7 @@ final class SilverPlannedBatchSpec
     counted(untyped) shouldBe ((0L, 1L))
   }
 
-  test("the configuration of its plan, and one that makes the same rows, finish the batch") {
+  onEachWay("the configuration of its plan, and one that makes the same rows, finish the batch") {
     val id = newSourceId().value
     val typed = stoppedForItsRows(id)
     refusedFor(typed, orders(id = id, rejected = "0.1"))
@@ -155,7 +179,9 @@ final class SilverPlannedBatchSpec
     counted(lenient) shouldBe ((1L, 0L))
   }
 
-  test("a first batch whose rows are in Silver is committed under the configuration of its plan") {
+  onEachWay(
+    "a first batch whose rows are in Silver is committed under the configuration of its plan"
+  ) {
     val id = newSourceId().value
     val typed = orders(id = id, columns = Typed)
     toBronze(typed, "a.csv", "id,amount\n1,10\n2,20\n")
