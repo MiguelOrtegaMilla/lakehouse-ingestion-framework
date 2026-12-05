@@ -90,6 +90,13 @@ import org.slf4j.LoggerFactory
  *  - ''What is compared with is the configuration of the run that last advanced the state'',
  *    and not that of the last run, which may be one that was refused for this very change. A
  *    source that has committed nothing has nothing to break.
+ *  - ''A batch that a run left planned is finished under the configuration that it was planned
+ *    under'', by the same changes of each layer, against the configuration of the run that
+ *    planned it. It is what holds the first batch of a source, which has no state to be
+ *    compared with: what it set apart, and what was kept or written of its rows, are of the
+ *    configuration of its plan. The run says each change and the ways on: that configuration
+ *    again, or, for a batch whose rows are not in its table, giving it up (`abandon-batch`),
+ *    so that the next is planned under the configuration of now.
  *  - ''Only what Bronze cannot follow.'' A key, or the table of Silver and its partitioning,
  *    change nothing of what was ingested: they are for a run into Silver to refuse (P10).
  *  - ''Nothing lets such a change through yet'': the way on is the configuration that the
@@ -960,7 +967,10 @@ final class IngestionService(
             "the lake of the profile) and run it again"
         )
       }
-      Recovery.of(Some(left), table, tables) match {
+      val found = Recovery.of(Some(left), table, tables)
+      // Before the batch is committed as it is written, or anything of it is read.
+      heldToItsPlan(left, written = found.isInstanceOf[Recovery.RollForward])
+      found match {
         case Recovery.RollForward(batch) =>
           log.info(
             s"the run ${start.id} found ${batch.id}, which the run ${batch.plannedBy} planned, " +
@@ -974,6 +984,86 @@ final class IngestionService(
           )
           ingest(left)
       }
+    }
+
+    /**
+     * Refuses a configuration that changed since the batch that a run left planned was planned,
+     * in a way that its layer cannot follow: the changes that `heldToWhatWasIngested` refuses,
+     * against the configuration of the run that planned the batch.
+     *
+     * That one holds a run to what its source has committed, and a source that has committed
+     * nothing in its layer has nothing there to be held to: its first batch, left planned, was
+     * finished under whatever configuration the next run came with. The records that it had set
+     * apart were then of one configuration and its rows of another, where its rows are made
+     * again; and where they were kept, or written already, they were of the one and the state
+     * that their commit advances of the other, which no later run could tell.
+     *
+     * A batch that this run planned itself, at an attempt before this one, is under its own.
+     *
+     * @param written whether the rows of the batch are in its table, which says the ways on: a
+     *   batch that is written is committed, and no operator gives it up
+     * @throws RunFailedException a permanent failure, with each such change and the ways on:
+     *   the configuration of before, and giving the batch up where it is not written. Nothing
+     *   was read or written
+     */
+    private def heldToItsPlan(left: PlannedBatch, written: Boolean): Unit =
+      if (left.plannedBy != start.id) {
+        val planned = database.run(ConfigSnapshots.ofRun(_, left.plannedBy)).getOrElse {
+          throw new IllegalStateException(
+            s"the run ${left.plannedBy}, which planned the batch ${left.id}, is not in the " +
+              "control plane with its configuration"
+          )
+        }
+        val broken =
+          if (planned.hash == config.hash) Vector.empty
+          else
+            ConfigVersion.breakingChanges(planned.content, config).filter(sequence.cannotFollow)
+        if (broken.nonEmpty) {
+          val before = "give the source the configuration that the batch was planned under, " +
+            s"which is in control.config_snapshot under the hash ${planned.hash}, and run it again"
+          val waysOn =
+            if (written)
+              s"Its rows are in ${table.uri} already, and a batch whose rows are written is " +
+                s"committed, never given up: the one way on is to $before, which commits the " +
+                "batch with nothing read. The change is then one that what was ingested " +
+                s"cannot follow${sequence.otherWayOn}"
+            else
+              s"There are two ways on. To finish the batch as it was planned, $before. To " +
+                "make its rows again under the configuration of now, give the batch up and " +
+                "run the source again, each with the --profile and the --sources of this " +
+                s"command: ${givingUp(left)}, and then $again. The batch after it reads again what " +
+                "this one would have read; the records that this one set apart stay in the " +
+                "quarantine as those of a batch that was given up, which the command " +
+                "quarantine leaves out"
+          throw RunFailedException.permanent(
+            s"the configuration of ${source.id} changed since the run ${left.plannedBy} " +
+              s"planned the batch ${left.id}, in a way that the batch cannot follow: " +
+              s"${broken.map(_.change).mkString("; ")}. A batch is finished under the " +
+              "configuration that it was planned under: what it set apart and what was kept " +
+              "or written of its rows were made under that one, and its commit would say " +
+              "that the source was ingested under this one. Nothing was read or written, " +
+              s"and the batch is as it was. $waysOn"
+          )
+        }
+      }
+
+    /** The option that names the sequence of this run, to a command that takes a batch of it. */
+    private def ofItsSequence: String =
+      start.backfill.fold(start.layer match {
+        case Layer.Bronze => ""
+        case Layer.Silver => " --layer silver"
+      })(id => s" --backfill $id")
+
+    /** The command that gives `batch` up, but for where its profile and its sources are. */
+    private def givingUp(batch: PlannedBatch): String =
+      s"abandon-batch --source ${source.id} --batch ${batch.id.seq} --reason <text>$ofItsSequence"
+
+    /** The command of this run, but for where its profile and its sources are. */
+    private def again: String = start.kind match {
+      case RunKind.Backfill =>
+        s"backfill --source ${source.id}$ofItsSequence, with the range that it was created with"
+      case RunKind.Reconcile => s"reconcile-deletes --source ${source.id}"
+      case _ => s"run --source ${source.id}$ofItsSequence"
     }
 
     /**

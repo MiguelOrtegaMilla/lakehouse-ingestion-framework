@@ -498,6 +498,19 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     breaking(version(), last = january) shouldBe empty
   }
 
+  test("a breaking change says its field and its two values, apart from what it would do") {
+    val changes = ConfigVersion.breakingChanges(
+      version().content,
+      version(changed(SourceText, "column: updated_at", "column: modified_at"))
+    )
+
+    // What a batch that is not committed yet is refused with: it has ingested nothing that the
+    // consequence could be of.
+    changes.map(_.change) shouldBe
+      Seq("load.watermark.column of the source was updated_at and is modified_at")
+    changes.foreach(change => change.message shouldBe s"${change.change}: ${change.consequence}")
+  }
+
   test("another key, another watermark column or another table is a breaking change") {
     breaking(
       version(changed(SourceText, "keys: [order_id]", "keys: [order_id, line]"))
