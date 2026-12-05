@@ -129,8 +129,9 @@ object Profile {
    * A batch keeps the rows that it makes of Bronze while it writes them: in the staging of its
    * source, a table of the lake, which a run that finishes the batch reads in place of Bronze;
    * or in a copy on the disks of its run, which is made again by the run that finishes it. The
-   * staging costs a batch a few commits and a deletion of files, whatever its size, and a small
-   * batch is made again sooner than that.
+   * staging costs a batch a few commits and a deletion of files, some seconds whatever its
+   * size: many times what a small batch takes, and a small part of a large one, which is the
+   * one that is worth not making again.
    *
    * @param stagingFromRows how many rows of Bronze a batch reads, as its plan says, from which
    *   it stages its rows: a batch of fewer keeps them on the disks of its run. With 0, every
@@ -141,10 +142,18 @@ object Profile {
   object Silver {
 
     /**
-     * A million rows, where the two cost a batch the same on one machine with a local disk
-     * and two cores, which is where it was measured. On object storage a commit and a deletion
-     * of files cost more, and an executor is lost more often: the value for a deployment is
-     * measured there.
+     * A million rows: from where the staging costs a batch under a fifth more than keeping its
+     * rows on the disks of its run, and making the batch again takes fifteen seconds or more.
+     *
+     * What the staging buys a batch is not being made again: the run that finishes it reads none
+     * of its rows of Bronze, and its rows are on no disk of an executor. It is not the faster
+     * way. Measured on one machine, with a local disk and two cores, a batch that kept its rows
+     * on the disks of its run took less at every size, up to three million rows: the staging
+     * cost it between 65 % and 184 % more below a million rows, 19 % more at a million and 17 %
+     * more at three million, where the two were within what one run differs from the next.
+     *
+     * On object storage a commit and a deletion of files cost more, and an executor is lost
+     * more often: the value for a deployment is measured there.
      */
     val Default: Silver = Silver(stagingFromRows = 1000000L)
   }
