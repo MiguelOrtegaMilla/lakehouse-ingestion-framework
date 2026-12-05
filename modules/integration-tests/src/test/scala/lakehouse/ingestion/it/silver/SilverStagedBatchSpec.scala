@@ -4,9 +4,11 @@ import java.net.URI
 import java.nio.file.{Files, Paths}
 
 import scala.concurrent.duration._
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.{Try, Using}
 
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{ConnectorKind, Profile, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
@@ -37,10 +39,11 @@ import org.scalatest.matchers.should.Matchers
  * What is emptied is deleted, so a run that lost its lease empties nothing: its batch is left
  * planned and staged for the run that has the lease, which finishes it.
  *
- * An operator who gives a batch up (`abandon-batch --layer silver`) has what it staged deleted
- * first, and the batch given up after: an action that stops between the two leaves a batch that
- * no run finishes, and that the action, asked again, gives up. A reset of the state of a source
- * in Silver deletes what a batch that is no longer planned left there.
+ * An operator who gives a batch up (`abandon-batch --layer silver`) has the staging swept first,
+ * and the batch given up after: an action that stops between the two leaves a batch that no run
+ * finishes, and that the action, asked again, gives up; one that lost its lease there says what
+ * it deleted. A reset of the state of a source in Silver sweeps it too. Either deletes all that
+ * is there, whatever the log says: the files that a write left with no commit among them.
  */
 final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
 
@@ -118,6 +121,94 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
   /** As the superuser: what the role of the engine may do in the control plane. */
   private def privilege(statement: String): Unit =
     asSuperuser(_.createStatement().execute(statement): Unit)
+
+  /**
+   * Has PostgreSQL do `action` with each commit that a run of `of` into Silver takes a version
+   * for, while `body` runs: in the transaction of the LogStore that takes it, and for the
+   * commits of no other source, by the key of the epoch that they are made under.
+   *
+   * @param action a statement of PL/pgSQL, of the text of this file
+   */
+  private def atEachClaimOf[T](of: Source, action: String)(body: => T): T = {
+    val key = LeaseKey.of(of.id, Layer.Silver).value.replace("'", "''")
+    asSuperuser { c =>
+      Using.resource(c.createStatement()) { statement =>
+        Seq(
+          "CREATE SCHEMA IF NOT EXISTS staged_batch_spec",
+          // As its owner: the role of the commit path has nothing in this schema.
+          "CREATE OR REPLACE FUNCTION staged_batch_spec.at_claim() RETURNS trigger " +
+            "LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN " + action + "; RETURN NEW; END $$",
+          // After the row: it fires for a claim that took its version.
+          "CREATE TRIGGER staged_batch_spec_at_claim AFTER INSERT ON " +
+            s"delta_coordination.commit_entry FOR EACH ROW WHEN (NEW.epoch_key = '$key') " +
+            "EXECUTE FUNCTION staged_batch_spec.at_claim()"
+        ).foreach(statement.execute(_): Unit)
+      }
+    }
+    try body
+    finally
+      privilege("DROP TRIGGER staged_batch_spec_at_claim ON delta_coordination.commit_entry")
+  }
+
+  /** What makes a claim fail, as a commit that is never made. */
+  private val Refused = "RAISE EXCEPTION 'the commit is refused by the test'"
+
+  /** The advisory lock that a claim waits for, while the test holds it. */
+  private val HeldAt = 4210601L
+
+  /**
+   * Runs `action` with the first commit that it makes held in PostgreSQL until the lease of
+   * Silver of `of` is taken over by another run, which it gives back with how the action ended.
+   * The action goes on after that under an epoch that the LogStore still has in force, since a
+   * run that takes a lease over announces nothing until it commits: what it deletes, it
+   * deletes, and it learns that the lease is another's at the transaction that would end it.
+   */
+  private def takenOverInItsSweep(of: Source)(
+      action: => OperatorActions.Outcome
+  ): (OperatorActions.Outcome, LeasedRun) =
+    Using.resource(pg.connectAsSuperuser(Database)) { holder =>
+      holder.createStatement().execute(s"SELECT pg_advisory_lock($HeldAt)"): Unit
+      atEachClaimOf(of, s"PERFORM pg_advisory_xact_lock($HeldAt)") {
+        val running = Future(action)(ExecutionContext.global)
+        // The action has its lease, was asked for it, and is inside its first commit.
+        val deadline = System.nanoTime() + 1.minute.toNanos
+        def waits: Boolean = asSuperuser { c =>
+          query(
+            c,
+            "SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 " +
+              s"AND objid = $HeldAt AND NOT granted"
+          ).head.head != "0"
+        }
+        while (!waits) {
+          if (running.isCompleted) fail(s"the action ended outside its sweep: ${running.value}")
+          if (System.nanoTime() > deadline) fail("the action never reached its sweep")
+          Thread.sleep(50)
+        }
+        asSuperuser { c =>
+          update(
+            c,
+            "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+              "WHERE lease_key = ?",
+            LeaseKey.of(of.id, Layer.Silver).value
+          ) shouldBe 1: Unit
+        }
+        val taker = LeasedRun
+          .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
+          .value
+        holder.createStatement().execute(s"SELECT pg_advisory_unlock($HeldAt)"): Unit
+        (Await.result(running, 2.minutes), taker)
+      }
+    }
+
+  /** Failed as one that lost its lease: what it says, of the run that the action is. */
+  private def lostItsLease(outcome: OperatorActions.Outcome, of: Source): String =
+    outcome match {
+      case OperatorActions.Outcome.Failed(_, FailureClass.Transient, message) =>
+        message should include(s"lost the lease of ${LeaseKey.of(of.id, Layer.Silver)}")
+        message should not include "Nothing was changed"
+        message
+      case other => fail(s"the action did not lose its lease: $other")
+    }
 
   test("a batch stages its rows, and its staging is emptied once they are in Silver") {
     val source = orders()
@@ -260,18 +351,19 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
     failed(toSilver(strict)).failure shouldBe FailureClass.Data
     staged(strict) shouldBe 3L
+    val written = files(strict).size
 
     val (givenUp, logged) =
       CapturedLogs.under(classOf[OperatorActions].getName, Level.INFO)(done(abandon(strict, 1)))
 
     givenUp.message should include(s"the batch ${app(strict)}#1 was given up by the run")
     givenUp.message should endWith(
-      s"its state as it is. What it staged at ${staging(strict).uri} was deleted before it was " +
-        "given up"
+      s"its state as it is. What the staging of the source at ${staging(strict).uri} held was " +
+        "deleted before the batch was given up"
     )
     logged.map(_.message) should contain(
-      s"the run ${givenUp.run} deleted what ${app(strict)}#1 staged at ${staging(strict).uri}, " +
-        "and gives the batch up next"
+      s"the run ${givenUp.run} deleted what the staging of ${strict.id} at " +
+        s"${staging(strict).uri} held ($written files), and gives ${app(strict)}#1 up next"
     )
     statuses(strict) shouldBe Seq(1L -> "ABANDONED")
     holderOfSilver(strict) shouldBe None
@@ -347,8 +439,8 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     val reset = done(actions.resetSilver(strict, versionOf(strict), asked))
 
     reset.message should endWith(
-      ". What a batch that is no longer planned left in the staging of the source at " +
-        s"${staging(strict).uri} was deleted"
+      s". What the staging of the source at ${staging(strict).uri} held, of no batch that is " +
+        "planned, was deleted"
     )
     emptyAndDeleted(strict)
     statuses(strict) shouldBe Seq(1L -> "COMMITTED", 2L -> "ABANDONED")
@@ -356,5 +448,106 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     // With nothing left there, a reset says nothing of it.
     done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
       "was deleted"
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What a write left with no commit, and an action that loses its lease in its sweep
+  // ---------------------------------------------------------------------------------------------
+
+  test("an abandon deletes the files that a write of the staging left with no commit") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    // The first commit of the staging is refused: the run stops with the rows of its batch in
+    // files that no commit holds, under a directory with no table, as a run that died before
+    // that commit leaves them.
+    failed(atEachClaimOf(source, Refused)(toSilver(source)))
+    statuses(source) shouldBe Seq(1L -> "PLANNED")
+    DeltaTable.isDeltaTable(spark, staging(source).uri) shouldBe false
+    files(source) should not be empty
+
+    val givenUp = done(abandon(source, 1))
+
+    givenUp.message should endWith(
+      s"What the staging of the source at ${staging(source).uri} held was deleted before the " +
+        "batch was given up"
+    )
+    files(source) shouldBe empty
+    statuses(source) shouldBe Seq(1L -> "ABANDONED")
+    // The next batch stages its rows in a table of its own making, and lets them go.
+    ingested(toSilver(source)).batch.seq.value shouldBe 2L
+    silverRows(source).map(_._1) shouldBe Seq("1", "2")
+    emptyAndDeleted(source)
+  }
+
+  test("a reset deletes the files that a write of the staging left with no commit") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    toBronze(source, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+    failed(atEachClaimOf(source, Refused)(toSilver(source)))
+    statuses(source) shouldBe Seq(1L -> "COMMITTED", 2L -> "PLANNED")
+    givenUpInTheControlPlane(source, 2)
+    // The table is as the last batch left it, with nothing in its log; the files of the next
+    // are under it, which no commit holds.
+    staged(source) shouldBe 0L
+    operations(source) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
+    files(source) should not be empty
+
+    val reset = done(actions.resetSilver(source, versionOf(source), asked))
+
+    reset.message should endWith(
+      s". What the staging of the source at ${staging(source).uri} held, of no batch that is " +
+        "planned, was deleted"
+    )
+    files(source) shouldBe empty
+    // Nothing to take away from the table: a VACUUM alone.
+    operations(source) shouldBe
+      Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END", "VACUUM START", "VACUUM END")
+  }
+
+  test("an abandon that loses its lease in its sweep says what it deleted, and is asked again") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+
+    val (outcome, taker) = takenOverInItsSweep(strict)(abandon(strict, 1))
+
+    lostItsLease(outcome, strict) should endWith(
+      s"What the staging of the source at ${staging(strict).uri} held was deleted, and the " +
+        s"batch ${app(strict)}#1 was not given up: it is planned still. Give it up again " +
+        s"(abandon-batch --source ${strict.id} --batch 1 --reason <text> --layer silver)"
+    )
+    emptyAndDeleted(strict)
+    statuses(strict) shouldBe Seq(1L -> "PLANNED")
+
+    // Once the run that took the lease over has let it go, the action asked again gives it up.
+    taker.finish(RunEnd.Failed(FailureClass.Transient, "stopped by the test")) shouldBe true
+    done(abandon(strict, 1)).message should not include "was deleted"
+    statuses(strict) shouldBe Seq(1L -> "ABANDONED")
+  }
+
+  test("a reset that loses its lease in its sweep says what it deleted, and is asked again") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(strict))
+    toBronze(strict, "b.csv", "id,amount\n2,ten\n3,30\n", anHourAgo.plusSeconds(60))
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+    givenUpInTheControlPlane(strict, 2)
+    val cursor = cursorOf(strict)
+
+    val (outcome, taker) =
+      takenOverInItsSweep(strict)(actions.resetSilver(strict, versionOf(strict), asked))
+
+    lostItsLease(outcome, strict) should endWith(
+      s"What the staging of the source at ${staging(strict).uri} held, of no batch that is " +
+        s"planned, was deleted, and the state of ${app(strict)} was not reset: ask again"
+    )
+    emptyAndDeleted(strict)
+    cursorOf(strict) shouldBe cursor
+
+    taker.finish(RunEnd.Failed(FailureClass.Transient, "stopped by the test")) shouldBe true
+    done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
+      "was deleted"
+    cursorOf(strict) shouldBe None
   }
 }

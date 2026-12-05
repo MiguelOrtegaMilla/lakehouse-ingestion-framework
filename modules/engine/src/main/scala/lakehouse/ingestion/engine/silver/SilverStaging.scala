@@ -16,7 +16,7 @@ import lakehouse.ingestion.engine.delta.{
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
@@ -46,7 +46,9 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
  * run: a `VACUUM` says in the log what it is about to delete before it deletes it, and a run
  * that lost its lease has that refused, and deletes nothing (`PostgresLogStoreVacuumSpec`).
  * A run empties after its batch, and never while it stages: a `VACUUM` with no retention takes
- * the files that no commit holds yet.
+ * the files that no commit holds yet. What a run empties is what the log says that the table
+ * holds; an operator's action deletes all that is there (`swept`), the files that a write that
+ * stopped before its commit left among them.
  *
  * '''The `VACUUM` is run in a session of its own''' (`forItsVacuum`), for a setting that is of a
  * session and that the `VACUUM` alone is to have: in how many tasks the files of the table are
@@ -161,6 +163,48 @@ final class SilverStaging(
     holdsSomething(table) && {
       verify()
       clear(table)
+    }
+
+  /**
+   * Deletes all that the table holds, whatever its log says: the rows that a batch left there,
+   * and the files that no commit holds, as a write that stopped before its commit leaves them.
+   * A table that is there is emptied and vacuumed, always (`clear`): the `VACUUM` deletes every
+   * file that its last version does not have. A directory with no table, where the first write
+   * to it stopped before its commit, has its files deleted, but for its log and what is hidden,
+   * which Delta keeps apart: there is no log to hold those deletes to the epoch of the run, so
+   * they are made as soon as the run is asked for its lease.
+   *
+   * It is what an operator's action does to a staging, which is seldom: a run empties what the
+   * log says that the table holds (`emptied`), since a `VACUUM` that looks for the files that no
+   * commit holds costs a batch seconds, whatever it finds.
+   *
+   * @param verify stops a run that has lost its lease: asked wherever the directory is there
+   * @return how many files were deleted
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease,
+   *   with the table as it was
+   */
+  def swept(table: TableLocation, verify: () => Unit): Long = {
+    val directory = new Path(table.uri)
+    val files = directory.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!files.exists(directory)) 0L
+    else {
+      lake.confine(table)
+      verify()
+      val before = leftIn(files, directory)
+      if (tables.shapeOf(table).nonEmpty) clear(table): Unit
+      else before.foreach(file => files.delete(file, true): Unit)
+      (before.size - leftIn(files, directory).size).toLong
+    }
+  }
+
+  /**
+   * What is in the directory of a table but for its log and what is hidden, as Delta tells the
+   * files of a table from what it keeps apart: what a `VACUUM` deletes, where the table does not
+   * have it.
+   */
+  private def leftIn(files: FileSystem, directory: Path): Seq[Path] =
+    files.listStatus(directory).toSeq.map(_.getPath).filterNot { path =>
+      path.getName.startsWith("_") || path.getName.startsWith(".")
     }
 
   /**
