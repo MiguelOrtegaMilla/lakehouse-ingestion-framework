@@ -277,12 +277,15 @@ final class BronzeAsSource(
         // copy of that read.
         onItsDisks.get.collect { case (id, rows) if id == read.id && !anew => rows }.getOrElse {
           val made =
-            try madeOf(planned, spark).localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
+            try KeptRows.of(madeOf(planned, spark))
             catch {
               case said @ (_: SourceChangedException | _: RunFailedException) => throw said
               case NonFatal(e) => throw failure(e).getOrElse(e)
             }
-          onItsDisks.set(Some(read.id -> made))
+          // The copy of an attempt before this one, which no one reads any more, is let go.
+          onItsDisks.getAndSet(Some(read.id -> made)).foreach { case (_, before) =>
+            KeptRows.letGo(before)
+          }
           log.info(
             s"${read.id} keeps the rows that it makes of Bronze on the disks of its run, as " +
               "its plan says, and stages none"
@@ -370,6 +373,25 @@ final class BronzeAsSource(
         throw new IllegalStateException(
           s"a reconciliation of $sequence reads the keys of its source, and nothing of Bronze"
         )
+    }
+
+  /**
+   * Lets go of what a batch kept of its rows while it was written, once they are in the table
+   * of Silver, as its plan says that it kept them (`SilverPlan.Keeps`).
+   *
+   * A batch that kept them on the disks of its run has the copy of this run let go, where this
+   * run made one: a run that commits what another wrote has none. Its staging is not asked
+   * anything: the batch wrote nothing there, and what a batch before it left there was emptied
+   * before it was planned. A batch that staged them has its staging emptied (`emptied`).
+   *
+   * @param verify stops a run that has lost its lease, before anything is deleted of a staging
+   * @throws lakehouse.ingestion.engine.control.LeaseLostException as `emptied`
+   */
+  def letGo(plan: Json, spark: SparkSession, commits: CommitContext, verify: () => Unit): Unit =
+    keepsOf(plan) match {
+      case SilverPlan.Keeps.Local =>
+        onItsDisks.getAndSet(None).foreach { case (_, copy) => KeptRows.letGo(copy) }
+      case SilverPlan.Keeps.Staged => emptied(spark, commits, verify): Unit
     }
 
   /**
@@ -660,14 +682,28 @@ final class BronzeAsSource(
    * it up (ADR-0022 §4).
    */
   override def failure(error: Throwable): Option[RunFailedException] =
-    Option.when(BronzeRanges.changedUnderTheRead(error))(
-      RunFailedException.conflict(
-        s"the table of Bronze at ${bronze.uri} was changed while a batch of $sequence read a " +
-          s"range of its versions as change data, which can no longer be read so: " +
-          s"${firstLine(error.getMessage)}. The batch is read again, and given up",
-        error
+    if (BronzeRanges.changedUnderTheRead(error))
+      Some(
+        RunFailedException.conflict(
+          s"the table of Bronze at ${bronze.uri} was changed while a batch of $sequence read a " +
+            s"range of its versions as change data, which can no longer be read so: " +
+            s"${firstLine(error.getMessage)}. The batch is read again, and given up",
+          error
+        )
       )
-    )
+    else
+      // The rows that a batch keeps on the disks of its run are gone with the executor that had
+      // them. Nothing of the batch is lost with them: it is planned, and its rows are made of
+      // Bronze again by the attempt after this one.
+      Option.when(KeptRows.lost(error))(
+        RunFailedException.transient(
+          s"the rows that a batch of $sequence kept on the disks of its run while it wrote " +
+            "them are no longer there, as when an executor that had them is gone: " +
+            s"${firstLine(error.getMessage)}. The batch stays planned, and its rows are made " +
+            "again of Bronze when it is run again",
+          error
+        )
+      )
 
   /** Silver follows Bronze by its versions: a backfill of a source is into Bronze. */
   override def ranges: Option[RangePlanner] = None

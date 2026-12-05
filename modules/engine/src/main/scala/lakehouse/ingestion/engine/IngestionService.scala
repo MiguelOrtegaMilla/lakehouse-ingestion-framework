@@ -1084,7 +1084,7 @@ final class IngestionService(
       // rejected, were counted by the run that did, if it got to say so: not by this one.
       val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
       // And what the run that wrote it kept of its rows, and did not get to let go.
-      sequence.afterItsRows(asItsRun)
+      sequence.afterItsRows(asItsRun, batch)
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
@@ -1357,7 +1357,7 @@ final class IngestionService(
         // is not asked for here: a sequence that deletes what it kept asks, and one that kept
         // nothing leaves the batch to its commit, which a run whose count ran out still makes
         // if the control plane has its lease as its own.
-        overItsRows(sequence.afterItsRows(asItsRun))
+        overItsRows(sequence.afterItsRows(asItsRun, batch))
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))

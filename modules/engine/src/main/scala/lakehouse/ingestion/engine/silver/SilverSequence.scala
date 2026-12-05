@@ -15,7 +15,7 @@ import lakehouse.ingestion.core.config.{
   Source,
   SourceId
 }
-import lakehouse.ingestion.core.control.{Layer, RunKind, Staging}
+import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunKind, Staging}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadContext, ReadResult}
 import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
@@ -62,11 +62,12 @@ final class SilverSequence private (
       "all that Bronze has, under the new configuration, which later runs are compared with"
 
   /**
-   * The rows of a batch are let go once they are in its table: its staging is emptied, by a run
-   * that has its lease.
+   * The rows of a batch are let go once they are in its table, as its plan says that it kept
+   * them: its staging is emptied, by a run that has its lease, or the copy that the run kept on
+   * its disks is let go, with nothing asked of the staging.
    */
-  override def afterItsRows(by: LayerSequence.Run): Unit =
-    bronze.emptied(by.spark, by.commits, by.verify): Unit
+  override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
+    bronze.letGo(batch.plan, by.spark, by.commits, by.verify)
 
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
