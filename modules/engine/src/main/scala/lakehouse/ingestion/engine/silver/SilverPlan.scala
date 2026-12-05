@@ -40,6 +40,39 @@ object SilverPlan {
   private val ReconcileKind = "reconcile"
 
   /**
+   * How many rows of Bronze the batch of a plan reads, as the log of the table said when the
+   * batch was planned (`BronzeRanges`): a field of the document that is beside what the batch
+   * reads, and no part of it. A plan that does not say it is of a batch whose rows were not
+   * counted, or that was planned before plans said it.
+   */
+  val BronzeRows = "bronze_rows"
+
+  /** The document of a plan, with the rows of Bronze that its batch reads where they are known. */
+  def counted(plan: SilverPlan, bronzeRows: Option[Long]): Json = {
+    require(bronzeRows.forall(_ >= 0), s"a batch reads no $bronzeRows rows")
+    bronzeRows.fold(plan.json)(rows =>
+      plan.json.deepMerge(Json.obj(BronzeRows -> Json.fromLong(rows)))
+    )
+  }
+
+  /**
+   * The rows of Bronze that the plan of a document says its batch reads; none, where it does not
+   * say.
+   *
+   * @return why it is no plan: a count that is no whole number, or less than none
+   */
+  def bronzeRowsOf(plan: Json): Either[String, Option[Long]] =
+    plan.hcursor.downField(BronzeRows).focus.filterNot(_.isNull) match {
+      case None => Right(None)
+      case Some(value) =>
+        value.asNumber
+          .flatMap(_.toLong)
+          .filter(_ >= 0)
+          .map(Some(_))
+          .toRight(s"says a number of rows of Bronze that is none ($BronzeRows)")
+    }
+
+  /**
    * A rebuild (ADR-0028 §9): all that Bronze has of the source at the version `to`, which takes
    * the place of the rows of the source in Silver.
    *
@@ -177,7 +210,9 @@ object SilverPlan {
    * @return why it is none: a document that this version of the engine did not write, or
    *   cannot run
    */
-  def of(plan: Json): Either[String, SilverPlan] = {
+  def of(plan: Json): Either[String, SilverPlan] = bronzeRowsOf(plan).flatMap(_ => read(plan))
+
+  private def read(plan: Json): Either[String, SilverPlan] = {
     val at = plan.hcursor
     def to: Either[String, Long] =
       SilverCursor.versionOf(plan, To).flatMap(_.toRight(s"says no version of Bronze ($To)"))

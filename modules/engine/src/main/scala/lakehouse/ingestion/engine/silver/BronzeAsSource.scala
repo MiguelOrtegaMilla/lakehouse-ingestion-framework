@@ -169,10 +169,29 @@ final class BronzeAsSource(
 
   private def whatIsNew(state: Option[SilverCursor]): Option[Json] = {
     val latest = tables.shapeOf(bronze)
-    val unreadable = (from: Long, to: Long) =>
-      latest.flatMap(changeData.unreadable(bronze, from, to, _))
+    // One pass over the commits of a range says whether it is read as change data, and how many
+    // rows it has: the plan is asked for the first, and its document says the second.
+    val ranges = scala.collection.mutable.Map.empty[(Long, Long), Option[BronzeRanges.Read]]
+    def range(from: Long, to: Long): Option[BronzeRanges.Read] =
+      ranges.getOrElseUpdate((from, to), latest.map(changeData.read(bronze, of.id, from, to, _)))
+    val unreadable = (from: Long, to: Long) => range(from, to).flatMap(_.unreadable)
     SilverPlan.next(state, latest.map(_.version), fingerprint, unreadable) match {
-      case Right(next) => next.map(_.json)
+      case Right(next) =>
+        next.map { plan =>
+          val rows = plan match {
+            case read: SilverPlan.Range =>
+              range(read.from, read.to).fold[Either[String, Long]](Left("it has no table"))(_.rows)
+            case whole: SilverPlan.Rebuild => changeData.rowsAt(bronze, of.id, whole.to)
+            case _: SilverPlan.Reconcile => Left("a reconciliation reads no row of Bronze")
+          }
+          rows.left.foreach { why =>
+            log.info(
+              s"the rows of Bronze that the next batch of $sequence reads are not counted " +
+                s"before it reads them: $why"
+            )
+          }
+          SilverPlan.counted(plan, rows.toOption)
+        }
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
         throw keyIsAnother(
           s"the state of $sequence",

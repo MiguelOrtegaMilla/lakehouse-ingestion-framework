@@ -261,4 +261,38 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
     SilverPlan.next(Some(SilverCursor(12, None)), Some(7), None, NotAsked).left.value shouldBe
       Refused.BronzeIsBehind(cursor = 12, head = 7)
   }
+  // ---------------------------------------------------------------------------------------------
+  // The rows of Bronze that a plan says its batch reads
+  // ---------------------------------------------------------------------------------------------
+
+  test("the document of a plan says the rows of Bronze of its batch, where they were counted") {
+    val range = Range(7, 12, Some(ThisKey))
+    val said = SilverPlan.counted(range, Some(1500L))
+
+    said shouldBe range.json.deepMerge(Json.obj("bronze_rows" -> Json.fromLong(1500L)))
+    SilverPlan.bronzeRowsOf(said).value shouldBe Some(1500L)
+    // What the batch reads is the plan, with the count beside it or without it.
+    SilverPlan.of(said).value shouldBe range
+    SilverPlan.bronzeRowsOf(SilverPlan.counted(Rebuild(3, None, None), Some(0L))).value shouldBe
+      Some(0L)
+
+    // Not counted, and planned before a plan said it: the document of the plan, and no more.
+    SilverPlan.counted(range, None) shouldBe range.json
+    SilverPlan.bronzeRowsOf(range.json).value shouldBe None
+  }
+
+  test("a document whose rows of Bronze are no count is no plan") {
+    val range = Range(7, 12, None)
+    Seq(Json.fromLong(-1), Json.fromString("many"), Json.fromDoubleOrNull(1.5), Json.True)
+      .foreach { count =>
+        val document = range.json.deepMerge(Json.obj("bronze_rows" -> count))
+
+        withClue(s"${count.noSpaces}: ") {
+          SilverPlan.bronzeRowsOf(document).left.value should include("(bronze_rows)")
+          SilverPlan.of(document).left.value should include("(bronze_rows)")
+        }
+      }
+    an[IllegalArgumentException] should be thrownBy SilverPlan.counted(range, Some(-1L))
+  }
+
 }
