@@ -269,7 +269,8 @@ final class SilverFaultMatrixSpec
   /** One run of a reconciliation of the deletes of the source. */
   private def reconcile(of: Source, hooks: FaultHooks = FaultHooks.Off): Outcome =
     reading(hooks).reconcile(
-      SilverSequence.reconciling(of, Nil, None, spark, lakeRoot, database, connectors.bind(of)),
+      SilverSequence
+        .reconciling(of, Nil, None, spark, lakeRoot, database, stagesFrom, connectors.bind(of)),
       versionOf(of)
     )
 

@@ -7,7 +7,7 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.{Try, Using}
 
-import lakehouse.ingestion.core.config.{ConnectorKind, Source, TableLocation}
+import lakehouse.ingestion.core.config.{ConnectorKind, Profile, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
@@ -43,6 +43,9 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
   // told so at its next renewal: twelve seconds there, renewed every four.
   private var leases = LeaseTiming(2.minutes)
   override protected def timing: LeaseTiming = leases
+
+  // Every batch of the suite stages its rows, however few: what it holds is the staging.
+  override protected def stagesFrom: Profile.Silver = Profile.Silver(stagingFromRows = 0L)
 
   private def staging(of: Source): TableLocation =
     locator.locate(Staging.table(of.id, Layer.Silver))

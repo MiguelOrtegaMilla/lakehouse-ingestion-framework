@@ -498,6 +498,33 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     breaking(version(), last = january) shouldBe empty
   }
 
+  test("from how many rows a batch of Silver stages them changes the hash, and breaks nothing") {
+    def staging(fromRows: Long): String =
+      ProfileText + s"silver: { staging: { from_rows: $fromRows } }\n"
+
+    // The profiles of before the field, and one that says its default, keep their hash.
+    version().text should not include "from_rows"
+    version(profile = ProfileText + "silver: {}\n").hash shouldBe version().hash
+    version(profile = ProfileText + "silver: { staging: {} }\n").hash shouldBe version().hash
+    version(profile = staging(1000000L)).hash shouldBe version().hash
+
+    // Another value is another configuration, which a run records: it did not run the same.
+    Seq(0L, 5000L).foreach { rows =>
+      version(profile = staging(rows)).hash should not be version().hash
+      version(profile = staging(rows)).text should include(
+        s""""silver":{"staging":{"from_rows":$rows}}"""
+      )
+    }
+    // And no change of it is one that what was ingested cannot follow, either way: it says how a
+    // batch keeps its rows while it writes them, and nothing of what the rows are.
+    breaking(version(profile = staging(0L))) shouldBe empty
+    breaking(version(), last = version(profile = staging(0L))) shouldBe empty
+    breaking(
+      version(profile = staging(5000L)),
+      last = version(profile = staging(0L))
+    ) shouldBe empty
+  }
+
   test("a breaking change says its field and its two values, apart from what it would do") {
     val changes = ConfigVersion.breakingChanges(
       version().content,

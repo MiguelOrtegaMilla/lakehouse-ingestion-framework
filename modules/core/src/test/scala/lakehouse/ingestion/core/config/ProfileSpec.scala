@@ -499,6 +499,28 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
       startWith(s"$File: masks.hmac is not a field that is known here")
   }
 
+  test("from how many rows a batch of Silver stages them is a number, a million unless said") {
+    def staged(silver: String): String = Valid + s"silver: $silver\n"
+    def fromRows(text: String): Long =
+      Profile.load(File, text).value.value.silver.stagingFromRows
+
+    fromRows(Valid) shouldBe 1000000L
+    fromRows(staged("{}")) shouldBe 1000000L
+    fromRows(staged("{ staging: {} }")) shouldBe 1000000L
+    // Every batch stages its rows.
+    fromRows(staged("{ staging: { from_rows: 0 } }")) shouldBe 0L
+    fromRows(staged("{ staging: { from_rows: 250000 } }")) shouldBe 250000L
+
+    Seq("-1", "1.5", "many", "3000000000").foreach { value =>
+      withClue(s"$value: ") {
+        errorsOf(staged(s"{ staging: { from_rows: $value } }")).head should
+          startWith(s"$File: silver.staging.from_rows ")
+      }
+    }
+    errorsOf(staged("{ staging: { rows: 5 } }")).head should
+      startWith(s"$File: silver.staging.rows is not a field that is known here")
+  }
+
   test("a profile whose databases cannot be reached is validated all the same, and at once") {
     // Nothing is connected to and no name is looked up: `.invalid` never resolves (RFC 6761).
     val unreachable = Valid.replace("localhost:5432", "db.unreachable.invalid:5432")

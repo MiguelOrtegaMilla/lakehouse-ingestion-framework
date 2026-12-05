@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.config.{
   EngineColumns,
   Load,
   PathTableLocator,
+  Profile,
   RootUri,
   Source,
   SourceId
@@ -274,6 +275,8 @@ object SilverSequence {
    * @param spark the session of the run, whose configuration names the LogStore
    * @param lake the root of the lake of the profile: the tables of the source are under it
    * @param database the control plane, which knows where the batches of Bronze were committed
+   * @param silver what the profile says of the batches of Silver: from how many rows a batch
+   *   stages them
    * @throws IllegalArgumentException for a source with no table of Silver, or with a column
    *   under `hmac` and no key: what a command refuses before it comes here
    */
@@ -283,8 +286,9 @@ object SilverSequence {
       key: Option[MaskKey],
       spark: SparkSession,
       lake: RootUri,
-      database: ControlDatabase
-  ): SilverSequence = made(source, others, key, spark, lake, database, itself = None)
+      database: ControlDatabase,
+      silver: Profile.Silver
+  ): SilverSequence = made(source, others, key, spark, lake, database, silver, itself = None)
 
   /**
    * The sequence of `source` in Silver, for the run of a reconciliation of its deletes (ADR-0028
@@ -301,8 +305,9 @@ object SilverSequence {
       spark: SparkSession,
       lake: RootUri,
       database: ControlDatabase,
+      silver: Profile.Silver,
       itself: BoundSource
-  ): SilverSequence = made(source, others, key, spark, lake, database, Some(itself))
+  ): SilverSequence = made(source, others, key, spark, lake, database, silver, Some(itself))
 
   private def made(
       source: Source,
@@ -311,6 +316,7 @@ object SilverSequence {
       spark: SparkSession,
       lake: RootUri,
       database: ControlDatabase,
+      silver: Profile.Silver,
       itself: Option[BoundSource]
   ): SilverSequence =
     new SilverSequence(
@@ -325,7 +331,8 @@ object SilverSequence {
         Some(
           BronzeAsSource.Staging(
             new Lake(lake, spark.sessionState.newHadoopConf()),
-            new PathTableLocator(lake).locate(Staging.table(source.id, Layer.Silver))
+            new PathTableLocator(lake).locate(Staging.table(source.id, Layer.Silver)),
+            silver.stagingFromRows
           )
         )
       ),

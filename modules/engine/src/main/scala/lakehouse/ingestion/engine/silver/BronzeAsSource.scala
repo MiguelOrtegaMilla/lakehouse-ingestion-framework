@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.silver
 
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.util.control.NonFatal
 
@@ -96,6 +97,10 @@ final class BronzeAsSource(
   private val ofBronze = TxnAppId.of(of.id, Layer.Bronze)
   private val fingerprint: Option[String] = key.map(_.fingerprint)
 
+  // The rows of the batch that this run keeps on its disks, where the plan of the batch says so:
+  // those of its last read.
+  private val onItsDisks = new AtomicReference[Option[(BatchId, DataFrame)]](None)
+
   /**
    * The next batch of the sequence: what is new in Bronze, for a run into Silver; and for a run
    * that is given the source itself, a reconciliation of its deletes (ADR-0028 §8).
@@ -190,7 +195,13 @@ final class BronzeAsSource(
                 s"before it reads them: $why"
             )
           }
-          SilverPlan.counted(plan, rows.toOption)
+          val document = SilverPlan.counted(plan, rows.toOption)
+          // Where a batch has a staging, its plan says whether it is kept there: decided here,
+          // once, so that a run that finishes the batch keeps its rows as the run that
+          // planned it did.
+          staging.fold(document) { where =>
+            SilverPlan.kept(document, SilverPlan.Keeps.of(rows.toOption, where.fromRows))
+          }
         }
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
         throw keyIsAnother(
@@ -224,7 +235,10 @@ final class BronzeAsSource(
     planned match {
       case _: SilverPlan.Reconcile => keysOfTheSource(context)
       case _ =>
-        kept(SilverChanges.from(rowsOf(plan, planned, context.spark, context.batch), of.id))
+        // The read of an attempt at the batch: its rows are made for it, whatever an attempt
+        // before this one kept of them.
+        val rows = rowsOf(plan, planned, context.spark, context.batch, anew = true)
+        kept(SilverChanges.from(rows, of.id))
     }
   }
 
@@ -238,6 +252,11 @@ final class BronzeAsSource(
    * whether its range can still be read. The run says so, and which run staged the rows: it
    * finishes the batch with them, whatever its own configuration would make of Bronze now.
    *
+   * A batch whose plan says that it keeps its rows on the disks of its run stages nothing
+   * (`SilverPlan.Keeps`): its rows are made of Bronze by each read of it, once, and what is asked
+   * of them after that read is asked of its copy.
+   *
+   * @param anew whether the rows are made whatever the run kept of the batch: for its read
    * @throws SourceChangedException for a range that can no longer be read, of a batch that is
    *   not staged
    * @throws RunFailedException as `read`
@@ -246,9 +265,30 @@ final class BronzeAsSource(
       plan: Json,
       planned: SilverPlan,
       spark: SparkSession,
-      batch: Option[ReadContext.Batch]
+      batch: Option[ReadContext.Batch],
+      anew: Boolean = false
   ): DataFrame =
     (staging, batch) match {
+      case (Some(_), Some(read)) if keepsOf(plan) == SilverPlan.Keeps.Local =>
+        // Made once for each attempt at the batch, and kept by Spark on the disks of the run,
+        // apart from Bronze: nothing is written to the staging of the source, and a run that
+        // finishes the batch makes its rows again, of the same plan and of a configuration that
+        // makes the same rows. What the write asks of the rows after its read is asked of the
+        // copy of that read.
+        onItsDisks.get.collect { case (id, rows) if id == read.id && !anew => rows }.getOrElse {
+          val made =
+            try madeOf(planned, spark).localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
+            catch {
+              case said @ (_: SourceChangedException | _: RunFailedException) => throw said
+              case NonFatal(e) => throw failure(e).getOrElse(e)
+            }
+          onItsDisks.set(Some(read.id -> made))
+          log.info(
+            s"${read.id} keeps the rows that it makes of Bronze on the disks of its run, as " +
+              "its plan says, and stages none"
+          )
+          made
+        }
       case (Some(where), Some(read)) =>
         val kept = new SilverStaging(spark, where.lake, tables, read.commits)
         val staged =
@@ -272,6 +312,15 @@ final class BronzeAsSource(
         kept.rowsOf(where.table, staged)
       case _ => madeOf(planned, spark)
     }
+
+  /** How the plan of a batch says that it keeps its rows: a plan that was read is one that says. */
+  private def keepsOf(plan: Json): SilverPlan.Keeps =
+    SilverPlan
+      .keepsOf(plan)
+      .fold(
+        reason => throw new IllegalStateException(s"the plan of a batch of $sequence $reason"),
+        identity
+      )
 
   /** What the batch of a plan makes of its rows of Bronze, read from Bronze. */
   private def madeOf(planned: SilverPlan, spark: SparkSession): DataFrame =
@@ -745,8 +794,11 @@ object BronzeAsSource {
    *
    * @param lake where every table written to must be
    * @param table the staging of the source in Silver (`Staging.table`)
+   * @param fromRows from how many rows of Bronze a batch stages its rows there, as the profile
+   *   says (`silver.staging.from_rows`): a batch that its plan counted fewer for keeps them on
+   *   the disks of its run (`SilverPlan.Keeps`)
    */
-  final case class Staging(lake: Lake, table: TableLocation)
+  final case class Staging(lake: Lake, table: TableLocation, fromRows: Long)
 
   /**
    * The snapshots of a full load that a batch has (ADR-0028 §8).

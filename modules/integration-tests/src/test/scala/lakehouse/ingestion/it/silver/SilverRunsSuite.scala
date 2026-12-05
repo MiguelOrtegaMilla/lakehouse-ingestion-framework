@@ -113,7 +113,7 @@ trait SilverRunsSuite
   ): Outcome = {
     ranIntoSilver.update(of.id, of)
     service(hooks, tries = tries).run(
-      SilverSequence.of(of, others, key, spark, lakeRoot, database),
+      SilverSequence.of(of, others, key, spark, lakeRoot, database, stagesFrom),
       versionOf(of),
       None
     )
@@ -163,6 +163,13 @@ trait SilverRunsSuite
       app(of).value
     ).map(row => (row(0).toLong, row(1)))
   }
+
+  /**
+   * From how many rows of Bronze a batch of the runs of a suite stages its rows: as a profile
+   * that says nothing has it, so that the batches of a few rows that a suite makes keep them on
+   * the disks of their run, unless the suite says otherwise.
+   */
+  protected def stagesFrom: Profile.Silver = Profile.Silver.Default
 
   /** A run of the source into Silver that dies at `point`, and whose lease then runs out. */
   protected def dies(of: Source, at: FaultPoint, key: Option[MaskKey] = None): Unit = {

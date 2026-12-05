@@ -4,7 +4,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-import lakehouse.ingestion.core.config.Source
+import lakehouse.ingestion.core.config.{Profile, Source}
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild}
 import org.apache.spark.scheduler.{
@@ -29,6 +29,11 @@ import org.scalatest.matchers.should.Matchers
  * Bronze.
  */
 final class SilverReadsOfBronzeSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+
+  // What is held here is of a batch that stages its rows, as every batch of the suite does,
+  // whatever its size: one that keeps them on the disks of its run reads Bronze once too, and
+  // again where a run finishes what another left (`SilverLocalBatchSpec`).
+  override protected def stagesFrom: Profile.Silver = Profile.Silver(stagingFromRows = 0L)
 
   private val read = new AtomicLong
   private val ended = ConcurrentHashMap.newKeySet[String]()

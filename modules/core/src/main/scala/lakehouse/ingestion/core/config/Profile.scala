@@ -24,7 +24,8 @@ final case class Profile(
     retries: Profile.Retries,
     leases: Profile.Leases,
     spark: Profile.Spark,
-    masks: Profile.Masks
+    masks: Profile.Masks,
+    silver: Profile.Silver
 )
 
 object Profile {
@@ -122,6 +123,32 @@ object Profile {
     val Default: Masks = Masks(hmacKey = None)
   }
 
+  /**
+   * What a batch of Silver does by its size, which is of the place and not of a source.
+   *
+   * A batch keeps the rows that it makes of Bronze while it writes them: in the staging of its
+   * source, a table of the lake, which a run that finishes the batch reads in place of Bronze;
+   * or in a copy on the disks of its run, which is made again by the run that finishes it. The
+   * staging costs a batch a few commits and a deletion of files, whatever its size, and a small
+   * batch is made again sooner than that.
+   *
+   * @param stagingFromRows how many rows of Bronze a batch reads, as its plan says, from which
+   *   it stages its rows: a batch of fewer keeps them on the disks of its run. With 0, every
+   *   batch stages them. A batch whose rows were not counted stages them, whatever this says
+   */
+  final case class Silver(stagingFromRows: Long)
+
+  object Silver {
+
+    /**
+     * A million rows, where the two cost a batch the same on one machine with a local disk
+     * and two cores, which is where it was measured. On object storage a commit and a deletion
+     * of files cost more, and an executor is lost more often: the value for a deployment is
+     * measured there.
+     */
+    val Default: Silver = Silver(stagingFromRows = 1000000L)
+  }
+
   final case class Leases(ttl: FiniteDuration)
 
   object Leases {
@@ -183,7 +210,18 @@ object Profile {
         _.obj(_.orElse("ttl", Leases.Default.ttl)(_.duration(10.seconds, 1.day)).map(Leases.apply))
       ),
       top.required("spark")(_.obj(spark)),
-      top.orElse("masks", Masks.Default)(_.obj(_.optional("hmac_key")(_.secret).map(Masks.apply)))
+      top.orElse("masks", Masks.Default)(_.obj(_.optional("hmac_key")(_.secret).map(Masks.apply))),
+      top.orElse("silver", Silver.Default)(
+        _.obj(
+          _.orElse("staging", Silver.Default)(
+            _.obj(
+              _.orElse("from_rows", Silver.Default.stagingFromRows)(
+                _.integer(0, Int.MaxValue).map(_.toLong)
+              ).map(Silver.apply)
+            )
+          )
+        )
+      )
     ).mapN(Profile.apply)
   }
 
@@ -479,7 +517,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark, _) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

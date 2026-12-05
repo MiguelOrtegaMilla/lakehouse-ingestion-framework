@@ -6,7 +6,7 @@ import lakehouse.ingestion.core.config.{EngineColumns, Source}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.{FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
-import lakehouse.ingestion.engine.silver.{SilverCursor, SilverSequence}
+import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs
 import org.apache.logging.log4j.Level
@@ -160,6 +160,29 @@ final class FullLoadDeletesSpec
     silverOf(emptied) shouldBe Seq((1, "a", none, true), (2, "b", none, true))
     assertLedger(source)
     assertLedger(emptied)
+  }
+
+  test("a batch of a full load kept on the disks of its run makes its rows once for its write") {
+    table("whole_once", (1, "a"), (2, "b"), (3, "c"))
+    val source = whole("whole_once")
+    snapshot(source)
+    sql("DELETE FROM whole_once WHERE id = 2")
+    val second = snapshot(source)
+
+    val (_, logged) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
+      ingested(toSilver(source))
+    )
+
+    // A batch of a few rows, which stages none. The keys of its last snapshot are asked of its
+    // rows when it is written, after its read: of the copy that its read made, and not of
+    // Bronze a second time.
+    SilverPlan.keepsOf(batch(source, 1).plan) shouldBe Right(SilverPlan.Keeps.Local)
+    logged.map(_.message).count(_.contains("on the disks of its run")) shouldBe 1
+    silverOf(source) shouldBe Seq(
+      (1, "a", second, false),
+      (2, "b", second, true),
+      (3, "c", second, false)
+    )
   }
 
   test("a range marks the rows that its last snapshot does not have, as the merge reads them") {

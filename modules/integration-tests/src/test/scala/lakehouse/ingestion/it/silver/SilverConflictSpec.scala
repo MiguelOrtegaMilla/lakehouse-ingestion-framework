@@ -101,7 +101,7 @@ final class SilverConflictSpec
   /** A run of a source into Silver, by another writer. */
   private def silverElsewhere(of: Source, others: Seq[SourceId]): Outcome = elsewhere { session =>
     serviceOn(session).run(
-      SilverSequence.of(of, others, None, session, lakeRoot, database),
+      SilverSequence.of(of, others, None, session, lakeRoot, database, stagesFrom),
       versionOf(of),
       None
     )
@@ -429,6 +429,7 @@ final class SilverConflictSpec
             spark,
             lakeRoot,
             database,
+            stagesFrom,
             connectors.bind(ours)
           ),
         versionOf(ours)

@@ -100,7 +100,16 @@ final class KeptOnDiskSpec
     ingested(
       reading(hookAt(FaultPoint.AfterRead)(_ => found = kept())).reconcile(
         SilverSequence
-          .reconciling(source, Nil, None, spark, lakeRoot, database, connectors.bind(source)),
+          .reconciling(
+            source,
+            Nil,
+            None,
+            spark,
+            lakeRoot,
+            database,
+            stagesFrom,
+            connectors.bind(source)
+          ),
         versionOf(source)
       )
     )

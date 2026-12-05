@@ -58,6 +58,9 @@ spark:
     spark.sql.shuffle.partitions: 4
 masks:
   hmac_key: { secretRef: "env:INGEST_HMAC_KEY" }
+silver:
+  staging:
+    from_rows: 1000000
 ```
 
 <!-- fields: profile -->
@@ -76,6 +79,7 @@ masks:
 | `spark.master` | `local`, `local[N]`, `local[*]`, or `spark://host:port` for a Spark Standalone cluster | required |
 | `spark.settings` | Spark settings to add, by their key. A value is text, a number or a boolean | none |
 | `masks.hmac_key` | Where the key is that the mask `hmac` hashes with: a [reference to a secret](#a-reference-to-a-secret). One key for every source of the profile, so that a value has one token wherever it is, and two tables still join by it. The key is the secret as it is written, as bytes of UTF-8, and 32 of them at least, which is what RFC 2104 asks of a key of this hash. It is to be kept: with another key every value has another token | none, and no source has a column under `hmac` |
+| `silver.staging.from_rows` | From how many rows of Bronze a batch of Silver stages the rows that it makes while it writes them: in a table of the lake of its own (`_staging/silver/<source_id>`), which a run that finishes the batch reads in place of Bronze. A batch of fewer rows keeps them on the disks of its run, and the run that finishes it makes them again. `0`: every batch stages them. The rows are those that the plan of the batch counted in the log of its table of Bronze, before it read any; a batch whose rows were not counted stages them. It changes what a batch costs, and nothing of what it writes. **The default was measured on one machine, with a local disk and `local[2]`**: on object storage a commit and a deletion of files cost more, and the value for a deployment is to be measured there | `1000000` |
 
 Rules about several fields of a profile:
 
