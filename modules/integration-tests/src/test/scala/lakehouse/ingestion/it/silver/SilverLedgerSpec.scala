@@ -1,11 +1,16 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source}
-import lakehouse.ingestion.core.control.{Layer, TxnAppId}
+import java.net.URI
+import java.nio.file.attribute.FileTime
+import java.nio.file.{Files, Paths}
+
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Profile, Source}
+import lakehouse.ingestion.core.control.{Layer, OperatorRequest, Staging, TxnAppId}
+import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
 import lakehouse.ingestion.it.ingestion.IngestionLedger.{Reads, Rule}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.functions.{col, lit}
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -28,6 +33,19 @@ final class SilverLedgerSpec
   // Every test here breaks by hand what its runs left, and asks the ledger itself: the one
   // that the suite asks after each test would find what the test put there.
   override protected def asksTheLedgerItself: Boolean = true
+
+  // As any suite of runs has it, but for the tests of the staging, whose batches stage their rows.
+  private var staging = Profile.Silver.Default
+  override protected def stagesFrom: Profile.Silver = staging
+
+  /** `body`, with every batch of its runs staging its rows, however few. */
+  private def staged[T](body: => T): T = {
+    staging = Profile.Silver(stagingFromRows = 0L)
+    try body
+    finally staging = Profile.Silver.Default
+  }
+
+  private def stagingOf(of: Source): String = locator.locate(Staging.table(of.id, Layer.Silver)).uri
 
   private def rules(of: Source): Set[Rule] = ledgerViolations(of).map(_.rule).toSet
 
@@ -133,5 +151,47 @@ final class SilverLedgerSpec
     }
 
     rules(source) shouldBe Set(Rule.RowsBeforeARebuild)
+  }
+
+  test("the ledger reads the staging of a source, and a row that it holds with nothing planned") {
+    val (source, _, _) = staged(ran())
+
+    val facts = ledgersOf(source).last._2
+    facts.batches.map(_.staged) shouldBe Seq(Some(true), Some(true))
+    val held = facts.staging.value
+    held.uri shouldBe stagingOf(source)
+    held.commits.flatMap(_.txns) shouldBe Seq(1L, 2L)
+    (held.rows, held.files, held.sweptAt) shouldBe ((0L, Nil, None))
+    assertLedger(source)
+
+    // A row in the last version of the staging, which no batch that is planned staged.
+    val schema = spark.read.format("delta").load(stagingOf(source)).schema
+    spark
+      .createDataFrame(java.util.List.of(Row.fromSeq(Seq.fill(schema.size)(null))), schema)
+      .write
+      .format("delta")
+      .mode("append")
+      .save(stagingOf(source))
+
+    rules(source) shouldBe Set(Rule.HeldWithNothingPlanned)
+  }
+
+  test("a file left in the staging a lease before the reset that swept it") {
+    val (source, _, _) = staged(ran())
+    val actions =
+      new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+    val asked = OperatorRequest.of("ops.oncall", "the ledger of the staging").value
+    actions.resetSilver(source, versionOf(source), asked) shouldBe a[OperatorActions.Outcome.Done]
+    ledgersOf(source).last._2.staging.value.sweptAt should not be empty
+    assertLedger(source)
+
+    // One written by hand now, as a sweep of a staging with no table keeps it, and one before.
+    val directory = Paths.get(URI.create(stagingOf(source)))
+    Files.write(directory.resolve("part-00000-recent.snappy.parquet"), Array[Byte](1)): Unit
+    assertLedger(source)
+    val old = Files.write(directory.resolve("part-00000-old.snappy.parquet"), Array[Byte](1))
+    Files.setLastModifiedTime(old, FileTime.fromMillis(System.currentTimeMillis() - 3 * 60000L))
+
+    rules(source) shouldBe Set(Rule.LeftAfterASweep)
   }
 }
