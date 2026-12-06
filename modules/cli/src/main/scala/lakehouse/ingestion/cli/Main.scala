@@ -453,7 +453,8 @@ object Main {
             out,
             err,
             backfill,
-            layer
+            layer,
+            waits
           )
         case Left(problem) => usage(problem, err)
       }

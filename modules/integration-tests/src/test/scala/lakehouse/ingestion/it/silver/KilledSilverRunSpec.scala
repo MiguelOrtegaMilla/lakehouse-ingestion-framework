@@ -7,12 +7,15 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
@@ -30,7 +33,9 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path => HadoopPath}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{CommitInfo, SetTransaction}
 import org.apache.spark.sql.functions.col
+import org.scalatest.Tag
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -65,9 +70,17 @@ import org.scalatest.matchers.should.Matchers
  * commits to other tables too, and before that one where its batch stages its rows, and a cell
  * is not to know which of them come first.
  *
- * '''Which cells.''' A cell takes two processes: every build runs three (`InEveryBuild`,
- * `InEveryBuildInside`), a range that is written and not committed, a reconciliation that is
- * not written, and a `MERGE` whose commit is durable and not published. Every cell is run with
+ * '''The staging''' (P10.12), in a deployment whose batches stage their rows: a command killed
+ * inside the commit that stages them, not durable or seen, after which the next run makes them
+ * again of Bronze or finishes the batch with them; one that finds them staged by a run before
+ * it, killed inside the commit that empties the staging; and `abandon-batch` killed inside its
+ * sweep, which leaves a batch that no run finishes, and that the action, asked again, gives up.
+ * Their tag (`StagedCellsTag`) has the workflow run them in a job of their own.
+ *
+ * '''Which cells.''' A cell takes two processes: every build runs five (`InEveryBuild`,
+ * `InEveryBuildInside`, and one of the staging), a range that is written and not committed, a
+ * reconciliation that is not written, a `MERGE` whose commit is durable and not published, in a
+ * deployment of each way, and a range whose rows are staged by a commit that is seen. Every cell is run with
  * `LAKEHOUSE_IT_KILL_EVERY_POINT=1`, by the workflow *Kill at every point*, and the others are
  * reported as ignored without it.
  */
@@ -363,13 +376,21 @@ final class KilledSilverRunSpec
    * Kills a process that is in the middle of the batch of the cell, as a deployment loses one,
    * and starts the command after it: that invocation ends in 0, ends the run that died as
    * `ABANDONED`, and finishes the batch as `finish` says, which it says too.
+   *
+   * @param planner the run that planned the batch, where a run before the process did; none,
+   *   where the process did
    */
-  private def killedAndRunAgain(cell: Cell, process: CommandProcess, finish: Finish): Unit = {
+  private def killedAndRunAgain(
+      cell: Cell,
+      process: CommandProcess,
+      finish: Finish,
+      planner: Option[RunId] = None
+  ): Unit = {
     // As a run in the middle of its batch leaves it: running, its lease held, its batch planned.
     val dead = holderOfSilver(cell.source).value
     runOf(dead).status shouldBe RunStatus.Running
     batchOf(cell.batch).status shouldBe BatchStatus.Planned
-    batchOf(cell.batch).plannedBy shouldBe dead
+    batchOf(cell.batch).plannedBy shouldBe planner.getOrElse(dead)
 
     process.signal("KILL")
     process.await(30.seconds).exit shouldBe KilledBySignal
@@ -387,7 +408,7 @@ final class KilledSilverRunSpec
 
     // The batch is finished by the next invocation as the table of Silver says, and it says so.
     val record = batchOf(cell.batch)
-    record.plannedBy shouldBe dead
+    record.plannedBy shouldBe planner.getOrElse(dead)
     runOf(dead).status shouldBe RunStatus.Abandoned
     finish match {
       case Finish.Replayed =>
@@ -463,7 +484,8 @@ final class KilledSilverRunSpec
       table: TableLocation,
       version: Long,
       point: LogPoint,
-      finish: Finish
+      finish: Finish,
+      planner: Option[RunId] = None
   ): Unit = {
     val process = CommandProcess.start(
       Seq("--wait-in", point.key, "--of", table.uri, "--") ++ cell.killed,
@@ -481,15 +503,15 @@ final class KilledSilverRunSpec
     withClue(s"the commit of version $version of ${table.uri} at ${point.key}: ")(
       leftOf(table.uri, version) shouldBe leftAt(point)
     )
-    killedAndRunAgain(cell, process, finish)
+    killedAndRunAgain(cell, process, finish, planner)
   }
 
   private val everyPoint = sys.env.get(EveryPoint).contains("1")
 
   /** A cell of every build, or one of the workflow that runs them all. */
-  private def cell(name: String, inEveryBuild: Boolean)(body: => Unit): Unit =
-    if (everyPoint || inEveryBuild) test(name)(body)
-    else ignore(s"$name (with $EveryPoint=1)")(body)
+  private def cell(name: String, inEveryBuild: Boolean, tags: Tag*)(body: => Unit): Unit =
+    if (everyPoint || inEveryBuild) test(name, tags: _*)(body)
+    else ignore(s"$name (with $EveryPoint=1)", tags: _*)(body)
 
   for ((kind, points) <- Killed; point <- points) {
     val finish = finishAt(kind, recoveryAt(point))
@@ -552,9 +574,162 @@ final class KilledSilverRunSpec
       (versionAt(table) shouldBe first + 2): Unit
     })
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // The staging (P10.12), in a deployment whose batches stage their rows: a job of its own in the
+  // workflow, by their tag
+  // ---------------------------------------------------------------------------------------------
+
+  private def staging(of: Source): TableLocation =
+    locator.locate(Staging.table(of.id, Layer.Silver))
+
+  /** The last version of the staging of a source; -1, where it has no table. */
+  private def stagingVersion(of: Source): Long =
+    if (!isThere(staging(of))) -1L else versionAt(staging(of))
+
+  /**
+   * The runs that staged the rows of batch `seq` of a source, by the commits of its staging that
+   * carry the number of the batch, and what each says of the run that made it.
+   */
+  private def stagedBy(of: Source, seq: Long): Seq[RunId] =
+    DeltaLog
+      .forTable(spark, staging(of).uri)
+      .getChanges(0L)
+      .toSeq
+      .map(_._2)
+      .filter(_.exists {
+        case txn: SetTransaction => txn.appId == app(of).value && txn.version == seq
+        case _ => false
+      })
+      .map { ofTheCommit =>
+        ofTheCommit
+          .collectFirst { case info: CommitInfo => info.userMetadata }
+          .flatten
+          .flatMap(CommitMetadata.runOf)
+          .getOrElse(fail(s"a commit of the staging of ${of.id} names no run"))
+      }
+
+  /** The staging of a source holds no row, and no file of one, whatever its log says. */
+  private def emptyAndDeleted(of: Source): Unit = {
+    spark.read.format("delta").load(staging(of).uri).count() shouldBe 0L
+    Using.resource(Files.list(Paths.get(URI.create(staging(of).uri)))) {
+      _.iterator.asScala.map(_.getFileName.toString).filterNot(_.startsWith("_")).toSeq
+    } shouldBe empty: Unit
+  }
+
+  /** A cell of the staging. */
+  private def stagedCell(name: String, inEveryBuild: Boolean = false)(body: => Unit): Unit =
+    cell(name, inEveryBuild, StagedCells)(keeping(staged = true)(body))
+
+  // Killed inside the commit that stages the rows: where it was not durable, the next run makes
+  // them again of Bronze, and its VACUUM deletes the files that the killed one left with no
+  // commit; where it was seen, the next run finishes the batch with them, and reads nothing of
+  // Bronze. Its table of Silver has no batch either way: it is run again.
+  for (
+    kind <- Seq(Kind.Whole, Kind.Range);
+    point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterPublish)
+  )
+    stagedCell(
+      s"${kind.name}, its rows staged: its command killed with -9 at $point of the commit that " +
+        s"stages them ${Finish.Replayed.left}",
+      inEveryBuild = kind == Kind.Range && point == LogPoint.AfterPublish
+    ) {
+      val cell = cellOf(kind)
+      val table = staging(cell.source)
+      killedInside(cell, table, stagingVersion(cell.source) + 1, point, Finish.Replayed)
+      val record = batchOf(cell.batch)
+      stagedBy(cell.source, cell.seq) shouldBe Seq(
+        if (point == LogPoint.BeforeInsert) record.committedBy.value else record.plannedBy
+      )
+      emptyAndDeleted(cell.source)
+    }
+
+  // A command that finds the rows of a batch staged by a run before it, killed inside its first
+  // commit to the staging, the one that empties it once the rows are in Silver: the next run
+  // commits the batch, and empties the staging as the commit left it.
+  stagedCell(
+    s"${Kind.Range.name}, its rows staged by a run before: its command killed with -9 at " +
+      s"${LogPoint.AfterPublish} of the commit that empties its staging " +
+      Finish.RolledForward.left
+  ) {
+    val cell = cellOf(Kind.Range)
+    dies(cell.source, FaultPoint.AfterRead)
+    val planner = batchOf(cell.batch).plannedBy
+    val table = staging(cell.source)
+    killedInside(
+      cell,
+      table,
+      stagingVersion(cell.source) + 1,
+      LogPoint.AfterPublish,
+      Finish.RolledForward,
+      Some(planner)
+    )
+    stagedBy(cell.source, cell.seq) shouldBe Seq(planner)
+    emptyAndDeleted(cell.source)
+  }
+
+  // abandon-batch killed inside the commit that empties the staging, durable and not seen: no
+  // run finishes the batch, and says the way on; asked again, the action gives it up.
+  stagedCell(
+    s"${Kind.Range.name}, its rows staged: abandon-batch killed with -9 at " +
+      s"${LogPoint.AfterInsert} of the commit that empties the staging, and asked again"
+  ) {
+    val cell = cellOf(Kind.Range)
+    dies(cell.source, FaultPoint.AfterRead)
+    val table = staging(cell.source)
+    val version = stagingVersion(cell.source) + 1
+    val abandon = ("abandon-batch" +: files.arguments(cell.source, profileOfTheCell).tail) ++
+      Seq("--batch", cell.seq.toString, "--reason", "its staging", "--layer", "silver")
+    val process = CommandProcess.start(
+      Seq("--wait-in", LogPoint.AfterInsert.key, "--of", table.uri, "--") ++ abandon,
+      files.newLog(),
+      Heap,
+      main = HeldMain.getClass.getName.stripSuffix("$")
+    )
+    process.awaitPrinted(HeldMain.waitingIn(LogPoint.AfterInsert, keyOf(table.uri)), HoldWithin)
+    val dead = holderOfSilver(cell.source).value
+    runOf(dead).start.kind shouldBe RunKind.Abandon
+    withClue(s"the commit of version $version of ${table.uri}: ")(
+      leftOf(table.uri, version) shouldBe leftAt(LogPoint.AfterInsert)
+    )
+    process.signal("KILL")
+    process.await(30.seconds).exit shouldBe KilledBySignal
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        LeaseKey.of(cell.source.id, Layer.Silver).value
+      ) shouldBe 1: Unit
+    }
+
+    val refused = CommandProcess.start(cell.after, files.newLog(), Heap).await(3.minutes)
+    withClue(refused.log)(refused.exit shouldBe Main.Exit.Permanent)
+    refused.log should include(
+      s"the rows that ${cell.batch} staged at ${table.uri} cannot be used"
+    )
+    runOf(dead).status shouldBe RunStatus.Abandoned
+    batchOf(cell.batch).status shouldBe BatchStatus.Planned
+
+    val again = CommandProcess.start(abandon, files.newLog(), Heap).await(3.minutes)
+    withClue(again.log)(again.exit shouldBe Main.Exit.Ok)
+    again.log should include(s"The batch ${cell.batch} was given up by the run")
+    val next = CommandProcess.start(cell.after, files.newLog(), Heap).await(3.minutes)
+    withClue(next.log)(next.exit shouldBe Main.Exit.Ok)
+    statuses(cell.source) shouldBe
+      Seq(1L -> "COMMITTED", 2L -> "ABANDONED", 3L -> "COMMITTED")
+    rowsOf(cell.source, cell.value) shouldBe cell.rows(Finish.Replayed)
+    emptyAndDeleted(cell.source)
+    assertLedger(cell.source)
+  }
 }
 
 object KilledSilverRunSpec {
+
+  /** The tag of the cells of the staging, which a job of the workflow runs apart. */
+  val StagedCellsTag = "lakehouse.ingestion.it.silver.StagedCells"
+
+  private object StagedCells extends Tag(StagedCellsTag)
 
   /**
    * The cells at a point of the engine: every point of a rebuild of the table of one source, of

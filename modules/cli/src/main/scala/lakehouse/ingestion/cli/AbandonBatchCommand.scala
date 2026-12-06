@@ -31,7 +31,8 @@ object AbandonBatchCommand {
       out: PrintStream,
       err: PrintStream,
       backfill: Option[BackfillId] = None,
-      layer: Layer = Layer.Bronze
+      layer: Layer = Layer.Bronze,
+      waits: RunSession.LogStoreWaits = RunSession.NoWaits
   ): Int =
     OperatorCommand(
       profilePath,
@@ -41,7 +42,8 @@ object AbandonBatchCommand {
       out,
       err,
       lease = backfill.fold(OperatorCommand.leaseOf(layer))(of => s"the backfill $of"),
-      layer = layer
+      layer = layer,
+      waits = waits
     ) { (actions, ready) =>
       actions.abandon(ready.source, ready.config, batch, request, backfill, layer)
     }

@@ -25,6 +25,8 @@ private[cli] object OperatorCommand {
    * @param lease whose lease the action takes, as a line says it of a run that holds it: that
    *   of the source, or of the backfill whose sequence the action is on
    * @param layer the layer of the sequence that the action is on
+   * @param waits the waits of the LogStore that the session is given: none, but where the
+   *   launcher of the tests holds the process inside a commit to kill it there
    */
   def apply(
       profilePath: Path,
@@ -34,7 +36,8 @@ private[cli] object OperatorCommand {
       out: PrintStream,
       err: PrintStream,
       lease: String = "the source",
-      layer: Layer = Layer.Bronze
+      layer: Layer = Layer.Bronze,
+      waits: RunSession.LogStoreWaits = RunSession.NoWaits
   )(act: (OperatorActions, SourceCommand.Ready) => Outcome): Int =
     SourceCommand.prepared[Unit](
       profilePath,
@@ -46,7 +49,7 @@ private[cli] object OperatorCommand {
       reads = false,
       operator = true,
       done = "changed",
-      waits = RunSession.NoWaits,
+      waits = waits,
       before = (_, source) =>
         Either.cond(
           layer == Layer.Bronze || source.targets.silver.nonEmpty,
