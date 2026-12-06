@@ -89,7 +89,8 @@ import org.slf4j.LoggerFactory
  *    watermark of what was read before.
  *  - ''What is compared with is the configuration of the run that last advanced the state'',
  *    and not that of the last run, which may be one that was refused for this very change. A
- *    source that has committed nothing has nothing to break.
+ *    source that has committed nothing has no state to be held to: what holds its first batch
+ *    is the point after this one (ADR-0030).
  *  - ''A batch that a run left planned is finished under the configuration that it was planned
  *    under'', by the same changes of each layer, against the configuration of the run that
  *    planned it. It is what holds the first batch of a source, which has no state to be
