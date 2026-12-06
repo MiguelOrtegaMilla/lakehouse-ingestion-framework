@@ -6,7 +6,7 @@
 | **Amends** | [ADR-0005](0005-batch-wal-and-idempotent-writes.md) §3: a planned batch had one way out, its commit, and an operator's hand. It gains a second, taken by the run that holds the lease. The rest of ADR-0005 stands: a plan is immutable, and a `batch_seq` maps to one plan for ever. |
 | **Related** | [ADR-0006](0006-source-leases-with-epoch-fencing.md), [ADR-0008](0008-layer-responsibilities.md), [ADR-0010](0010-concurrent-write-conflict-handling.md) |
 | **Superseded in part** | [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md) (P5.10, 2026-11-19) replaces the last consequences below: the known limit of a zombie that writes an abandoned batch, and the tombstone that was to close it. A run that lost its lease commits to no table, so there is no window, and no tombstone. Those passages keep their original text and point to it. |
-| **Amended by** | [ADR-0023](0023-a-file-that-cannot-be-read.md) (P8.7a, 2026-11-27): a batch with files that cannot be read is given up the same way under `skip`, with those files recorded as `FAILED` in the same transaction (in place of point 3), and the run that gives it up ends well (in place of point 5). For a batch whose source changed, the decision stands as it is. |
+| **Amended by** | [ADR-0023](0023-a-file-that-cannot-be-read.md) (P8.7a, 2026-11-27): a batch with files that cannot be read is given up the same way under `skip`, with those files recorded as `FAILED` in the same transaction (in place of point 3), and the run that gives it up ends well (in place of point 5). For a batch whose source changed, the decision stands as it is. [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md) (P10.12 a2, 2026-12-06): a batch of Silver that staged its rows is not given up when its range can no longer be read: it is finished with what it staged, and the next plan reads the table whole. One that keeps its rows on the disks of its run is given up, as here. |
 
 ## Context
 
@@ -31,6 +31,8 @@ With ADR-0005 alone, that batch stays `PLANNED`. Every run of the source finds i
 4. **The next run plans from what the source has by then.** A file that was written again is another file, by its size and time, and is planned as a new file (P5.2). The files of the abandoned plan that did not change are planned again. A file that is gone is not planned.
 5. **The run that gives a batch up ends as a transient failure, exit code 3.** What an orchestrator does with 3 is what is wanted: run it again later, and alert if it goes on. It is not 0, because the run ingested nothing, and a producer that keeps writing its files again has to be seen. It is not 4, because running again does mend it.
 6. **An operator's command to give a batch up stays** (P7): for a plan that cannot be run for any other reason, and to reset or reprocess a source. It is no longer the only way out of a file that changed.
+
+> **Amended by [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)** (P10.12 a2, 2026-12-06): for a batch of Silver, what is given up when its range of Bronze can no longer be read is one that did not stage its rows. A batch that staged them reads nothing of Bronze when it is run again, and is finished with them (ADR-0029 §5).
 
 ## Alternatives
 
