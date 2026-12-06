@@ -2,6 +2,8 @@ package lakehouse.ingestion.it.ingestion
 
 import java.time.Instant
 
+import scala.concurrent.duration._
+
 import io.circe.Json
 import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
 import lakehouse.ingestion.it.ingestion.IngestionLedger._
@@ -776,6 +778,126 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
     )
     IngestionLedger.check(table(silver)(_.copy(keysTwice = 2))).map(_.message) shouldBe Seq(
       s"$S has 2 keys of the source in more than one row"
+    )
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The staging of a sequence of Silver
+  // -----------------------------------------------------------------------------------------------
+
+  private val SS = "file:/lake/_staging/silver/s"
+
+  // The batches of the sequence that make rows of Bronze stage them, each in a commit of the
+  // staging that carries its number, which a commit that takes them away follows once the batch
+  // is in its table; the reconciliations make none, and stage nothing.
+  private val staged = silver.copy(
+    batches = silver.batches.map { batch =>
+      if (batch.reads.exists(_.kind == Reads.Reconcile)) batch else batch.copy(staged = Some(true))
+    },
+    staging = Some(
+      Staging(
+        SS,
+        2.minutes,
+        Seq(
+          Commit(0, Seq(1)),
+          Commit(1, Nil),
+          Commit(2, Seq(2)),
+          Commit(3, Nil),
+          Commit(4, Seq(5)),
+          Commit(5, Nil)
+        ),
+        keptFrom = Some(0)
+      )
+    )
+  )
+
+  private def ofTheStaging(facts: Facts)(change: Staging => Staging): Facts =
+    facts.copy(staging = facts.staging.map(change))
+
+  /** Batch 5 of the sequence, left planned: its rows are staged, and not in its table. */
+  private val leftStaged = ofTheStaging(
+    batch(staged, 5)(_.copy(status = BatchStatus.Planned, committedBy = None, outputs = Nil))
+      .copy(
+        state = Some(State(Some(cursor(5)), 4, s5)),
+        data = staged.data.map { table =>
+          table.copy(
+            commits = table.commits.init,
+            lastTxn = Some(4),
+            rows = Seq(Rows(s1.toString, 1, 2), Rows(s2.toString, 2, 2), Rows(s5.toString, 4, 1))
+          )
+        }
+      )
+  )(staging => staging.copy(commits = staging.commits.init, rows = 2))
+
+  private val sweptAt = Instant.parse("2026-12-06T10:00:00Z")
+
+  test("a staging as it should be breaks no rule, nor one that holds the batch that is planned") {
+    IngestionLedger.check(staged) shouldBe empty
+    IngestionLedger.check(leftStaged) shouldBe empty
+  }
+
+  test("a staging that holds rows while no batch is planned") {
+    rules(ofTheStaging(staged)(_.copy(rows = 2))) shouldBe Set(Rule.HeldWithNothingPlanned)
+  }
+
+  test("a batch that keeps its rows on the disks of its run, and has a commit in the staging") {
+    rules(batch(staged, 5)(_.copy(staged = Some(false)))) shouldBe Set(Rule.StagedOfALocalBatch)
+    // One that has none breaks no rule.
+    val local = ofTheStaging(batch(staged, 5)(_.copy(staged = Some(false))))(staging =>
+      staging.copy(commits = staging.commits.map(c => c.copy(txns = c.txns.filterNot(_ == 5))))
+    )
+    rules(local) shouldBe empty
+  }
+
+  test("a batch that stages its rows, is in its table, and has no commit in the staging") {
+    val unstaged = ofTheStaging(staged)(staging =>
+      staging.copy(commits = staging.commits.map(c => c.copy(txns = c.txns.filterNot(_ == 2))))
+    )
+    rules(unstaged) shouldBe Set(Rule.WrittenNotStaged)
+    // Where the log of the staging no longer keeps every commit that it had, it is not asked.
+    rules(ofTheStaging(unstaged)(_.copy(keptFrom = Some(3)))) shouldBe empty
+    // Nor of a batch that is not in its table, as one that is planned and not written.
+    val notWritten = ofTheStaging(leftStaged)(staging =>
+      staging.copy(commits = staging.commits.map(c => c.copy(txns = c.txns.filterNot(_ == 5))))
+    )
+    rules(notWritten) shouldBe empty
+  }
+
+  test("files of a staging written a lease before the operator's action that swept it") {
+    val minutesBefore = (minutes: Long) => sweptAt.minusSeconds(minutes * 60)
+    def after(files: Instant*): Facts =
+      ofTheStaging(staged)(_.copy(files = files, sweptAt = Some(sweptAt)))
+    rules(after(minutesBefore(3), minutesBefore(1))) shouldBe Set(Rule.LeftAfterASweep)
+    // Those written within a lease of it, which a sweep of a staging with no table keeps.
+    rules(after(minutesBefore(1), sweptAt.plusSeconds(5))) shouldBe empty
+    // And any, where the run that acted last swept nothing.
+    rules(ofTheStaging(staged)(_.copy(files = Seq(minutesBefore(60))))) shouldBe empty
+  }
+
+  test("each violation of the staging of a sequence says what it found") {
+    IngestionLedger.check(ofTheStaging(staged)(_.copy(rows = 2))).map(_.message) shouldBe Seq(
+      s"$SS has 2 rows in its last version, and no batch is planned"
+    )
+    IngestionLedger.check(batch(staged, 5)(_.copy(staged = Some(false)))).map(_.message) shouldBe
+      Seq(s"batch 5 keeps its rows on the disks of its run, and $SS has a commit of it")
+    IngestionLedger
+      .check(
+        ofTheStaging(staged)(staging =>
+          staging.copy(commits = staging.commits.map(c => c.copy(txns = c.txns.filterNot(_ == 2))))
+        )
+      )
+      .map(_.message) shouldBe Seq(
+      s"batch 2 stages its rows and is in its table, and $SS has no commit of it"
+    )
+    IngestionLedger
+      .check(
+        ofTheStaging(staged)(
+          _.copy(files = Seq(sweptAt.minusSeconds(600)), sweptAt = Some(sweptAt))
+        )
+      )
+      .map(_.message) shouldBe Seq(
+      s"$SS has 1 files written before 2026-12-06T09:58:00Z, a lease before the operator's " +
+        "action that acted last on the sequence started, at 2026-12-06T10:00:00Z, and swept it"
     )
   }
 }

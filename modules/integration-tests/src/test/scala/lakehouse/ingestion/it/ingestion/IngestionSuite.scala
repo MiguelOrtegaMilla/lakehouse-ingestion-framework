@@ -60,6 +60,9 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
 
   /** The leases of the runs of a suite: long enough that none is lost unless a test has it so. */
   protected def timing: LeaseTiming = LeaseTiming(2.minutes)
+
+  // A sweep of a staging keeps what was written within the lease of the action that sweeps it.
+  override protected def ledgerLeaseTtl: FiniteDuration = timing.ttl
   protected val Now = Instant.parse("2026-11-19T12:00:00Z")
   protected val anHourAgo = Now.minusSeconds(3600)
 

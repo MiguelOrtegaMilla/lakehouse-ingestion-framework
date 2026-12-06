@@ -3,12 +3,15 @@ package lakehouse.ingestion.it.ingestion
 import java.net.URI
 import java.nio.file.{Files, Paths}
 
-import scala.util.Try
+import scala.concurrent.duration.FiniteDuration
+import scala.jdk.CollectionConverters._
+import scala.util.{Try, Using}
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{
   EngineColumns,
   PathTableLocator,
+  Profile,
   RelativePath,
   RootUri,
   Source
@@ -283,7 +286,12 @@ trait LedgerFacts {
           case rebuild: SilverPlan.Rebuild => Reads(Reads.Rebuild, rebuild.from, rebuild.to)
           case range: SilverPlan.Range => Reads(Reads.Range, Some(range.from), range.to)
           case reconcile: SilverPlan.Reconcile => Reads.reconcile(reconcile.to)
-        })
+        }),
+        // A reconciliation makes no row of Bronze: it reads the keys of its source.
+        staged = plan match {
+          case _: SilverPlan.Reconcile => None
+          case _ => SilverPlan.keepsOf(record.plan).toOption.map(_ == SilverPlan.Keeps.Staged)
+        }
       )
     }
 
@@ -316,7 +324,63 @@ trait LedgerFacts {
       data,
       apart,
       resetsOf(of, Layer.Silver),
-      layer = Layer.Silver
+      layer = Layer.Silver,
+      staging = Some(stagingOf(of, app))
+    )
+  }
+
+  /**
+   * For how long after it was last written a sweep of a staging with no table keeps a file: the
+   * time to live of the leases of the runs whose sources the ledger is asked of, as a profile
+   * has it by default, unless the suite says otherwise.
+   */
+  protected def ledgerLeaseTtl: FiniteDuration = Profile.Leases.Default.ttl
+
+  /**
+   * What the staging of the sequence of a source into Silver holds: its commits and the rows of
+   * its last version, as Delta reads them; the files under its directory, whatever its log says;
+   * and whether the run that acted last on the sequence was an operator's that swept it.
+   */
+  private def stagingOf(of: Source, app: TxnAppId): IngestionLedger.Staging = {
+    val uri = ledgerLocator.locate(Staging.table(of.id, Layer.Silver)).uri
+    val directory = Paths.get(URI.create(uri))
+    val files =
+      if (!Files.isDirectory(directory)) Nil
+      else
+        Using.resource(Files.list(directory)) {
+          _.iterator.asScala
+            .filterNot { path =>
+              val name = path.getFileName.toString
+              name.startsWith("_") || name.startsWith(".")
+            }
+            .map(Files.getLastModifiedTime(_).toInstant)
+            .toSeq
+        }
+    val log = Option
+      .when(Files.isDirectory(directory.resolve("_delta_log")))(
+        LogReader.logView(ledgerSession, directory)
+      )
+      .filter(_.versions.nonEmpty)
+    val runs = runsOf(of, Layer.Silver)
+      .map { case (_, id) => database.run(Runs.find(_, id)).value }
+      .filterNot(_.status == RunStatus.SkippedLocked)
+    val last = runs.sortBy(run => (run.startedAt, run.start.id.toString)).lastOption
+    IngestionLedger.Staging(
+      uri,
+      ledgerLeaseTtl,
+      log.toSeq.flatMap(_.commits).map { commit =>
+        IngestionLedger
+          .Commit(commit.version, commit.txns.filter(_.appId == app.value).map(_.version))
+      },
+      log.flatMap(_.versions.minOption),
+      log.fold(0L)(_ => ledgerSession.read.format("delta").load(uri).count()),
+      files,
+      last
+        .filter { run =>
+          Set[RunKind](RunKind.Abandon, RunKind.Reset).contains(run.start.kind) &&
+          run.status == RunStatus.Succeeded
+        }
+        .map(_.startedAt)
     )
   }
 

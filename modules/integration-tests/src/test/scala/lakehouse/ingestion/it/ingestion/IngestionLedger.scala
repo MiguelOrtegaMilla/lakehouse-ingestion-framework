@@ -2,6 +2,8 @@ package lakehouse.ingestion.it.ingestion
 
 import java.time.Instant
 
+import scala.concurrent.duration.FiniteDuration
+
 import io.circe.Json
 import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
 
@@ -41,6 +43,14 @@ import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, Run
  * those; and no row of the source is left under a batch before the last rebuild of the table,
  * which takes the place of every one. And the source has one row for each of its keys.
  *
+ * '''The staging of a sequence of Silver''' (P10.12) holds the rows of a batch while it is
+ * written, and nothing once no batch is planned: a batch lets go of what it staged before it is
+ * committed, and an operator's action sweeps it before it gives one up. A batch whose plan says
+ * that it stages its rows has a commit there before it is in its table, and one that keeps them
+ * on the disks of its run has none. And once an operator's action has swept it, the staging has
+ * no file but those written within a lease of the action, which a sweep of a staging with no
+ * table keeps; what a run that died left is the next sweep's.
+ *
  * A planned batch is not a fault: it is what a run that died leaves, and what the next run
  * recovers. Whether that run replays it or rolls it forward is decided by the table of its data
  * alone (ADR-0005 §3, step 2), so that table may have it or not, and its quarantine may have it
@@ -64,6 +74,8 @@ object IngestionLedger {
    * @param window the bounds of its plan, for a chunk of a backfill; none, for a plan that has
    *   none
    * @param reads what its plan reads of the table of Bronze, for a batch of Silver
+   * @param staged whether its plan says that it keeps the rows that it makes of Bronze in the
+   *   staging of its source, for a batch of Silver that makes them; none, for any other
    */
   final case class Batch(
       seq: Long,
@@ -75,7 +87,8 @@ object IngestionLedger {
       files: Set[TakenFile] = Set.empty,
       reprocessOf: Option[Long] = None,
       window: Option[Window] = None,
-      reads: Option[Reads] = None
+      reads: Option[Reads] = None,
+      staged: Option[Boolean] = None
   )
 
   /**
@@ -156,6 +169,31 @@ object IngestionLedger {
   )
 
   /**
+   * The staging of a sequence of Silver (`SilverStaging`): where a batch keeps the rows that it
+   * makes of Bronze while it is written.
+   *
+   * @param commits the commits that its log keeps, with the numbers of the batches that they
+   *   staged
+   * @param keptFrom the first version whose commit its log keeps; none, where it has no table
+   * @param rows how many rows its last version has
+   * @param files when each file under its directory was last written, but for its log and what
+   *   is hidden: those of its table, and those that no commit holds
+   * @param sweptAt when the run that acted last on the sequence started, where it is an
+   *   operator's abandon or reset that succeeded, which swept the staging; none, else
+   * @param keptFor for how long after it was last written a sweep keeps a file of a staging with
+   *   no table: the time to live of a lease
+   */
+  final case class Staging(
+      uri: String,
+      keptFor: FiniteDuration,
+      commits: Seq[Commit] = Nil,
+      keptFrom: Option[Long] = None,
+      rows: Long = 0,
+      files: Seq[Instant] = Nil,
+      sweptAt: Option[Instant] = None
+  )
+
+  /**
    * The facts of one sequence of a source.
    *
    * @param batches the batches of the sequence
@@ -167,6 +205,7 @@ object IngestionLedger {
    * @param resets the resets of the state, in the order they were made
    * @param backfill the backfill whose sequence it is; none, for the regular sequence
    * @param layer the layer that the sequence writes
+   * @param staging the staging of the sequence, for one of Silver
    */
   final case class Facts(
       batches: Seq[Batch],
@@ -178,7 +217,8 @@ object IngestionLedger {
       resets: Seq[Reset] = Nil,
       backfill: Option[Backfill] = None,
       failed: Set[(TakenFile, Long)] = Set.empty,
-      layer: Layer = Layer.Bronze
+      layer: Layer = Layer.Bronze,
+      staging: Option[Staging] = None
   )
 
   sealed abstract class Rule(val name: String) {
@@ -212,6 +252,10 @@ object IngestionLedger {
     case object NotFromTheCursor extends Rule("NotFromTheCursor")
     case object RowsBeforeARebuild extends Rule("RowsBeforeARebuild")
     case object KeyTwice extends Rule("KeyTwice")
+    case object HeldWithNothingPlanned extends Rule("HeldWithNothingPlanned")
+    case object StagedOfALocalBatch extends Rule("StagedOfALocalBatch")
+    case object WrittenNotStaged extends Rule("WrittenNotStaged")
+    case object LeftAfterASweep extends Rule("LeftAfterASweep")
   }
 
   final case class Violation(rule: Rule, message: String) {
@@ -652,7 +696,9 @@ object IngestionLedger {
 
   private def silver(facts: Facts): Seq[Violation] =
     if (facts.layer != Layer.Silver) Nil
-    else fromTheCursor(facts) ++ rebuilt(facts) ++ countedInSilver(facts) ++ keys(facts)
+    else
+      fromTheCursor(facts) ++ rebuilt(facts) ++ countedInSilver(facts) ++ keys(facts) ++
+        staging(facts)
 
   private def version(cursor: Option[Long]): String =
     cursor.fold("no cursor")(at => s"the version $at of Bronze")
@@ -738,6 +784,57 @@ object IngestionLedger {
         s"${table.uri} has $there under it" +
         (if (later) ", more than it wrote" else ", and no batch after it is in the table")
     )
+  }
+
+  /**
+   * What the staging of the sequence holds (P10.12): nothing in its last version while no batch
+   * is planned; a commit of each batch whose plan stages its rows and that is in its table, where
+   * the log of the staging keeps every commit that it had; none of a batch that keeps its rows
+   * on the disks of its run; and, once an operator's action swept it, no file written longer
+   * than a lease before the action started.
+   */
+  private def staging(facts: Facts): Seq[Violation] = facts.staging.toSeq.flatMap { staging =>
+    def stagedIn(seq: Long) = staging.commits.exists(_.txns.contains(seq))
+    val held = Option.when(
+      staging.rows > 0 && !facts.batches.exists(_.status == BatchStatus.Planned)
+    )(
+      Violation(
+        Rule.HeldWithNothingPlanned,
+        s"${staging.uri} has ${staging.rows} rows in its last version, and no batch is planned"
+      )
+    )
+    val local = facts.batches.sortBy(_.seq).filter(b => b.staged.contains(false) && stagedIn(b.seq))
+    val kept = staging.keptFrom.forall(_ == 0)
+    val unstaged = facts.batches.sortBy(_.seq).filter { batch =>
+      kept && batch.staged.contains(true) && facts.data.exists(has(_, batch)) &&
+      !stagedIn(batch.seq)
+    }
+    val left = staging.sweptAt.toSeq.flatMap { at =>
+      val before = at.minusMillis(staging.keptFor.toMillis)
+      val old = staging.files.count(_.isBefore(before))
+      Option.when(old > 0)(
+        Violation(
+          Rule.LeftAfterASweep,
+          s"${staging.uri} has $old files written before $before, a lease before the " +
+            s"operator's action that acted last on the sequence started, at $at, and swept it"
+        )
+      )
+    }
+    held.toSeq ++
+      local.map { batch =>
+        Violation(
+          Rule.StagedOfALocalBatch,
+          s"batch ${batch.seq} keeps its rows on the disks of its run, and ${staging.uri} has " +
+            "a commit of it"
+        )
+      } ++
+      unstaged.map { batch =>
+        Violation(
+          Rule.WrittenNotStaged,
+          s"batch ${batch.seq} stages its rows and is in its table, and ${staging.uri} has no " +
+            "commit of it"
+        )
+      } ++ left
   }
 
   /** A source has one row of Silver for each of its keys (ADR-0028 §3). */
