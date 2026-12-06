@@ -66,7 +66,9 @@ object ConfigSnapshots {
    * change it came with, advanced nothing: were it the one compared with, the next run would
    * find no change, and go on from a watermark that is another column's.
    *
-   * @return none for a source that has committed nothing yet in the layer: nothing to break
+   * @return none for a source that has committed nothing yet in the layer, whose state holds
+   *   a run to nothing: a batch that it left planned is held to the configuration of the run
+   *   that planned it (`ofRun`, ADR-0030)
    */
   @throws[SQLException]
   def ofState(connection: Connection, source: SourceId, layer: Layer): Option[Stored] =

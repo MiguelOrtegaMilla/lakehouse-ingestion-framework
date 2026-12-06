@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Accepted (P10.12 a2, 2026-12-06) |
-| **Supersedes in part** | The rule of P6.7a, as built (discovery §17): "A source that has committed nothing is compared with nothing: its first batch, planned under one configuration, is run again under another." Every batch that a run left planned, the first of a source among them, is held to the configuration of the run that planned it, in both layers. The text of P6.7a stays, and points here. |
+| **Supersedes in part** | The rule of P6.7a, as built (discovery §17): "A source that has committed nothing is compared with nothing: its first batch, planned under one configuration, is run again under another." Every batch that a run left planned, the first of a source among them, is held to the configuration of the run that planned it, in both layers. The discovery says it in place of that line, with why (§17, *As built, P6.7a*). |
 | **Amends** | [ADR-0007](0007-metadata-format.md): what a run is compared with. Its state is compared with the configuration of the run that last moved it, as before; a batch that a run left planned, with that of the run that planned it, before anything of it is read or committed. [ADR-0028](0028-the-silver-of-a-source.md) §13: the same, for a run into Silver. [ADR-0005](0005-batch-wal-and-idempotent-writes.md) §3, step 2: a planned batch is replayed or rolled forward under the configuration of its plan, and refused under another that makes other rows. Each keeps its original text and points here. |
 | **Related** | [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md) |
 
