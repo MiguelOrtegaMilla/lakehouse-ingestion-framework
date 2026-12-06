@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Accepted (2026-09-25) |
-| **Amended by** | [ADR-0028](0028-the-silver-of-a-source.md) (P10.2, 2026-12-01): what a run into Silver is refused for. The part of a configuration that Silver is made by, the key, the kind of the load, the deletes, the type, the format and the mask of a column, the columns that it takes, its table and its partitioning, and the table of Bronze, is compared with that of the run that last moved the state of Silver (§13). The decision below keeps its original text. |
+| **Amended by** | [ADR-0028](0028-the-silver-of-a-source.md) (P10.2, 2026-12-01): what a run into Silver is refused for. The part of a configuration that Silver is made by, the key, the kind of the load, the deletes, the type, the format and the mask of a column, the columns that it takes, its table and its partitioning, and the table of Bronze, is compared with that of the run that last moved the state of Silver (§13). The decision below keeps its original text. [ADR-0030](0030-a-batch-is-finished-under-the-configuration-it-was-planned-under.md) (P10.12 a2, 2026-12-06): a batch that a run left planned is compared with the configuration of the run that planned it, before anything of it is read or committed, the first batch of a source among them, in both layers. The rule of P6.7a, that a source that has committed nothing is compared with nothing, is superseded. |
 
 ## Context
 
@@ -47,6 +47,7 @@ Adding a source must mean writing configuration, not code. The configuration mus
 - **A run of a source is refused for a breaking change that Bronze cannot follow**, as a permanent failure: another lake, another table of Bronze, another watermark column and, for a source loaded by a watermark, another origin of its rows. Until here the comparison was made by nothing but its tests. It is wired with the incremental load, since a watermark is the first state that such a change turns into rows skipped without a word.
 - **Each breaking change says whether it is Bronze's** (`BreakingChange.breaksBronze`). A key, the table of Silver and its partitioning change nothing of what was ingested: a run into Bronze goes on, and the run that merges is the one to refuse them (P10).
 - **The run asks under its lease, and before it looks for a batch that a run left planned.** A batch that is rolled forward moves the state under the configuration of the run that does it, and the snapshot to compare with is that of the run that last advanced the state: asked after, the change would be found by no run again.
+> **Superseded in part by [ADR-0030](0030-a-batch-is-finished-under-the-configuration-it-was-planned-under.md)** (P10.12 a2, 2026-12-06): the run asks besides, once it has found a batch that a run left planned, whether its configuration is that of the run that planned it, by the same fields; a source that has committed nothing is held to it too. Its first batch, left planned under one configuration, is no longer run under another that makes other rows.
 - **The failure names each change**, and the hash of the configuration that the state was last advanced with, whose content is in `control.config_snapshot`: that is the configuration to give the source back. What lets a change through, a reset of the state, is P7's.
 
 ## Alternatives
