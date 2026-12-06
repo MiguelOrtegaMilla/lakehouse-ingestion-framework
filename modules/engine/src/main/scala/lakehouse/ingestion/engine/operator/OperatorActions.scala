@@ -436,7 +436,8 @@ final class OperatorActions(
   /**
    * Deletes all that the staging of `source` in Silver holds (`SilverStaging.swept`), whatever
    * its log says, in the context of the run of the action and under the epoch of its lease,
-   * which is asked for first, wherever the directory of the staging is there.
+   * which is asked for first, wherever the directory of the staging is there; where it has no
+   * table, the files that were written within the time to live of the lease are kept.
    *
    * @return how many files were deleted
    * @throws lakehouse.ingestion.engine.control.LeaseLostException for an action that lost its
@@ -447,7 +448,7 @@ final class OperatorActions(
     val commits =
       CommitContext.forRun(start.id.uuid, WriterEpoch(start.leaseKey.value, leased.epoch.value))
     new SilverStaging(spark, confinement, tables, commits)
-      .swept(stagingOf(source), () => leased.verify())
+      .swept(stagingOf(source), () => leased.verify(), timing.ttl)
   }
 
   /** The staging of `source` in Silver, where the lake of the profile has it. */

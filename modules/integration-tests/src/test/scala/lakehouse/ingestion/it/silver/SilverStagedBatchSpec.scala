@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.silver
 
 import java.net.URI
+import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Paths}
 
 import scala.concurrent.duration._
@@ -454,16 +455,24 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
   // What a write left with no commit, and an action that loses its lease in its sweep
   // ---------------------------------------------------------------------------------------------
 
-  test("an abandon deletes the files that a write of the staging left with no commit") {
+  test("an abandon deletes the files that a write of the staging left with no commit, if old") {
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
     // The first commit of the staging is refused: the run stops with the rows of its batch in
     // files that no commit holds, under a directory with no table, as a run that died before
-    // that commit leaves them.
+    // that commit leaves them; and they were written longer ago than a lease lasts.
     failed(atEachClaimOf(source, Refused)(toSilver(source)))
     statuses(source) shouldBe Seq(1L -> "PLANNED")
     DeltaTable.isDeltaTable(spark, staging(source).uri) shouldBe false
-    files(source) should not be empty
+    val orphans = files(source)
+    orphans should not be empty
+    val directory = Paths.get(URI.create(staging(source).uri))
+    val long = FileTime.fromMillis(System.currentTimeMillis() - 2 * timing.ttl.toMillis)
+    orphans.foreach(name => Files.setLastModifiedTime(directory.resolve(name), long): Unit)
+    // And one just written, as by a run that took the lease over while the action was stopped
+    // for longer than it lasts, and stages its rows there.
+    val recent = s"part-00000-${java.util.UUID.randomUUID()}-c000.snappy.parquet"
+    Files.copy(directory.resolve(orphans.head), directory.resolve(recent)): Unit
 
     val givenUp = done(abandon(source, 1))
 
@@ -471,7 +480,7 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
       s"What the staging of the source at ${staging(source).uri} held was deleted before the " +
         "batch was given up"
     )
-    files(source) shouldBe empty
+    files(source) shouldBe Seq(recent)
     statuses(source) shouldBe Seq(1L -> "ABANDONED")
     // The next batch stages its rows in a table of its own making, and lets them go.
     ingested(toSilver(source)).batch.seq.value shouldBe 2L
