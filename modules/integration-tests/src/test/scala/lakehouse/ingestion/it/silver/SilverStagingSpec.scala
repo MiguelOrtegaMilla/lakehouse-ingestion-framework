@@ -125,6 +125,11 @@ final class SilverStagingSpec
     found shouldBe SilverStaging.Staged(0L, first.run, byThisRun = false)
     stagingOf(again).rowsOf(table, found).count() shouldBe 100L
     versionOf(table.uri) shouldBe 0L
+
+    // The run that staged them, asking again, as at another attempt: it finds that it did.
+    stagingOf(first).stage(table, first, reread)(neverAsked) shouldBe
+      SilverStaging.Staged(0L, first.run, byThisRun = true)
+    versionOf(table.uri) shouldBe 0L
   }
 
   test("a batch of the same number with another plan is finished by no run") {
