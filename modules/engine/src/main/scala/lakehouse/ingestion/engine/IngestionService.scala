@@ -965,7 +965,10 @@ final class IngestionService(
             "now. A batch is finished in the table that it was planned for, where its rows " +
             "may be already: in another it would be written a second time. Nothing was read " +
             s"or written. Give the source the table that it had (${sequence.tableField}, and " +
-            "the lake of the profile) and run it again"
+            "the lake of the profile) and run it again. Or, where the rows of the batch are not " +
+            s"in $planned, give it up and run the source again, each with the --profile and " +
+            s"the --sources of this command: ${givingUp(left)}, which asks that table, and " +
+            s"then $again. The batch after it is planned for the table of now"
         )
       }
       val found = Recovery.of(Some(left), table, tables)
