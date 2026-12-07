@@ -43,12 +43,15 @@ import org.scalatest.matchers.should.Matchers
  * list of them that Java writes.
  *
  * '''What holds, and at which level.''' At INFO, which is the level that a process logs at
- * unless it is told otherwise, no line of any logger has a value. Below it, none has but those
- * of Parquet's writer of records (`org.apache.parquet.io.MessageColumnIO` and
+ * unless it is told otherwise, no line of any logger has a value of a run into Bronze. Below it,
+ * none has but those of Parquet's writer of records (`org.apache.parquet.io.MessageColumnIO` and
  * `RecordConsumerLoggingWrapper`), which at DEBUG logs each value that it writes to a file: a
  * number as it is, a text as the list of its bytes. That is Parquet's, and is so for every
- * table that a run writes, whatever Delta is set to; the engine does not set the level of a
- * logger, and the reference says which to keep above DEBUG (`docs/operations`).
+ * table that a run writes, whatever Delta is set to; the engine sets the level of no logger.
+ * The configuration of the command line has Spark, Delta, Parquet and Hadoop at WARN (P10.12),
+ * and the guide says which to keep above DEBUG where they are given another (`docs/operations`).
+ * A run into Silver of a table partitioned by a column of its source has values in the log of
+ * Spark at INFO, in the paths of the files that it reads (`SilverRunCommandLogsSpec`).
  *
  * Parquet's writer takes its level once, when its class is loaded. So whether it logs in the
  * JVM of the tests is of what ran there before, and what is asked of a run in this JVM leaves

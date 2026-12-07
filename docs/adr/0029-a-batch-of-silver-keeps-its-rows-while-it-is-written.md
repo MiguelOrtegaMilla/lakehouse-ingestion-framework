@@ -51,7 +51,7 @@ The two count the same rows, set the same apart and write the same (`SilverLocal
   | 1,000,000 | 14.42 | 17.17 | 19 % |
   | 3,000,000 | 37.81 | 44.12 | 17 %, within what one run differs from the next |
 
-  What staging buys is a batch that the run which finishes it does not make again, and rows on no disk of an executor. The value for a deployment is to be measured where it runs.
+  What staging buys is a batch that the run which finishes it does not make again, and no copy of its rows on the disks of its run. It does not keep the rows of Bronze off those disks: the one pass of every batch (`SilverChanges`) sends each row of Bronze whole, before any mask, through the shuffle of the window that orders the changes of a key, and Spark writes the files of a shuffle to the local disks of the executors (`spark.local.dir`), whichever way the batch keeps its rows. Up to P10.12 h this section said that a staged batch leaves rows on no disk of an executor (found by the review of P10.12). The value for a deployment is to be measured where it runs.
 
 ### 4. What is staged is the batch
 
@@ -95,7 +95,7 @@ Once the rows are in Silver, a batch that staged them has its staging emptied (�
 ## Consequences
 
 - **Bronze is read once by a batch, and not at all by the run that finishes a batch that staged its rows** (`SilverReadsOfBronzeSpec`).
-- **Temporary space, for a batch that stages its rows** (measured locally): about the Parquet of the source in Silver, in the lake, while the batch is planned; and about 150 bytes of local disk for each row of the source in Bronze, for its ordering alone.
+- **Temporary space, for a batch that stages its rows** (measured locally): about the Parquet of the source in Silver, in the lake, while the batch is planned; and, on the local disks of the executors, the shuffle of its ordering, which every batch has whichever way it goes and which holds each row of Bronze whole: about 150 bytes for each row, of the narrow rows that were measured.
 - **Limits, written:**
   - The value of `from_rows` was measured on one machine, with a local disk, two cores, narrow rows and few batches; on object storage commits and `VACUUM` cost more, and losing an executor is more common. It is to be measured there.
   - A batch that keeps its rows on the disks of its run is made again by a run of another version of the application, if one finishes it: nothing holds that. The rule of operation is that an engine is not upgraded with batches planned.
@@ -107,6 +107,9 @@ Once the rows are in Silver, a batch that staged them has its staging emptied (�
   - The files of a staging with no table are deleted by the file system, held to the lease alone, and only those older than a lease (§7).
   - That a batch committed its staging before the rows of its table is not checked as an order between the two tables: the registry of the LogStore keeps no number that grows with each commit, and the times of commits are of clocks. The ledger checks that a batch went the way that its plan says, staged or not (P10.12 a2.7a).
   - A small batch of Silver takes some two and a half seconds whichever way it goes: that floor is not the staging's.
+  - **The rows of Bronze, not masked, are on the local disks of the executors** in the files of the shuffle of every batch (§3), compressed and not encrypted, until Spark cleans the shuffle up or the application ends, whichever way the batch keeps its rows: `from_rows` does not keep them off those disks. What is kept of them in the staging, and in a copy on the disks of a run, is masked but for the rows that a batch sets apart. The procedure of P12 for personal data is to name those directories, and `spark.io.encryption.enabled`, which encrypts what Spark writes there.
+  - **The threshold is in rows of Bronze, and not in bytes**: a batch of few rows that are very wide keeps them on the disks of its run, with no bound of size. A threshold in bytes too is pending (discovery §20).
+  - **The age of a file is told by two clocks** (§7): a sweep compares the clock of the driver with the time at which the storage says that a file was changed, and the `VACUUM` with no retention of a run does the same with its own. With the driver behind the storage, files look younger than they are and are kept: the `VACUUM` of a run then has its log say that it ended with the files there, and they stay until the `VACUUM` of the next batch that stages its rows. With it ahead by more than a lease, a sweep could delete the files that a run which took the lease over, while the action was stopped, had just written: it needs both at once. A local disk has one clock; it is a limit of object storage, to be measured with `from_rows` (E3).
 
 ## As built (P10.12 a2, 2026-12-06)
 
