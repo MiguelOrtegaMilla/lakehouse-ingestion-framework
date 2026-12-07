@@ -102,6 +102,7 @@ object CommandProcess {
    *   launcher of its own (`HeldMain`)
    * @param classpath that of this JVM, unless a test runs the command as it is deployed
    *   (`Deployed`)
+   * @param environment variables of the process besides those that it takes from this one
    */
   def start(
       arguments: Seq[String],
@@ -110,7 +111,8 @@ object CommandProcess {
       jvm: Seq[String] = Nil,
       main: String = Main.getClass.getName.stripSuffix("$"),
       errors: Option[Path] = None,
-      classpath: String = sys.props("java.class.path")
+      classpath: String = sys.props("java.class.path"),
+      environment: Map[String, String] = Map.empty
   ): CommandProcess = {
     val command =
       Seq(Paths.get(sys.props("java.home"), "bin", "java").toString) ++
@@ -123,6 +125,7 @@ object CommandProcess {
     errors.fold(builder.redirectErrorStream(true))(file => builder.redirectError(file.toFile))
     // Same reason as in project/SparkTestJvm.scala: no hostname lookup at session start.
     builder.environment().put("SPARK_LOCAL_IP", "127.0.0.1")
+    environment.foreach { case (name, value) => builder.environment().put(name, value) }
     new CommandProcess(builder.start(), log)
   }
 

@@ -415,11 +415,10 @@ final class QuarantineCommandSpec
     }
     // From its first line: what is logged before Spark starts, as the pool of the control
     // plane opens, is there as the rest is. Without the application's configuration, it is
-    // lost (log4j2 logs errors alone until Spark sets its default).
-    val firstOfSpark = logged.indexWhere(_._2 == "SparkContext")
+    // lost (log4j2 logs errors alone until Spark sets its default). Spark logs at WARN in it,
+    // with no line of its start: the first line of the log is the pool's, at INFO (P10.12).
     withClue(logged.take(40).mkString("\n")) {
-      firstOfSpark should be > 0
-      logged.take(firstOfSpark).map(_._2) should contain("HikariDataSource")
+      logged.headOption shouldBe Some("INFO" -> "HikariDataSource")
     }
   }
 
