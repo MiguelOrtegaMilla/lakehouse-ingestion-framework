@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.util.Base64
 
+import scala.jdk.CollectionConverters._
+
 import lakehouse.ingestion.cli.{Main, RunSession}
 import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.engine.silver.MaskKey
@@ -11,6 +13,7 @@ import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{
   CapturedLogs,
+  CommandProcess,
   CoordinationSchema,
   CoordinationStores,
   DeploymentFiles,
@@ -36,6 +39,12 @@ import org.scalatest.matchers.should.Matchers
  *
  * That the plans of Spark and the code that it generates have no key is pinned where they are
  * made (`SilverChangesSpec`); this is of the command whole, with its own session.
+ *
+ * And what it logs of the values of its source, as `RunCommandLogsSpec` asks of a run into
+ * Bronze: nothing, as it is deployed. A table of Silver may be partitioned by a column of its
+ * source, and the path of each of its files then has a value of that column, which Spark logs at
+ * INFO with each file that it reads: the application's configuration has Spark, Delta, Parquet
+ * and Hadoop log at WARN, and the switch that gives them INFO has those paths logged.
  */
 final class SilverRunCommandLogsSpec
     extends AnyFunSuite
@@ -72,17 +81,62 @@ final class SilverRunCommandLogsSpec
   }
 
   private def run(of: Source, key: Option[String], layer: String*): Ran =
-    command(key.map("INGEST_HMAC_KEY" -> _).toMap)(
-      Seq(
-        "run",
-        "--profile",
-        validProfile.toString,
-        "--sources",
-        files.sources.toString,
-        "--source",
-        of.id.value
-      ) ++ layer.flatMap(Seq("--layer", _)): _*
-    )
+    command(key.map("INGEST_HMAC_KEY" -> _).toMap)(runOf(of, layer: _*): _*)
+
+  /** The arguments of a run of a source into a layer, of the deployment. */
+  private def runOf(of: Source, layer: String*): Seq[String] =
+    Seq(
+      "run",
+      "--profile",
+      validProfile.toString,
+      "--sources",
+      files.sources.toString,
+      "--source",
+      of.id.value
+    ) ++ layer.flatMap(Seq("--layer", _))
+
+  /** A source of CSV files whose table of Silver is partitioned by a column of the source. */
+  private def partitioned(): Source = {
+    val id = newSourceId()
+    Files.createDirectories(files.directoryOf(id))
+    val text =
+      s"""id: $id
+         |connector: { type: file, path: ${files.directoryOf(id).getFileName}, format: csv }
+         |load: { mode: new_files }
+         |keys: [id]
+         |targets:
+         |  bronze: { table: bronze/${id.value.replace('.', '/')} }
+         |  silver: { table: silver/${id.value.replace('.', '/')}, partition_by: [customer] }
+         |""".stripMargin
+    Files.write(files.sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
+    Source.load(s"$id.yaml", text).value.value
+  }
+
+  /** Rows of a source of the customers given, each with a number that nothing else has. */
+  private def rows(ids: Int*): String =
+    "id,customer,amount\n" + ids.map(i => s"$i,${Customer.value(i)},$Amount$i\n").mkString
+
+  /**
+   * A run of a source into Silver in a process of its own, as it is deployed, with the
+   * environment given: what its two outputs have, once it ended well.
+   */
+  private def deployed(of: Source, environment: Map[String, String]): Seq[String] = {
+    val (out, err) = (files.newLog(), files.newLog())
+    val ended = CommandProcess
+      .start(
+        runOf(of, "silver"),
+        out,
+        errors = Some(err),
+        classpath = CommandProcess.Deployed,
+        environment = environment
+      )
+      .await()
+    val logged = Files.readAllLines(err, UTF_8).asScala.toSeq
+    withClue(logged.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Ok)
+    val printed = Files.readAllLines(out, UTF_8).asScala.toSeq
+    printed.exists(_.contains("committed the batch")) shouldBe true
+    logged ++ printed
+  }
 
   /** The values under `hmac` of the table of Silver of a source, by its key. */
   private def maskedOf(of: Source): Seq[(String, String)] = {
@@ -171,9 +225,60 @@ final class SilverRunCommandLogsSpec
       "3" -> masks.token("eva@example.com")
     )
   }
+
+  test(
+    "as it is deployed, a run into Silver logs no value of the column that partitions its table"
+  ) {
+    val source = partitioned()
+    drop(source, "a.csv", rows(1, 2))
+    // Into Bronze and the rebuild of Silver, in this JVM; and a batch more of Bronze.
+    command(Map.empty)(runOf(source): _*).exit shouldBe Main.Exit.Ok
+    command(Map.empty)(runOf(source, "silver"): _*).exit shouldBe Main.Exit.Ok
+    drop(source, "b.csv", rows(2, 3))
+    command(Map.empty)(runOf(source): _*).exit shouldBe Main.Exit.Ok
+
+    // A range, which reads the table of Silver, in a process of its own as it is deployed and
+    // told nothing of its log: no line of its two outputs has a value of the source.
+    val asDeployed = deployed(source, Map.empty)
+    asDeployed.filter(line => Held.exists(line.contains)).map(_.take(200)) shouldBe empty
+    // The application logs at INFO, and the switch is off.
+    asDeployed.exists(_.contains(" INFO ")) shouldBe true
+
+    // With Spark, Delta, Parquet and Hadoop at INFO, as the switch gives them, Spark logs the
+    // path of each file of the table of Silver that it reads, which has the value of its
+    // partition; and nothing else of a row.
+    drop(source, "c.csv", rows(3, 4))
+    command(Map.empty)(runOf(source): _*).exit shouldBe Main.Exit.Ok
+    val atInfo = deployed(source, Map(SparkLogLevel -> "info"))
+    val withAValue = atInfo.filter(line => Held.exists(line.contains))
+    withClue(withAValue.map(_.take(200)).mkString("\n")) {
+      withAValue should not be empty
+      withAValue.foreach { line =>
+        line should include("FileScanRDD: Reading File path:")
+        line should include(s"/customer=${Customer.start}")
+      }
+      withAValue.exists(_.contains(Amount)) shouldBe false
+    }
+  }
 }
 
 object SilverRunCommandLogsSpec {
+
+  /** What gives Spark, Delta, Parquet and Hadoop another level than WARN in the log. */
+  private val SparkLogLevel = "INGEST_SPARK_LOG_LEVEL"
+
+  /** What the customers of a source start with: eight characters that nothing else of a run has. */
+  final private case class Values(start: String) {
+    def value(i: Int): String = s"$start-$i"
+  }
+
+  private val Customer = Values("Cw7RkT4q")
+
+  /** What the numbers of the rows of a source start with. */
+  private val Amount = "618273945"
+
+  /** What a line of a log with a value of a source has. */
+  private val Held = Seq(Customer.start, Amount)
 
   /** The key that masks, one that is not it, and one that is too short to be a key. */
   private val TheKey = "Vq7mXw2LpZ9tKc4RbN8sYh3JgD6fTu5E1aQ0oIxW"

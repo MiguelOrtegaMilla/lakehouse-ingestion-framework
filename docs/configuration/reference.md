@@ -148,7 +148,7 @@ The example with every section is [`conf/sources/sales.orders.yaml`](../../conf/
 | `quality.max_rejected_ratio` | The share of the records of a batch that may be [rejected](#records-that-are-rejected) before the batch is not committed. `0` to `1`; the share itself is allowed | `0` |
 | `targets.bronze.table` | The Bronze table: a [path](#a-relative-path) relative to `lake.uri` | required |
 | `targets.silver.table` | The Silver table. Without it, the source goes to Bronze alone | no Silver |
-| `targets.silver.partition_by` | The columns the Silver table is partitioned by, in their order. A table that no other source names is given another partitioning by the rebuild after `reset-state --layer silver` | not partitioned |
+| `targets.silver.partition_by` | The columns the Silver table is partitioned by, in their order. A table that no other source names is given another partitioning by the rebuild after `reset-state --layer silver`. The value of each is in the path of every file of the table that has its rows, in the lake (`customer=42/part-…`), under a mask its token: whoever lists the lake sees it, and so does a log of Spark at INFO, which says the path of each file that it reads ([running a source](../operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)) | not partitioned |
 | `targets.silver.columns` | Which columns Silver takes. `all`: every column that Bronze has of the source, so that a column that the source adds reaches Silver, with no mask until somebody declares one. `declared`: the keys, and the columns that are named under `columns` | `all` |
 | `freshness_sla` | How old the data of the source may get before it is late. A [duration](#a-duration), `1s` at least | none |
 
