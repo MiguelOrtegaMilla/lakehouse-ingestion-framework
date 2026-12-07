@@ -611,12 +611,10 @@ final class BatchWrite(
   ): Turning =
     try {
       context.basedOn(table.uri, shape.version) {
-        shaped.rows.sparkSession.read
-          .format("delta")
-          .load(table.uri)
-          .write
-          .format("delta")
-          .mode("overwrite")
+        BatchWrite
+          .inPlaceOfEveryRow(
+            shaped.rows.sparkSession.read.format("delta").load(table.uri).write.format("delta")
+          )
           .partitionBy(whole.partitionBy: _*)
           .option("overwriteSchema", "true")
           .save(table.uri)
@@ -876,6 +874,22 @@ object BatchWrite {
   val TableProperty = "delta."
 
   /**
+   * A write in place of every row of its table, whatever the session says of overwrites, as the
+   * engine tells a write whether to merge its schema (ADR-0028 §12). An overwrite that does not
+   * say its mode takes the one of `spark.sql.sources.partitionOverwriteMode`, which a profile or
+   * `spark-defaults.conf` may set; dynamic, Delta takes the place only of the partitions that the
+   * rows are of, and leaves the rows of every other as they were, and refuses an overwrite that
+   * gives the table the schema of its rows (`DeltaReplaceWhereContractSpec`). An overwrite of the
+   * rows of a source says what it takes the place of by its condition (`replaceWhere`), which
+   * Delta holds to whatever the session says.
+   */
+  def inPlaceOfEveryRow(writer: DataFrameWriter[Row]): DataFrameWriter[Row] =
+    writer.mode("overwrite").option(OverwriteMode, "static")
+
+  /** The option of a write that says how an overwrite takes the place of the partitions. */
+  private val OverwriteMode = "partitionOverwriteMode"
+
+  /**
    * The batch that a write is of.
    *
    * @param run the attempt that writes it, which need not be the run that planned it
@@ -952,7 +966,7 @@ object BatchWrite {
     /** In place of all that the table has, with the schema of the rows. */
     case object InPlaceOfAll extends ByWriter {
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
-        writer.mode("overwrite").option("overwriteSchema", "true")
+        inPlaceOfEveryRow(writer).option("overwriteSchema", "true")
     }
 
     /**
@@ -963,7 +977,7 @@ object BatchWrite {
      */
     final case class Whole(partitionBy: Seq[String], refusal: String) extends ByWriter {
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
-        writer.mode("overwrite").partitionBy(partitionBy: _*)
+        inPlaceOfEveryRow(writer).partitionBy(partitionBy: _*)
     }
   }
 

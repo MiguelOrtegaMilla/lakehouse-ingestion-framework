@@ -1,10 +1,11 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Secret, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
 import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.silver.MaskKey
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
@@ -18,7 +19,8 @@ import org.scalatest.matchers.should.Matchers
  * §13): its rebuild overwrites the whole table, so a change of the configuration that no
  * overwrite of the rows of one source could follow, another type of a column or another
  * partitioning, is made by the rebuild after a reset; and the rebuild is refused where the table
- * has rows of another source, which it would take away. By the service, on real tables through
+ * has rows of another source, which it would take away. Each the same in a session whose
+ * overwrites are dynamic, as the rebuild says its mode (P10.12). By the service, on real tables through
  * the coordinated LogStore, with a real control plane and the actions of an operator.
  */
 final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
@@ -33,6 +35,15 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     actions.resetSilver(of, versionOf(of), asked) shouldBe a[OperatorActions.Outcome.Done]
 
   private def silverOf(of: Source): DataFrame = spark.read.format("delta").load(silver(of).uri)
+
+  /** `body`, in a session whose overwrites are dynamic. */
+  private def dynamically[A](body: => A): A = {
+    spark.conf.set(PartitionOverwrite, "dynamic")
+    try body
+    finally spark.conf.unset(PartitionOverwrite)
+  }
+
+  private val PartitionOverwrite = "spark.sql.sources.partitionOverwriteMode"
 
   private def operations(of: Source): Seq[String] =
     DeltaLog.forTable(spark, silver(of).uri).getChanges(0L).toSeq.flatMap { case (_, actions) =>
@@ -83,6 +94,70 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     rebuilt.changed.schema.isEmpty shouldBe true
     versionAt(silver(byKey)) shouldBe 2L
     silverRows(byKey) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
+  }
+
+  // A session whose overwrites are dynamic, which a profile or spark-defaults.conf may give every
+  // run of a platform: an overwrite that does not say its mode then takes the place of the
+  // partitions that its rows are of alone, and Delta refuses it the schema of its rows
+  // (DeltaReplaceWhereContractSpec). The rebuild of a table of one source says its mode.
+
+  test("the rebuild of a table of one source takes the place of every row, in any session") {
+    val source = orders(partitionBy = "[amount]")
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(source))
+    val second = toBronze(source, "b.csv", "id,amount\n2,10\n", anHourAgo.plusSeconds(60))
+    reset(source)
+
+    dynamically(ingested(toSilver(source)))
+
+    // No row of the batch before: the key 2 under the amount 20 is in a partition that the rows
+    // of the rebuild have nothing in.
+    silverRows(source) shouldBe Seq(("1", "10", first, 2L), ("2", "10", second, 2L))
+  }
+
+  test("a mask declared on the column that partitions the table hides it from the rebuild on") {
+    val key = MaskKey.of(new Secret("k" * 32)).value
+    val plain = orders(partitionBy = "[email]")
+    val first = toBronze(plain, "a.csv", "id,amount,email\n1,10,ana@example.com\n")
+    ingested(toSilver(plain))
+    val masked = orders(
+      id = plain.id.value,
+      columns = "email: { silver: { mask: hmac } }",
+      partitionBy = "[email]"
+    )
+    failed(toSilver(masked, Some(key))).failure shouldBe FailureClass.Permanent
+    reset(masked)
+
+    dynamically(ingested(toSilver(masked, Some(key))))
+
+    // The token alone: the address, in a partition of its own, is not left there.
+    silverRows(masked, "email") shouldBe Seq(("1", key.token("ana@example.com"), first, 2L))
+  }
+
+  test("a type and a partitioning that the configuration changes are given in any session") {
+    val typed = orders(columns = "amount: { silver: { type: int } }")
+    val first = toBronze(typed, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(typed))
+    val changed = orders(
+      id = typed.id.value,
+      columns = "amount: { silver: { type: string } }",
+      partitionBy = "[id]"
+    )
+    failed(toSilver(changed)).failure shouldBe FailureClass.Permanent
+    reset(changed)
+
+    val rebuilt = dynamically(ingested(toSilver(changed)))
+
+    // The commit that gives the table the partitioning of now, and the one of the rows, which
+    // gives it their schema: neither refused.
+    rebuilt.changed.repartitioned shouldBe
+      Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
+    rebuilt.changed.schema.retyped shouldBe
+      Vector(SchemaChange.Widening("amount", IntegerType, StringType))
+    DeltaLog.forTable(spark, silver(changed).uri).update().metadata.partitionColumns shouldBe
+      Seq("id")
+    silverOf(changed).schema("amount").dataType shouldBe StringType
+    silverRows(changed) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
   }
 
   test("the rebuild of a table of one source is refused where it has rows of another source") {

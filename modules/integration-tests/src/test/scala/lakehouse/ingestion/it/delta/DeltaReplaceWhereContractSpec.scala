@@ -35,7 +35,9 @@ import org.scalatest.matchers.should.Matchers
  * field added within a struct by either, also within the elements of an array and the values of
  * a map (ADR-0027). And what such an overwrite reads of its table, as the rebuild of a table that
  * one source writes reads it to find a row of another source: by its transaction, when it is
- * run, and not by an overwrite that gives the table another partitioning (P10.10).
+ * run, and not by an overwrite that gives the table another partitioning (P10.10). And what a
+ * session whose overwrites are dynamic makes of an overwrite of the whole table that does not say
+ * its mode, and of one of the rows of a source (P10.12).
  *
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -651,6 +653,36 @@ final class DeltaReplaceWhereContractSpec
     snapshot(dropped).schema.fieldNames.toSeq shouldBe Seq(Source, "id")
   }
 
+  test("an overwrite of the whole table that does not say its mode is as the session says") {
+    val path = made("whole-dynamic")((Orders, 1, 10), (Returns, 1, 30))
+    dynamically {
+      // It takes the place of the partitions that its rows are of, and leaves the others.
+      overwrite(path, ints((Orders, 2, 20)), Seq(Source), Some(OrdersSilver -> 1L))
+      rowsOf(path) shouldBe Seq((Orders, 2, 20L), (Returns, 1, 30L))
+      // And it is refused the schema of its rows, another partitioning among it.
+      val refused = intercept[Exception] {
+        overwrite(path, ints((Orders, 3, 30)), Seq("id"), None, "overwriteSchema" -> "true")
+      }
+      conditionOf(refused) shouldBe Some(DynamicWithSchema)
+
+      // Said static, it takes the place of every row, with the schema of its rows.
+      overwrite(path, ints((Orders, 3, 30)), Seq("id"), None, "overwriteSchema" -> "true", Static)
+      rowsOf(path) shouldBe Seq((Orders, 3, 30L))
+      snapshot(path).metadata.partitionColumns shouldBe Seq("id")
+      overwrite(path, ints((Orders, 4, 40)), Seq("id"), Some(OrdersSilver -> 2L), Static)
+      rowsOf(path) shouldBe Seq((Orders, 4, 40L))
+    }
+  }
+
+  test("an overwrite of the rows of a source takes the place of what its condition says, always") {
+    // Partitioned by a key, so that the condition and the partitions of the rows say other rows:
+    // dynamic, the key 1 of the other source would go, and the key 2 of this one would stay.
+    val path =
+      madeBy("replace-dynamic", Seq("id"))((Orders, 1, 10), (Orders, 2, 20), (Returns, 1, 30))
+    dynamically(replaceIn(path, Seq("id"), Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L)))
+    rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Returns, 1, 30L))
+  }
+
   test("an overwrite of the whole table may be made of its rows, with another schema") {
     val path = made("whole-of-itself")((Orders, 1, 10), (Orders, 2, 20))
     val own = spark.read
@@ -1015,6 +1047,16 @@ final class DeltaReplaceWhereContractSpec
       .save(path)
   }
 
+  /**
+   * `body`, in a session whose overwrites are dynamic, as a profile or spark-defaults.conf may
+   * give every run of a platform.
+   */
+  private def dynamically[A](body: => A): A = {
+    spark.conf.set(PartitionOverwrite, "dynamic")
+    try body
+    finally spark.conf.unset(PartitionOverwrite)
+  }
+
   /** Widens the column `n` of a table with type widening, by an append of a number of 64 bits. */
   private def widen(path: String): Unit =
     longs((Orders, 2, Long.MaxValue)).write
@@ -1122,6 +1164,15 @@ object DeltaReplaceWhereContractSpec {
   private val ReturnsSilver = "shop.returns/silver"
 
   private val Source = "_source_id"
+
+  /** The setting of a session that an overwrite that does not say its mode follows. */
+  private val PartitionOverwrite = "spark.sql.sources.partitionOverwriteMode"
+
+  /** What an overwrite of the whole table says of its mode (`BatchWrite.inPlaceOfEveryRow`). */
+  private val Static = "partitionOverwriteMode" -> "static"
+
+  /** What refuses a dynamic overwrite that gives its table the schema of its rows. */
+  private val DynamicWithSchema = "DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE"
 
   /** How a table that is not partitioned by the source of its rows is: by nothing, or by a key. */
   private val NotBySource: Seq[Seq[String]] = Seq(Nil, Seq("id"))
