@@ -16,7 +16,7 @@ import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverSequence}
+import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
 import org.apache.logging.log4j.Level
@@ -30,7 +30,9 @@ import org.scalatest.matchers.should.Matchers
  * through the coordinated LogStore and a real control plane.
  *
  * The rows of a batch are staged before anything is counted, and are what the batch is finished
- * with, whichever run finishes it and whatever it would make of Bronze by then. The staging is
+ * with, whichever run finishes it and whatever it would make of Bronze by then; but where the log
+ * of Bronze no longer makes the version of its plan, which its write asks Bronze at, and the
+ * batch is given up (ADR-0029 §4). The staging is
  * emptied, and its files deleted, once the rows are in the table of Silver and before the batch
  * is committed, under the lease of its run: a run that dies after that leaves a batch that its
  * table has, which is committed with nothing read. A batch that is stopped for the rows that it
@@ -346,6 +348,17 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
   // ---------------------------------------------------------------------------------------------
   // abandon-batch and reset-state --layer silver
   // ---------------------------------------------------------------------------------------------
+
+  // A batch planned at a version of Bronze that its log no longer makes cannot be finished with
+  // what it staged: its write asks Bronze at that version for the keys and the partitioning.
+
+  test("a staged range planned at a version that the log of Bronze no longer makes is given up") {
+    givenUpPastItsLog(range = true, SilverPlan.Keeps.Staged)
+  }
+
+  test("and so is a staged rebuild, which the next makes again of the table as it is") {
+    givenUpPastItsLog(range = false, SilverPlan.Keeps.Staged)
+  }
 
   test("a batch that an operator gives up has what it staged deleted first") {
     val strict = typed(rejected = "0.1")

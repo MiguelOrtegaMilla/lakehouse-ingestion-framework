@@ -1,14 +1,20 @@
 package lakehouse.ingestion.it.silver
 
-import java.nio.file.Files
+import java.net.URI
+import java.nio.file.attribute.FileTime
+import java.nio.file.{Files, Paths}
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
+import lakehouse.ingestion.engine.silver.SilverPlan.{Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.IngestionSuite
@@ -189,5 +195,75 @@ trait SilverRunsSuite
   protected def failed(outcome: Outcome): Outcome.Failed = outcome match {
     case failed: Outcome.Failed => failed
     case other => fail(s"the run did not fail: $other")
+  }
+
+  /**
+   * Forty days pass for the log of the table of Bronze of a source, which is more than the
+   * thirty that Delta keeps a commit for, and a checkpoint is written, which is when it cleans a
+   * log up: no version before the checkpoint can be made again.
+   */
+  protected def logCleanedUp(of: Source): Unit = {
+    val log = Paths.get(URI.create(bronze(of).uri)).resolve("_delta_log")
+    def commits: Seq[String] = Using.resource(Files.list(log)) {
+      _.iterator().asScala.map(_.getFileName.toString).filter(_.matches("\\d{20}\\.json")).toList
+    }
+    val old = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    commits.foreach(name => Files.setLastModifiedTime(log.resolve(name), old))
+    val table = DeltaLog.forTable(spark, bronze(of).uri)
+    table.checkpoint(table.update())
+    DeltaLog.clearCache()
+    commits shouldBe Seq(f"${versionAt(bronze(of))}%020d.json"): Unit
+  }
+
+  /**
+   * A batch of Silver planned at a version of the table of Bronze that its log then no longer
+   * makes (ADR-0018, ADR-0029 §4): read by a run that died, with Bronze gone on after it by two
+   * batches, and the log cleaned up. It is given up, with nothing of it written and what it
+   * staged unused, and the next plan is a rebuild of the table as it is.
+   *
+   * @param range whether the batch is a range, after the first batch of the source; else the
+   *   first, a rebuild
+   * @param keeps how the batch keeps its rows, which the suite says
+   */
+  protected def givenUpPastItsLog(range: Boolean, keeps: SilverPlan.Keeps): Unit = {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    val before = if (range) {
+      ingested(toSilver(source))
+      toBronze(source, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+      Seq((1L, "COMMITTED"))
+    } else Nil
+    val seq = before.size + 1L
+    dies(source, FaultPoint.AfterRead)
+    val planned = planOf(source, seq)
+    SilverPlan.keepsOf(batch(source, seq).plan) shouldBe Right(keeps)
+    toBronze(source, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
+    toBronze(source, "d.csv", "id,amount\n4,40\n", anHourAgo.plusSeconds(180))
+    logCleanedUp(source)
+    val head = versionAt(bronze(source))
+
+    val givenUp = toSilver(source) match {
+      case givenUp: Outcome.GivenUp => givenUp
+      case other => fail(s"the batch was not given up: $other")
+    }
+    givenUp.reason should include(
+      if (range)
+        "can no longer be read so: the log of the table no longer keeps every commit of the range"
+      else
+        s"whole, up to its version ${planned.to}, and it can no longer be read so: the log of " +
+          "the table no longer keeps a checkpoint at that version or before it"
+    )
+    val unused = "What it staged is not used, and is emptied before the next is planned"
+    if (keeps == SilverPlan.Keeps.Staged) givenUp.reason should include(unused)
+    else givenUp.reason should not include unused
+    statuses(source) shouldBe before :+ ((seq, "ABANDONED"))
+
+    // The next plan reads the table whole, from the cursor of the source where it has one.
+    ingested(toSilver(source))
+    planOf(source, seq + 1) shouldBe
+      (if (range) Rebuild(head, Some(first), None, Some(Unreadable.LogCleaned))
+       else Rebuild(head, None, None, None))
+    silverRows(source).map(_._1) shouldBe (if (range) Seq("1", "2", "3", "4")
+                                           else Seq("1", "3", "4")): Unit
   }
 }

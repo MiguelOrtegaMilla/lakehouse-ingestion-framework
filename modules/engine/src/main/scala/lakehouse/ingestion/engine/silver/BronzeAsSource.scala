@@ -237,6 +237,7 @@ final class BronzeAsSource(
     planned match {
       case _: SilverPlan.Reconcile => keysOfTheSource(context)
       case _ =>
+        stillMade(plan, planned)
         // The read of an attempt at the batch: its rows are made for it, whatever an attempt
         // before this one kept of them.
         val rows = rowsOf(plan, planned, context.spark, context.batch, anew = true)
@@ -245,13 +246,46 @@ final class BronzeAsSource(
   }
 
   /**
+   * Gives up a batch whose plan names a version of the table of Bronze that the log of the table
+   * can no longer make, as a fact of its source (ADR-0018; ADR-0029 §4): a range or a rebuild,
+   * whether it staged its rows or keeps them on the disks of its run. Its write asks the table at
+   * that version for the keys of the source and what Silver is partitioned by, and a range reads
+   * its versions there, so no run could finish it. Delta cleans the log of a table up after
+   * `delta.logRetentionDuration`, thirty days by default, and a batch may stay planned for longer
+   * (ADR-0028 §2). What it staged is emptied before the next batch is planned.
+   *
+   * @throws SourceChangedException for such a batch
+   */
+  private def stillMade(plan: Json, planned: SilverPlan): Unit =
+    if (!changeData.makes(bronze, planned.to)) {
+      val staged = SilverPlan.keepsOf(plan).contains(SilverPlan.Keeps.Staged)
+      val left =
+        if (staged) ". What it staged is not used, and is emptied before the next is planned"
+        else ""
+      throw planned match {
+        case range: SilverPlan.Range =>
+          rangeGone(range, SilverPlan.Unreadable.LogCleaned.text, left)
+        case _ =>
+          val why = "the log of the table no longer keeps a checkpoint at that version or " +
+            "before it, with every commit from there up to it"
+          new SourceChangedException(
+            s"the batch of $sequence was planned to read the table of Bronze at ${bronze.uri} " +
+              s"whole, up to its version ${planned.to}, and it can no longer be read so: $why. " +
+              s"Nothing of the batch was read, and the next plan reads the table whole as it is$left",
+            Seq(SourceChangedException.Changed(s"the version ${planned.to} of ${bronze.uri}", why))
+          )
+      }
+    }
+
+  /**
    * What the batch of a plan makes of its rows of Bronze (`SilverChanges.pass`): as it is staged,
    * for a batch of a run in a deployment, and else as it is made here, of Bronze, each time it is
    * gone over.
    *
    * A batch that is staged is not made again (`SilverStaging`): the table is asked before
    * anything of Bronze is, and where it has the batch, nothing of Bronze is read, not even
-   * whether its range can still be read. The run says so, and which run staged the rows: it
+   * whether its range can still be read, but whether the log of Bronze still makes the version
+   * of its plan, which its read asks first (`stillMade`). The run says so, and which run staged the rows: it
    * finishes the batch with them, whatever its own configuration would make of Bronze now.
    *
    * A batch whose plan says that it keeps its rows on the disks of its run stages nothing
@@ -559,14 +593,7 @@ final class BronzeAsSource(
    * @throws SourceChangedException for a range that can no longer be read
    */
   private def changesOf(range: SilverPlan.Range): DataFrame = {
-    val versions = s"the versions ${range.from + 1} to ${range.to}"
-    def changed(why: String): SourceChangedException =
-      new SourceChangedException(
-        s"the batch of $sequence was planned to read $versions of the table of Bronze at " +
-          s"${bronze.uri} as change data, and they can no longer be read so: $why. Nothing of " +
-          "the batch was read, and the next plan reads the table whole",
-        Seq(SourceChangedException.Changed(s"$versions of ${bronze.uri}", why))
-      )
+    def changed(why: String): SourceChangedException = rangeGone(range, why)
     val latest = tables.shapeOf(bronze).getOrElse(throw changed("the table is not there"))
     changeData
       .unreadable(bronze, range.from, range.to, latest)
@@ -575,6 +602,26 @@ final class BronzeAsSource(
     catch {
       case e: Exception if BronzeRanges.refused(e) => throw changed(firstLine(e.getMessage))
     }
+  }
+
+  /**
+   * What gives up the batch of a range that can no longer be read as change data, and why.
+   *
+   * @param more what else is said of the batch: a sentence more, starting with the stop of the
+   *   one before
+   */
+  private def rangeGone(
+      range: SilverPlan.Range,
+      why: String,
+      more: String = ""
+  ): SourceChangedException = {
+    val versions = s"the versions ${range.from + 1} to ${range.to}"
+    new SourceChangedException(
+      s"the batch of $sequence was planned to read $versions of the table of Bronze at " +
+        s"${bronze.uri} as change data, and they can no longer be read so: $why. Nothing of " +
+        s"the batch was read, and the next plan reads the table whole$more",
+      Seq(SourceChangedException.Changed(s"$versions of ${bronze.uri}", why))
+    )
   }
 
   /**

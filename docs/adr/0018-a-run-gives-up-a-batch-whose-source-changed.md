@@ -32,7 +32,7 @@ With ADR-0005 alone, that batch stays `PLANNED`. Every run of the source finds i
 5. **The run that gives a batch up ends as a transient failure, exit code 3.** What an orchestrator does with 3 is what is wanted: run it again later, and alert if it goes on. It is not 0, because the run ingested nothing, and a producer that keeps writing its files again has to be seen. It is not 4, because running again does mend it.
 6. **An operator's command to give a batch up stays** (P7): for a plan that cannot be run for any other reason, and to reset or reprocess a source. It is no longer the only way out of a file that changed.
 
-> **Amended by [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)** (P10.12 a2, 2026-12-06): for a batch of Silver, what is given up when its range of Bronze can no longer be read is one that did not stage its rows. A batch that staged them reads nothing of Bronze when it is run again, and is finished with them (ADR-0029 §5).
+> **Amended by [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)** (P10.12 a2, 2026-12-06): for a batch of Silver, what is given up when its range of Bronze can no longer be read is one that did not stage its rows. A batch that staged them reads no row of Bronze when it is run again, and is finished with them (ADR-0029 §5), where the log of Bronze still makes the version of its plan: one that it no longer makes is given up, staged or not (ADR-0029 §4, P10.12).
 
 ## Alternatives
 
