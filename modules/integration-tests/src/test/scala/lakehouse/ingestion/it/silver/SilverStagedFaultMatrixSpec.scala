@@ -119,26 +119,47 @@ final class SilverStagedFaultMatrixSpec extends AnyFunSuite with Matchers with S
   private val Staged =
     Seq(FaultPoint.AfterRead, FaultPoint.AfterCounts, FaultPoint.AfterQuarantineWrite)
 
+  /** A run of the batch of a cell that dies at `point`, once its rows are staged. */
+  private def diesStaged(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
+    intercept[Died](cell.run(hookAt(point)(_ => throw new Died)))
+
+    val dead = holderOfSilver(cell.source).value
+    batchOf(cell.batch).status shouldBe BatchStatus.Planned
+    stagedAt(cell.source, cell.seq) should have size 1
+    // The source goes on: the batch is finished with what was staged, and not with it.
+    cell.goesOn()
+    runOut(cell.lease)
+    val (next, said) = heard(cell.next())
+
+    finishedWithWhat(said, cell, dead)
+    assertFinished(cell, finish, dead, next, wentOn = true)
+    emptyAndDeleted(cell.source)
+    assertSettled(cell)
+  }
+
   for (kind <- Kinds; point <- Staged) {
     val finish = finishAt(kind, recoveryAt(point))
     test(s"${kind.name}: a run that dies at $point ${finish.left}, with the rows that it staged") {
-      val cell = cellOf(kind)
-
-      intercept[Died](cell.run(hookAt(point)(_ => throw new Died)))
-
-      val dead = holderOfSilver(cell.source).value
-      batchOf(cell.batch).status shouldBe BatchStatus.Planned
-      stagedAt(cell.source, cell.seq) should have size 1
-      // The source goes on: the batch is finished with what was staged, and not with it.
-      cell.goesOn()
-      runOut(cell.lease)
-      val (next, said) = heard(cell.next())
-
-      finishedWithWhat(said, cell, dead)
-      assertFinished(cell, finish, dead, next, wentOn = true)
-      emptyAndDeleted(cell.source)
-      assertSettled(cell)
+      diesStaged(cellOf(kind), point, finish)
     }
+  }
+
+  /** A run of the batch of a cell whose lease is taken over at `point`, once its rows are staged. */
+  private def takenOverStaged(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
+    var taker = Option.empty[(Outcome, Seq[String])]
+
+    val taken = cell.run(hookAt(point) { _ =>
+      runOut(cell.lease)
+      taker = Some(heard(cell.next()))
+    })
+
+    lostTheLease(taken, cell.lease)
+    val (next, said) = taker.value
+    finishedWithWhat(said, cell, taken.run)
+    assertFinished(cell, finish, taken.run, next, wentOn = false)
+    emptyAndDeleted(cell.source)
+    cell.goesOn()
+    assertSettled(cell)
   }
 
   for (kind <- Kinds; point <- Staged) {
@@ -146,23 +167,20 @@ final class SilverStagedFaultMatrixSpec extends AnyFunSuite with Matchers with S
     test(
       s"${kind.name}: a run whose lease is taken over at $point stops, and ${finish.taker}, " +
         "with the rows that it staged"
-    ) {
-      val cell = cellOf(kind)
-      var taker = Option.empty[(Outcome, Seq[String])]
+    )(takenOverStaged(cellOf(kind), point, finish))
+  }
 
-      val taken = cell.run(hookAt(point) { _ =>
-        runOut(cell.lease)
-        taker = Some(heard(cell.next()))
-      })
-
-      lostTheLease(taken, cell.lease)
-      val (next, said) = taker.value
-      finishedWithWhat(said, cell, taken.run)
-      assertFinished(cell, finish, taken.run, next, wentOn = false)
-      emptyAndDeleted(cell.source)
-      cell.goesOn()
-      assertSettled(cell)
+  // A rebuild that widens its table of two sources (P10.12 d), at the points after its rows are
+  // staged: it sets nothing apart, and has no commit to its quarantine.
+  for (point <- Staged.filterNot(_ == FaultPoint.AfterQuarantineWrite)) {
+    val finish = finishAt(Kind.Shared, recoveryAt(point))
+    test(s"a rebuild that widens its table: a run that dies at $point ${finish.left}, staged") {
+      diesStaged(widening(), point, finish)
     }
+    test(
+      s"a rebuild that widens its table: a run whose lease is taken over at $point stops, and " +
+        s"${finish.taker}, staged"
+    )(takenOverStaged(widening(), point, finish))
   }
 
   // ---------------------------------------------------------------------------------------------

@@ -83,30 +83,30 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in six parts side by side. Stress runs are tagged and left out
+  # Delta and real files, in eight parts side by side. Stress runs are tagged and left out
   # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 7)
+    name: Integration tests (${{ matrix.part }} of 8)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
-      # The suites of the first six parts, by their whole names, as `testOnly` takes them. The
+      # The suites of the first seven parts, by their whole names, as `testOnly` takes them. The
       # heaviest are shared between them, by the times of each suite that the jobs publish
       # (scripts/suite_times.py), so that no part comes near the time that a job has. A part
       # costs besides about a second for each of its suites, which starts and stops what it
-      # needs, and a minute and a half of sbt and of the compilation of the tests. The seventh
+      # needs, and a minute and a half of sbt and of the compilation of the tests. The eighth
       # part is every other suite: one added to the module runs there without being listed, and
-      # a name here that is no longer a suite runs nothing, and leaves its suite to the seventh.
+      # a name here that is no longer a suite runs nothing, and leaves its suite to the eighth.
       #
       # A part is shared by the longest time that each of its suites has taken on a runner, and
       # not by the times of one build: the same suites, of the same commit, take from a quarter
       # to two fifths longer on some runners than on others, and a job gets one or the other. By
-      # those times no part takes more than 19 of the 30 minutes of its job; and the seventh,
+      # those times no part takes more than 19 of the 30 minutes of its job; and the eighth,
       # which is the one that grows with a suite that nobody lists, is the lightest. The step that
       # publishes the times warns when the suites of a part took more than their budget, and the
       # parts are then shared again: a part that is cut at the time of its job ends as
@@ -118,9 +118,9 @@ jobs:
       # killed with -9, with three other suites of Silver. The fifth is the longest of the
       # suites that the part of every other suite had, which a job on a slower runner did not
       # end in its time. The sixth is the staging of Silver (P10.12): the matrix of faults of a
-      # run whose batches stage their rows, a table of a database taken to Silver by command, in
-      # processes, in a deployment of each way, and the suite of a staged batch, which the part
-      # of every other suite had; the full load of the same is in the third.
+      # run whose batches stage their rows, and the suite of a staged batch, which the part of
+      # every other suite had. The seventh is a table of a database taken to Silver by command,
+      # in processes, in a deployment of each way that a batch keeps its rows (P10.12).
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -150,7 +150,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
-        lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -172,8 +171,10 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRebuildSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
-        lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
+      PART_7: >-
+        lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
+        lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,7 +193,8 @@ jobs:
             4) suites="$PART_4" ;;
             5) suites="$PART_5" ;;
             6) suites="$PART_6" ;;
-            7) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6)" ;;
+            7) suites="$PART_7" ;;
+            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7)" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"

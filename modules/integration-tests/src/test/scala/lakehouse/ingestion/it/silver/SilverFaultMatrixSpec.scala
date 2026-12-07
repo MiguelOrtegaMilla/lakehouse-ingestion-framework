@@ -6,6 +6,7 @@ import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
   recoveryAt,
@@ -65,20 +66,41 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
   // The matrix
   // ---------------------------------------------------------------------------------------------
 
+  /** A run of the batch of a cell that reaches `points`, in that order, and commits its batch. */
+  private def reaches(cell: Cell, points: Seq[FaultPoint]): Unit = {
+    val seen = ArrayBuffer.empty[FaultPoint]
+    val hooks: FaultHooks = (point, _) => { seen += point; () }
+
+    ingested(cell.run(hooks)).batch shouldBe cell.batch
+
+    seen.toSeq shouldBe points
+    rowsOf(cell.source, cell.value) shouldBe cell.rows(Finish.Replayed, false)
+    assertLedger(cell.source)
+  }
+
   Kind.All.foreach { kind =>
     test(
       s"${kind.name}: a run reaches the ${kind.points.size} fault points of its column, in order"
-    ) {
-      val cell = cellOf(kind)
-      val seen = ArrayBuffer.empty[FaultPoint]
-      val hooks: FaultHooks = (point, _) => { seen += point; () }
+    )(reaches(cellOf(kind), kind.points))
+  }
 
-      ingested(cell.run(hooks)).batch shouldBe cell.batch
+  /**
+   * A run of the batch of a cell that dies at `point`: the source goes on, and the next run takes
+   * the lease over and finishes the batch as `finish` says.
+   */
+  private def diesAt(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
+    intercept[Died](cell.run(hookAt(point)(_ => throw new Died)))
 
-      seen.toSeq shouldBe kind.points
-      rowsOf(cell.source, cell.value) shouldBe cell.rows(Finish.Replayed, false)
-      assertLedger(cell.source)
-    }
+    // As a process that died leaves it: its run running, its lease held, its batch planned.
+    val dead = holderOfSilver(cell.source).value
+    runOf(dead).status shouldBe RunStatus.Running
+    batchOf(cell.batch).status shouldBe BatchStatus.Planned
+    batchOf(cell.batch).plannedBy shouldBe dead
+
+    cell.goesOn()
+    runOut(cell.lease)
+    assertFinished(cell, finish, dead, cell.next(), wentOn = true)
+    assertSettled(cell)
   }
 
   // A run that dies at the point: the source goes on, and the next run takes the lease over and
@@ -86,50 +108,44 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
   for (kind <- Kind.All; point <- kind.points) {
     val finish = finishAt(kind, recoveryAt(point))
     test(s"${kind.name}: a run that dies at $point ${finish.left}") {
-      val cell = cellOf(kind)
-
-      intercept[Died](cell.run(hookAt(point)(_ => throw new Died)))
-
-      // As a process that died leaves it: its run running, its lease held, its batch planned.
-      val dead = holderOfSilver(cell.source).value
-      runOf(dead).status shouldBe RunStatus.Running
-      batchOf(cell.batch).status shouldBe BatchStatus.Planned
-      batchOf(cell.batch).plannedBy shouldBe dead
-
-      cell.goesOn()
-      runOut(cell.lease)
-      assertFinished(cell, finish, dead, cell.next(), wentOn = true)
-      assertSettled(cell)
+      diesAt(cellOf(kind), point, finish)
     }
   }
 
-  // A run whose lease is taken over at the point, by the next, which finishes its batch: the
-  // one that lost it goes on until it finds so, and commits nothing.
+  /**
+   * A run of the batch of a cell whose lease is taken over at `point`, by the next, which finishes
+   * the batch as `finish` says: the one that lost it goes on until it finds so, and commits
+   * nothing.
+   */
+  private def takenOverAt(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
+    var taker = Option.empty[Outcome]
+
+    val taken = cell.run(hookAt(point) { _ =>
+      runOut(cell.lease)
+      taker = Some(cell.next())
+    })
+
+    val said = lostTheLease(taken, cell.lease)
+    if (finish == Finish.LeftToItsKind) {
+      // The run that lost its lease went on to mark what it read, and no table has the batch,
+      // which the other gave up: the LogStore refused its commit, for its epoch.
+      withClue(s"the commits of ${cell.batch.app} in the table of Silver: ") {
+        delta.lastVersion(silver(cell.source), cell.batch.app).filter(_ >= cell.seq) shouldBe None
+      }
+      said should include(s"the writer commits under epoch ${epochOf(taken.run)} of")
+      said should include(s"the epoch in force is ${epochOf(taker.value.run)}")
+    }
+    assertFinished(cell, finish, taken.run, taker.value, wentOn = false)
+    // The source goes on once the batch is finished, and the next run takes it.
+    cell.goesOn()
+    assertSettled(cell)
+  }
+
+  // A run whose lease is taken over at the point, by the next, which finishes its batch.
   for (kind <- Kind.All; point <- kind.points) {
     val finish = finishAt(kind, recoveryAt(point))
     test(s"${kind.name}: a run whose lease is taken over at $point stops, and ${finish.taker}") {
-      val cell = cellOf(kind)
-      var taker = Option.empty[Outcome]
-
-      val taken = cell.run(hookAt(point) { _ =>
-        runOut(cell.lease)
-        taker = Some(cell.next())
-      })
-
-      val said = lostTheLease(taken, cell.lease)
-      if (finish == Finish.LeftToItsKind) {
-        // The run that lost its lease went on to mark what it read, and no table has the batch,
-        // which the other gave up: the LogStore refused its commit, for its epoch.
-        withClue(s"the commits of ${cell.batch.app} in the table of Silver: ") {
-          delta.lastVersion(silver(cell.source), cell.batch.app).filter(_ >= cell.seq) shouldBe None
-        }
-        said should include(s"the writer commits under epoch ${epochOf(taken.run)} of")
-        said should include(s"the epoch in force is ${epochOf(taker.value.run)}")
-      }
-      assertFinished(cell, finish, taken.run, taker.value, wentOn = false)
-      // The source goes on once the batch is finished, and the next run takes it.
-      cell.goesOn()
-      assertSettled(cell)
+      takenOverAt(cellOf(kind), point, finish)
     }
   }
 
@@ -234,6 +250,68 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
       val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 2))
 
       partitioningOf(cell.source) shouldBe Seq("id")
+      assertFinished(cell, finish, dead, cell.next(), wentOn = false)
+      versionAt(silver(cell.source)) shouldBe first + 2
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A rebuild that widens its table (P10.12 d)
+  // ---------------------------------------------------------------------------------------------
+
+  private val Widens = "a rebuild that widens its table of two sources"
+
+  test(s"$Widens: a run reaches the ${OfAWidening.size} fault points of its column, in order") {
+    val cell = widening()
+    reaches(cell, OfAWidening)
+    planOf(cell.source, cell.seq) shouldBe a[SilverPlan.Rebuild]
+    wideningOf(cell.source) shouldBe Some("true")
+    cell.others()
+  }
+
+  for (point <- OfAWidening) {
+    val finish = finishAt(Kind.Shared, recoveryAt(point))
+    test(s"$Widens: a run that dies at $point ${finish.left}") {
+      diesAt(widening(), point, finish)
+    }
+    test(s"$Widens: a run whose lease is taken over at $point stops, and ${finish.taker}") {
+      takenOverAt(widening(), point, finish)
+    }
+  }
+
+  // The commit that turns type widening on is none of the batch: a run that dies in it leaves a
+  // batch that its table does not have, whether the commit is durable or not, and the next run
+  // makes the batch again, on the table as that commit left it. With the feature on and nothing
+  // widened, no value changes.
+  for (point <- LogPoint.All) {
+    test(
+      s"$Widens: a run that dies at $point of the commit that turns type widening on " +
+        Finish.Replayed.left
+    ) {
+      val cell = widening()
+      val first = versionAt(silver(cell.source))
+
+      val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 1))
+
+      assertFinished(cell, Finish.Replayed, dead, cell.next(), wentOn = false)
+      wideningOf(cell.source) shouldBe Some("true")
+      // One commit that turned it on, of the run that died or of the one after it, and that of
+      // the rows.
+      versionAt(silver(cell.source)) shouldBe first + 2
+    }
+  }
+
+  // The commit of its rows comes once the table has type widening on: it is as that of any
+  // rebuild of a table of two sources.
+  for (point <- LogPoint.All) {
+    val finish = finishAt(Kind.Shared, recoveryInside(LogTable.Bronze, point))
+    test(s"$Widens: a run that dies at $point of the commit of its rows ${finish.left}") {
+      val cell = widening()
+      val first = versionAt(silver(cell.source))
+
+      val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 2))
+
+      wideningOf(cell.source) shouldBe Some("true")
       assertFinished(cell, finish, dead, cell.next(), wentOn = false)
       versionAt(silver(cell.source)) shouldBe first + 2
     }

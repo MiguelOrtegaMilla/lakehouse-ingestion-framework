@@ -7,7 +7,7 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverSequence
-import lakehouse.ingestion.engine.FaultHooks
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.TimeLimitedCells
@@ -228,6 +228,103 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
       .value
       .value
   }
+
+  /** A source that loads a table of `sales` whole, which widens what its types widen. */
+  protected def wholeTable(table: String, silverTable: Option[String] = None): Source = {
+    val id = newSourceId().value
+    val path = id.replace('.', '/')
+    Source
+      .load(
+        s"$id.yaml",
+        s"""id: $id
+           |connector:
+           |  type: jdbc
+           |  connection:
+           |    url: "${pg.jdbcUrl("sales")}"
+           |    user: sales_ro
+           |    password: { secretRef: "env:SALES_RO_PASSWORD" }
+           |    tls: { mode: disable }
+           |  table: public.$table
+           |load: { mode: full }
+           |schema: { on_type_change: widen }
+           |keys: [id]
+           |targets:
+           |  bronze: { table: bronze/$path }
+           |  silver: { table: ${silverTable.getOrElse(
+            s"silver/$path"
+          )}, partition_by: [_source_id] }
+           |""".stripMargin
+      )
+      .value
+      .value
+  }
+
+  /**
+   * A rebuild that widens a column of its table (ADR-0028 §12, ADR-0025 §4): a table of Silver of
+   * two sources, each a table of a database loaded whole, whose amount the owner of one widens
+   * after its first batch of Silver, with a value that only the wider type holds. Bronze takes
+   * the wider type, and the next batch of Silver of the source cannot read its range, which a
+   * widening cut: it is a rebuild of the rows of the source, which turns type widening on for the
+   * table in a commit of its own, and then commits its rows, of the wider type. In a table of one
+   * source a rebuild takes the place of the whole table, with its types, and turns nothing on.
+   *
+   * @return the cell, and the other source of the table, whose rows stay as they were
+   */
+  protected def widening(): Cell = {
+    val n = tables.incrementAndGet()
+    val (mine, theirs) = (s"widened_$n", s"widened_by_another_$n")
+    asOwner { c =>
+      Seq(mine, theirs).foreach { table =>
+        execute(c, s"CREATE TABLE $table (id int PRIMARY KEY, amount numeric(8,2) NOT NULL)")
+      }
+      execute(c, s"INSERT INTO $theirs VALUES (7, 70.00)")
+      execute(c, s"INSERT INTO $mine VALUES (1, 10.00), (2, 20.00)")
+    }
+    val them = wholeTable(theirs)
+    val of = wholeTable(mine, Some(them.targets.silver.value.table.value))
+    val together = Seq(them.id)
+    ingested(launch(them, reading()))
+    ingested(toSilver(them, others = Seq(of.id)))
+    ingested(launch(of, reading()))
+    ingested(toSilver(of, others = together))
+    asOwner { c =>
+      execute(c, s"ALTER TABLE $mine ALTER COLUMN amount TYPE numeric(12,2)")
+      execute(c, s"UPDATE $mine SET amount = 1234567.89 WHERE id = 1")
+    }
+    ingested(launch(of, reading()))
+    val had = Seq(("1", "1234567.89", false), ("2", "20.00", false))
+    new Cell(
+      of,
+      seq = 2,
+      toSilver(of, None, _, together),
+      () => toSilver(of, others = together),
+      // The source goes on: a row more, in the next snapshot.
+      () => {
+        asOwner(execute(_, s"INSERT INTO $mine VALUES (9, 90.00)"))
+        ingested(launch(of, reading())): Unit
+      },
+      (_, _) => had,
+      () => toSilver(of, others = together),
+      had :+ (("9", "90.00", false)),
+      "amount",
+      apart = 0,
+      // The rows of the other source are as they were, read with the wider type.
+      others = () => (rowsOf(them, "amount") shouldBe Seq(("7", "70.00", false))): Unit
+    )
+  }
+
+  /** The points that the batch of a rebuild that widens reaches: it sets nothing apart. */
+  protected val OfAWidening: Seq[FaultPoint] =
+    FaultPoint.OfSilver.filterNot(_ == FaultPoint.AfterQuarantineWrite)
+
+  /** Whether the type widening of the table of Silver of a source is on. */
+  protected def wideningOf(of: Source): Option[String] =
+    DeltaLog
+      .forTable(spark, silver(of).uri)
+      .update()
+      .metadata
+      .configuration
+      .get("delta.enableTypeWidening")
 
   /** One run of a reconciliation of the deletes of the source. */
   protected def reconcile(of: Source, hooks: FaultHooks = FaultHooks.Off): Outcome =
