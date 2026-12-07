@@ -9,7 +9,7 @@ import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.silver.SilverPlan.Unreadable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, VersionNotFoundException}
 import org.apache.spark.sql.catalyst.expressions.{EqualTo, Literal}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, RemoveFile}
@@ -34,7 +34,8 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
  * '''What is used of Delta that is not its API''', as for `BronzeVersions`: `DeltaLog.getChanges`,
  * the commits of a log from a version on, from the first that the log keeps; and
  * `DeltaLog.getSnapshotAt`, the table as it was at a version, which is what Delta reads the
- * first version of a range by. For the rows that are counted: the actions of a commit, with
+ * first version of a range by; and `DeltaHistoryManager.checkVersionExists`, whether the log can
+ * still make a version, which is what Delta asks before it reads one. For the rows that are counted: the actions of a commit, with
  * what a file says of its records (`AddFile.numLogicalRecords`, of its statistics, less the rows
  * that a deletion vector marks), and the files that a filter does not leave out of a snapshot
  * (`Snapshot.filesForScan`), which is how Delta itself skips the files of a read. `BronzeRangesSpec`
@@ -132,6 +133,20 @@ final class BronzeRanges(spark: SparkSession) {
         recordsOf(files).left.map(why => s"the version $to $why")
       }
   }
+
+  /**
+   * Whether the log of a table can still make the table as it was at a version: whether it keeps
+   * a checkpoint at the version or before it, and every commit from there up to it. Delta reads
+   * a version so (`versionAsOf`), and refuses one that it cannot make, once the log is cleaned up
+   * after `delta.logRetentionDuration` (`VersionNotFoundException`, which is what this asks).
+   */
+  def makes(table: TableLocation, version: Long): Boolean =
+    try {
+      DeltaLog.forTable(spark, new Path(table.uri)).history.checkVersionExists(version, None)
+      true
+    } catch {
+      case _: VersionNotFoundException => false
+    }
 
   /**
    * The changes of the versions of a table after `from`, up to `to`: every row that a commit of

@@ -277,6 +277,14 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
       .count() shouldBe 0L
   }
 
+  test("a range planned at a version that the log of Bronze no longer makes is given up") {
+    givenUpPastItsLog(range = true, SilverPlan.Keeps.Local)
+  }
+
+  test("and so is a rebuild, which the next makes again of the table as it is") {
+    givenUpPastItsLog(range = false, SilverPlan.Keeps.Local)
+  }
+
   test("the plan of a batch says the rows of Bronze that its run then reads") {
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")
