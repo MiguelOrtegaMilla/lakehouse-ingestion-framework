@@ -6,6 +6,7 @@ import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 
 import scala.jdk.CollectionConverters._
 
+import lakehouse.ingestion.engine.RunJobs
 import org.apache.spark.scheduler.{
   JobSucceeded,
   SparkListener,
@@ -121,6 +122,69 @@ object HeardJobs {
   val JobTags = "spark.job.tags"
 
   private val OwnTag = "heard-"
+  private val SettleNanos = 30L * 1000 * 1000 * 1000
+}
+
+/**
+ * What a hook does as another process would, on the thread of the run that the hook is in: a run
+ * that takes the lease of that run, above all.
+ *
+ * Spark marks a job with every tag of the thread that starts it, and the thread of a run has the
+ * run's (`RunJobs`). A run started in a hook of another has its own tag on the thread and the
+ * other's: every job of it would be marked as the other's too, and stopped with them where the
+ * other finds its lease lost, which it does by its heartbeat, on a thread of its own, at any time.
+ * No process of the engine runs one run within another, so the tags of runs are taken off the
+ * thread for what is done here, and put back after. The jobs that it starts are heard, and those
+ * that have the tag of a run all the same are said (`marked`), for the test to ask once the run
+ * that the hook is in is over: a hook that failed would be a failure of that run.
+ */
+final class AnotherProcess(spark: SparkSession) {
+  import AnotherProcess._
+
+  private val found = new ConcurrentLinkedQueue[Int]
+
+  /** `body`, with no tag of a run on the thread. */
+  def apply[T](body: => T): T = {
+    val context = spark.sparkContext
+    val ofRuns = context.getJobTags().filter(_.startsWith(RunJobs.TagPrefix))
+    val own = s"$OwnTag${UUID.randomUUID()}"
+    @volatile var heard = false
+    val listener = new SparkListener {
+      override def onJobStart(job: SparkListenerJobStart): Unit = {
+        val tags = Option(job.properties)
+          .flatMap(p => Option(p.getProperty(HeardJobs.JobTags)))
+          .fold(Set.empty[String])(_.split(',').toSet)
+        if (tags(own)) heard = true
+        else if (tags.exists(ofRuns)) found.add(job.jobId): Unit
+      }
+    }
+    context.addSparkListener(listener)
+    ofRuns.foreach(context.removeJobTag)
+    try {
+      val result = body
+      // A job of its own, heard to start: every job that started before it has been heard.
+      context.addJobTag(own)
+      try context.parallelize(Seq(1), 1).count(): Unit
+      finally context.removeJobTag(own)
+      val deadline = System.nanoTime() + SettleNanos
+      while (!heard) {
+        if (System.nanoTime() > deadline)
+          throw new IllegalStateException("the listener did not hear of a job that started")
+        Thread.sleep(10)
+      }
+      result
+    } finally {
+      ofRuns.foreach(context.addJobTag)
+      context.removeSparkListener(listener)
+    }
+  }
+
+  /** The jobs started by what was done here that had the tag of a run all the same. */
+  def marked: Seq[Int] = found.asScala.toSeq
+}
+
+object AnotherProcess {
+  private val OwnTag = "another-process-"
   private val SettleNanos = 30L * 1000 * 1000 * 1000
 }
 

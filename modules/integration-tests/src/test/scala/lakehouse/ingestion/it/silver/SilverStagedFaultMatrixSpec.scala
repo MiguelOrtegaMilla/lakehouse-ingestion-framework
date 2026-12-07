@@ -13,7 +13,7 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan}
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.recoveryAt
-import lakehouse.ingestion.it.support.{CapturedLogs, Died}
+import lakehouse.ingestion.it.support.{AnotherProcess, CapturedLogs, Died}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
@@ -147,12 +147,14 @@ final class SilverStagedFaultMatrixSpec extends AnyFunSuite with Matchers with S
   /** A run of the batch of a cell whose lease is taken over at `point`, once its rows are staged. */
   private def takenOverStaged(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
     var taker = Option.empty[(Outcome, Seq[String])]
+    val apart = new AnotherProcess(spark)
 
     val taken = cell.run(hookAt(point) { _ =>
       runOut(cell.lease)
-      taker = Some(heard(cell.next()))
+      taker = Some(apart(heard(cell.next())))
     })
 
+    apart.marked shouldBe empty
     lostTheLease(taken, cell.lease)
     val (next, said) = taker.value
     finishedWithWhat(said, cell, taken.run)
