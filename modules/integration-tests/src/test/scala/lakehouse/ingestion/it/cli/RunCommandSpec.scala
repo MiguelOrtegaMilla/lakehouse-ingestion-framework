@@ -365,6 +365,30 @@ final class RunCommandSpec
     commitsOf(returns) shouldBe empty
   }
 
+  test("a setting from outside the profile that a MERGE of Silver sets for itself ends in 4") {
+    val returns = fileSource()
+    drop(returns, "a.csv", "id\n1\n")
+    // Public in Delta, to label commits with: from spark-defaults.conf it is in every session.
+    val key = Profile.EngineSpark.CommitUserMetadata
+
+    System.setProperty(key, "team-x")
+    val ran =
+      try launch(returns)
+      finally System.clearProperty(key): Unit
+
+    // Refused when the session opens, as any run is, and not by the MERGE of a later run into
+    // Silver, which would end in 70 and blame another write in the session.
+    ran.exit shouldBe Main.Exit.Permanent
+    said(ran).head shouldBe s"error: the Spark session has $key from outside the profile " +
+      "(spark-defaults.conf, a system property of the JVM, or --conf), and it is set by the " +
+      "engine, for the time of each MERGE of Silver alone, which has no option for what its " +
+      "commit says of itself, the run and the batch that made it: a session that has it " +
+      "already has every MERGE refused"
+    said(ran).last shouldBe "Nothing was run."
+    runsOf(returns) shouldBe empty
+    commitsOf(returns) shouldBe empty
+  }
+
   test("a process of its own ends with the code of its run, by sys.exit") {
     val returns = fileSource()
     drop(returns, "a.csv", "id\n1\n2\n")

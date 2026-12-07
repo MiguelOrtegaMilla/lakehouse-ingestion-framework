@@ -349,6 +349,32 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
       .isRight shouldBe true
   }
 
+  test("a profile sets none of the Spark settings that a MERGE of Silver sets for itself") {
+    def settings(key: String): Seq[String] = errorsOf(Valid + s"  settings:\n    $key: x\n")
+
+    // The transaction of its batch, internal to Delta.
+    Seq(
+      "spark.databricks.delta.write.txnAppId",
+      "spark.databricks.delta.write.txnVersion",
+      "spark.databricks.delta.write.TxnAppId"
+    ).foreach { key =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine, for the time of each MERGE of " +
+            "Silver alone, which has no option for the transaction of its batch: a session that " +
+            "has it already has every MERGE refused"
+        )
+      )
+    }
+    // And what its commits say of themselves, which Delta makes public, to label commits with.
+    settings("spark.databricks.delta.commitInfo.userMetadata") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.commitInfo.userMetadata is set by the " +
+        "engine, for the time of each MERGE of Silver alone, which has no option for what its " +
+        "commit says of itself, the run and the batch that made it: a session that has it " +
+        "already has every MERGE refused"
+    )
+  }
+
   test("a profile sets none of the Spark settings that the engine sets, whatever their case") {
     def settings(key: String): Seq[String] = errorsOf(Valid + s"  settings:\n    $key: x\n")
 

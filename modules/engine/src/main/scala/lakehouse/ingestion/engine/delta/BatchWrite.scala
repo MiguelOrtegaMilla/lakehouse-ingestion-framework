@@ -11,7 +11,7 @@ import io.delta.exceptions.{
 }
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
@@ -919,13 +919,13 @@ object BatchWrite {
   }
 
   /**
-   * The settings of a session that name the transaction of a `MERGE` of it, which are internal
-   * to Delta, and the one that says what its commits say of themselves (`userMetadata`). A
-   * `MERGE` has no option for any of them (`DeltaMergeContractSpec`).
+   * The settings of a session that name the transaction of a `MERGE` of it, and the one that
+   * says what its commits say of themselves, which a profile may not set
+   * (`Profile.EngineSpark`).
    */
-  private val TransactionApp = "spark.databricks.delta.write.txnAppId"
-  private val TransactionVersion = "spark.databricks.delta.write.txnVersion"
-  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
+  private val TransactionApp = Profile.EngineSpark.MergeTransactionApp
+  private val TransactionVersion = Profile.EngineSpark.MergeTransactionVersion
+  private val SaidByCommits = Profile.EngineSpark.CommitUserMetadata
 
   /** How the rows of a write come to be in its table. */
   sealed private trait Way

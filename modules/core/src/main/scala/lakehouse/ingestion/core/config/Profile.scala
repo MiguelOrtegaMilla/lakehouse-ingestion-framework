@@ -417,6 +417,17 @@ object Profile {
      * clock, of no zone.
      */
     val TimestampType = "spark.sql.timestampType"
+
+    /**
+     * The settings of a session that name the transaction of a `MERGE` of Silver, which are
+     * internal to Delta, and the one that says what its commits say of themselves, which is
+     * public: a `MERGE` has no option for any of them (`DeltaMergeContractSpec`). The engine sets
+     * them for the time of each `MERGE` alone, and takes them off after it (`BatchWrite`): a
+     * session that has one already has every `MERGE` refused.
+     */
+    val MergeTransactionApp = "spark.databricks.delta.write.txnAppId"
+    val MergeTransactionVersion = "spark.databricks.delta.write.txnVersion"
+    val CommitUserMetadata = "spark.databricks.delta.commitInfo.userMetadata"
   }
 
   /**
@@ -510,6 +521,17 @@ object Profile {
         "is set by the engine: a VACUUM says in the log of its table what it is about to " +
           "delete before it deletes it, which is what keeps a run that lost its lease from " +
           "deleting the files of the run after it (ADR-0019)"
+      )
+    else if (is(EngineSpark.MergeTransactionApp) || is(EngineSpark.MergeTransactionVersion))
+      Some(
+        "is set by the engine, for the time of each MERGE of Silver alone, which has no option " +
+          "for the transaction of its batch: a session that has it already has every MERGE refused"
+      )
+    else if (is(EngineSpark.CommitUserMetadata))
+      Some(
+        "is set by the engine, for the time of each MERGE of Silver alone, which has no option " +
+          "for what its commit says of itself, the run and the batch that made it: a session " +
+          "that has it already has every MERGE refused"
       )
     else if (is(TransactionRetentionDefault))
       Some(
