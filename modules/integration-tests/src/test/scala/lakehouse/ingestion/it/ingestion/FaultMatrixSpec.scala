@@ -13,7 +13,7 @@ import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Backfills, Leases}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
-import lakehouse.ingestion.it.support.{Died, TimeLimitedCells}
+import lakehouse.ingestion.it.support.{AnotherProcess, Died, TimeLimitedCells}
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
   recoveryAt,
   recoveryInside,
@@ -360,12 +360,14 @@ final class FaultMatrixSpec
     test(s"${kind.name}: a run whose lease is taken over at $point stops, and ${recovery.taker}") {
       val cell = cellOf(kind)
       var taker = Option.empty[Outcome]
+      val apart = new AnotherProcess(spark)
 
       val taken = cell.run(hookAt(point) { _ =>
         runOut(cell.lease)
-        taker = Some(cell.next())
+        taker = Some(apart(cell.next()))
       })
 
+      apart.marked shouldBe empty
       lostTheLease(taken, cell.lease): Unit
       assertFinished(cell, recovery, taken.run, taker.value)
     }
@@ -381,13 +383,15 @@ final class FaultMatrixSpec
     ) {
       val cell = cellOf(kind)
       var taker = Option.empty[Outcome]
+      val apart = new AnotherProcess(spark)
 
       val taken = cell.run(hookAt(point) { _ =>
         drop(cell.source, "a.csv", ChangedCsv, at = Now.minusSeconds(1800)): Unit
         runOut(cell.lease)
-        taker = Some(cell.next())
+        taker = Some(apart(cell.next()))
       })
 
+      apart.marked shouldBe empty
       // The file is not what the batch planned, and nothing of the batch is in its table.
       givenUp(taker.value).batch shouldBe cell.batch
       val gaveUp = taker.value.run

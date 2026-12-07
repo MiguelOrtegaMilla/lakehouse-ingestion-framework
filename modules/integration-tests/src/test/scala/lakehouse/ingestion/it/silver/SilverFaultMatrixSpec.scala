@@ -14,7 +14,7 @@ import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
   LogTable,
   Recovery
 }
-import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.it.support.{AnotherProcess, Died}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
@@ -47,11 +47,12 @@ import org.scalatest.matchers.should.Matchers
  * again reads what it was planned to read of Bronze, and a reconciliation the keys that there
  * are by then, which is the one thing here that a rolled forward batch and one run again differ
  * in. A run whose lease is taken over at the point, by the run after it, on the thread of the
- * run that lost it, which then goes on and commits nothing: its write is of a batch that the
- * table has by then, which Delta skips, and its commit to the control plane is refused. Where
- * a run into Silver takes the lease of a reconciliation that is not written and gives it up, no
- * table has the batch, and the epoch that the run that took the lease announced refuses the
- * marks of the other at the LogStore, alone. And a run that dies inside a commit, at each point
+ * run that lost it and as another process would (`AnotherProcess`), which then goes on and
+ * commits nothing: its write is of a batch that the table has by then, which Delta skips, and
+ * its commit to the control plane is refused. Where a run into Silver takes the lease of a
+ * reconciliation that is not written and gives it up, no table has the batch, and the epoch that
+ * the run that took the lease announced refuses the marks of the other at the LogStore, alone.
+ * And a run that dies inside a commit, at each point
  * of the LogStore: to its table of Silver, for every kind; to its quarantine; and to each of the
  * two commits of the rebuild that gives its table another partitioning, the one that writes
  * every row again and the one of its rows (ADR-0028 §9).
@@ -119,12 +120,14 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
    */
   private def takenOverAt(cell: Cell, point: FaultPoint, finish: Finish): Unit = {
     var taker = Option.empty[Outcome]
+    val apart = new AnotherProcess(spark)
 
     val taken = cell.run(hookAt(point) { _ =>
       runOut(cell.lease)
-      taker = Some(cell.next())
+      taker = Some(apart(cell.next()))
     })
 
+    apart.marked shouldBe empty
     val said = lostTheLease(taken, cell.lease)
     if (finish == Finish.LeftToItsKind) {
       // The run that lost its lease went on to mark what it read, and no table has the batch,
