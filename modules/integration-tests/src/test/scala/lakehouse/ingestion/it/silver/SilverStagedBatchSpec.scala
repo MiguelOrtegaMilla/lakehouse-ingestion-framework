@@ -203,6 +203,59 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
       }
     }
 
+  /**
+   * Has PostgreSQL refuse, with the SQLState given, the transaction that ends an action of `of`
+   * in Silver, while `body` runs: what it does to the table of the control plane that `at` names,
+   * as a failure of the control plane that is not of the lease.
+   */
+  private def refusedAtItsEnd[T](at: (String, String), state: String)(body: => T): T = {
+    val (table, when) = at
+    asSuperuser { c =>
+      Using.resource(c.createStatement()) { statement =>
+        Seq(
+          "CREATE SCHEMA IF NOT EXISTS staged_batch_spec",
+          "CREATE OR REPLACE FUNCTION staged_batch_spec.at_end() RETURNS trigger " +
+            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the end of the action is refused by " +
+            s"the test' USING ERRCODE = '$state'; END $$$$",
+          s"CREATE TRIGGER staged_batch_spec_at_end BEFORE UPDATE ON $table FOR EACH ROW " +
+            s"WHEN ($when) EXECUTE FUNCTION staged_batch_spec.at_end()"
+        ).foreach(statement.execute(_): Unit)
+      }
+    }
+    try body
+    finally privilege(s"DROP TRIGGER staged_batch_spec_at_end ON $table")
+  }
+
+  /** The batch of `of` given up, in the control plane. */
+  private def givingUp(of: Source): (String, String) =
+    "control.ingestion_batch" ->
+      s"NEW.txn_app_id = '${app(of).value}' AND NEW.status = 'ABANDONED'"
+
+  /** The state of `of` in Silver reset, in the control plane. */
+  private def resetting(of: Source): (String, String) =
+    "control.source_state" -> s"NEW.source_id = '${of.id.value}' AND NEW.layer = 'silver'"
+
+  /** A refusal that does not pass, and an answer that may: a failure of serialization. */
+  private val DoesNotPass = "P0001"
+  private val MayPass = "40001"
+
+  /** The lease of Silver of a source runs out, as that of an action that ended unsettled. */
+  private def runsOut(of: Source): Unit = asSuperuser { c =>
+    update(
+      c,
+      "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+        "WHERE lease_key = ?",
+      LeaseKey.of(of.id, Layer.Silver).value
+    ) shouldBe 1: Unit
+  }
+
+  /** Failed, with what it says. */
+  private def failedWith(outcome: OperatorActions.Outcome, as: FailureClass): String =
+    outcome match {
+      case OperatorActions.Outcome.Failed(_, failure, message) if failure == as => message
+      case other => fail(s"the action did not fail as $as: $other")
+    }
+
   /** Failed as one that lost its lease: what it says, of the run that the action is. */
   private def lostItsLease(outcome: OperatorActions.Outcome, of: Source): String =
     outcome match {
@@ -568,6 +621,80 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     cursorOf(strict) shouldBe cursor
 
     taker.finish(RunEnd.Failed(FailureClass.Transient, "stopped by the test")) shouldBe true
+    done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
+      "was deleted"
+    cursorOf(strict) shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // An action that fails after its sweep for another reason than its lease (ADR-0029 §7)
+  // ---------------------------------------------------------------------------------------------
+
+  test("an abandon refused at its end after its sweep says what it deleted, and is asked again") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+
+    val refused = refusedAtItsEnd(givingUp(strict), DoesNotPass)(abandon(strict, 1))
+
+    val message = failedWith(refused, FailureClass.Permanent)
+    message should include("the end of the action is refused by the test")
+    message should endWith(
+      s"What the staging of the source at ${staging(strict).uri} held was deleted, and the " +
+        s"batch ${app(strict)}#1 was not given up: it is planned still. Give it up again " +
+        s"(abandon-batch --source ${strict.id} --batch 1 --reason <text> --layer silver)"
+    )
+    emptyAndDeleted(strict)
+    statuses(strict) shouldBe Seq(1L -> "PLANNED")
+
+    done(abandon(strict, 1)).message should not include "was deleted"
+    statuses(strict) shouldBe Seq(1L -> "ABANDONED")
+  }
+
+  test("an abandon that cannot learn how its end went says what it deleted before it") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+
+    val unsettled = refusedAtItsEnd(givingUp(strict), MayPass)(abandon(strict, 1))
+
+    // Whether the batch was given up is not known: what was deleted is said, before that end.
+    val message = failedWith(unsettled, FailureClass.Transient)
+    message should include("could not learn whether the transaction that ends it was committed")
+    message should endWith(
+      s"What the staging of the source at ${staging(strict).uri} held was deleted before that " +
+        "transaction"
+    )
+    emptyAndDeleted(strict)
+    statuses(strict) shouldBe Seq(1L -> "PLANNED")
+
+    runsOut(strict)
+    done(abandon(strict, 1)).message should not include "was deleted"
+    statuses(strict) shouldBe Seq(1L -> "ABANDONED")
+  }
+
+  test("a reset refused at its end after its sweep says what it deleted, and is asked again") {
+    val strict = typed(rejected = "0.1")
+    toBronze(strict, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(strict))
+    toBronze(strict, "b.csv", "id,amount\n2,ten\n3,30\n", anHourAgo.plusSeconds(60))
+    failed(toSilver(strict)).failure shouldBe FailureClass.Data
+    givenUpInTheControlPlane(strict, 2)
+    val cursor = cursorOf(strict)
+
+    val refused = refusedAtItsEnd(resetting(strict), DoesNotPass) {
+      actions.resetSilver(strict, versionOf(strict), asked)
+    }
+
+    val message = failedWith(refused, FailureClass.Permanent)
+    message should include("the end of the action is refused by the test")
+    message should endWith(
+      s"What the staging of the source at ${staging(strict).uri} held, of no batch that is " +
+        s"planned, was deleted, and the state of ${app(strict)} was not reset: ask again"
+    )
+    emptyAndDeleted(strict)
+    cursorOf(strict) shouldBe cursor
+
     done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
       "was deleted"
     cursorOf(strict) shouldBe None
