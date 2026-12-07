@@ -681,6 +681,33 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
       .copy(state = Some(State(None, 5, s8)))
     rules(planned) shouldBe empty
     rules(rowsOf(planned)(_ :+ Rows(s6.toString, 5, 1))) shouldBe Set(Rule.RowsBeforeARebuild)
+
+    // Under the batch right before the rebuild: a reset after the range of s6, and the rebuild
+    // of s9 next to it, which took the place of the two rows of that range.
+    val next = silver.copy(
+      batches = silver.batches :+ ofSilver(
+        6,
+        BatchStatus.Committed,
+        Reads(Reads.Rebuild, None, 7),
+        Some(s9),
+        Seq(Output(S, Some(4)))
+      ),
+      runs = silver.runs ++ Seq(
+        Run(s8, None, RunStatus.Succeeded, kind = RunKind.Reset),
+        Run(s9, Some(6), RunStatus.Succeeded, Some(5))
+      ),
+      state = Some(State(Some(cursor(7)), 6, s9)),
+      data = silver.data.map { table =>
+        table.copy(
+          commits = table.commits :+ Commit(4, Seq(6)),
+          lastTxn = Some(6),
+          rows = Seq(Rows(s9.toString, 6, 5))
+        )
+      },
+      resets = Seq(Reset(s8, State(Some(cursor(6)), 5, s6), State(None, 5, s8)))
+    )
+    rules(next) shouldBe empty
+    rules(rowsOf(next)(_ :+ Rows(s6.toString, 5, 1))) shouldBe Set(Rule.RowsBeforeARebuild)
   }
 
   test("a batch of Silver with more rows than its run wrote, or fewer with no batch after it") {
@@ -704,6 +731,7 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
   }
 
   test("a key of the source in more than one row of its table of Silver") {
+    rules(table(silver)(_.copy(keysTwice = 1))) shouldBe Set(Rule.KeyTwice)
     rules(table(silver)(_.copy(keysTwice = 2))) shouldBe Set(Rule.KeyTwice)
   }
 
