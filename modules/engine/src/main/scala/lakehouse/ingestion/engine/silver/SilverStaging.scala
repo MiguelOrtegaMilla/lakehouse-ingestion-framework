@@ -273,11 +273,10 @@ final class SilverStaging(
   }
 
   private def emptied(table: TableLocation, shape: TableShape): Unit =
-    spark
-      .createDataFrame(java.util.List.of[Row](), shape.schema)
-      .write
-      .format("delta")
-      .mode("overwrite")
+    BatchWrite
+      .inPlaceOfEveryRow(
+        spark.createDataFrame(java.util.List.of[Row](), shape.schema).write.format("delta")
+      )
       .option(CommitMetadata.WriteOption, Emptied)
       .save(table.uri)
 
