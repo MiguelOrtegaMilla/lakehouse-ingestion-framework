@@ -6,8 +6,10 @@ import java.time.{Instant, OffsetDateTime, ZoneOffset}
 
 import scala.util.Using
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
+import lakehouse.ingestion.core.control.{FailureClass, OperatorRequest}
 import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverCursor
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
@@ -43,6 +45,9 @@ import org.scalatest.matchers.should.Matchers
  *
  * The windows are decided by the configuration alone, a `start` and a range that are months
  * behind any clock, as in `GeneratedTableSpec`: nothing here depends on the time.
+ *
+ * And a rename of the watermark column in Bronze, after which the ranges would not leave what
+ * Bronze has: it is refused in Silver, until its state is reset (ADR-0030 §3; P10.12).
  */
 final class SilverEquivalenceSpec
     extends AnyFunSuite
@@ -53,6 +58,11 @@ final class SilverEquivalenceSpec
   import SilverEquivalenceSpec._
 
   private val Start = Instant.parse("2026-01-01T00:00:00Z")
+
+  private lazy val actions =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+
+  private val asked = OperatorRequest.of("ops.oncall", "the source changed in Silver").value
 
   /** The window of the `n`th round of the generator: the `n`th day of 2026. */
   private def day(n: Int): Window =
@@ -67,9 +77,13 @@ final class SilverEquivalenceSpec
    * with the last six hours before its watermark read again by each batch.
    *
    * @param more what else the file says, whole lines
+   * @param id the source: a new one, unless a case says which
    */
-  private def watermarked(table: String, more: String = ""): Source = {
-    val id = newSourceId().value
+  private def watermarked(
+      table: String,
+      more: String = "",
+      id: String = newSourceId().value
+  ): Source = {
     val path = id.replace('.', '/')
     Source
       .load(
@@ -606,6 +620,48 @@ final class SilverEquivalenceSpec
     planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
     (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(14L), Some(5L)))
     silverTable(marked) shouldBe byRanges
+  }
+
+  test(
+    "a rename of the watermark column in Bronze is refused in Silver, until its state is reset"
+  ) {
+    markedTable("renamed_orders")
+    val before = watermarked("renamed_orders")
+    stamp("renamed_orders", 1, 10, deleted = false, on(1, 10))
+    bronzeBatch(before)
+    ingested(toSilver(before))
+    // Day 2: the order 1 changes, and Bronze reads it; Silver does not, yet.
+    stamp("renamed_orders", 1, 11, deleted = false, on(2, 10))
+    bronzeBatch(before)
+
+    // From the next batch on, Bronze has the watermark column under another name, and its rows
+    // of before have nothing under it: Silver would take the change of the day 2 for older than
+    // the row that it has, keep the order 1 of the day 1, and say nothing.
+    val renamed = watermarked(
+      "renamed_orders",
+      more = "schema: { renames: { updated_at: modified } }",
+      id = before.id.value
+    )
+    stamp("renamed_orders", 2, 20, deleted = false, on(3, 10))
+    bronzeBatch(renamed)
+    val refused = failed(toSilver(renamed))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(
+      "schema.renames.updated_at of the source was not renamed and is modified: the watermark " +
+        "column is under another name in Bronze"
+    )
+    refused.message should include("reset-state --layer silver")
+    statuses(renamed) shouldBe Seq((1L, "COMMITTED"))
+
+    // Reset, the rows of the source are made again from all that Bronze has: those of before
+    // the rename have no order, and are ordered by the version that brought them.
+    actions.resetSilver(renamed, versionOf(renamed), asked) shouldBe
+      a[OperatorActions.Outcome.Done]
+    ingested(toSilver(renamed))
+    rowsIn(renamed, "order_id", "amount").map { row =>
+      row.getLong(0) -> BigDecimal(row.getDecimal(1)).toInt
+    } shouldBe Vector(1L -> 11, 2L -> 20)
   }
 
   /** What Silver has of a source of a marked table read whole, as its rows say it. */

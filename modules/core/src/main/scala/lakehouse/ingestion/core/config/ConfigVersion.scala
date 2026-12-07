@@ -259,7 +259,8 @@ object ConfigVersion {
    *    and its partitioning; whether a batch is a whole snapshot (`load.mode`); how deletes are
    *    found; the mask, the type and the format of a column; and which columns Silver takes.
    *    And three of Bronze's: the lake and the Bronze table, since the cursor of Silver is a
-   *    version of that table, and the watermark column, whose value is the order of a row.
+   *    version of that table, and the watermark column, whose value is the order of a row; and
+   *    of that column, the name that a rename gives it in Bronze (`schema.renames`).
    *
    * What one of the two says nothing of is a value too for what is Silver's alone: a column
    * that had no mask and has one is a change. Every snapshot of a run into Silver was written
@@ -405,6 +406,36 @@ object ConfigVersion {
       )
       .flatten
 
+    // The column of Bronze that the watermark is in, the column as the source has it under its
+    // rename, whose value is the order of a row in Silver: of the same watermark column, a
+    // rename of it that is another. Another watermark column is a change of both layers.
+    def orderIn(content: Json): Option[(Json, String)] =
+      at(content, "source", "load", "watermark", "column").flatMap { column =>
+        column.asString.map { name =>
+          val renames = at(content, "source", "schema", "renames")
+            .flatMap(_.asObject)
+            .toSeq
+            .flatMap(_.toList)
+            .flatMap { case (old, to) =>
+              to.asString.flatMap(SqlIdentifier.parse(_).toOption).map(old -> _)
+            }
+            .toMap
+          column -> SchemaPolicy.nameInBronze(renames, name)
+        }
+      }
+    val ofTheOrder = (orderIn(last), orderIn(now.content)) match {
+      case (Some((column, was)), Some((same, is))) if column == same =>
+        val name = shown(column)
+        def renamed(to: String): Option[Json] = Option.when(to != name)(Json.fromString(to))
+        ofSilver(renamed(was), renamed(is), "not renamed")(
+          "the watermark column is under another name in Bronze, and its value is the order " +
+            "of a row in Silver: the rows that Bronze has under the other have nothing under " +
+            "this one, and would be taken for older than every row that Silver has",
+          s"schema.renames.$name"
+        )
+      case _ => None
+    }
+
     Vector(
       ofBoth(
         "every table of the source is in another place, and its state says what was written to the old one",
@@ -460,7 +491,8 @@ object ConfigVersion {
         "silver",
         "columns"
       ),
-      ofTheNamed
+      ofTheNamed,
+      ofTheOrder
     ).flatten ++ ofColumns ++
       ofBoth(
         "the watermark that is stored is a value of the old column",

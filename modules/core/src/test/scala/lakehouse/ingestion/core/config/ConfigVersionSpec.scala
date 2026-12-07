@@ -1018,6 +1018,45 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       Seq(("connector.table", true, false))
   }
 
+  test("the name that a rename gives the watermark column in Bronze is what Silver is made by") {
+    def renamed(renames: String): String = merged(more = s"schema: { renames: { $renames } }\n")
+    val order = "the watermark column is under another name in Bronze, and its value is the " +
+      "order of a row in Silver: the rows that Bronze has under the other have nothing under " +
+      "this one, and would be taken for older than every row that Silver has"
+
+    ofSilver(version(renamed("updated_at: modified")), version()) shouldBe Seq(
+      s"schema.renames.updated_at of the source was not renamed and is modified: $order"
+    )
+    ofSilver(version(), version(renamed("updated_at: modified"))) shouldBe Seq(
+      s"schema.renames.updated_at of the source was modified and is not renamed: $order"
+    )
+    ofSilver(
+      version(renamed("updated_at: changed")),
+      version(renamed("updated_at: modified"))
+    ) shouldBe
+      Seq(s"schema.renames.updated_at of the source was modified and is changed: $order")
+    // By the rename that takes the column, its old name in another case among them, and by no
+    // other: what counts is the name that it has in Bronze.
+    ofSilver(version(renamed("Updated_At: modified")), version()) should have size 1
+    ofSilver(
+      version(renamed("UPDATED_AT: modified")),
+      version(renamed("updated_at: modified"))
+    ) shouldBe empty
+    ofSilver(version(renamed("amount: total")), version()) shouldBe empty
+    // Bronze follows it: the watermark is a value that the source has under the column named.
+    ConfigVersion
+      .breakingChanges(version().content, version(renamed("updated_at: modified")))
+      .map(change => (change.field, change.breaksBronze, change.breaksSilver)) shouldBe
+      Seq(("schema.renames.updated_at", false, true))
+    // Another watermark column is one change, of both, whatever its rename.
+    ConfigVersion
+      .breakingChanges(
+        version().content,
+        version(changed(renamed("updated_at: modified"), "column: updated_at", "column: changed"))
+      )
+      .map(_.field) shouldBe Seq("load.watermark.column")
+  }
+
   test("a source that is not merged, or was not, has nothing in Silver to break") {
     val bronzeOnly = SourceText.replace(
       "  silver: { table: silver/sales/orders, partition_by: [order_day] }\n",

@@ -265,6 +265,17 @@ object SchemaPolicy {
     }
   }
 
+  /**
+   * The name in Bronze of one column of the source, as the configuration names it: that of the
+   * rename that takes it, or its own. The watermark column is named so (ADR-0030 §3): by Silver,
+   * whose order of a row is its value, and by the comparison of two configurations of a source.
+   */
+  def nameInBronze(renames: Map[String, SqlIdentifier], column: String): String =
+    renameOf(renames, column, part = Set(column), oneColumnCaseAside = false) match {
+      case Renamed.To(to, _) => to.value
+      case _ => column
+    }
+
   /** A name as Spark and Delta compare names: case aside. */
   private[config] def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
 }

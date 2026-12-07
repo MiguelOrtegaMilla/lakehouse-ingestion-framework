@@ -2,7 +2,6 @@ package lakehouse.ingestion.engine.silver
 
 import java.util.Locale
 
-import lakehouse.ingestion.core.config.SchemaPolicy.Renamed
 import lakehouse.ingestion.core.config.Targets.Silver.Columns
 import lakehouse.ingestion.core.config.{
   ColumnSpec,
@@ -221,16 +220,7 @@ object SilverSchema {
       case Load.Incremental(watermark, _) =>
         // The configuration names the column as its source has it, which is what the
         // statement of a batch is written with; Bronze has it under the name of its rename.
-        val name = watermark.column.value
-        val inTheTable = SchemaPolicy.renameOf(
-          source.schema.renames,
-          name,
-          part = Set(name),
-          oneColumnCaseAside = false
-        ) match {
-          case Renamed.To(to, _) => to.value
-          case _ => name
-        }
+        val inTheTable = SchemaPolicy.nameInBronze(source.schema.renames, watermark.column.value)
         inBronze(inTheTable) match {
           case None =>
             Left(
