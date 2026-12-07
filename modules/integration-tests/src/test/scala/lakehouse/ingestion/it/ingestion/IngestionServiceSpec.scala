@@ -15,7 +15,7 @@ import scala.util.Using
 
 import io.circe.Json
 import io.delta.tables.DeltaTable
-import lakehouse.ingestion.core.config.Source
+import lakehouse.ingestion.core.config.{ConnectorKind, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.files.FilePlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
@@ -24,6 +24,7 @@ import lakehouse.ingestion.engine.connector.ConnectorRegistry
 import lakehouse.ingestion.engine.control._
 import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
+import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.connector.AConnectorOfItsOwnSpec.CountingConnector
@@ -655,6 +656,42 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     ingested(launch(orders)).batch shouldBe batchId(orders, 2)
     batchOf(batchId(orders, 2)).target shouldBe Some(bronze(orders).uri)
     assertLedger(orders)
+  }
+
+  test("a batch planned for another table and not written there is given up, as its refusal says") {
+    val id = newSourceId().value
+    val orders = fileSource(id = id)
+    drop(orders, "a.csv", "id\n1\n")
+    val first = batchId(orders, 1)
+    dies(orders, FaultPoint.AfterPlan)
+    val moved = fileSource(id = id, table = Some(s"bronze/moved/${id.replace('.', '/')}"))
+
+    // Refused, with the table of before and the action that gives up a batch whose rows are
+    // not in the table that it was planned for, which asks that table.
+    launch(moved) match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include("Give the source the table that it had")
+        message should include(
+          s"Or, where the rows of the batch are not in ${bronze(orders).uri}, give it up and " +
+            "run the source again, each with the --profile and the --sources of this command: " +
+            s"abandon-batch --source $id --batch 1 --reason <text>, which asks that table, and " +
+            s"then run --source $id. The batch after it is planned for the table of now"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    batchOf(first).status shouldBe BatchStatus.Planned
+
+    // As it says: given up, and the next batch is planned for the table of now.
+    val asked = OperatorRequest.of("ops.oncall", "the source moved its table").toOption.get
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+      .abandon(moved, versionOf(moved), first.seq, asked) shouldBe
+      a[OperatorActions.Outcome.Done]
+    batchOf(first).status shouldBe BatchStatus.Abandoned
+    ingested(launch(moved)).batch shouldBe batchId(moved, 2)
+    batchOf(batchId(moved, 2)).target shouldBe Some(bronze(moved).uri)
+    isThere(bronze(orders)) shouldBe false
+    assertLedger(moved)
   }
 
   test("a batch that was planned before a batch said its table is finished where the source says") {
