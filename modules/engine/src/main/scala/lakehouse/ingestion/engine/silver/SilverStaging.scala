@@ -96,7 +96,10 @@ final class SilverStaging(
     }
   }
 
-  /** What a run before this one staged of a batch, if it is still what the table has. */
+  /**
+   * What the table has staged of a batch, if it is still what the table has: by a run before this
+   * one, or by this run, at an attempt before this one or asked again for its rows.
+   */
   private def found(
       table: TableLocation,
       batch: BatchWrite.Batch,
@@ -122,7 +125,7 @@ final class SilverStaging(
     val by = said.flatMap(CommitMetadata.runOf).getOrElse {
       throw unusable(table, batch, "their commit does not say which run staged them")
     }
-    Staged(version, by, byThisRun = false)
+    Staged(version, by, byThisRun = by == batch.run)
   }
 
   /**
@@ -307,7 +310,8 @@ object SilverStaging {
    *
    * @param version the version of the table at which its rows are
    * @param by the run that staged them
-   * @param byThisRun whether this run staged them, or found them staged
+   * @param byThisRun whether this run staged them, at this attempt or at one before it, or a run
+   *   before it did
    */
   final case class Staged(version: Long, by: RunId, byThisRun: Boolean)
 

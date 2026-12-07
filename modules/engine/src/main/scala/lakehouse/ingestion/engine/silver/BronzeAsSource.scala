@@ -308,7 +308,9 @@ final class BronzeAsSource(
             // said as it is where they are written (`failure`).
             case NonFatal(e) => throw failure(e).getOrElse(e)
           }
-        if (!staged.byThisRun)
+        // Said by the read of an attempt, and not where its rows are asked for again, as for
+        // the keys of the last snapshot of a full load (`lastSnapshot`).
+        if (anew && !staged.byThisRun)
           log.info(
             s"${read.id} is finished with the rows that the run ${staged.by} staged at " +
               s"${where.table.uri}, at its version ${staged.version}: nothing of Bronze is " +

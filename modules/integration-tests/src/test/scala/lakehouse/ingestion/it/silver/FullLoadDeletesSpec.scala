@@ -1,10 +1,17 @@
 package lakehouse.ingestion.it.silver
 
+import java.net.URI
+import java.nio.file.{Files, Path => LocalPath, Paths}
 import java.sql.Timestamp
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.Using
+
+import io.delta.exceptions.ConcurrentAppendException
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, TableLocation}
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.{FaultPoint, IngestionService}
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
@@ -31,6 +38,11 @@ import org.scalatest.matchers.should.Matchers
  *
  * The run warns where a snapshot marks more than half of the rows that Silver has of the source
  * as there: what a table that was emptied by mistake looks like.
+ *
+ * The keys of the last snapshot are asked of the rows of the batch when it is written, after its
+ * read: of what its read made, whichever way it keeps them (ADR-0029), and Bronze is read once
+ * for a batch, by its read. A run that finishes a batch whose rows another run staged says which
+ * run did, once.
  */
 final class FullLoadDeletesSpec
     extends AnyFunSuite
@@ -162,27 +174,161 @@ final class FullLoadDeletesSpec
     assertLedger(emptied)
   }
 
-  test("a batch of a full load kept on the disks of its run makes its rows once for its write") {
-    table("whole_once", (1, "a"), (2, "b"), (3, "c"))
-    val source = whole("whole_once")
-    snapshot(source)
-    sql("DELETE FROM whole_once WHERE id = 2")
-    val second = snapshot(source)
+  // ---------------------------------------------------------------------------------------------
+  // Bronze read once for a batch, whichever way it keeps its rows (ADR-0029)
+  // ---------------------------------------------------------------------------------------------
 
-    val (_, logged) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
-      ingested(toSilver(source))
-    )
+  // From how many rows the batches of a case stage them: as a profile that says nothing has it,
+  // so that the batches of a few rows of the suite keep them on the disks of their run, unless
+  // the case says otherwise.
+  private var from = Profile.Silver.Default
+  override protected def stagesFrom: Profile.Silver = from
 
-    // A batch of a few rows, which stages none. The keys of its last snapshot are asked of its
-    // rows when it is written, after its read: of the copy that its read made, and not of
-    // Bronze a second time.
-    SilverPlan.keepsOf(batch(source, 1).plan) shouldBe Right(SilverPlan.Keeps.Local)
-    logged.map(_.message).count(_.contains("on the disks of its run")) shouldBe 1
-    silverOf(source) shouldBe Seq(
-      (1, "a", second, false),
-      (2, "b", second, true),
-      (3, "c", second, false)
+  /** Under a profile that stages its rows from so many. */
+  private def staging[T](from: Profile.Silver)(body: => T): T = {
+    val before = this.from
+    this.from = from
+    try body
+    finally this.from = before
+  }
+
+  private val EveryBatch = Profile.Silver(stagingFromRows = 0L)
+
+  /**
+   * Takes the files of the rows of a table away, and gives back what puts them back: its log
+   * stays, and says what each of its versions has, and no row of it can be read.
+   */
+  private def rowsAway(table: TableLocation): () => Unit = {
+    val root = Paths.get(URI.create(table.uri))
+    val aside = Files.createTempDirectory(workDir, "rows-away")
+    val files = Using.resource(Files.walk(root)) {
+      _.iterator.asScala
+        .filter(Files.isRegularFile(_))
+        .filterNot(root.relativize(_).startsWith("_delta_log"))
+        .toVector
+    }
+    files should not be empty
+    def away(file: LocalPath): LocalPath = aside.resolve(root.relativize(file).toString)
+    files.foreach { file =>
+      Files.createDirectories(away(file).getParent)
+      Files.move(file, away(file))
+    }
+    () => files.foreach(file => Files.move(away(file), file): Unit)
+  }
+
+  private def finishedWithStaged(logged: Seq[CapturedLogs.Logged]): Seq[String] =
+    logged.map(_.message).filter(_.contains("is finished with the rows that the run"))
+
+  for (
+    (way, by, keeps) <- Seq(
+      ("on the disks of its run", Profile.Silver.Default, SilverPlan.Keeps.Local),
+      ("in its staging", EveryBatch, SilverPlan.Keeps.Staged)
     )
+  )
+    test(s"a batch of a full load that keeps its rows $way reads Bronze once, in its read") {
+      val name = s"whole_once_${keeps.toString.toLowerCase}"
+      table(name, (1, "a"), (2, "b"), (3, "c"))
+      val source = whole(name)
+      snapshot(source)
+      sql(s"DELETE FROM $name WHERE id = 2")
+      val second = snapshot(source)
+
+      // From the counts of its read to the commit of its rows, Bronze has no file of a row. The
+      // keys of its last snapshot are asked of its rows when it is written, after its read: of
+      // what its read made, on the disks of its run or in its staging, and not of Bronze a
+      // second time, which would fail.
+      var back = Option.empty[() => Unit]
+      var away = 0
+      val hooks: FaultHooks = (point, _) =>
+        point match {
+          case FaultPoint.AfterCounts =>
+            back = Some(rowsAway(bronze(source)))
+            away += 1
+          case FaultPoint.AfterSilverCommit =>
+            back.foreach(_())
+            back = None
+          case _ => ()
+        }
+      val (_, logged) =
+        try
+          staging(by)(
+            CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
+              ingested(toSilver(source, hooks = hooks))
+            )
+          )
+        finally back.foreach(_())
+
+      // One attempt, whose rows were away until they were in Silver.
+      (away, back) shouldBe ((1, None))
+      SilverPlan.keepsOf(batch(source, 1).plan) shouldBe Right(keeps)
+      logged.map(_.message).count(_.contains("on the disks of its run")) shouldBe
+        (if (keeps == SilverPlan.Keeps.Local) 1 else 0)
+      // The run that staged them says nothing of who did, when it asks for them again.
+      finishedWithStaged(logged) shouldBe empty
+      silverOf(source) shouldBe Seq(
+        (1, "a", second, false),
+        (2, "b", second, true),
+        (3, "c", second, false)
+      )
+      assertLedger(source)
+    }
+
+  test(
+    "a staged batch of a full load says which run staged its rows where another finishes it, once"
+  ) {
+    staging(EveryBatch) {
+      table("whole_said", (1, "a"), (2, "b"), (3, "c"))
+      val source = whole("whole_said")
+      snapshot(source)
+      sql("DELETE FROM whole_said WHERE id = 2")
+      val second = snapshot(source)
+
+      // A conflict of Delta, thrown once after the rows are staged: the run tries again, and
+      // its next attempt finds them staged, by itself, which is nothing to say.
+      var thrown = false
+      val conflicting = hookAt(FaultPoint.AfterCounts) { _ =>
+        if (!thrown) {
+          thrown = true
+          throw new ConcurrentAppendException("files were added to the table by another writer")
+        }
+      }
+      val tries =
+        Profile.Retries(budget = 30.seconds, firstBackoff = 200.millis, maxBackoff = 1.second)
+      val (done, retried) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
+        ingested(toSilver(source, hooks = conflicting, tries = tries))
+      )
+
+      thrown shouldBe true
+      runOf(done.run).counts.writeConflicts shouldBe Some(1)
+      finishedWithStaged(retried) shouldBe empty
+      silverOf(source) shouldBe Seq(
+        (1, "a", second, false),
+        (2, "b", second, true),
+        (3, "c", second, false)
+      )
+
+      // A range whose run dies once its rows are staged: the run that finishes it says which
+      // run staged them, once, and not again when the keys of its last snapshot are asked for.
+      sql("DELETE FROM whole_said WHERE id = 3")
+      val third = snapshot(source)
+      dies(source, FaultPoint.AfterCounts)
+      val dead = batch(source, 2).plannedBy
+      val (_, finished) = CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(
+        ingested(toSilver(source))
+      )
+
+      val said = finishedWithStaged(finished)
+      said should have size 1
+      said.head should startWith(
+        s"${batch(source, 2).id} is finished with the rows that the run $dead staged at "
+      )
+      silverOf(source) shouldBe Seq(
+        (1, "a", third, false),
+        (2, "b", second, true),
+        (3, "c", third, true)
+      )
+      assertLedger(source)
+    }
   }
 
   test("a range marks the rows that its last snapshot does not have, as the merge reads them") {
