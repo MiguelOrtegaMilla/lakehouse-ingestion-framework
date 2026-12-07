@@ -86,8 +86,8 @@ final class OperatorActions(
    * of it that stopped before its commit left, are deleted with it, and not when a run of the
    * source comes next, which may be long after. An action that stops between the two leaves the
    * batch planned with nothing staged, which no run finishes, and which the action, asked again,
-   * gives up; one that lost its lease there says so, and what it deleted, in place of saying
-   * that nothing was changed.
+   * gives up. One that fails after it deleted something, by its lease lost or for any other
+   * reason, says what it deleted, in place of saying that nothing was changed.
    *
    * @param config the configuration that the run is recorded with. It is not compared with the
    *   one that the batch was planned under: giving up a batch planned under another is what the
@@ -113,8 +113,8 @@ final class OperatorActions(
     // What runs next on the sequence: it commits a batch that its table has, or plans anew.
     val next = backfill.fold(nextRunOf(layer))(id => s"the next run of the backfill $id")
     // What the action deleted before the transaction that gives the batch up, at any of its
-    // attempts: said where it ends with its lease lost, in place of that nothing was changed.
-    val deleted = new AtomicReference[Option[String]](None)
+    // attempts: said however it then fails, in place of that nothing was changed.
+    val deleted = new AtomicReference[Option[Deleted]](None)
     held(start, config, () => deleted.get) { (leased, retried) =>
       val missing =
         backfill.filter(id => database.run(Backfills.find(_, source.id, start.layer, id)).isEmpty)
@@ -143,7 +143,7 @@ final class OperatorActions(
       seq: BatchSeq,
       request: OperatorRequest,
       next: String,
-      deleted: AtomicReference[Option[String]]
+      deleted: AtomicReference[Option[Deleted]]
   ): Outcome = {
     val start = leased.start
     leased.planned() match {
@@ -202,10 +202,12 @@ final class OperatorActions(
                 )
                 deleted.set(
                   Some(
-                    s"What the staging of the source at ${staging.uri} held was deleted, and " +
-                      s"the batch ${planned.id} was not given up: it is planned still. Give it " +
-                      s"up again (abandon-batch --source ${source.id} --batch ${planned.id.seq} " +
-                      "--reason <text> --layer silver)"
+                    Deleted(
+                      s"What the staging of the source at ${staging.uri} held was deleted",
+                      s"the batch ${planned.id} was not given up: it is planned still. Give " +
+                        s"it up again (abandon-batch --source ${source.id} --batch " +
+                        s"${planned.id.seq} --reason <text> --layer silver)"
+                    )
                   )
                 )
               }
@@ -224,7 +226,7 @@ final class OperatorActions(
                 )
               log.info(done)
               Outcome.Done(start.id, done)
-            } else lost(start, LeaseLoss.TakenOver, deleted.get)
+            } else lost(start, LeaseLoss.TakenOver, deleted.get.map(_.notDone))
         }
     }
   }
@@ -277,7 +279,8 @@ final class OperatorActions(
    * The staging of the source is swept, wherever its directory is there, under the lease of the
    * action and before the state is reset (`SilverStaging.swept`): what a batch that is no longer
    * planned left there, and the files that a write that stopped before its commit left, are
-   * deleted, so that a source that is reset and not run again keeps nothing there.
+   * deleted, so that a source that is reset and not run again keeps nothing there. One that
+   * fails after it deleted something, whatever it fails for, says what it deleted.
    */
   def resetSilver(source: Source, config: ConfigVersion, request: OperatorRequest): Outcome = {
     val start = starting(source, config, RunKind.Reset, request, Layer.Silver)
@@ -324,8 +327,8 @@ final class OperatorActions(
       watermark: SourceState => Either[String, Option[Json]]
   )(said: (SourceState, Option[Json], Seq[BreakingChange]) => (String, Seq[String])): Outcome = {
     // What the action deleted before the transaction that resets the state, at any of its
-    // attempts: said where it ends with its lease lost, in place of that nothing was changed.
-    val deleted = new AtomicReference[Option[String]](None)
+    // attempts: said however it then fails, in place of that nothing was changed.
+    val deleted = new AtomicReference[Option[Deleted]](None)
     held(start, config, () => deleted.get) { (leased, retried) =>
       leased.planned() match {
         case Some(planned) =>
@@ -374,9 +377,11 @@ final class OperatorActions(
                       )
                       deleted.set(
                         Some(
-                          s"What the staging of the source at ${staging.uri} held, of no batch " +
-                            s"that is planned, was deleted, and the state of ${start.txnAppId} " +
-                            "was not reset: ask again"
+                          Deleted(
+                            s"What the staging of the source at ${staging.uri} held, of no " +
+                              "batch that is planned, was deleted",
+                            s"the state of ${start.txnAppId} was not reset: ask again"
+                          )
                         )
                       )
                     }
@@ -396,7 +401,7 @@ final class OperatorActions(
                     log.info(done)
                     warnings.foreach(warning => log.warn(warning))
                     Outcome.Done(start.id, done, warnings)
-                  } else lost(start, LeaseLoss.TakenOver, deleted.get)
+                  } else lost(start, LeaseLoss.TakenOver, deleted.get.map(_.notDone))
               }
           }
       }
@@ -497,13 +502,13 @@ final class OperatorActions(
    * A failure that nothing knows the class of ends the run as `internal`, with its lease given
    * up (ADR-0022 §3); a fatal error of the JVM is let through, with the lease left to run out.
    *
-   * @param changed what the action changed before the transaction that ends it, by the time it
-   *   is asked: said by an action that lost its lease, in place of that nothing was changed
+   * @param deleted what the action deleted before the transaction that ends it, by the time it
+   *   is asked: said by an action that fails after it, whatever it fails for (ADR-0029 §7)
    */
   private def held(
       start: RunStart,
       config: ConfigVersion,
-      changed: () => Option[String]
+      deleted: () => Option[Deleted]
   )(
       body: (LeasedRun, RunRetries) => Outcome
   ): Outcome = {
@@ -520,17 +525,18 @@ final class OperatorActions(
             }
           }
         catch {
-          case gone: LeaseLostException => stopped(leased, gone.loss, retried, changed())
+          case gone: LeaseLostException =>
+            stopped(leased, gone.loss, retried, deleted().map(_.notDone))
           case NonFatal(_) if leased.lost.nonEmpty =>
-            stopped(leased, leased.lost.get, retried, changed())
+            stopped(leased, leased.lost.get, retried, deleted().map(_.notDone))
           // The transaction that ends the action gave no answer, and it could not learn within
           // its budget whether it was committed (ADR-0022 §6).
           case failure @ Failures.Known(classed)
               if leased.ending && RunRetries.mayPass(classed.failure) =>
-            unsettled(leased, classed, failure)
+            unsettled(leased, classed, failure, deleted().map(_.beforeItsEnd))
           // One that says its class, or one that the classifier knows.
           case Failures.Known(classed) =>
-            fail(leased, classed.failure, classed.getMessage, retried, changed())
+            fail(leased, classed.failure, classed.getMessage, retried, deleted().map(_.notDone))
           // What nothing classified: a mistake of the application (ADR-0022 §3).
           case NonFatal(unclassified) =>
             log.error(
@@ -543,7 +549,7 @@ final class OperatorActions(
               FailureClass.Internal,
               Failures.unclassified(unclassified),
               retried,
-              changed()
+              deleted().map(_.notDone)
             )
           case fatal: Throwable =>
             // A fatal error of the JVM: the lease runs out, as that of a process that died.
@@ -585,17 +591,20 @@ final class OperatorActions(
    * committed (ADR-0022 §6): what it did, or did not, is in the control plane, which is told
    * nothing more. Its row is `RUNNING`, with its lease running out, or ended. It may pass: asked
    * again, it is refused for what is done, or does it.
+   *
+   * @param deleted what it deleted before that transaction, if anything
    */
   private def unsettled(
       leased: LeasedRun,
       classed: RunFailedException,
-      failure: Throwable
+      failure: Throwable,
+      deleted: Option[String]
   ): Outcome = {
     val start = leased.start
     leased.close()
     val message = s"the run ${start.id} could not learn whether the transaction that ends it " +
       s"was committed: ${classed.getMessage}. What happened is in the control plane: its run " +
-      "is either ended, or running with its lease running out"
+      "is either ended, or running with its lease running out" + deleted.fold("")(". " + _)
     log.error(message, failure)
     Outcome.Failed(start.id, classed.failure, message)
   }
@@ -608,16 +617,17 @@ final class OperatorActions(
    * Ends the run as failed, with its lease given up, and says so. A control plane that has the
    * run ended already ended it for a run that took the lease over: the action lost its lease.
    *
-   * @param changed what the action changed before, said if it lost its lease
+   * @param changed what the action changed before, said whatever it failed for (ADR-0029 §7)
    */
   private def fail(
       leased: LeasedRun,
       failure: FailureClass,
-      message: String,
+      why: String,
       retried: RunRetries,
       changed: Option[String] = None
   ): Outcome = {
     val start = leased.start
+    val message = why + changed.fold("")(". " + _)
     val told =
       try Right(leased.finish(RunEnd.Failed(failure, message, retried.into(RunCounts.Nothing))))
       catch { case NonFatal(untold) => Left(untold) }
@@ -675,6 +685,23 @@ final class OperatorActions(
 object OperatorActions {
 
   private val log = LoggerFactory.getLogger(classOf[OperatorActions])
+
+  /**
+   * What an action deleted before the transaction that ends it, said however it then fails
+   * (ADR-0029 §7): by its lease lost, or by any other failure.
+   *
+   * @param what what was deleted, a sentence
+   * @param undone what the action did not do, and the way on: where that transaction is known
+   *   not to be committed
+   */
+  final private case class Deleted(what: String, undone: String) {
+
+    /** Where the transaction that ends the action was not committed. */
+    def notDone: String = s"$what, and $undone"
+
+    /** Where it is not known whether it was. */
+    def beforeItsEnd: String = s"$what before that transaction"
+  }
 
   /** What a reset does to the watermark of a source (ADR-0021 §3). */
   sealed trait WatermarkReset
