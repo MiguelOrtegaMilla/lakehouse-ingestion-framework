@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine
 
 import lakehouse.ingestion.core.control.PlannedBatch
+import org.apache.spark.sql.DataFrame
 
 /**
  * A point of the protocol of a run (ADR-0005 §3) where a test makes the run stop or fail, or
@@ -100,6 +101,14 @@ trait FaultHooks {
    * dies after its counts leaves. A write gets here at each of its attempts.
    */
   def afterShape(batch: PlannedBatch): Unit = ()
+
+  /**
+   * Where a test changes the rows that a write of `batch` is given, after the run counted them,
+   * as a mistake of the engine would: the commit of the write is then held to the count of the
+   * run, and refused (ADR-0032). It is no point of the protocol of a run. A write gets here at
+   * each of its attempts. Outside tests: the rows as they are.
+   */
+  def given(batch: PlannedBatch, rows: DataFrame): DataFrame = rows
 }
 
 object FaultHooks {

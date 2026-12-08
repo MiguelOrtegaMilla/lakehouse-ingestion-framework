@@ -241,7 +241,7 @@ final class BronzeAsSource(
         // The read of an attempt at the batch: its rows are made for it, whatever an attempt
         // before this one kept of them.
         val rows = rowsOf(plan, planned, context.spark, context.batch, anew = true)
-        kept(SilverChanges.from(rows, of.id))
+        kept(SilverChanges.from(rows, of.id), planned, plan)
     }
   }
 
@@ -611,12 +611,50 @@ final class BronzeAsSource(
       case _: SilverPlan.Reconcile => None
     }
 
-  private def kept(changes: SilverChanges): ReadResult.Kept =
+  /**
+   * @param planned the plan of the batch, whose document says how many rows of the source in
+   *   Bronze the log of the table has for it (ADR-0032 §1), which its read is held to
+   */
+  private def kept(changes: SilverChanges, planned: SilverPlan, plan: Json): ReadResult.Kept =
     ReadResult.Kept(
       rows = changes.changes,
       unparsed = Some(asRecords(changes.setApart)),
-      counts = Some(() => counted(changes.counts))
+      counts = Some(() => heldToItsPlan(counted(changes.counts), planned, plan))
     )
+
+  /**
+   * What a batch read of Bronze, held to what the log of the table said of it when it was
+   * planned (ADR-0032 §1): the rows of the source that the commits of a range added, exactly;
+   * those that the table has at the version of a rebuild, at the most, as the files of a table
+   * of several sources with no statistics of the column of the source count whole (§20). A read
+   * that has others is a mistake of the application, found before anything of the batch is
+   * written. A plan that says no count, which the log did not say, holds it to nothing.
+   *
+   * @throws RunFailedException internal, for a read that has other rows
+   */
+  private def heldToItsPlan(
+      read: ReadResult.Counted,
+      planned: SilverPlan,
+      plan: Json
+  ): ReadResult.Counted = {
+    val said = SilverPlan.bronzeRowsOf(plan).toOption.flatten
+    val (agrees, what) = planned match {
+      case range: SilverPlan.Range =>
+        (said.forall(_ == read.read), s"the versions ${range.from + 1} to ${range.to}")
+      case rebuild: SilverPlan.Rebuild =>
+        (said.forall(_ >= read.read), s"the table at its version ${rebuild.to}, at the most,")
+      case _: SilverPlan.Reconcile => (true, "")
+    }
+    if (!agrees)
+      throw RunFailedException.internal(
+        s"the batch of $sequence read ${read.read} rows of ${of.id} of its table of Bronze at " +
+          s"${bronze.uri}, and the log of the table says that $what have ${said.getOrElse(0L)}: " +
+          "nothing of the batch was written, and it stays planned: the next run reads it " +
+          "again, and meets the same difference until the application is mended or the batch " +
+          "is given up (abandon-batch --layer silver) (ADR-0032)"
+      )
+    read
+  }
 
   /**
    * The changes of a range, as Delta reads them, where it reads them as the batch is run: the

@@ -72,11 +72,12 @@ final class SilverWriter(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
-    afterShape: () => Unit = () => ()
+    afterShape: () => Unit = () => (),
+    held: BatchWrite.Held = BatchWrite.Held.Nothing
 ) {
   import SilverWriter._
 
-  private val writes = new BatchWrite(lake, tables, context, afterShape)
+  private val writes = new BatchWrite(lake, tables, context, afterShape, held)
 
   /**
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns

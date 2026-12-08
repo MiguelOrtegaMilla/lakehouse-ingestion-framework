@@ -44,7 +44,9 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.functions.udf
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.util.LongAccumulator
 import org.slf4j.LoggerFactory
 
 /**
@@ -1198,9 +1200,20 @@ final class IngestionService(
       hooks.at(FaultPoint.AfterCounts, batch)
 
       val data =
-        // The one pass over the rows. Nothing was counted, so the commit is held to nothing.
-        if (some) Some(writeOf(batch, counted = None)(sequence.write(rowsOf(batch, readAt, read))))
-        else ofNoRows(batch, readAt, read)
+        // The one pass over the rows, which counts them as it reads them, for the commit to be
+        // held to (ADR-0032 §3): whole when the job of the write ends, and counted again from
+        // nothing at each attempt of the write, once its rows are shaped.
+        if (some) {
+          val counter = spark.sparkContext.longAccumulator(s"the rows of ${batch.id} as read")
+          val counted = rowsOf(
+            batch,
+            readAt,
+            read.copy(rows = countedInto(read.rows, counter)),
+            LayerSequence.Counted.AsWritten(() => counter.sum),
+            () => counter.reset()
+          )
+          Some(writeOf(batch, counted = None)(sequence.write(counted)))
+        } else ofNoRows(batch, readAt, read)
 
       // Rows of such a source are never records to parse: none of them is rejected.
       val known = RunCounts(rowsRejected = Some(0L), bytesRead = progress.bytes)
@@ -1340,7 +1353,11 @@ final class IngestionService(
         leased.verify()
         val written = this.written(quarantine, batch, counted = Some(unparsed)) {
           overItsRows {
-            new QuarantineWriter(confinement, tables, commits)
+            // Held to the records that the run set apart (ADR-0032 §3).
+            val held = BatchWrite.Held(
+              Some(CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, unparsed))
+            )
+            new QuarantineWriter(confinement, tables, commits, held)
               .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
           }
         }
@@ -1353,7 +1370,11 @@ final class IngestionService(
       else {
         val data =
           if (rows > 0)
-            Some(writeOf(batch, counted = Some(rows))(sequence.write(rowsOf(batch, readAt, read))))
+            Some(
+              writeOf(batch, counted = Some(rows))(
+                sequence.write(rowsOf(batch, readAt, read, LayerSequence.Counted.Before(rows)))
+              )
+            )
           else ofNoRows(batch, readAt, read)
         // The rows are in their table: what the sequence kept of them while it wrote is let
         // go, under the lease, before the batch is committed. A run that dies from here on
@@ -1400,7 +1421,9 @@ final class IngestionService(
       Option
         .when(sequence.writesNoRows(batch.plan)) {
           leased.verify()
-          overItsRows(sequence.writeNoRows(rowsOf(batch, readAt, read))).map { result =>
+          overItsRows(
+            sequence.writeNoRows(rowsOf(batch, readAt, read, LayerSequence.Counted.Before(0L)))
+          ).map { result =>
             val done = this.written(table, batch, counted = Some(0L))(result)
             hooks.at(sequence.afterItsCommit, batch)
             done
@@ -1408,8 +1431,20 @@ final class IngestionService(
         }
         .flatten
 
-    /** The rows of a batch as the write of its sequence is given them, with what it writes by. */
-    private def rowsOf(batch: PlannedBatch, readAt: Instant, read: ReadResult): LayerSequence.Rows =
+    /**
+     * The rows of a batch as the write of its sequence is given them, with what it writes by.
+     *
+     * @param counted what the run counted of them, which the commit of the write is held to
+     * @param afterShape what the run does once the rows of an attempt of the write are shaped,
+     *   before what a test does there: a count of rows as they are written starts again
+     */
+    private def rowsOf(
+        batch: PlannedBatch,
+        readAt: Instant,
+        read: ReadResult,
+        counted: LayerSequence.Counted,
+        afterShape: () => Unit = () => ()
+    ): LayerSequence.Rows =
       LayerSequence.Rows(
         table,
         start.id,
@@ -1419,7 +1454,9 @@ final class IngestionService(
         confinement,
         tables,
         commits,
-        () => hooks.afterShape(batch)
+        () => { afterShape(); hooks.afterShape(batch) },
+        counted,
+        rows => hooks.given(batch, rows)
       )
 
     /**
@@ -1456,14 +1493,8 @@ final class IngestionService(
                   "many rows it wrote, and what the run wrote there is recorded as not known. " +
                   s"A session of the engine has Delta say it (${DeltaTableTransactions.RowsWritten})"
               )
-            case Some(said) =>
-              counted.filter(_ != said).foreach { before =>
-                log.warn(
-                  s"the run counted $before rows of ${batch.id} before it wrote them to " +
-                    s"${to.uri}, and the commit at version $version says that $said were " +
-                    "written. The batch goes on, with both counts as they were made"
-                )
-              }
+            // The commit was held to what the run counted, where it counted (ADR-0032).
+            case Some(_) => ()
           }
           Written(
             Some(version),
@@ -1818,6 +1849,17 @@ object IngestionService {
 
     /** The run failed, with the class that says what to do next (3, 4 or 5). */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome
+  }
+
+  /**
+   * The rows of a read, each counted into `counter` as the job that reads them reaches it: by a
+   * function of no column, which the plan keeps where it is since it is not deterministic, and
+   * which is no predicate of the read (`SparkJdbcContractSpec`). Spark applies what a task of an
+   * action counts once, and not for a task that failed (ADR-0032 §3).
+   */
+  private def countedInto(rows: DataFrame, counter: LongAccumulator): DataFrame = {
+    val counting = udf { () => counter.add(1L); true }.asNondeterministic()
+    rows.where(counting())
   }
 
   /** What a run that had nothing to do counted: nothing, which it knows. */

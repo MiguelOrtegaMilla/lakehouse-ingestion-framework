@@ -21,11 +21,11 @@ import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
-import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.it.support.CapturedLogs
-import lakehouse.ingestion.logstore.CommitContext
+import lakehouse.ingestion.logstore.{CommitContext, CountNotExpectedException}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
@@ -193,6 +193,29 @@ final class QuarantineWriterSpec
     read(quarantineOf(source)).select("raw_record", "run_id").collect().toSeq shouldBe
       Seq(Row("3", first.run.toString))
     versionOf(quarantineOf(source).uri) shouldBe 0L
+  }
+
+  test("the records of a batch are held to as many as its run set apart (ADR-0032)") {
+    val source = newSource()
+    val first = batch(source, 1)
+    val records = unparsed("returns/a.csv" -> "3", "returns/a.csv" -> "4")
+    def heldTo(count: Long): QuarantineWriter =
+      new QuarantineWriter(
+        lake,
+        delta,
+        CommitContext.forRun(first.run.uuid),
+        BatchWrite.Held(Some(CommitContext.Expected.exactly("numOutputRows", count)))
+      )
+
+    val refused = intercept[Exception](heldTo(3L).write(quarantineOf(source), first, records))
+    Iterator
+      .iterate[Throwable](refused)(_.getCause)
+      .takeWhile(_ != null)
+      .collectFirst { case e: CountNotExpectedException => e.said } shouldBe Some(Right(2L))
+    DeltaLog.forTable(spark, quarantineOf(source).uri).update().version shouldBe -1L
+
+    heldTo(2L).write(quarantineOf(source), first, records) shouldBe
+      Written(0, conflicts = 0, rows = Some(2))
   }
 
   test("a text is kept whatever it holds: no value of it is read as anything") {

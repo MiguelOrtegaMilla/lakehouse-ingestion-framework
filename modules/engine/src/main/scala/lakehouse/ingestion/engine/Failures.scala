@@ -19,6 +19,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{
   CommitMissingException,
   CommitPublicationPendingException,
+  CountNotExpectedException,
   RegistrationChangedException,
   StaleRegistrationException,
   TableChangedSinceBaseException,
@@ -136,6 +137,19 @@ object Failures {
           RunFailedException.conflict(
             "another writer changed the schema or the protocol of a table after a write of the " +
               s"run was shaped against it: ${firstLine(cause.getMessage)}",
+            error
+          )
+        )
+      // Two counts of a batch that are to agree do not (ADR-0032): a mistake of the application,
+      // which running again does not mend, and which nothing of the batch reached its table by.
+      case _: CountNotExpectedException =>
+        Some(
+          RunFailedException.internal(
+            s"a commit of the run does not say what the run counted of its batch: " +
+              s"${firstLine(cause.getMessage).stripSuffix(".")}. Nothing of it was committed, " +
+              "and the batch stays planned: the next run reads it again, and meets the same " +
+              "difference until the application is mended or the batch is given up " +
+              "(abandon-batch) (ADR-0032)",
             error
           )
         )

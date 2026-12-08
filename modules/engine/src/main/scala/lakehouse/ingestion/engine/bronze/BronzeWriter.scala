@@ -84,11 +84,12 @@ final class BronzeWriter(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
-    afterShape: () => Unit = () => ()
+    afterShape: () => Unit = () => (),
+    held: BatchWrite.Held = BatchWrite.Held.Nothing
 ) {
   import BronzeWriter._
 
-  private val writes = new BatchWrite(lake, tables, context, afterShape)
+  private val writes = new BatchWrite(lake, tables, context, afterShape, held)
 
   /**
    * @param rows what was read for the batch: the columns of the source, and those of the

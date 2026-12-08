@@ -17,6 +17,7 @@ import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -278,6 +279,30 @@ final class JdbcIngestionSpec
       (4, "d", 2L)
     )
     assertLedger(items)
+  }
+
+  test("a batch whose commit says fewer rows than its run read of the source reaches no table") {
+    asOwner { c =>
+      execute(c, "CREATE TABLE parts (id int NOT NULL, name text)")
+      execute(c, "INSERT INTO parts VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    }
+    val parts = tableSource("public.parts")
+
+    // The run counts the rows of the source as its write reads them, and a test loses one
+    // between the two (ADR-0032).
+    val failed = launch(parts, reading(CountsHeldSpec.LosesARow)) match {
+      case failed: Outcome.Failed => failed
+      case other => fail(s"the run did not fail: $other")
+    }
+    failed.failure shouldBe FailureClass.Internal
+    failed.message should include("expected the count numOutputRows 3, and it says 2")
+    // No commit: what the write wrote of its files is no table.
+    DeltaLog.forTable(spark, bronze(parts).uri).update().version shouldBe -1L
+    batchesOf(parts) shouldBe Seq((1L, "PLANNED"))
+
+    // Mended, the batch is read again and written whole.
+    ingested(launch(parts, reading()))
+    snapshots(parts).map(_._1) shouldBe Seq(1, 2, 3)
   }
 
   test("a table with no rows writes nothing, and its batch is committed") {

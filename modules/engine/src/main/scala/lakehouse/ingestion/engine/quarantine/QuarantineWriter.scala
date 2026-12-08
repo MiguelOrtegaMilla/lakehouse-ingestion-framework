@@ -52,9 +52,14 @@ final case class QuarantineBatch(run: RunId, source: SourceId, id: BatchId, quar
  * @param tables what is asked of a table about its batches, before the write and after it
  * @param context the context of the run that every batch given here is written by
  */
-final class QuarantineWriter(lake: Lake, tables: DeltaTableTransactions, context: CommitContext) {
+final class QuarantineWriter(
+    lake: Lake,
+    tables: DeltaTableTransactions,
+    context: CommitContext,
+    held: BatchWrite.Held = BatchWrite.Held.Nothing
+) {
 
-  private val writes = new BatchWrite(lake, tables, context)
+  private val writes = new BatchWrite(lake, tables, context, held = held)
 
   /**
    * @param unparsed the records that a read set apart (`ReadResult.unparsed`): the file of
