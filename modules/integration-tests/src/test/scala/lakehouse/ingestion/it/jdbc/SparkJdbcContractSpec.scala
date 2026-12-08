@@ -21,7 +21,7 @@ import org.apache.spark.sql.execution.ui.{
   SparkListenerSQLExecutionEnd,
   SparkListenerSQLExecutionStart
 }
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.types._
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
@@ -459,6 +459,29 @@ final class SparkJdbcContractSpec
     // And the execution of the scan ended before the commit was made.
     eventually(ended.asScala.map(_._1).toSeq should contain(scans.head._1))
     ended.asScala.toMap.apply(scans.head._1) should be <= commit.timestamp.getTime
+  }
+
+  test("an accumulator over the rows of a read written to Delta counts them as its commit does") {
+    val path = tablePath("counted-read")
+    val given = spark.sparkContext.longAccumulator("rows of the read")
+    val counted = udf { () => given.add(1L); true }.asNondeterministic()
+    val since = logMark()
+    jdbc("many", "fetchsize" -> "3")
+      .where(counted())
+      .write
+      .format("delta")
+      .mode("append")
+      .save(path)
+
+    given.sum shouldBe 10L
+    val commit = DeltaLog.forTable(spark, path).getChanges(0L).toSeq.flatMap(_._2).collectFirst {
+      case c: CommitInfo => c
+    }
+    commit.flatMap(_.operationMetrics).flatMap(_.get("numOutputRows")) shouldBe Some("10")
+    // The count is no predicate of the read: the source is read as before, through one cursor.
+    eventually {
+      statementsSince(since, "many").map(_.kind) shouldBe Seq(Run, Portal, Fetch, Fetch, Fetch)
+    }
   }
 
   test("a task that fails is not tried again under the local master of a run: its job fails") {
