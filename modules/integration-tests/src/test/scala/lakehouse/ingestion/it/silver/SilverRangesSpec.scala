@@ -285,6 +285,30 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
     givenUpPastItsLog(range = false, SilverPlan.Keeps.Local)
   }
 
+  test("a sequence behind Bronze by more than it keeps the files of a version for is rebuilt") {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    val second = toBronze(source, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+    val third = toBronze(source, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
+    // Eight days pass for the first version that Silver has not read: Delta keeps the files of
+    // a version for seven, and reads no version older than that but the last.
+    agedUpTo(source, days = 8, second)
+
+    ingested(toSilver(source))
+    planOf(source, 2) shouldBe
+      Rebuild(third, Some(first), None, Some(Unreadable.BeyondRetention))
+    silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")
+  }
+
+  test("a range planned at versions that become older than that is given up") {
+    pastItsRetention(range = true, SilverPlan.Keeps.Local)
+  }
+
+  test("and so is a rebuild planned at a version that becomes older than that") {
+    pastItsRetention(range = false, SilverPlan.Keeps.Local)
+  }
+
   test("the plan of a batch says the rows of Bronze that its run then reads") {
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")

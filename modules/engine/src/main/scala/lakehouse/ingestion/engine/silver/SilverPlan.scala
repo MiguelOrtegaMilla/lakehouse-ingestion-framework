@@ -198,8 +198,22 @@ object SilverPlan {
           lasting = false
         )
 
+    /**
+     * A version that the batch reads is older than what the table keeps the files of a version
+     * for, and is not its last: Delta reads no such version, whether a `VACUUM` took its files or
+     * not (`BronzeRanges.keepsFilesOf`).
+     */
+    case object BeyondRetention
+        extends Unreadable(
+          "beyond_retention",
+          "a version that it reads is older than what the table keeps the files of a version " +
+            "for (delta.deletedFileRetentionDuration, seven days unless the table says " +
+            "otherwise), and Delta reads no version that old but the last of the table",
+          lasting = false
+        )
+
     val All: Seq[Unreadable] =
-      Seq(NamedColumn, ChangeDataOff, ChangeDataNotOn, TypeChanged, LogCleaned)
+      Seq(NamedColumn, ChangeDataOff, ChangeDataNotOn, TypeChanged, LogCleaned, BeyondRetention)
 
     def of(code: String): Option[Unreadable] = All.find(_.code == code)
   }

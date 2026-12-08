@@ -413,6 +413,17 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     givenUpPastItsLog(range = false, SilverPlan.Keeps.Staged)
   }
 
+  // Nor can one planned at a version that is then older than what Bronze keeps the files of a
+  // version for: Delta no longer reads the table at that version for those.
+
+  test("a staged range planned at versions that become older than Bronze keeps files is given up") {
+    pastItsRetention(range = true, SilverPlan.Keeps.Staged)
+  }
+
+  test("and so is a staged rebuild planned at a version that becomes that old") {
+    pastItsRetention(range = false, SilverPlan.Keeps.Staged)
+  }
+
   test("a batch that an operator gives up has what it staged deleted first") {
     val strict = typed(rejected = "0.1")
     toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")

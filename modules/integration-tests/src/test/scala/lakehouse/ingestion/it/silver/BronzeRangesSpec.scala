@@ -165,6 +165,19 @@ final class BronzeRangesSpec
   private def deltaReads(of: Source, from: Long, to: Long): Boolean =
     Try(new BronzeRanges(spark).changesOf(bronze(of), from, to).collect()).isSuccess
 
+  /**
+   * Days pass for the commits of the table of Bronze of a source, up to a version: Delta takes
+   * the time of a version from the file of its commit.
+   */
+  private def agedUpTo(of: Source, days: Long, version: Long): Unit = {
+    val log = Paths.get(java.net.URI.create(bronze(of).uri)).resolve("_delta_log")
+    val then = FileTime.from(Instant.now().minus(days, ChronoUnit.DAYS))
+    (0L to version).map(v => log.resolve(f"$v%020d.json")).filter(Files.exists(_)).foreach {
+      commit => Files.setLastModifiedTime(commit, then)
+    }
+    DeltaLog.clearCache()
+  }
+
   private def warnings(logged: Seq[CapturedLogs.Logged]): Seq[String] =
     logged.filter(_.level == Level.WARN).map(_.message)
 
@@ -267,6 +280,36 @@ final class BronzeRangesSpec
     deltaReads(source, versions.head, versions.last) shouldBe false
   }
 
+  test("a range from a version older than Bronze keeps the files of a version for is rebuilt") {
+    val source = orders()
+    val versions = (1 to 4).map(n => toBronze(source, n.toLong, rows(n.toString -> s"${n}0")))
+
+    // Eight days pass for all but the last: Delta keeps the files of a version for seven, and
+    // reads no version older than that but the last of the table (DeltaVacuumContractSpec).
+    agedUpTo(source, days = 8, versions(2))
+    planned(source, cursor = versions.head) shouldBe
+      Rebuild(versions.last, Some(versions.head), None, Some(Unreadable.BeyondRetention))
+    deltaReads(source, versions.head, versions.last) shouldBe false
+    // From the last version, however old the ones before it are.
+    planned(source, cursor = versions(2)) shouldBe Range(versions(2), versions.last, None)
+    deltaReads(source, versions(2), versions.last) shouldBe true
+
+    // Six days are within the seven.
+    agedUpTo(source, days = 6, versions(2))
+    planned(source, cursor = versions.head) shouldBe Range(versions.head, versions.last, None)
+    deltaReads(source, versions.head, versions.last) shouldBe true
+
+    // And a table that keeps them for longer, as it says, has eight days read.
+    spark.sql(
+      s"ALTER TABLE delta.`${bronze(source).uri}` " +
+        s"SET TBLPROPERTIES ('$KeepsFilesFor' = 'interval 30 days')"
+    )
+    val said = head(source)
+    agedUpTo(source, days = 8, versions.last)
+    planned(source, cursor = versions.head) shouldBe Range(versions.head, said, None)
+    deltaReads(source, versions.head, said) shouldBe true
+  }
+
   test("change data that an operator set off has every batch rebuilt, and each run warns of it") {
     val source = orders()
     val first = toBronze(source, 1, rows("1" -> "10"))
@@ -332,6 +375,57 @@ final class BronzeRangesSpec
     // The next plan from the same cursor reads the table whole, and says why.
     planned(source, cursor = first) shouldBe
       Rebuild(widened, Some(first), None, Some(Unreadable.TypeChanged))
+  }
+
+  test("a range planned before its first version was that old is not read: its batch is given up") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    val second = toBronze(source, 2, rows("2" -> "20"))
+    val plan = planned(source, cursor = first)
+    plan shouldBe Range(first, second, None)
+
+    // Bronze goes on, and the batch is run eight days after the versions that it reads.
+    val third = toBronze(source, 3, rows("3" -> "30"))
+    agedUpTo(source, days = 8, second)
+    deltaReads(source, first, second) shouldBe false
+
+    val changed =
+      intercept[SourceChangedException](reader(source).read(plan.json, ReadContext(spark)))
+    changed.changed.map(_.item) shouldBe
+      Seq(s"the versions ${first + 1} to $second of ${bronze(source).uri}")
+    changed.changed.head.change shouldBe Unreadable.BeyondRetention.text
+    // What Delta refuses such a read with, were it to refuse it first, gives the batch up too.
+    BronzeRanges.refused(
+      intercept[Exception](new BronzeRanges(spark).changesOf(bronze(source), first, second))
+    ) shouldBe true
+    // The next plan from the same cursor reads the table whole, and says why.
+    planned(source, cursor = first) shouldBe
+      Rebuild(third, Some(first), None, Some(Unreadable.BeyondRetention))
+  }
+
+  test("a rebuild planned at a version that then becomes that old is not read: it is given up") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    val plan = SilverPlan.of(reader(source).plan(PlanContext(Now, None, NothingTaken)).value).value
+    plan shouldBe Rebuild(first, None, None, None)
+
+    val second = toBronze(source, 2, rows("2" -> "20"))
+    agedUpTo(source, days = 8, first)
+    val changed =
+      intercept[SourceChangedException](reader(source).read(plan.json, ReadContext(spark)))
+    changed.changed.map(_.item) shouldBe Seq(s"the version $first of ${bronze(source).uri}")
+    changed.changed.head.change shouldBe Unreadable.BeyondRetention.text
+    // As Delta refuses it; and where it does as the batch is written, which asks the table at
+    // that version for the keys and the partitioning, the run tries the batch again, whose read
+    // gives it up.
+    val refusal = intercept[Exception] {
+      spark.read.format("delta").option("versionAsOf", first).load(bronze(source).uri)
+    }
+    BronzeRanges.pastItsRetention(refusal) shouldBe true
+    reader(source).failure(refusal).value.failure shouldBe FailureClass.Conflict
+    // The next plan reads the table whole as it is.
+    SilverPlan.of(reader(source).plan(PlanContext(Now, None, NothingTaken)).value).value shouldBe
+      Rebuild(second, None, None, None)
   }
 
   test(
@@ -516,6 +610,9 @@ final class BronzeRangesSpec
 }
 
 object BronzeRangesSpec {
+
+  /** How long a table keeps the files of a version that it no longer has, as it says it. */
+  private val KeepsFilesFor = "delta.deletedFileRetentionDuration"
 
   private val NothingTaken = new FileRegistry {
     override def processed(directory: RelativePath, names: Seq[String]): Set[LandedFile] =
