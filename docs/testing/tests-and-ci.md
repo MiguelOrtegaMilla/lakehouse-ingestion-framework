@@ -50,7 +50,7 @@ sbt "integration-tests/testOnly *PostgresLogStoreEndToEndSpec"   # the operation
 sbt "delta-pg-logstore/testOnly * -- -z F14"   # the tests of one fault scenario of ADR-0004, here F14
 ```
 
-Tests that run Spark fork their own JVM with the Java 17 module options Spark needs (`project/SparkTestJvm.scala`), 1 GB of heap and UTC. `SparkJvmOptionsSpec` fails if a Spark upgrade changes those options and the build has not followed. The LogStore module's tests also run in a JVM of their own, because they use Hadoop's local file system.
+Tests that run Spark fork their own JVM with the Java 17 module options Spark needs (`project/SparkTestJvm.scala`), 1 GB of heap and UTC. `SparkJvmOptionsSpec` fails if a Spark upgrade changes those options and the build has not followed. Delta keeps every table that a JVM opened for an hour after its last use, some 2.5 MB each, and a suite has tables of its own for each test: a suite of runs (`IngestionSuite`) has Delta forget them after each test, without which the matrix of Silver ended with some four hundred kept and its heap all but full. The LogStore module's tests also run in a JVM of their own, because they use Hadoop's local file system.
 
 ## Continuous integration
 
