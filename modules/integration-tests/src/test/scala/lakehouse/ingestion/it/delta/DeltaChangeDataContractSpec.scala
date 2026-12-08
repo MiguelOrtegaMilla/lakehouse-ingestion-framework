@@ -7,6 +7,7 @@ import java.nio.file.{Files, Path, Paths}
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.RecordingLogStore
 import lakehouse.ingestion.it.logstore.RecordingLogStore.{commitVersion, kindOf, FileKind, Read}
 import lakehouse.ingestion.it.support.LocalSparkSuite
@@ -276,6 +277,40 @@ final class DeltaChangeDataContractSpec
     )
   }
 
+  test("a range with an OPTIMIZE in it gives the rows of its appends, of the files they added") {
+    val path = made("compacted", ChangeDataFeed -> "true") // version 0, with the row 1
+    append(path, 2) // 1
+    append(path, 3) // 2
+    compact(path) // 3
+    append(path, 4) // 4
+    val added = commits(path).map(commit => commit.version -> commit.added).toMap
+    // The compaction wrote the rows of before it again, and the table has none of their files.
+    added(3L) should have size 1
+    val current = snapshot(path).allFiles.collect().map(_.path).toSet
+    current.intersect((added(1L) ++ added(2L)).toSet) shouldBe empty
+
+    // Each row once, with the version of the commit that appended it.
+    changedIn(changes(path, 1L, Some(4L))) shouldBe Seq(2 -> 1L, 3 -> 2L, 4 -> 4L)
+    // Read of the files that the appends added, which the table no longer has, and of none that
+    // the compaction wrote.
+    val read = changes(path, 1L, Some(4L))
+      .select(input_file_name())
+      .distinct()
+      .collect()
+      .map(row => Paths.get(URI.create(row.getString(0))).getFileName.toString)
+      .toSeq
+      .sorted
+    read shouldBe (added(1L) ++ added(2L) ++ added(4L)).sorted
+  }
+
+  test("a range of an OPTIMIZE alone gives no change, and is read") {
+    val path = made("compacted-alone", ChangeDataFeed -> "true") // version 0, with the row 1
+    append(path, 2) // 1
+    compact(path) // 2
+    changedIn(changes(path, 2L, Some(2L))) shouldBe empty
+    changedIn(changes(path, 1L, Some(2L))) shouldBe Seq(2 -> 1L)
+  }
+
   test("a commit that changes a property of the table, or its protocol, cuts no range") {
     val path = made("properties", ChangeDataFeed -> "true") // version 0
     spark.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('lakehouse.x' = 'y')").collect() // 1
@@ -370,6 +405,10 @@ final class DeltaChangeDataContractSpec
   /** An append of the rows of a query, which may bring columns that the table does not have. */
   private def appendWith(path: String, query: String): Unit =
     spark.sql(query).write.format("delta").mode("append").option("mergeSchema", "true").save(path)
+
+  /** An `OPTIMIZE` of the table, which writes its rows again in fewer files. */
+  private def compact(path: String): Unit =
+    DeltaTable.forPath(spark, path).optimize().executeCompaction(): Unit
 
   private def turnOn(path: String): Unit =
     spark
