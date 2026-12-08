@@ -326,7 +326,19 @@ object SilverFaultMatrixSpec {
   /** A row of Silver, for a cell: its key, a value of it, and whether it is marked deleted. */
   type Row = (String, String, Boolean)
 
-  /** The kinds of batch of the matrix, each with the fault points that its run reaches. */
+  /** A reconciliation sets no row apart: a key that cannot be typed is left out, and counted. */
+  private val OfAReconciliation =
+    FaultPoint.OfSilver.filterNot(_ == FaultPoint.AfterQuarantineWrite)
+
+  /**
+   * The kinds of batch of the matrix, each with the fault points that its run reaches.
+   *
+   * '''Nothing that a kind is made of is of `Kind`.''' A suite may name a kind before any suite
+   * of its JVM has read `Kind.All`, as the matrix of a run that stages its rows does when it is
+   * built: a kind made of a member of `Kind` would have `Kind` made while it is being made
+   * itself, and `Kind.All` would hold it as null for as long as the JVM lives, which aborts this
+   * suite where it is built after that one in the same JVM (`FaultMatrixKindsSpec`).
+   */
   sealed abstract class Kind(val name: String, val points: Seq[FaultPoint])
 
   object Kind {
@@ -338,10 +350,6 @@ object SilverFaultMatrixSpec {
     case object Shared extends Kind("a rebuild in a table of two sources", FaultPoint.OfSilver)
 
     case object Range extends Kind("a range", FaultPoint.OfSilver)
-
-    /** A reconciliation sets no row apart: a key that cannot be typed is left out, and counted. */
-    private val OfAReconciliation =
-      FaultPoint.OfSilver.filterNot(_ == FaultPoint.AfterQuarantineWrite)
 
     /** A reconciliation, with the next reconciliation as the run after it. */
     case object Reconciled extends Kind("a reconciliation", OfAReconciliation)
