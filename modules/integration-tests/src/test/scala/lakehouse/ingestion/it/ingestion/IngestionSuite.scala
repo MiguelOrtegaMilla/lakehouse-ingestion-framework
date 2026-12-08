@@ -29,8 +29,8 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.SparkSession
-import org.scalatest.Suite
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.{Args, Status, Suite}
 
 /**
  * What the tests of a run of a source stand on: a lake and a landing zone of the suite's own,
@@ -40,9 +40,23 @@ import org.scalatest.matchers.should.Matchers
  *
  * The clock of a service is the test's own, and so is the time of each file: whether a file is
  * complete does not depend on how long a test takes.
+ *
+ * '''What Delta keeps of the tables of a test is let go once it is over.''' Delta keeps each table
+ * that the JVM opened (`DeltaLog`) in a cache of the JVM, for an hour after it was last used and
+ * up to ten thousand of them, each with its last snapshot and the plans that its state was built
+ * by: some two and a half megabytes a table, measured. A run of the engine is a process for a
+ * source, with its few tables; a suite of tests is one JVM of a gigabyte for all of its tests,
+ * each with sources and tables of its own, and the matrix of Silver ended with four hundred of
+ * them and the heap all but full, where any allocation could fail. The tables stay as they are in
+ * the lake: what Delta forgets is read again from its log the next time it is asked for.
  */
 trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerFacts {
   this: Suite with Matchers =>
+
+  // After whatever a test does around it, the ledger that a suite of Silver asks included.
+  abstract override protected def runTest(testName: String, args: Args): Status =
+    try super.runTest(testName, args)
+    finally DeltaLog.clearCache()
 
   // The commits of every table go through the LogStore, on the database that `migrate` made.
   protected lazy val coordination =
