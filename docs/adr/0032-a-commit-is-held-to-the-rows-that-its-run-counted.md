@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed (P11.2, 2026-12-08): written to be reviewed before anything of it is built (P11.3) |
+| **Status** | Accepted (P11.2, 2026-12-08, on the review of the user): to be built in P11.3 |
 | **Amends** | [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md) §1 and §3: a count that the guard refuses is of the class `internal`, and ends in 70, as a mistake of the application; it is classified, and its message is recorded, which the engine writes and which holds no value of a source. [ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md): a commit names, beside its base, the count that its run expects of it, and the LogStore reads it in the first line of the commit. [ADR-0005](0005-batch-wal-and-idempotent-writes.md) §3, step 2: a batch that is rolled forward is recorded with the counts of its commits. Each keeps its text and points here. |
 | **Related** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0028](0028-the-silver-of-a-source.md), discovery §15, §20 |
 
@@ -29,7 +29,7 @@ The facts of Delta and Spark that a guard at the commit stands on were pinned be
 ### 1. The counts are held before the commit of the data, or at it, and never after
 
 - **Before anything is written**, where both counts are the engine's: (1) of Silver, the images of a range or of a rebuild against the log of Bronze, after the count of the batch (`AfterCounts`), before its quarantine.
-- **At the commit, by the LogStore**, where one count is the commit's: the quarantine and the data of Bronze, (2) and (3) of Silver, and the data of a read of a database against the count of its scan.
+- **At the commit, by the LogStore**, where one count is the commit's: the quarantine and the data of Bronze, (2) and (3) of Silver, and the data of a read of a database against the rows that the engine counted of it as the write read them.
 - **Nothing is held after the commit of the data.** The commit of the state follows only a commit that the guard took.
 
 ### 2. The guard is the LogStore's, as the base is (ADR-0026)
@@ -45,12 +45,16 @@ The LogStore knows a name and a number, and nothing of the engine: a library tha
 | Class | Before the write | At the commit |
 |---|---|---|
 | Bronze, files | — | the quarantine: `numOutputRows` = records not parsed; the data: `numOutputRows` = rows read |
-| Bronze, a database | — | the data: `numOutputRows` = the count of the scan of the write, read as the commit is made (below) |
+| Bronze, a database | — | the data: `numOutputRows` = the rows of the read, counted by the engine as the write reads them, asked for as the commit is made (below) |
 | Silver, a range | images = rows of the range by the log, where the log says it | the quarantine as Bronze's; the `MERGE`: `numSourceRows` = changes exactly, with no snapshot, and at least the changes with one |
 | Silver, a rebuild | images = rows by the log, or at most them where that count is a bound | the quarantine; the overwrite: `numOutputRows` = changes |
 | Reconciliation, operator, a snapshot of no rows | — | — |
 
-**The count of the scan of a read of a database** is that of the execution in which Spark scans the source for the write, which is within the execution of the write and ends before Delta commits (`SparkJdbcContractSpec`). The expectation of such a write is a number asked for at the commit, not before it: the context holds a function, and the LogStore asks it as it reads the commit. Where the scan cannot be found, the commit is refused, as one with no count is. It reads what Spark keeps of its executions (`SQLAppStatusStore`), which is not Spark's API: a test pins the name of the scan and of its count (`SparkJdbcContractSpec`). In local mode a task is not tried again; what a cluster does with a task that fails, and so with the count, is E1's to measure.
+**The count of a read of a database** is the engine's own: an accumulator of Spark over the rows that the read gives the write, as they come of the source, in the stage of the write. The write of such a read is one stage, its scan and its writer together, with nothing between them that a stage before could be run again for; Spark applies the updates of an accumulator of a task that failed to none, and those of an action once for each of its parts, whatever ran twice; and the driver has them all when the job of the write ends, before Delta commits. The expectation of such a write is a number asked for at the commit, not before it: the context holds a function, and the LogStore asks it as it reads the commit. The probe of a first row is a job of its own (P6.5), and is not counted.
+
+*Changed in the review of the user (2026-12-08):* the proposal read the count that Spark keeps of the scan (`SQLAppStatusStore`; P11.1 pinned that it is the rows of the source, in an execution that ends before the commit). That store is fed by a bus of events that it reads apart from the job and after it, and that drops events when it falls behind: read at the commit, its count may be short, a refusal with nothing wrong, at any load. Its count stays as what a test may hold the engine's to.
+
+**In a cluster** (*asked in the review*), a task that fails is tried again, a task may be run twice by speculation, and an executor that is lost has its tasks run again. By what Spark says of an accumulator in an action, none of them counts a row twice; it is not measured, since a local master tries no task again (P11.1), and is E1's to measure. Were it to count one twice, the commit would be refused and the run would end in 70, with nothing of the batch in its table: the next run runs the batch again, reads the window of its plan again (ADR-0020: its bounds are fixed, its rows are those that the source has then), counts them again, and is taken where nothing ran twice. A false refusal is an alarm and a read again, not a source that stays stopped; one that came at every run would be an executor that fails at every batch, which is to be seen as well.
 
 ### 4. A count that is refused stops the source, until somebody acts
 
@@ -71,7 +75,7 @@ Two counts more of a run into Silver, which are what an audit asks for between w
 - **Fail the run after the commit of the data, as decision 3 of the plan of P11 first had it.** The alarm sounds once: the next run rolls the batch forward, checks nothing and ends in 0, and the rows are in Bronze and in Silver by then.
 - **Mark the batch, and have the run that would roll it forward refuse it.** The alarm stays, but the rows are visible from the commit on, Silver reads them, and an action of an operator is to be added to take the batch as it is.
 - **Count the files of the write before its commit**, by writing through Delta's own transaction (`OptimisticTransaction.writeFiles`, the counts of its files, then `commit`). It holds the count before the commit with no help of the LogStore, and makes the path of Bronze again: the policy of the schema, the transaction of a batch and the widening of a type are written by the writer of a `DataFrame` today, each pinned by a contract test.
-- **A count of the engine's own for a read of a database**, an accumulator over the rows as they are given to the write: Spark applies the updates of a task of an action once, so it would not count a row twice, and it is the engine's API and not Spark's store. It costs a step over every row of every batch, of a function of the engine that the plan cannot see through, and it counts a row at the write and not at the source.
+- **The count that Spark keeps of the scan of a read of a database** (`SQLAppStatusStore`), which the proposal had: no step of the engine over the rows, and the count of the source itself. Its store is fed apart from the job, after it, by a bus that drops events when it falls behind, so that a count read at the commit may be short (§3).
 - **Keep the warning.** What the user decided against: a warning in a log is not an audit that answers how many rows a batch read and wrote.
 
 ## Consequences
@@ -79,7 +83,7 @@ Two counts more of a run into Silver, which are what an audit asks for between w
 - No batch whose counts differ reaches its table. What a table has of a batch was held to the counts of its run, and the audit says read, written and rejected for every batch, rolled forward or not.
 - A source stops on a mistake of the application, and is not left to run on with rows lost: by design, with 70 at each trigger and both numbers, until somebody acts.
 - The LogStore reads one line of a commit that it writes, by a form that a contract test pins. A release of Delta that changes it has every commit with an expectation refused, which that test fails first.
-- The count of a read of a database is read of what Spark keeps of its executions, which is not its API: a release of Spark that changes it is failed by a contract test, as Delta's is.
+- The count of a read of a database is a step of the engine over each of its rows, which the plan cannot see through, and costs what P11.3 measures; that it counts no row twice in a cluster is to be measured in E1, and a run that it refused falsely is mended by the next, which reads the window again.
 - `rows_written` of a rolled-forward batch is the batch's and not zero, and the counts of a run change meaning there: what the batch that it committed has, and not what that run did. The views of P11 read them so.
 - Every commit that a run writes with an expectation is held whether the run wrote it or not; a commit of an operator or of a compaction names none, and is held to none.
 - What is not held: a reconciliation, whose count of keys is no count of rows; and a range of Silver whose count the log of Bronze does not say (a commit of an operator, or a file with no statistics), which is held at its commit still, and not before it.
