@@ -108,16 +108,17 @@ final class PostgresLogStore private[logstore] (
         // if it is in one, says which run the commit is for, and the base that the first commit
         // of its table in the block names.
         val base =
-          CommitContext.currentBase.filter(base => !base.spent && isOf(base, log, hadoopConf))
-        protocol.commit(
-          log,
-          version,
-          file,
-          actions.asScala,
-          CommitContext.current,
-          base.map(_.version)
-        )
+          CommitContext.currentBase.filter(base => !base.spent && isOf(base.table, log, hadoopConf))
+        // And the count that the commit is to say (ADR-0032), held before anything is asked or
+        // written: its first line, which is its commitInfo, is read and kept for the commit.
+        val expectation = CommitContext.currentExpectation.filter { expected =>
+          !expected.spent && isOf(expected.table, log, hadoopConf)
+        }
+        val lines = actions.asScala.buffered
+        expectation.foreach(expected => held(log, version, lines.headOption, expected.expected))
+        protocol.commit(log, version, file, lines, CommitContext.current, base.map(_.version))
         base.foreach(_.spend())
+        expectation.foreach(_.spend())
       case None =>
         writeWhole(storage, file, actions.asScala, overwrite)
     }
@@ -181,9 +182,33 @@ object PostgresLogStore {
     new TableLog(TableIdentity.of(directory.getParent, fs), directory, fs, storage)
 
   /** Whether a base is of the table of `log`, its path told as the path of a log is. */
-  private def isOf(base: CommitContext.Base, log: TableLog, hadoopConf: Configuration): Boolean = {
-    val table = new Path(base.table)
+  /** Whether a table, as a writer named it to its context, is the table of a log. */
+  private def isOf(named: String, log: TableLog, hadoopConf: Configuration): Boolean = {
+    val table = new Path(named)
     TableIdentity.of(table, table.getFileSystem(hadoopConf)) == log.table
+  }
+
+  /**
+   * Holds a commit to the count that its writer expects of it.
+   *
+   * @throws CountNotExpectedException where its first line says another count, or none
+   */
+  private def held(
+      log: TableLog,
+      version: Long,
+      firstLine: Option[String],
+      expected: CommitContext.Expected
+  ): Unit = {
+    // Asked for once, here: a count that the writer makes as it writes is whole by now.
+    val count = expected.count
+    val said = CommitCounts.of(firstLine, expected.metric)
+    if (!said.exists(n => if (expected.atLeast) n >= count else n == count))
+      throw new CountNotExpectedException(
+        log.table,
+        version,
+        s"${expected.metric} ${if (expected.atLeast) "at least " else ""}$count",
+        said
+      )
   }
 
   /**

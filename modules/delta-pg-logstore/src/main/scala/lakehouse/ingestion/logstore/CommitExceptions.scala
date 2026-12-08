@@ -102,6 +102,30 @@ final class TableChangedSinceBaseException(
     )
 
 /**
+ * The commit does not say the count of its operation that its writer expects (ADR-0032), or
+ * says none that can be read as Delta writes one: nothing of it was committed, and no version
+ * was taken. A difference between two counts of what a writer wrote is a mistake of the writer
+ * or of what it writes with, which writing again does not mend: Delta does not try the commit
+ * again, and the writer is not to.
+ *
+ * @param expected what the writer expected, as it was when the commit was made
+ * @param said the count that the commit says; or why it says none
+ */
+final class CountNotExpectedException(
+    val table: TableUri,
+    val version: Long,
+    val expected: String,
+    val said: Either[String, Long]
+) extends IOException(
+      s"version $version of $table was not committed: its writer expected the count " +
+        s"$expected, and " +
+        said.fold(
+          why => s"$why (a commit is held to its counts as Delta writes them)",
+          n => s"it says $n"
+        )
+    )
+
+/**
  * The commit took its version and its file could not be given its name (ADR-0017). The commit
  * will appear: the next reader or writer of the table publishes it. The caller must therefore
  * not assume that it failed, and has to look at the table before writing the same data again.

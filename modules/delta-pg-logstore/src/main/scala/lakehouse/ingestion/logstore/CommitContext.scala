@@ -52,6 +52,16 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * threads, and each write has a shape of its own. A commit entered with `attribute` names no
  * base, and is held to none.
  *
+ * '''Nor is the count''' (ADR-0032). A write that knows how many rows its commit is to say it
+ * wrote enters the context with the table and what it expects, `expecting(table, count)`, on the
+ * thread that writes: the name of a count of the operation of the commit and a number, exactly
+ * or at least, or a number asked for as the commit is made. The first commit of that table that
+ * the block writes is held to it, and is refused where its first line says another count, or
+ * none (`CountNotExpectedException`); a version that it loses to another writer does not spend
+ * the expectation, and the next is held to it too. A commit of the table after the one written
+ * is held to nothing, as it names no base. A block that expects a count may name a base inside
+ * it, or the other way round: each holds the first commit of its table.
+ *
  * One context may be entered on several threads at once, and any number of times.
  *
  * @param epoch the epoch that the commits of the run are made under, if it has one
@@ -65,7 +75,7 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
    * Runs `body` with this thread's commits attributed to the run. Inside another context, this
    * one applies until `body` ends, and then the outer one again.
    */
-  def attribute[A](body: => A): A = CommitContext.entered(this, base = None)(body)
+  def attribute[A](body: => A): A = CommitContext.entered(this, None, None)(body)
 
   /**
    * Runs `body` as `attribute` does, and has the first commit of `table` that it writes on this
@@ -79,8 +89,26 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
    */
   def basedOn[A](table: String, base: Long)(body: => A): A = {
     require(base >= -1, s"the base of a commit is a version of its table, or -1: $base")
-    CommitContext.entered(this, Some(new CommitContext.Base(table, base)))(body)
+    CommitContext.entered(this, Some(new CommitContext.Base(table, base)), expectedHere)(body)
   }
+
+  /**
+   * Runs `body` as `attribute` does, and holds the first commit of `table` that it writes on
+   * this thread to `count` (ADR-0032): one that says another count, or none, is refused, with
+   * nothing of it committed. A base that the thread named in this context is kept.
+   *
+   * @param table where the table is, as Delta is given it, as for `basedOn`
+   */
+  def expecting[A](table: String, count: CommitContext.Expected)(body: => A): A =
+    CommitContext.entered(this, baseHere, Some(new CommitContext.Expectation(table, count)))(body)
+
+  /** The base that the calling thread named in this context, which a block inside it keeps. */
+  private def baseHere: Option[CommitContext.Base] =
+    Option(CommitContext.onThisThread.get()).filter(_.context eq this).flatMap(_.base)
+
+  /** And the count that it expects in this context. */
+  private def expectedHere: Option[CommitContext.Expectation] =
+    Option(CommitContext.onThisThread.get()).filter(_.context eq this).flatMap(_.expected)
 
   /**
    * How many times a commit of this run found its version taken by another writer, so far. Each
@@ -126,16 +154,72 @@ object CommitContext {
     def spend(): Unit = named = true
   }
 
-  /** A context as a thread is in it: with the base of its commits, if it names one. */
-  final private case class Entered(context: CommitContext, base: Option[Base])
+  /**
+   * What a writer expects a count of the operation of a commit to be (ADR-0032 §2): its name, as
+   * Delta names the counts of a commit, and a number, exactly or at least.
+   *
+   * @param number the number, asked for as the commit is made: a count that the writer makes as
+   *   it writes is whole by then, and not before (ADR-0032 §3)
+   */
+  final class Expected private (val metric: String, number: () => Long, val atLeast: Boolean) {
+    require(CommitCounts.isName(metric), s"no count of a commit is named $metric")
+
+    /** The number, as it is when it is asked for. */
+    def count: Long = number()
+
+    override def toString: String = s"$metric ${if (atLeast) "at least " else ""}$count"
+  }
+
+  object Expected {
+
+    /** The count is `number`. */
+    def exactly(metric: String, number: Long): Expected = new Expected(metric, () => number, false)
+
+    /** The count is `number` or more. */
+    def atLeast(metric: String, number: Long): Expected = new Expected(metric, () => number, true)
+
+    /** The count is what `number` says as the commit is made. */
+    def askedAtCommit(metric: String, number: () => Long): Expected =
+      new Expected(metric, number, false)
+  }
+
+  /**
+   * What a block expects of the first commit of its table: as a base, of the thread that entered
+   * the block alone, and spent once a commit of its table was written held to it.
+   *
+   * @param table where the table is, as Delta is given it
+   */
+  final private[logstore] class Expectation(val table: String, val expected: Expected) {
+    private var held = false
+
+    /** Whether a commit of its table in its block was written held to it. */
+    def spent: Boolean = held
+
+    /** A commit of its table was written held to it. */
+    def spend(): Unit = held = true
+  }
+
+  /**
+   * A context as a thread is in it: with the base of its commits, and what it expects of them,
+   * where it names them.
+   */
+  final private case class Entered(
+      context: CommitContext,
+      base: Option[Base],
+      expected: Option[Expectation]
+  )
 
   // Not inheritable, on purpose: see the class.
   private val onThisThread = new ThreadLocal[Entered]
 
   /** Inside another context, or the same, the one entered applies until `body` ends. */
-  private def entered[A](context: CommitContext, base: Option[Base])(body: => A): A = {
+  private def entered[A](
+      context: CommitContext,
+      base: Option[Base],
+      expected: Option[Expectation]
+  )(body: => A): A = {
     val outer = onThisThread.get()
-    onThisThread.set(Entered(context, base))
+    onThisThread.set(Entered(context, base, expected))
     try body
     finally
       if (outer == null) onThisThread.remove()
@@ -162,4 +246,8 @@ object CommitContext {
 
   /** The base of the block that the calling thread is in, if it is in a context with one. */
   private[logstore] def currentBase: Option[Base] = Option(onThisThread.get()).flatMap(_.base)
+
+  /** What the block that the calling thread is in expects of a commit, if it expects a count. */
+  private[logstore] def currentExpectation: Option[Expectation] =
+    Option(onThisThread.get()).flatMap(_.expected)
 }

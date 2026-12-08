@@ -11,7 +11,9 @@ import io.delta.tables.DeltaTable
 import lakehouse.ingestion.logstore._
 import lakehouse.ingestion.logstore.coordination.{Registration, WriterEpoch}
 import org.apache.hadoop.fs.Path
+import lakehouse.ingestion.logstore.CommitContext.Expected
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.functions.udf
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -183,6 +185,63 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     batch(CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L)), 2L)
     versionOf(path) shouldBe 2L
     countOf(path) shouldBe 30L
+  }
+
+  test("Delta's commit that says another count than its run expects is refused, and not retried") {
+    val path = create("counted")
+    val run = CommitContext.forRun(UUID.randomUUID())
+    def batch(expected: Long): Unit =
+      run.expecting(path, Expected.exactly("numOutputRows", expected)) {
+        rows(10L, 15L).write.format("delta").mode("append").save(path)
+      }
+
+    val failure = intercept[Exception](batch(6L))
+
+    val refusal = causesOf(failure).collectFirst { case e: CountNotExpectedException => e }
+    refusal.map(e => (e.version, e.expected, e.said)) shouldBe
+      Some((1L, "numOutputRows 6", Right(5L)))
+    // Nothing of it is in the table, and no version was taken for it.
+    versionOf(path) shouldBe 0L
+    countOf(path) shouldBe 10L
+    store.latestEntry(keyOf(path)).map(_.version) shouldBe Some(0L)
+    Files.exists(commitFile(path, 1)) shouldBe false
+
+    // Expected as it is, it is written.
+    batch(5L)
+    versionOf(path) shouldBe 1L
+    countOf(path) shouldBe 15L
+  }
+
+  test("a MERGE is held to the rows that it was given, and a count to what it is at the commit") {
+    val path = create("merged")
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val given = rows(5L, 12L)
+    def merge(): Unit =
+      DeltaTable
+        .forPath(spark, path)
+        .as("t")
+        .merge(given.as("s"), "t.id = s.id")
+        .whenMatched()
+        .updateAll()
+        .whenNotMatched()
+        .insertAll()
+        .execute(): Unit
+
+    an[Exception] should be thrownBy
+      run.expecting(path, Expected.atLeast("numSourceRows", 8L))(merge())
+    versionOf(path) shouldBe 0L
+    run.expecting(path, Expected.atLeast("numSourceRows", 7L))(merge())
+    versionOf(path) shouldBe 1L
+    countOf(path) shouldBe 12L
+
+    // A count that the write makes as it reads its rows, whole by the time of its commit.
+    val read = spark.sparkContext.longAccumulator("rows read")
+    val counted = udf { () => read.add(1L); true }.asNondeterministic()
+    run.expecting(path, Expected.askedAtCommit("numOutputRows", () => read.sum)) {
+      rows(20L, 23L).where(counted()).write.format("delta").mode("append").save(path)
+    }
+    read.sum shouldBe 3L
+    countOf(path) shouldBe 15L
   }
 
   test("what no epoch numbers is written as before: maintenance, and a run that names none") {

@@ -17,3 +17,6 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
+lakehouse.ingestion.logstore.CommitContext#expecting  The guard of the counts of a commit (ADR-0032), built in P11.3 b; the engine names what it expects of its commits in P11.3 c.
+lakehouse.ingestion.logstore.CommitContext.Expected#exactly  As expecting: P11.3 c.
+lakehouse.ingestion.logstore.CommitContext.Expected#askedAtCommit  As expecting: P11.3 c, for a read of a database.
