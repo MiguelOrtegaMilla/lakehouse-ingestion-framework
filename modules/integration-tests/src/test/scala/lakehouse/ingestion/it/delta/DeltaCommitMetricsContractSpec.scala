@@ -6,9 +6,10 @@ import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.RecordingLogStore.{commitVersion, FileKind, Write}
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.util.LongAccumulator
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -173,6 +174,55 @@ final class DeltaCommitMetricsContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A count of the rows given to a write, made by the writer (ADR-0032 §3)
+  // ---------------------------------------------------------------------------------------------
+
+  test("an accumulator over the rows given to an append counts each once, whole at the commit") {
+    val path = tablePath("counted")
+    val rows = spark.range(0L, 1000L, 1L, 4).selectExpr("id", "cast(id as string) as v")
+    val given = spark.sparkContext.longAccumulator("rows given")
+    // What the accumulator has as Delta writes the file of the commit.
+    val atTheCommit = new java.util.concurrent.atomic.AtomicLong(-1L)
+    RecordingLogStore.onCommitWrite { _ =>
+      atTheCommit.set(given.sum)
+      RecordingLogStore.Delegate
+    }
+    countedInto(rows, given).write.format("delta").mode("append").save(path)
+
+    atTheCommit.get shouldBe 1000L
+    given.sum shouldBe 1000L
+    lastCounts(path)("numOutputRows") shouldBe Seq("1000")
+  }
+
+  test("a job of its own over the counted rows counts in the accumulator too") {
+    val given = spark.sparkContext.longAccumulator("rows probed")
+    val rows = countedInto(spark.range(0L, 1000L, 1L, 4).toDF("id"), given)
+    // A probe of a first row, as the engine asks a read of a database for one before it writes:
+    // it runs the count as well, so the count is of the rows that the write is given alone.
+    rows.head(1) should have size 1
+    given.sum should be > 0L
+  }
+
+  test("what the count of the rows given to an append costs, measured") {
+    val rows = spark.range(0L, CostRows, 1L, 2).selectExpr("id", "cast(id as string) as v")
+    def timed(count: Boolean): Long = {
+      val path = tablePath(s"cost-$count-${System.nanoTime()}")
+      val written = if (count) countedInto(rows, spark.sparkContext.longAccumulator) else rows
+      val began = System.nanoTime()
+      written.write.format("delta").mode("append").save(path)
+      val millis = (System.nanoTime() - began) / 1000000L
+      lastCounts(path)("numOutputRows") shouldBe Seq(CostRows.toString)
+      millis
+    }
+    timed(count = true): Unit // warms the JVM up
+    val (plain, counted) = (1 to 3).map(_ => (timed(count = false), timed(count = true))).unzip
+    info(
+      s"an append of $CostRows rows took ${plain.sorted.apply(1)} ms, and with its rows counted " +
+        s"${counted.sorted.apply(1)} ms (medians of three, on this machine)"
+    )
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -246,6 +296,16 @@ final class DeltaCommitMetricsContractSpec
         write
     }
 
+  /**
+   * The rows given, each counted into an accumulator as a step of the plan reaches it, as the
+   * engine counts the rows that it gives a write: a function of no column that the plan keeps
+   * where it is, since it is not deterministic.
+   */
+  private def countedInto(rows: DataFrame, into: LongAccumulator): DataFrame = {
+    val counted = udf { () => into.add(1L); true }.asNondeterministic()
+    rows.where(counted())
+  }
+
   /** The counts in the first line of the last commit that the store wrote for a table. */
   private def lastCounts(path: String): Map[String, Seq[String]] =
     countsIn(commitsWritten(path).last.lines.head)
@@ -265,6 +325,9 @@ object DeltaCommitMetricsContractSpec {
   private val Silver = "shop.orders/silver"
 
   private type Image = (String, Int, String)
+
+  /** The rows of an append whose count is measured. */
+  private val CostRows = 2000000L
   private val Source = "_source_id"
 
   /**
