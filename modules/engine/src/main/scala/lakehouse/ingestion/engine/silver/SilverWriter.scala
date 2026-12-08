@@ -255,10 +255,15 @@ final class SilverWriter(
     )
     lake.confine(table)
     val rows = withEngineColumns(changes, batch)
+    // Changes that are the copy that the run keeps of its batch (`KeptRows`) are the same at each
+    // read of them, and so is what this adds to them: Delta need not copy them again. Not with
+    // the rows that a snapshot does not have, which are read of the table and of the keys of the
+    // changes: Delta copies them once, where a merge that copied nothing would make them at each
+    // of its two reads (`DeltaMergeContractSpec`).
     writes.merged(
       table,
       BatchWrite.Batch(batch.run, batch.source, batch.id),
-      BatchWrite.Merge(keys, After)
+      BatchWrite.Merge(keys, After, fixed = missing.isEmpty && KeptRows.fixed(changes))
     ) {
       case None => throw notThere(table, batch)
       case Some(schema) =>

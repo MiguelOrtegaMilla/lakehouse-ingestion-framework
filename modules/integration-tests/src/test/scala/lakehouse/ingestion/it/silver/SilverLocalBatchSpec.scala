@@ -7,7 +7,7 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.silver.SilverPlan.Keeps
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan}
-import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.{CapturedLogs, JobsRun}
 import org.apache.logging.log4j.Level
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -31,6 +31,12 @@ final class SilverLocalBatchSpec extends AnyFunSuite with Matchers with SilverRu
   override protected def stagesFrom: Profile.Silver = from
 
   private val EveryBatch = Profile.Silver(stagingFromRows = 0L)
+
+  /** The setting of a session that says whether a MERGE of Delta copies what it is given. */
+  private val Copies = "spark.databricks.delta.merge.materializeSource"
+
+  /** The name of that copy, as Delta gives it to what Spark keeps of it (`DeltaMergeContractSpec`). */
+  private val DeltaCopy = "mergeMaterializedSource"
 
   /** Under a profile that stages its rows from so many. */
   private def staging[T](from: Profile.Silver)(body: => T): T = {
@@ -189,6 +195,37 @@ final class SilverLocalBatchSpec extends AnyFunSuite with Matchers with SilverRu
     ))
     inStaging shouldBe onDisk
   }
+
+  test("a range kept on the disks of its run is merged with no copy of its rows made by Delta") {
+    // Its rows are a copy that no read of them changes (`KeptRows`), which Delta would copy again
+    // before its MERGE read them: it is told not to, for that MERGE alone, and the session says
+    // after it what it said before, whatever that was.
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(source))
+
+    toBronze(source, "b.csv", "id,amount\n2,21\n3,30\n", anHourAgo.plusSeconds(60))
+    val unset = JobsRun.during(spark)(ingested(toSilver(source)): Unit)
+    keeps(source, 2) shouldBe Keeps.Local
+    unset.named should not contain DeltaCopy
+    spark.conf.getAll.get(Copies) shouldBe None
+
+    // A session that says that every MERGE copies what it is given.
+    toBronze(source, "c.csv", "id,amount\n3,31\n4,40\n", anHourAgo.plusSeconds(120))
+    spark.conf.set(Copies, "all")
+    val all =
+      try JobsRun.during(spark)(ingested(toSilver(source)): Unit)
+      finally {
+        spark.conf.getAll.get(Copies) shouldBe Some("all")
+        spark.conf.unset(Copies)
+      }
+    keeps(source, 3) shouldBe Keeps.Local
+    all.named should not contain DeltaCopy
+
+    silverRows(source).map(row => row._1 -> row._2) shouldBe
+      Seq("1" -> "10", "2" -> "21", "3" -> "31", "4" -> "40")
+  }
+
   // ---------------------------------------------------------------------------------------------
   // The copy on the disks of a run, let go and lost
   // ---------------------------------------------------------------------------------------------

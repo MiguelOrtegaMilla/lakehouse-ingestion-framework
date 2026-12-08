@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.silver
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.storage.StorageLevel
 
@@ -40,6 +41,26 @@ object KeptRows {
     }
     kept.foreach(_.unpersist(blocking = true))
     kept.nonEmpty
+  }
+
+  /**
+   * Whether `rows` are read from copies that `of` made and from nothing else, by steps that make
+   * the same rows each time they are gone over: none that is not deterministic, and no function
+   * of a user, which Spark cannot tell is. Such rows are the same at every read of them, as long
+   * as the copies are there; a read of a copy that is no longer there fails (`lost`).
+   */
+  def fixed(rows: DataFrame): Boolean = rows match {
+    case made: org.apache.spark.sql.classic.Dataset[_] =>
+      val plan = made.queryExecution.analyzed
+      val leaves = plan.collectLeaves()
+      leaves.nonEmpty &&
+      leaves.forall {
+        case copy: LogicalRDD => copy.rdd.isCheckpointed
+        case _ => false
+      } &&
+      plan.deterministic &&
+      !plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[UserDefinedExpression])))
+    case _ => false
   }
 
   /** Whether what a read failed with says that a copy that it reads is no longer there. */

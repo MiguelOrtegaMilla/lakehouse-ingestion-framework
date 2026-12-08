@@ -232,3 +232,53 @@ object TasksRun {
     } finally context.removeSparkListener(listener)
   }
 }
+
+/**
+ * The jobs that Spark ran while something was done, and the names of what their stages read,
+ * for the tests that ask what Delta made of a write: a copy that it keeps of rows has the name
+ * that it gave it (`RDD.setName`). They are heard as `TasksRun` hears tasks.
+ */
+object JobsRun {
+
+  /** @param named the names of the RDDs that their stages are made of, of those that have one */
+  final case class Heard(jobs: Int, named: Set[String])
+
+  private val OwnTag = "jobs-run-"
+  private val SettleNanos = 30L * 1000 * 1000 * 1000
+
+  /** The jobs that started while `work` was done, in any session of the context of `spark`. */
+  def during(spark: SparkSession)(work: => Unit): Heard = {
+    val context = spark.sparkContext
+    val tag = s"$OwnTag${UUID.randomUUID()}"
+    val jobs = new AtomicLong
+    val named = ConcurrentHashMap.newKeySet[String]()
+    val own = new AtomicLong(-1L)
+    @volatile var heard = false
+    val listener = new SparkListener {
+      override def onJobStart(job: SparkListenerJobStart): Unit = {
+        val tags = Option(job.properties).flatMap(p => Option(p.getProperty(HeardJobs.JobTags)))
+        if (tags.exists(_.split(',').contains(tag))) own.set(job.jobId.toLong)
+        else {
+          jobs.incrementAndGet()
+          job.stageInfos.foreach(_.rddInfos.foreach(rdd => Option(rdd.name).foreach(named.add)))
+        }
+      }
+      override def onJobEnd(job: SparkListenerJobEnd): Unit =
+        if (job.jobId.toLong == own.get()) heard = true
+    }
+    context.addSparkListener(listener)
+    try {
+      work
+      context.addJobTag(tag)
+      try context.parallelize(Seq(1), 1).count(): Unit
+      finally context.removeJobTag(tag)
+      val deadline = System.nanoTime() + SettleNanos
+      while (!heard) {
+        if (System.nanoTime() > deadline)
+          throw new IllegalStateException("the listener did not hear of a job that ended")
+        Thread.sleep(10)
+      }
+      Heard(jobs.get().toInt, named.asScala.toSet)
+    } finally context.removeSparkListener(listener)
+  }
+}

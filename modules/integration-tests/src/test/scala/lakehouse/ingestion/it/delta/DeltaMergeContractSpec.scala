@@ -9,7 +9,7 @@ import io.delta.exceptions.{
 }
 import io.delta.tables.{DeltaMergeBuilder, DeltaTable}
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
-import lakehouse.ingestion.it.support.LocalSparkSuite
+import lakehouse.ingestion.it.support.{JobsRun, LocalSparkSuite}
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.actions.{
@@ -23,6 +23,7 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.storage.StorageLevel
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -42,7 +43,8 @@ import org.scalatest.matchers.should.Matchers
  * of its session too, and stays in it as the transaction does. And its commit counts the rows
  * that it added and those that it changed apart from those that it wrote again as they were,
  * which are every row of a file with a row that it was given, where it has a clause for the
- * rows that the table does not have.
+ * rows that the table does not have. And it copies what it is given before it reads it, unless
+ * it reads tables of Delta alone or its session says otherwise, which is a setting too.
  *
  * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are: they test
  * Delta, and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -692,6 +694,72 @@ final class DeltaMergeContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // What a MERGE is given that Spark keeps
+  // ---------------------------------------------------------------------------------------------
+
+  test("a MERGE copies rows that Spark keeps before it reads them, unless its session says none") {
+    // The setting that says it is internal to Delta, and copies, unless it is set, all that a
+    // MERGE is given but what reads tables of Delta alone, by steps that are deterministic and
+    // with no function of a user.
+    DeltaSQLConf.MERGE_MATERIALIZE_SOURCE.key shouldBe Copies
+    DeltaSQLConf.MERGE_MATERIALIZE_SOURCE.defaultValueString shouldBe "auto"
+
+    // Rows kept on the local disks, as a batch of Silver keeps its own (`KeptRows`): alone, or
+    // with those of the partition that are missing, read from the table by what the MERGE is
+    // given, as a range of a full load has them.
+    def mergedOfKept(copies: Option[String], missing: Boolean): (Seq[Image], JobsRun.Heard) = {
+      val path = ofTwoEach("given-kept")
+      val session = spark.newSession()
+      copies.foreach(session.conf.set(Copies, _))
+      import session.implicits._
+      val kept = allOfOrders
+        .toDF(Columns: _*)
+        .localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
+      val given =
+        if (!missing) kept
+        else
+          kept.unionByName(
+            session.read
+              .format("delta")
+              .load(path)
+              .where(col(Source) === Orders)
+              .join(kept, Seq(Source, "id"), "left_anti")
+              .select(col(Source), col("id"), lit(Gone).as("v"))
+          )
+      val merge = DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(given.as("s"), OfOrders)
+        .whenMatched()
+        .updateAll()
+        .whenNotMatched()
+        .insertAll()
+      val heard = JobsRun.during(session)(merge.execute(): Unit)
+      (rowsOf(path), heard)
+    }
+    val returns = Seq((Returns, 1, "r"), (Returns, 2, "s"))
+
+    // Alone, the copy is a job of its own, and the rows that the MERGE writes are the same.
+    val (copied, byDelta) = mergedOfKept(None, missing = false)
+    val (asKept, notCopied) = mergedOfKept(Some("none"), missing = false)
+    byDelta.named should contain(DeltaCopy)
+    notCopied.named should not contain DeltaCopy
+    notCopied.jobs shouldBe byDelta.jobs - 1
+    copied shouldBe Seq((Orders, 1, "a1"), (Orders, 2, "b"), (Orders, 3, "c")) ++ returns
+    asKept shouldBe copied
+
+    // With the rows read of the table, what the MERGE is given is made once for the copy, and at
+    // each of its two reads with none: a copy costs less than it saves.
+    val (copiedWhole, byDeltaWhole) = mergedOfKept(None, missing = true)
+    val (asKeptWhole, notCopiedWhole) = mergedOfKept(Some("none"), missing = true)
+    byDeltaWhole.named should contain(DeltaCopy)
+    notCopiedWhole.named should not contain DeltaCopy
+    notCopiedWhole.jobs should be > byDeltaWhole.jobs
+    copiedWhole shouldBe ordersMarked ++ returns
+    asKeptWhole shouldBe copiedWhole
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Rows with a column that the table does not have
   // ---------------------------------------------------------------------------------------------
 
@@ -1210,6 +1278,12 @@ object DeltaMergeContractSpec {
 
   /** The setting of a session that says what its commits say of themselves (`userMetadata`). */
   private val UserMetadata = "spark.databricks.delta.commitInfo.userMetadata"
+
+  /** And the one that says whether a MERGE copies what it is given before it reads it. */
+  private val Copies = "spark.databricks.delta.merge.materializeSource"
+
+  /** The name of that copy, as Delta gives it to what Spark keeps of it. */
+  private val DeltaCopy = "mergeMaterializedSource"
 
   /** Two sources that write one table, and the sequences of their batches of Silver. */
   private val Orders = "shop.orders"

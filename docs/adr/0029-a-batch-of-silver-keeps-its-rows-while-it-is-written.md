@@ -25,6 +25,8 @@ A batch keeps the rows that it makes of Bronze one of two ways, and asks everyth
 
 The two count the same rows, set the same apart and write the same (`SilverLocalBatchSpec`). Which one a batch goes by is what it costs.
 
+A `MERGE` reads what it is given twice, and Delta copies it first, on the local disks of the executors, unless it reads tables of Delta alone (`spark.databricks.delta.merge.materializeSource`, `auto`; `DeltaMergeContractSpec`). A staged range is not copied so. A range on the disks of its run would be: a copy of its copy, a job more for every batch, and its rows once more on those disks, to guard against a loss of Delta's copy that its own copy is as exposed to. Its `MERGE` is told to copy nothing, for itself alone, and its session is given back what it said (`BatchWrite.Merge.fixed`, where every leaf of its rows is such a copy, by steps that are deterministic and with no function of a user; `KeptRows.fixed`). *Measured on one machine, decided by the user (2026-12-08):* some 0.3 s less for a batch of twenty rows, which took three, and the same rows written. A range of a full load is given with its copy the rows that its last snapshot does not have, read of its table and of the keys of the copy (ADR-0028 §8): that is made once where Delta copies it, and at each of the two reads where it does not, which costs more than the copy (`DeltaMergeContractSpec`), so its `MERGE` is left to Delta.
+
 ### 2. The staging
 
 - **One table for each source:** `_staging/silver/<source_id>`, a name that no source can have. The LogStore registers a table once, and only an operator removes a registration (ADR-0004 §3.5): a table for each batch would leave a registration for ever, or give the path of a commit the power to remove one.

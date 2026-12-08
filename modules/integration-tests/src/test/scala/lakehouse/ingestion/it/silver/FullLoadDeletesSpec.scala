@@ -15,7 +15,7 @@ import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
-import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.{CapturedLogs, JobsRun}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
@@ -218,6 +218,26 @@ final class FullLoadDeletesSpec
 
   private def finishedWithStaged(logged: Seq[CapturedLogs.Logged]): Seq[String] =
     logged.map(_.message).filter(_.contains("is finished with the rows that the run"))
+
+  test("the merge of a range of a full load that keeps its rows on its disks has them copied") {
+    // What it is given is made of the copy that its run keeps and of a read of its table, the
+    // rows that the last snapshot does not have: Delta copies it once, where a merge that copied
+    // nothing would make it at each of its two reads (`DeltaMergeContractSpec`). A range of no
+    // snapshot is given the copy alone, and copies nothing (`SilverLocalBatchSpec`).
+    table("whole_copied", (1, "a"), (2, "b"))
+    val source = whole("whole_copied")
+    snapshot(source)
+    ingested(toSilver(source))
+    sql("DELETE FROM whole_copied WHERE id = 2")
+    snapshot(source)
+
+    val heard = JobsRun.during(spark)(ingested(toSilver(source)): Unit)
+
+    planOf(source, 2) shouldBe a[Range]
+    SilverPlan.keepsOf(batch(source, 2).plan) shouldBe Right(SilverPlan.Keeps.Local)
+    heard.named should contain("mergeMaterializedSource")
+    silverOf(source).map(row => row._1 -> row._4) shouldBe Seq(1 -> false, 2 -> true)
+  }
 
   for (
     (way, by, keeps) <- Seq(
