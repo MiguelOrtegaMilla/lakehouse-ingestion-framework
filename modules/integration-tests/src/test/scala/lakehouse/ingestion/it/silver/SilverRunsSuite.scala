@@ -216,6 +216,71 @@ trait SilverRunsSuite
   }
 
   /**
+   * Days pass for the commits of the table of Bronze of a source, up to a version: Delta takes
+   * the time of a version from the file of its commit, keeps the files of a version for seven
+   * days unless the table says otherwise, and reads no version older than that but the last of
+   * the table (`DeltaVacuumContractSpec`).
+   */
+  protected def agedUpTo(of: Source, days: Long, version: Long): Unit = {
+    val log = Paths.get(URI.create(bronze(of).uri)).resolve("_delta_log")
+    val old = FileTime.from(Instant.now().minus(days, ChronoUnit.DAYS))
+    (0L to version).map(v => log.resolve(f"$v%020d.json")).filter(Files.exists(_)).foreach {
+      commit => Files.setLastModifiedTime(commit, old)
+    }
+    DeltaLog.clearCache()
+  }
+
+  /**
+   * A batch of Silver planned at a version of the table of Bronze that is then older than what
+   * the table keeps the files of a version for (ADR-0018, ADR-0029 §4): read by a run that died,
+   * with Bronze gone on after it by a batch, and eight days passed for what the batch reads. It is
+   * given up, with nothing of it written and what it staged unused, since Delta reads the table
+   * at that version for it no longer, and the next plan is a rebuild of the table as it is.
+   *
+   * @param range whether the batch is a range, after the first batch of the source; else the
+   *   first, a rebuild
+   * @param keeps how the batch keeps its rows, which the suite says
+   */
+  protected def pastItsRetention(range: Boolean, keeps: SilverPlan.Keeps): Unit = {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    val before = if (range) {
+      ingested(toSilver(source))
+      toBronze(source, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
+      Seq((1L, "COMMITTED"))
+    } else Nil
+    val seq = before.size + 1L
+    dies(source, FaultPoint.AfterRead)
+    val planned = planOf(source, seq)
+    SilverPlan.keepsOf(batch(source, seq).plan) shouldBe Right(keeps)
+    toBronze(source, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
+    agedUpTo(source, days = 8, planned.to)
+    val head = versionAt(bronze(source))
+
+    val givenUp = toSilver(source) match {
+      case givenUp: Outcome.GivenUp => givenUp
+      case other => fail(s"the batch was not given up: $other")
+    }
+    givenUp.reason should include(
+      (if (range) "can no longer be read so: "
+       else s"whole, up to its version ${planned.to}, and it can no longer be read so: ") +
+        Unreadable.BeyondRetention.text
+    )
+    val unused = "What it staged is not used, and is emptied before the next is planned"
+    if (keeps == SilverPlan.Keeps.Staged) givenUp.reason should include(unused)
+    else givenUp.reason should not include unused
+    statuses(source) shouldBe before :+ ((seq, "ABANDONED"))
+
+    // The next plan reads the table whole, from the cursor of the source where it has one.
+    ingested(toSilver(source))
+    planOf(source, seq + 1) shouldBe
+      (if (range) Rebuild(head, Some(first), None, Some(Unreadable.BeyondRetention))
+       else Rebuild(head, None, None, None))
+    cursorOf(source).map(_.bronzeVersion) shouldBe Some(head)
+    silverRows(source).map(_._1) shouldBe (if (range) Seq("1", "2", "3") else Seq("1", "3")): Unit
+  }
+
+  /**
    * A batch of Silver planned at a version of the table of Bronze that its log then no longer
    * makes (ADR-0018, ADR-0029 §4): read by a run that died, with Bronze gone on after it by two
    * batches, and the log cleaned up. It is given up, with nothing of it written and what it

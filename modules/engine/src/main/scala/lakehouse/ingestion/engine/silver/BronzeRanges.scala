@@ -9,7 +9,8 @@ import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.silver.SilverPlan.Unreadable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.delta.{DeltaLog, VersionNotFoundException}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot, VersionNotFoundException}
 import org.apache.spark.sql.catalyst.expressions.{EqualTo, Literal}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, RemoveFile}
@@ -35,7 +36,11 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
  * the commits of a log from a version on, from the first that the log keeps; and
  * `DeltaLog.getSnapshotAt`, the table as it was at a version, which is what Delta reads the
  * first version of a range by; and `DeltaHistoryManager.checkVersionExists`, whether the log can
- * still make a version, which is what Delta asks before it reads one. For the rows that are counted: the actions of a commit, with
+ * still make a version, which is what Delta asks before it reads one. And for how long a table
+ * keeps the files of a version, which Delta asks of a version that it reads, after its log: the
+ * time of a version (`Snapshot.timestamp`), the retention that the table says
+ * (`DeltaLog.tombstoneRetentionMillis`), the clock of the log, and the setting under which Delta
+ * holds a read to it (`DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION`). For the rows that are counted: the actions of a commit, with
  * what a file says of its records (`AddFile.numLogicalRecords`, of its statistics, less the rows
  * that a deletion vector marks), and the files that a filter does not leave out of a snapshot
  * (`Snapshot.filesForScan`), which is how Delta itself skips the files of a read. `BronzeRangesSpec`
@@ -94,8 +99,10 @@ final class BronzeRanges(spark: SparkSession) {
       try
         walked(log, from + 1, to, counted).fold(Read.not(Unreadable.LogCleaned)) {
           case (within, rows) =>
-            val all = log.getSnapshotAt(from + 1).metadata +: within
-            if (all.exists(m => !keepsChangeData(m))) Read.not(Unreadable.ChangeDataNotOn)
+            val first = log.getSnapshotAt(from + 1)
+            val all = first.metadata +: within
+            if (!keepsFilesOf(log, first)) Read.not(Unreadable.BeyondRetention)
+            else if (all.exists(m => !keepsChangeData(m))) Read.not(Unreadable.ChangeDataNotOn)
             else if (all.exists(m => typesDiffer(m.schema, latest.schema)))
               Read.not(Unreadable.TypeChanged)
             else Read(None, rows)
@@ -132,6 +139,29 @@ final class BronzeRanges(spark: SparkSession) {
           .files
         recordsOf(files).left.map(why => s"the version $to $why")
       }
+  }
+
+  /**
+   * Whether Delta reads a table at a version, for what the table keeps of the files of its
+   * versions: as change data from it, and as the table at it (`versionAsOf`). Delta refuses a
+   * version that is not the last of the table where it is older than the table keeps the files
+   * of a version for, as the table says it now (`delta.deletedFileRetentionDuration`, seven days
+   * by default), whether a `VACUUM` took them or not, and wherever its session says so, as it
+   * does by default (`DeltaVacuumContractSpec`). It is told here as Delta tells it as it reads
+   * the version (`SnapshotManagement`), and before: of the time of the version, which is that
+   * of the file of its commit, and the clock of the log, which reads no file of rows.
+   *
+   * @param version a version of the table, which its log has
+   */
+  def keepsFilesOf(table: TableLocation, version: Long): Boolean = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    keepsFilesOf(log, log.getSnapshotAt(version))
+  }
+
+  private def keepsFilesOf(log: DeltaLog, at: Snapshot): Boolean = {
+    lazy val latest = log.update()
+    !spark.sessionState.conf.getConf(RetentionHeld) || at.version == latest.version ||
+    at.timestamp >= log.clock.getTimeMillis() - DeltaLog.tombstoneRetentionMillis(latest.metadata)
   }
 
   /**
@@ -292,7 +322,17 @@ object BronzeRanges {
       case _: FileNotFoundException => true
       case delta: SparkThrowable => LogCleaned == delta.getCondition
       case _ => false
-    } || changedUnderTheRead(failure)
+    } || changedUnderTheRead(failure) || pastItsRetention(failure)
+
+  /**
+   * Whether Delta refused to read a table at a version that is older than the table keeps the
+   * files of a version for (`keepsFilesOf`): as it reads the version, before any file of rows.
+   */
+  def pastItsRetention(failure: Throwable): Boolean =
+    causesOf(failure).exists {
+      case delta: SparkThrowable => TravelBeyondRetention == delta.getCondition
+      case _ => false
+    }
 
   /**
    * Whether Delta refused to read a range as change data for what the table became: change data
@@ -314,6 +354,14 @@ object BronzeRanges {
 
   /** The refusal of Delta of a read of a version whose commit the log no longer keeps. */
   private val LogCleaned = "DELTA_LOG_FILE_NOT_FOUND"
+
+  /** And of a read of a version older than the table keeps the files of a version for. */
+  private val TravelBeyondRetention =
+    "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
+
+  /** The setting of a session under which Delta refuses such a read: on, by default. */
+  private val RetentionHeld =
+    DeltaSQLConf.ENFORCE_TIME_TRAVEL_WITHIN_DELETED_FILE_RETENTION_DURATION
 
   private val MaxCauses = 64
 }

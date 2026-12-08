@@ -256,25 +256,57 @@ final class BronzeAsSource(
    *
    * @throws SourceChangedException for such a batch
    */
-  private def stillMade(plan: Json, planned: SilverPlan): Unit =
-    if (!changeData.makes(bronze, planned.to)) {
+  private def stillMade(plan: Json, planned: SilverPlan): Unit = {
+    val made = changeData.makes(bronze, planned.to)
+    if (!made || !changeData.keepsFilesOf(bronze, planned.to)) {
       val staged = SilverPlan.keepsOf(plan).contains(SilverPlan.Keeps.Staged)
       val left =
         if (staged) ". What it staged is not used, and is emptied before the next is planned"
         else ""
-      throw planned match {
-        case range: SilverPlan.Range =>
+      throw (planned, made) match {
+        case (range: SilverPlan.Range, false) =>
           rangeGone(range, SilverPlan.Unreadable.LogCleaned.text, left)
-        case _ =>
-          val why = "the log of the table no longer keeps a checkpoint at that version or " +
-            "before it, with every commit from there up to it"
-          new SourceChangedException(
-            s"the batch of $sequence was planned to read the table of Bronze at ${bronze.uri} " +
-              s"whole, up to its version ${planned.to}, and it can no longer be read so: $why. " +
-              s"Nothing of the batch was read, and the next plan reads the table whole as it is$left",
-            Seq(SourceChangedException.Changed(s"the version ${planned.to} of ${bronze.uri}", why))
+        case (range: SilverPlan.Range, true) =>
+          rangeGone(range, SilverPlan.Unreadable.BeyondRetention.text, left)
+        case (_, false) =>
+          wholeGone(
+            planned.to,
+            "the log of the table no longer keeps a checkpoint at that version or before it, " +
+              "with every commit from there up to it",
+            left
           )
+        case (_, true) => wholeGone(planned.to, SilverPlan.Unreadable.BeyondRetention.text, left)
       }
+    }
+  }
+
+  /**
+   * What gives up the batch of a rebuild that can no longer read the table of Bronze at the
+   * version of its plan, and why.
+   *
+   * @param more as for `rangeGone`
+   */
+  private def wholeGone(version: Long, why: String, more: String = ""): SourceChangedException =
+    new SourceChangedException(
+      s"the batch of $sequence was planned to read the table of Bronze at ${bronze.uri} " +
+        s"whole, up to its version $version, and it can no longer be read so: $why. " +
+        s"Nothing of the batch was read, and the next plan reads the table whole as it is$more",
+      Seq(SourceChangedException.Changed(s"the version $version of ${bronze.uri}", why))
+    )
+
+  /**
+   * The table of Bronze at the version that a rebuild reads, as Delta reads it. A version that
+   * became older than what the table keeps the files of a version for while the batch was
+   * planned gives the batch up before it is read (`stillMade`); one that Delta refuses so as it
+   * reads it, the instant after, gives it up as well.
+   *
+   * @throws SourceChangedException for such a batch
+   */
+  private def imagesOf(rebuild: SilverPlan.Rebuild, spark: SparkSession): DataFrame =
+    try imagesAt(rebuild.to, spark)
+    catch {
+      case e: Exception if BronzeRanges.pastItsRetention(e) =>
+        throw wholeGone(rebuild.to, SilverPlan.Unreadable.BeyondRetention.text)
     }
 
   /**
@@ -367,7 +399,7 @@ final class BronzeAsSource(
   private def madeOf(planned: SilverPlan, spark: SparkSession): DataFrame =
     planned match {
       case rebuild: SilverPlan.Rebuild =>
-        val images = imagesAt(rebuild.to, spark)
+        val images = imagesOf(rebuild, spark)
         rebuild.why.foreach(told(rebuild, _, images.schema))
         val schema = schemaOf(images)
         val byRun = versions.of(bronze, of.targets.bronze.table, of.id, rebuild.to)
@@ -726,7 +758,20 @@ final class BronzeAsSource(
    * it up (ADR-0022 §4).
    */
   override def failure(error: Throwable): Option[RunFailedException] =
-    if (BronzeRanges.changedUnderTheRead(error))
+    // Its write asks the table at the version of its plan for the keys of the source and what
+    // Silver is partitioned by, after its read: a version that Delta then no longer reads, for
+    // what the table keeps of the files of a version, gives the batch up at the read of the
+    // attempt after this one (`stillMade`).
+    if (BronzeRanges.pastItsRetention(error))
+      Some(
+        RunFailedException.conflict(
+          s"Delta no longer reads the table of Bronze at ${bronze.uri} at the version that a " +
+            s"batch of $sequence was planned at: ${firstLine(error.getMessage)}. The batch is " +
+            "read again, and given up",
+          error
+        )
+      )
+    else if (BronzeRanges.changedUnderTheRead(error))
       Some(
         RunFailedException.conflict(
           s"the table of Bronze at ${bronze.uri} was changed while a batch of $sequence read a " +
