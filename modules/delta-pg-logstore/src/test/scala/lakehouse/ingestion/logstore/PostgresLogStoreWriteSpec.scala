@@ -8,6 +8,7 @@ import java.util.UUID
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import lakehouse.ingestion.logstore.CommitContext.Expected
 import lakehouse.ingestion.logstore.coordination.FaultyCoordinationStore._
 import lakehouse.ingestion.logstore.coordination._
 import lakehouse.ingestion.logstore.storage.{
@@ -402,6 +403,127 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
       }
     }
     run.basedOn(link.toString, 1L)(lake.commit(2)(append(2)))
+    lake.entry(2).value.basedOn shouldBe Some(1L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The count that a writer expects (ADR-0032)
+  // ---------------------------------------------------------------------------------------------
+
+  test("a commit that says the count that its writer expects is written as any other") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.expecting(lake.location, Expected.exactly(Written, 3L))(lake.commit(1)(counted(1, 3)))
+
+    lake.committed(1) shouldBe counted(1, 3)
+    lake.entry(1).value.runId shouldBe Some(run.runId)
+  }
+
+  test("a commit that says another count is refused before anything is asked, and leaves nothing") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val (tempsBefore, callsBefore) = (lake.temps, lake.store.calls.size)
+
+    val refused = the[CountNotExpectedException] thrownBy
+      run.expecting(lake.location, Expected.exactly(Written, 3L))(lake.commit(1)(counted(1, 2)))
+
+    refused.table shouldBe lake.table
+    (refused.version, refused.expected, refused.said) shouldBe ((1L, s"$Written 3", Right(2L)))
+    refused.getMessage should include(s"expected the count $Written 3, and it says 2")
+    // Not the exception that Delta answers by trying the next version.
+    refused should not be a[FileAlreadyExistsException]
+    lake.store.calls.size shouldBe callsBefore
+    lake.temps shouldBe tempsBefore
+    Files.exists(lake.commitFile(1)) shouldBe false
+    lake.entry(1) shouldBe None
+  }
+
+  test("a count of at least a number takes any count from it on, and none below it") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    an[CountNotExpectedException] should be thrownBy
+      run.expecting(lake.location, Expected.atLeast(Given, 3L))(
+        lake.commit(1)(counted(1, 2, Given))
+      )
+    run.expecting(lake.location, Expected.atLeast(Given, 3L))(lake.commit(1)(counted(1, 5, Given)))
+    lake.committed(1) shouldBe counted(1, 5, Given)
+  }
+
+  test("a count asked for as the commit is made is what it is then") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val counter = new java.util.concurrent.atomic.AtomicLong
+
+    run.expecting(lake.location, Expected.askedAtCommit(Written, () => counter.get)) {
+      // Counted as the write reads its rows, after the block was entered.
+      counter.set(4L)
+      lake.commit(1)(counted(1, 4))
+    }
+    lake.committed(1) shouldBe counted(1, 4)
+  }
+
+  test("a commit that says no count, or whose first line is no commitInfo, is refused") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val noCount = append(1).prepended("""{"commitInfo":{"operation":"WRITE"}}""")
+
+    Seq(
+      noCount -> s"its commitInfo says no count $Written",
+      append(1) -> "the first line of the commit is not its commitInfo"
+    ).foreach { case (actions, why) =>
+      withClue(why) {
+        val refused = the[CountNotExpectedException] thrownBy
+          run.expecting(lake.location, Expected.exactly(Written, 1L))(lake.commit(1)(actions))
+        refused.said shouldBe Left(why)
+      }
+    }
+    // A writer that expects nothing is held to nothing.
+    run.attribute(lake.commit(1)(noCount))
+    lake.committed(1) shouldBe noCount
+  }
+
+  test(
+    "a count is of its table, held by its first commit in the block, and not by a lost version"
+  ) {
+    val orders = new Lake().withCommits(last = 1)
+    val returns = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    run.expecting(orders.location, Expected.exactly(Written, 2L)) {
+      // A commit of another table is held to nothing.
+      returns.commit(1)(counted(1, 7))
+      // A version lost to another writer is not the commit that the count is of.
+      a[FileAlreadyExistsException] should be thrownBy orders.commit(1)(counted(1, 2))
+      orders.commit(2)(counted(2, 2))
+      // A commit after it in the operation of the write, as a compaction, is held to nothing.
+      orders.commit(3)(counted(3, 9))
+    }
+
+    returns.committed(1) shouldBe counted(1, 7)
+    orders.committed(2) shouldBe counted(2, 2)
+    orders.committed(3) shouldBe counted(3, 9)
+  }
+
+  test(
+    "a count and a base hold the first commit of their table together, either inside the other"
+  ) {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    an[CountNotExpectedException] should be thrownBy
+      run.basedOn(lake.location, 0L) {
+        run.expecting(lake.location, Expected.exactly(Written, 3L))(lake.commit(1)(counted(1, 1)))
+      }
+    run.expecting(lake.location, Expected.exactly(Written, 1L)) {
+      run.basedOn(lake.location, 0L)(lake.commit(1)(counted(1, 1)))
+    }
+    lake.entry(1).value.basedOn shouldBe Some(0L)
+
+    run.basedOn(lake.location, 1L) {
+      run.expecting(lake.location, Expected.exactly(Written, 2L))(lake.commit(2)(counted(2, 2)))
+    }
     lake.entry(2).value.basedOn shouldBe Some(1L)
   }
 
@@ -858,6 +980,19 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
 }
 
 object PostgresLogStoreWriteSpec {
+
+  /** The counts of a commit that a writer expects, by their names in its commitInfo. */
+  private val Written = "numOutputRows"
+  private val Given = "numSourceRows"
+
+  /** A commit of an append whose commitInfo says how many rows it wrote, as Delta says it. */
+  private def counted(version: Long, rows: Long, metric: String = Written): Seq[String] =
+    LakeFixture
+      .append(version)
+      .prepended(
+        s"""{"commitInfo":{"timestamp":1763200000000,"operation":"WRITE",""" +
+          s""""operationMetrics":{"numFiles":"1","$metric":"$rows","numOutputBytes":"512"}}}"""
+      )
 
   /** An action that changes the metadata of a table, as a column added does. */
   private val ChangeOfMetadata = """{"metaData":{"id":"5a0d1a66","configuration":{}}}"""
