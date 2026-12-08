@@ -120,7 +120,10 @@ jobs:
       # end in its time. The sixth is the staging of Silver (P10.12): the matrix of faults of a
       # run whose batches stage their rows, and the suite of a staged batch, which the part of
       # every other suite had. The seventh is a table of a database taken to Silver by command,
-      # in processes, in a deployment of each way that a batch keeps its rows (P10.12).
+      # in processes, in a deployment of each way that a batch keeps its rows (P10.12). The sixth
+      # and the seventh take besides four suites that the eighth had, which the facts of P11.1
+      # brought near its budget (1,102 of 1,200 seconds): the batch of Silver on the disks of its
+      # run and the VACUUM of the LogStore, and the contracts of OPTIMIZE and of the staging.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -172,9 +175,13 @@ jobs:
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
+        lakehouse.ingestion.it.silver.SilverLocalBatchSpec
+        lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
+        lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
+        lakehouse.ingestion.it.delta.DeltaStagingContractSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
