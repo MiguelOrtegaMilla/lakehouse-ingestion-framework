@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/MiguelOrtegaMilla/lakehouse-ingestion-framework/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MiguelOrtegaMilla/lakehouse-ingestion-framework/actions/workflows/ci.yml)
 
-A metadata-driven ingestion framework on Apache Spark and Delta Lake: adding a source is writing configuration, not code. It takes tables of a relational database (JDBC) and files that are dropped in a directory into the Bronze layer of a lakehouse, and it is built to stay correct when a run dies halfway and when several instances run at the same time.
+A metadata-driven ingestion framework on Apache Spark and Delta Lake: adding a source is writing configuration, not code. It takes tables of a relational database (JDBC) and files that are dropped in a directory into the Bronze layer of a lakehouse, as they were sent, and makes the Silver layer of them: the rows of each source, one for each key, typed, named and masked. It is built to stay correct when a run dies halfway and when several instances run at the same time.
 
 It runs on one machine, with no cloud service: Spark in local mode, Delta Lake on a local disk, and one PostgreSQL in Docker.
 
-> **Status: Checkpoint A, the failures of a run (P8), and a schema that changes (P9).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, a file that cannot be read stops its source or is skipped as the source says, and what a source set apart is read with a command. A source whose schema changes is held to its table by a policy of its own: a new column added, rescued or refused, a missing one written with nothing or refused, a wider type widened or refused, a column renamed, within a struct as well, and the change recorded in the commit of its rows; a change of the table by another writer under a write is looked at again with the policy. Silver and observability come next ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
+> **Status: Bronze and Silver (P10).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, and a source whose schema changes is held to its table by a policy of its own. Silver is made of Bronze by the same engine, as one more sequence of a source: a rebuild of all that Bronze has of it, then ranges of versions of Bronze read as change data and merged by key, with a guard of order, under the number of their batch. A column is typed, renamed and masked as the source says, deletes are marked from the snapshots of a full load or by reconciling the keys of the source, and several sources write one table, each in its partition. Lineage and observability come next ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
 
 ## What it does, and what shows it
 
@@ -25,9 +25,13 @@ Each line is something the framework is to guarantee, with the test that fails i
 | **A failure ends in a code that says what to do** (3 again later, 4 not until something is changed, 5 the data, 70 a bug) | One classifier where a run ends; what passes is tried again where the run is durable, within a budget of time; a run whose last answer was lost reads its own row before it says how it ended ([ADR-0022](docs/adr/0022-the-classification-of-failures-and-the-retries-of-a-run.md), [the codes](docs/architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator)) | `FailureClassesSpec`, `RetriesSpec` and `LostAnswerSpec`, with the control plane, the source and the coordination database cut for real by a proxy |
 | **A file that cannot be read stops its source, or is skipped and recorded**, as the source says | Each file of a batch that fails is read alone; a file cut short, one that may not be opened, one not of its encoding, and one with a value or a line too long for memory are named, and never what they hold ([ADR-0023](docs/adr/0023-a-file-that-cannot-be-read.md)) | `UnreadableFilesSpec`, with files broken for real; `SparkUnreadableFileContractSpec`, what Spark raises for each |
 | **What a source sent is kept as it sent it** | A line of JSON is a record only as it was written; CSV says its dialect and its encoding, and a batch is read as it was planned; a record that cannot be parsed is kept whole in a quarantine, which a command reads ([ADR-0024](docs/adr/0024-the-dialect-and-the-encoding-of-a-source-of-csv.md)) | `JsonRecordsSpec`, `CsvDialectSpec`, `QuarantineCommandSpec` |
-| **No value of a source reaches a log** at the level that a process logs at | Delta writes no statistics of a row where it logs them, and the log of the application takes out what Spark's parser of CSV says it parsed | `RunCommandLogsSpec`, which looks at every line of the log of a run, in the JVM and in processes of their own |
+| **No value of a source reaches a log** at the level that a process logs at | Delta writes no statistics of a row where it logs them, the log of the application takes out what Spark's parser of CSV says it parsed, and Spark, Delta, Parquet and Hadoop, which log the paths of files with the values of the columns that partition a table in them, log at `WARN` | `RunCommandLogsSpec` and `SilverRunCommandLogsSpec`, which look at every line of the log of a run, in the JVM and in processes of their own |
+| **Silver has one row for each key of a source, and a batch of Silver is in its table once** | A batch reads a range of versions of Bronze that its plan fixes, keeps the last image of each key, and merges it with a guard of order under the number of the batch; a change older than the row of its key changes nothing ([ADR-0028](docs/adr/0028-the-silver-of-a-source.md)). Its rows are made of Bronze once, and kept until they are written: on the disks of the run, or staged in the lake from a size, so that the run that finishes a batch that another left need not make them again ([ADR-0029](docs/adr/0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)) | `SilverFaultMatrixSpec` and `SilverStagedFaultMatrixSpec`: a run into Silver that dies or loses its lease at each point, for each kind of batch; `KilledSilverRunSpec` with `kill -9`; `SilverEquivalenceSpec`; a ledger of Silver after every test |
+| **A row is typed, named and masked as its source says**, and one that cannot be is set apart | Eight types and the formats of dates, names in `snake_case`, and a mask: `hmac`, a token of the value by a key that is never in the configuration, which still joins, or `redact`; a value that does not cast goes to the quarantine of Silver with its row of Bronze | `SilverCastSpec`, `SilverChangesSpec`, `MaskKeySpec`, and the demo below, checked by SQL against the source |
+| **What the source deleted is marked, and never removed** | The last snapshot of a full load says which keys are gone; `reconcile-deletes` reads the keys that a table of the source has, and marks the rest as of its clock less the margin of its load | `FullLoadDeletesSpec`, `ReconcileDeletesSpec`, `GeneratedSilverFullLoadCommandSpec` |
+| **Several sources and several processes write one table of Silver** | In a table partitioned by its source, as it is by default, each source writes its own partition and its `MERGE` names it, so writers of different sources do not meet; where they do, in a table partitioned otherwise, Delta's conflict is tried again within the budget of the run | `SilverFanInSpec`, in two processes; `SilverConflictSpec`, with a real conflict of Delta |
 
-The [table of decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) has all 142 of them, each with the code that enforces it and its tests, and CI fails when a row names something that is no longer there.
+The [table of decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) has all 197 of them, each with the code that enforces it and its tests, and CI fails when a row names something that is no longer there.
 
 ## How it works
 
@@ -43,6 +47,14 @@ flowchart LR
     E <-->|lease, plan, state, audit trail| CP[(Control plane: PostgreSQL)]
     B <-.->|each commit takes its version| CO[(Commit coordination: PostgreSQL)]
     Q <-.-> CO
+    B -->|a range of versions, as change data| SE
+    subgraph PS["One process for each run of a source into Silver"]
+        SE[Engine: one row for each key, typed and masked]
+    end
+    SE -->|MERGE by key, once| S[(Silver: Delta)]
+    SE -->|rows that do not cast| SQ[(Quarantine of Silver)]
+    SE <-->|lease, plan, cursor, audit trail| CP
+    S <-.-> CO
 ```
 
 A run of a source is one process, started by whatever schedules it, and its exit code is all that it says back:
@@ -53,7 +65,9 @@ A run of a source is one process, started by whatever schedules it, and its exit
 4. It **reads** what the plan says and **writes** it to Delta under the number of the batch: a second write of the same batch adds nothing.
 5. It **commits**, in one transaction of PostgreSQL: the state of the source, the batch, the run and the lease.
 
-The whole design, with the alternatives that were weighed, is in the [discovery document](docs/architecture/00-architecture-discovery.md) and in 22 [decision records](docs/adr/README.md).
+A run into Silver (`run --layer silver`) is the same protocol, on a sequence of its own with its own lease. Its state is a cursor, the last version of the table of Bronze that Silver has; its first batch is a rebuild of all that Bronze has of the source, and each after it a range of versions, which it reads as the change data of Delta. A batch keeps the last image of each key, types, renames and masks its columns, and merges them into the rows of its source, where a change older than the row of its key changes nothing. Bronze keeps every image as it arrived, and Silver the state of each key now.
+
+The whole design, with the alternatives that were weighed, is in the [discovery document](docs/architecture/00-architecture-discovery.md) and in 30 [decision records](docs/adr/README.md).
 
 ## A source is a file
 
@@ -94,6 +108,7 @@ mkdir -p ~/lakehouse-data/lake ~/lakehouse-data/landing/sales/returns
 for role in ingest_migrator ingest_control ingest_coordination sales_owner sales_ro; do
   export "$(echo $role | tr a-z A-Z)_PASSWORD=$(cat docker/secrets/${role}_password)"
 done
+export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # the key of the masks of Silver (masks.hmac_key)
 sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATOR_PASSWORD"
 ```
 
@@ -110,61 +125,96 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-public.orders was made, with 2118 rows changed in 47 rounds of a week, from 2026-01-01T00:00:00Z to 2026-11-25T23:25:55Z.
+public.orders was made, with 2208 rows changed in 49 rounds of a week, from 2026-01-01T00:00:00Z to 2026-12-07T12:01:54Z.
 
-The run 01a21509-ad80-… of sales.orders committed the batch sales.orders/bronze#1: 80 rows read, 80 written, 0 rejected, into bronze/sales/orders at version 0.
-The run 01a21509-f39d-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
+The run 01a25063-de8b-… of sales.orders committed the batch sales.orders/bronze#1: 76 rows read, 76 written, 0 rejected, into bronze/sales/orders at version 0.
+The run 01a25064-375e-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
 …
-The run 01a2150a-98a5-… of sales.orders committed the batch sales.orders/bronze#12: 179 rows read, 179 written, 0 rejected, into bronze/sales/orders at version 11.
-The invocation of sales.orders made 12 runs and committed 12 batches.
+The run 01a25064-df66-… of sales.orders committed the batch sales.orders/bronze#13: 60 rows read, 60 written, 0 rejected, into bronze/sales/orders at version 12.
+The invocation of sales.orders made 13 runs and committed 13 batches.
 ```
 
-The numbers are of a table made on 2026-11-25: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
+The numbers are of a table made on 2026-12-07: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
 
-**Only what changed.** The demo changes some orders, and the next invocation reads those, once the minute of margin that the source allows its transactions has passed:
+Each command says what it did on the standard output, as above. Its log goes to the error output: the application's at `INFO`, and Spark's, Delta's, Parquet's and Hadoop's at `WARN`. `INGEST_SPARK_LOG_LEVEL=info` gives theirs back, with the values of the columns that partition a table of Silver in the paths of the files that they read ([Running it](docs/operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)).
+
+**Silver, of what Bronze has.** The same command with `--layer silver` makes the rows of the source in Silver: one for each order, with the types and the names that the source declares, and the email of the customer as a token of the key of the masks:
+
+```bash
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+```
+
+```text
+The run 01a25065-47bf-… of sales.orders committed the batch sales.orders/silver#1: 2208 rows read, 2208 written, 0 rejected, into silver/sales/orders at version 0.
+```
+
+The first batch of a source is a rebuild of all that Bronze has of it; each after it reads the versions of Bronze that are new since, as change data.
+
+**Only what changed.** The demo changes some orders, and the next invocation reads those, once the minute of margin that the source allows its transactions has passed; Silver then takes the versions of Bronze that are new:
 
 ```bash
 sbt "integration-tests/Test/runMain lakehouse.ingestion.it.demo.SalesOrders --changes"
 sleep 61
 sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
 ```
 
 ```text
-public.orders was changed at moments after 2026-11-25T23:28:10Z and up to 2026-11-25T23:29:10Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-11-25T23:29:10Z.
+public.orders was changed at moments after 2026-12-07T12:05:34Z and up to 2026-12-07T12:06:34Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-07T12:06:34Z.
 
-The run 01a2150b-f7bb-… of sales.orders committed the batch sales.orders/bronze#13: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 12.
+The run 01a25067-4430-… of sales.orders committed the batch sales.orders/bronze#14: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 13.
+
+The run 01a25067-dae6-… of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
 ```
 
-The 14 rows are the 9 orders that are new, one of them updated again before it was read, and the 5 that were there and changed. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice. A deleted order is not seen by a load by a column, which is what the reconciliation of keys in Silver is for: `reconcile-deletes --source sales.orders` reads the keys of the table, and marks deleted in Silver the orders that it no longer has ([Running it](docs/operations/running-a-source.md#deletes-found-by-the-keys-of-a-source-reconcile-deletes)).
+The 14 rows are the 9 orders that are new, one of them updated again before it was read, and the 5 that were there and changed. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice.
 
-**A stretch of history, beside the regular load.** A backfill reads a range of the same column on a sequence of its own, with its own lease, so the regular runs of the source neither wait for it nor are moved by it:
+**What the source deleted.** A deleted order is not seen by a load by a column. `reconcile-deletes` reads the keys that the table of the source has, and nothing else, and marks deleted in Silver the orders that it no longer has; they stay in Silver, marked, and in Bronze as they were ([Running it](docs/operations/running-a-source.md#deletes-found-by-the-keys-of-a-source-reconcile-deletes)):
+
+```bash
+sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
+```
+
+```text
+The run 01a25068-8b3b-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 2215 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
+```
+
+**A stretch of history, beside the regular load.** A backfill reads a range of the same column on a sequence of its own, with its own lease, so the regular runs of the source neither wait for it nor are moved by it. What it reads again is in Bronze twice, and in Silver once:
 
 ```bash
 sbt 'cli/run backfill --profile conf/app/local.yaml --sources conf/sources --source sales.orders --backfill march-again --from 2026-03-01T00:00:00Z --to 2026-03-15T00:00:00Z --chunk 7d --reason "two weeks of March read again, to show a backfill"'
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
 ```
 
 ```text
-The run 01a2150c-67f0-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
+The run 01a25069-24b0-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
 warning: the regular sequence of sales.orders reads the rows whose updated_at is after 2026-01-01T00:00:00Z, its load.watermark.start: all of (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] is read by both, and is in Bronze twice, each copy with its run, unless a reset of the state took the watermark of the source past it.
-The run 01a2150c-67f0-… of sales.orders committed the chunk 1 of the backfill march-again: 43 rows read, 43 written, 0 rejected, into bronze/sales/orders at version 13.
-The run 01a2150c-b98a-… of sales.orders committed the chunk 2 of the backfill march-again: 30 rows read, 30 written, 0 rejected, into bronze/sales/orders at version 14.
+The run 01a25069-24b0-… of sales.orders committed the chunk 1 of the backfill march-again: 41 rows read, 41 written, 0 rejected, into bronze/sales/orders at version 14.
+The run 01a25069-6f9c-… of sales.orders committed the chunk 2 of the backfill march-again: 29 rows read, 29 written, 0 rejected, into bronze/sales/orders at version 15.
 The backfill march-again of sales.orders is complete: it has read (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z].
 The invocation of the backfill march-again of sales.orders made 2 runs and committed 2 chunks.
+
+The run 01a25069-c3a7-… of sales.orders committed the batch sales.orders/silver#4: 70 rows read, 70 written, 0 rejected, into silver/sales/orders at version 3.
 ```
+
+Each of the 70 images that the backfill read again has the order of the row that Silver has of its key, and a later version of Bronze: the batch writes it again, with the same values. Silver still has one row for each order, 2215 there and 2 marked deleted, with the values of `public.orders`; an image older than the row of its key would have changed nothing.
 
 **What happened, asked of the control plane:**
 
 ```bash
 docker compose -f docker/docker-compose.yml exec postgres psql -U ingest_control -d ingestion_control -c \
-  "SELECT run_kind, txn_app_id AS sequence, status, count(*) AS runs, sum(rows_written) AS rows_written, min(requested_by) AS asked_by
-     FROM control.ingestion_run WHERE source_id = 'sales.orders' GROUP BY 1, 2, 3 ORDER BY 2"
+  "SELECT run_kind, txn_app_id AS sequence, status, count(*) AS runs,
+          sum(rows_read) AS rows_read, sum(rows_written) AS rows_written, sum(rows_rejected) AS rejected
+     FROM control.ingestion_run WHERE source_id = 'sales.orders' GROUP BY 1, 2, 3 ORDER BY 2, 1"
 ```
 
 ```text
- run_kind |                 sequence                 |  status   | runs | rows_written | asked_by
-----------+------------------------------------------+-----------+------+--------------+----------
- regular  | sales.orders/bronze                      | SUCCEEDED |   13 |         2132 |
- backfill | sales.orders/bronze/backfill/march-again | SUCCEEDED |    2 |           73 | you
+ run_kind  |                 sequence                 |  status   | runs | rows_read | rows_written | rejected
+-----------+------------------------------------------+-----------+------+-----------+--------------+----------
+ regular   | sales.orders/bronze                      | SUCCEEDED |   14 |      2222 |         2222 |        0
+ backfill  | sales.orders/bronze/backfill/march-again | SUCCEEDED |    2 |        70 |           70 |        0
+ reconcile | sales.orders/silver                      | SUCCEEDED |    1 |      2215 |            2 |        0
+ regular   | sales.orders/silver                      | SUCCEEDED |    3 |      2292 |         2292 |        0
 ```
 
 Files work the same way, with the source [`sales.returns`](conf/sources/sales.returns.yaml): drop a CSV in `~/lakehouse-data/landing/sales/returns`, and `run --source sales.returns` takes it once it is a minute old. That, the exit codes, and the commands of an operator (`abandon-batch`, `reset-state`, `reprocess`) are in [Running it](docs/operations/running-a-source.md). `docker compose -f docker/docker-compose.yml down -v` removes the demo's database.
@@ -197,8 +247,8 @@ Under sbt the file is the records alone only when the command ends in 0: with an
 | Pure logic | Configuration, planning of files and of windows, the model of the control plane | `sbt core/test cli/test` | Nothing: seconds |
 | The LogStore, one JVM | Its protocol with every fault injected between two steps | `sbt delta-pg-logstore/test` | Nothing |
 | Integration | Every component against a real PostgreSQL (Testcontainers), real Delta and real files; the security controls, each with a test that fails without it | `sbt integration-tests/test` | Docker |
-| Faults in one JVM | A run that dies, a lease that is taken over and a source that changes, at each point of the engine and inside its commits, for every kind of batch | `sbt "integration-tests/testOnly *FaultMatrixSpec"` | Docker: about six minutes |
-| Faults for real | The command killed with `kill -9` at a point, and run again; a backfill and the regular load in two processes | `sbt "integration-tests/testOnly *KilledRunSpec *BackfillBesideRunSpec"` | Docker |
+| Faults in one JVM | A run that dies, a lease that is taken over and a source that changes, at each point of the engine and inside its commits, for every kind of batch, into Bronze and into Silver, and for a batch of Silver that stages its rows | `sbt "integration-tests/testOnly *FaultMatrixSpec"` | Docker: about forty minutes |
+| Faults for real | The command killed with `kill -9` at a point, and run again; a backfill and the regular load in two processes; two sources into one table of Silver in two processes | `sbt "integration-tests/testOnly *KilledRunSpec *KilledSilverRunSpec *BackfillBesideRunSpec *SilverFanInSpec"` | Docker |
 | Stress | Several writer processes on one table, killed and cut off from PostgreSQL, checked by a verifier that reads the log by itself | `sbt stress` | Docker: minutes, and memory |
 
 CI runs all but the stress runs on every pull request, with the formatting, the dependency rules between modules, a rule that fails on code that only tests reach, and a review of the dependencies. [Every suite, what CI does, and the results of the stress runs](docs/testing/tests-and-ci.md).
@@ -215,8 +265,8 @@ Java 17 · Scala 2.13.17 · Apache Spark 4.1.4 · Delta Lake 4.4.1 · sbt 1.13.1
 |---|---|
 | `core` | The configuration and its validation, the planning of a batch, the model of the control plane and the decision of recovery. No Spark, no JDBC |
 | [`delta-pg-logstore`](modules/delta-pg-logstore/README.md) | The PostgreSQL-coordinated Delta `LogStore`. It depends on no other module, and can be taken out as a library |
-| `engine` | The connectors (files, JDBC), the writers of Bronze and of the quarantine, the repositories of the control plane, and one run of one source |
-| `cli` | The commands: `validate`, `migrate`, `run`, `backfill`, `abandon-batch`, `reset-state`, `reprocess`, `maintain-table`, `quarantine`, and their exit codes |
+| `engine` | The connectors (files, JDBC), the writers of Bronze, of Silver and of the quarantines, the changes that a batch of Silver makes of Bronze and its staging, the repositories of the control plane, and one run of one source in a layer |
+| `cli` | The commands: `validate`, `migrate`, `run`, `reconcile-deletes`, `backfill`, `abandon-batch`, `reset-state`, `reprocess`, `maintain-table`, `quarantine`, and their exit codes |
 | `integration-tests` | The tests against real services, the fault injection, the stress harness and its verifier |
 
 What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-module-structure.md)): `sbt checkBoundaries` reads the classpath as it is resolved, and fails as well on two packages of `core` or of `engine` that depend on each other. `sbt checkUnconnected` fails on code of production that no code of production reaches; what is left so on purpose is in [`project/unconnected.txt`](project/unconnected.txt), each with its reason.
@@ -234,7 +284,7 @@ What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-m
 
 ## What it does not do yet
 
-It stops at Bronze. A schema that changes is held to its table by the policy of its source (P9; `schema`, [the reference](docs/configuration/reference.md)): by default a new column is added to its table, where up to P8 it stopped the source, and `quarantine` as a value of the policy, for the rows of a batch that the policy refuses, is a candidate for later. Silver (typing, deduplication by key, `MERGE`, deletes, masking of personal data: P10), and lineage and observability (P11) are the phases that follow, in that order. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
+Lineage and observability (P11) are the phase that follows: the lineage of a row is in its columns and in the control plane today, and the numbers of a run in its row of the audit trail, with no metrics or traces outside them. Silver keeps the state of each key now, and no history of it: the versions of a key over time (SCD2), and exact versions of Silver for reproducible snapshots, are extensions. A delete is seen by a reconciliation as often as it is run, and a full load must read its whole table, since a key that a snapshot lacks is marked deleted. Masks, types and names are of the columns of the first level: a struct keeps its fields as Bronze has them. `quarantine` as a value of the schema policy, for the rows of a batch that the policy refuses, is a candidate for later. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
 
 ## License
 
