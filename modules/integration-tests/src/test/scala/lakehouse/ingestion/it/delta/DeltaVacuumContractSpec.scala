@@ -43,8 +43,12 @@ final class DeltaVacuumContractSpec
 
   import DeltaVacuumContractSpec._
 
+  // A VACUUM lists a table in as many tasks as a session lists a source in, ten thousand by
+  // default however few files it has (DeltaStagingContractSpec): here in two, as the engine has
+  // the VACUUM of its staging do. It changes nothing that a VACUUM deletes or says.
   override protected def sparkConf: Map[String, String] = Map(
-    "spark.delta.logStore.file.impl" -> classOf[RecordingLogStore].getName
+    "spark.delta.logStore.file.impl" -> classOf[RecordingLogStore].getName,
+    "spark.sql.sources.parallelPartitionDiscovery.parallelism" -> "2"
   )
 
   override def beforeEach(): Unit = {
