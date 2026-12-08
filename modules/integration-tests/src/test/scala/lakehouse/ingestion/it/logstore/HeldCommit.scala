@@ -29,7 +29,16 @@ object HeldCommit {
    * @param version the version that `ours` commits first, by what it read of its table
    * @return what came of `ours`
    */
-  def under(version: Long)(ours: => Unit)(theirs: => Unit): Try[Unit] = {
+  def under(version: Long)(ours: => Unit)(theirs: => Unit): Try[Unit] =
+    heard(version)(ours)(theirs)._1
+
+  /**
+   * As `under`, with what the store was asked meanwhile, which it forgets once the write is let
+   * go: each commit that the two wrote, and each that failed.
+   */
+  def heard(version: Long)(ours: => Unit)(
+      theirs: => Unit
+  ): (Try[Unit], Seq[RecordingLogStore.Event]) = {
     val writer = new AtomicReference[Thread]
     val reached = new CountDownLatch(1)
     val released = new CountDownLatch(1)
@@ -51,7 +60,7 @@ object HeldCommit {
         throw new IllegalStateException(Try(Await.result(outcome, 1.second)).toString)
       try theirs
       finally released.countDown()
-      Try(Await.result(outcome, 2.minutes))
+      (Try(Await.result(outcome, 2.minutes)), RecordingLogStore.events)
     } finally RecordingLogStore.reset()
   }
 }
