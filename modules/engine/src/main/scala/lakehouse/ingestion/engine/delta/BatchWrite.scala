@@ -825,6 +825,13 @@ final class BatchWrite(
    * `MERGE` is run, and taken off when it returns: committed, skipped because the table had it,
    * or failed (ADR-0028 §5).
    *
+   * '''Rows that are fixed are not copied by Delta''' (`Merge.fixed`): what the session says of
+   * copies is set for the `MERGE` alone, in the same way, and given back as it was when it
+   * returns, whatever a profile set it to. A copy would be of a copy: the same rows, once more on
+   * the disks of the executors, and a job more for every batch. Delta keeps its copy for its own
+   * loss alone, which it tries again for; a copy of the run that is lost fails the batch, which
+   * a copy of Delta made from it would not mend.
+   *
    * @throws IllegalStateException for a session that has one of the settings already
    */
   private def merge(table: TableLocation, batch: Batch, shaped: Shaped, how: Merge): Unit = {
@@ -859,10 +866,17 @@ final class BatchWrite(
           "sets them for itself alone, and takes them off: another write is in the session, " +
           "which is of one run, and of one write of it at a time. Nothing was merged"
       )
+    // What the session set, and not Delta's default, which `getOption` gives where nothing is.
+    val copies = session.conf.getAll.get(Merge.Copies)
     try {
       settings.foreach { case (setting, value) => session.conf.set(setting, value) }
+      if (how.fixed) session.conf.set(Merge.Copies, Merge.NoCopy)
       statement.execute(): Unit
-    } finally settings.foreach { case (setting, _) => session.conf.unset(setting) }
+    } finally {
+      settings.foreach { case (setting, _) => session.conf.unset(setting) }
+      if (how.fixed)
+        copies.fold(session.conf.unset(Merge.Copies))(session.conf.set(Merge.Copies, _))
+    }
   }
 }
 
@@ -904,8 +918,13 @@ object BatchWrite {
    *   for a change, whether it is after it. A condition on the two, which names a column of the
    *   row of the table under `Merge.Table` and one of the row given under `Merge.Given`. A row
    *   given whose key the table does not have is added, whatever this says
+   * @param fixed whether the rows given are a copy that the run keeps of them, the same at each
+   *   read, and nothing else to make. A `MERGE` reads what it is given twice, once to find the
+   *   files that it changes and once to write them, and Delta copies it first, to the local disks
+   *   of the executors, wherever it reads anything but tables of Delta: rows that are fixed are
+   *   merged with no such copy (`Merge.Copies`)
    */
-  final case class Merge(keys: Seq[String], after: Column) {
+  final case class Merge(keys: Seq[String], after: Column, fixed: Boolean = false) {
     require(keys.nonEmpty, "rows are merged by a key")
   }
 
@@ -916,6 +935,16 @@ object BatchWrite {
 
     /** And a row of those given. */
     val Given = "s"
+
+    /**
+     * The setting of a session that says whether Delta copies what a `MERGE` is given before it
+     * reads it: `auto`, unless it is set, copies all but what reads tables of Delta alone, by
+     * steps that are deterministic and with no function of a user (`DeltaMergeContractSpec`).
+     */
+    private[delta] val Copies = "spark.databricks.delta.merge.materializeSource"
+
+    /** What it says for rows that are fixed: no copy. */
+    private[delta] val NoCopy = "none"
   }
 
   /**
