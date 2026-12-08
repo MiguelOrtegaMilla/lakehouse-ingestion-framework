@@ -4,6 +4,7 @@ import java.sql.{Connection, SQLException}
 import java.time.Instant
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 import scala.util.Using
@@ -16,7 +17,10 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.execution.ExplainMode
-import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
+import org.apache.spark.sql.execution.ui.{
+  SparkListenerSQLExecutionEnd,
+  SparkListenerSQLExecutionStart
+}
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types._
 import org.scalatest.concurrent.Eventually
@@ -411,6 +415,65 @@ final class SparkJdbcContractSpec
     metrics.flatten.map(_.get("numOutputRows")) shouldBe Seq(Some("10"))
   }
 
+  test(
+    "the scan of an append of a read counts its rows, in an execution that ends before its commit"
+  ) {
+    val path = tablePath("scanned")
+    val ended = new ConcurrentLinkedQueue[(Long, Long)]
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case end: SparkListenerSQLExecutionEnd => ended.add(end.executionId -> end.time): Unit
+        case _ => ()
+      }
+    }
+    val store = spark.sharedState.statusStore
+    val before = store.executionsList().map(_.executionId).toSet
+    spark.sparkContext.addSparkListener(listener)
+    try jdbc("many").write.format("delta").mode("append").save(path)
+    finally spark.sparkContext.removeSparkListener(listener)
+
+    // The scan is in an execution of its own, within the one of the write.
+    val scans = for {
+      execution <- store.executionsList() if !before(execution.executionId)
+      node <- store.planGraph(execution.executionId).allNodes
+      if node.name.startsWith("Scan JDBCRelation(many)")
+      metric <- node.metrics if metric.name == "number of output rows"
+    } yield execution.executionId -> store
+      .executionMetrics(execution.executionId)
+      .get(
+        metric.accumulatorId
+      )
+    scans.map(_._2) shouldBe Seq(Some("10"))
+    // What it counted is what the commit counts, made apart: the rows that came of the source,
+    // and the rows that the write put in the table.
+    val commit = DeltaLog
+      .forTable(spark, path)
+      .getChanges(0L)
+      .toSeq
+      .flatMap(_._2)
+      .collectFirst { case c: CommitInfo =>
+        c
+      }
+      .getOrElse(fail("the append made no commit"))
+    commit.operationMetrics.flatMap(_.get("numOutputRows")) shouldBe Some("10")
+    // And the execution of the scan ended before the commit was made.
+    eventually(ended.asScala.map(_._1).toSeq should contain(scans.head._1))
+    ended.asScala.toMap.apply(scans.head._1) should be <= commit.timestamp.getTime
+  }
+
+  test("a task that fails is not tried again under the local master of a run: its job fails") {
+    spark.sparkContext.master shouldBe "local[2]"
+    FailsOnce.attempts.set(0)
+    intercept[SparkException] {
+      spark.sparkContext
+        .parallelize(Seq(1), 1)
+        .map(row => if (FailsOnce.attempts.incrementAndGet() == 1) sys.error("once") else row)
+        .collect()
+    }
+    // A count made in its tasks counts no row twice: no task of it runs twice.
+    FailsOnce.attempts.get shouldBe 1
+  }
+
   // ---------------------------------------------------------------------------------------------
   // A MERGE of rows made of a read
   // ---------------------------------------------------------------------------------------------
@@ -575,6 +638,11 @@ final class SparkJdbcContractSpec
 }
 
 object SparkJdbcContractSpec {
+
+  /** How often a task of a test was run, in the JVM of the test, which a local master's is. */
+  private object FailsOnce {
+    val attempts = new AtomicInteger
+  }
 
   private val Madrid = "Europe/Madrid"
 
