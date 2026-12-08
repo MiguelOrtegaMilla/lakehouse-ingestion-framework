@@ -336,7 +336,7 @@ object DeltaTableTransactions {
   }
 
   /** The metric of a `MERGE` that counts the rows that it was given. */
-  private val RowsGiven = "numSourceRows"
+  val RowsGiven = "numSourceRows"
 
   /**
    * How many rows a `MERGE` says that it was given, those that it read from its own table among

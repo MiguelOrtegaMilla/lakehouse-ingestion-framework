@@ -31,4 +31,12 @@ object RunFailedException {
   /** Another writer changed a table under a write, more often than the write tries again. */
   def conflict(message: String, cause: Throwable = null): RunFailedException =
     new RunFailedException(FailureClass.Conflict, message, cause)
+
+  /**
+   * A mistake of the application, which something found and can say (ADR-0032 §4): two counts
+   * of a batch that are to agree and do not. What nothing mends but a change of the application;
+   * an operator may give the batch up meanwhile.
+   */
+  def internal(message: String, cause: Throwable = null): RunFailedException =
+    new RunFailedException(FailureClass.Internal, message, cause)
 }

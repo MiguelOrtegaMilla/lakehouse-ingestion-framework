@@ -112,12 +112,15 @@ import org.slf4j.LoggerFactory
  * @param context the context of the run that every batch given here is written by
  * @param afterShape what a test does once the rows of an attempt are shaped, before the write
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
+ * @param held what the commit of the rows of the write is held to (ADR-0032), and what a test
+ *   does to the rows that it is given
  */
 final class BatchWrite(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
-    afterShape: () => Unit = () => ()
+    afterShape: () => Unit = () => (),
+    held: BatchWrite.Held = BatchWrite.Held.Nothing
 ) {
   import BatchWrite._
 
@@ -703,9 +706,21 @@ final class BatchWrite(
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
 
-  /** Runs a write of a table in the context of the run, naming its base if it has one. */
-  private def inContext[A](table: TableLocation, base: Option[Long])(write: => A): A =
-    base.fold(context.attribute(write))(context.basedOn(table.uri, _)(write))
+  /**
+   * Runs a write of a table in the context of the run, naming its base if it has one, and held to
+   * what is expected of its commit if anything is.
+   */
+  private def inContext[A](
+      table: TableLocation,
+      base: Option[Long],
+      expected: Option[CommitContext.Expected]
+  )(write: => A): A = {
+    // Each of the two enters the context of the run; a base named inside an expectation keeps
+    // it, and an attribution would not.
+    def held(body: => A): A =
+      expected.fold(context.attribute(body))(context.expecting(table.uri, _)(body))
+    base.fold(held(write))(version => held(context.basedOn(table.uri, version)(write)))
+  }
 
   /**
    * One write of the batch.
@@ -718,14 +733,15 @@ final class BatchWrite(
   private def attempt(
       table: TableLocation,
       batch: Batch,
-      shaped: Shaped,
+      shapedOfTheAttempt: Shaped,
       against: Option[StructType],
       base: Option[Long],
       properties: Map[String, String],
       way: Way
-  ): Option[Throwable] =
+  ): Option[Throwable] = {
+    val shaped = shapedOfTheAttempt.copy(rows = held.given(shapedOfTheAttempt.rows))
     try {
-      inContext(table, base) {
+      inContext(table, base, held.expected) {
         way match {
           case writer: Way.ByWriter =>
             val rows = writer match {
@@ -804,6 +820,7 @@ final class BatchWrite(
           e
         )
     }
+  }
 
   /**
    * One `MERGE` of the rows of a batch into those that the table has of its source, in the
@@ -1079,6 +1096,23 @@ object BatchWrite {
    * @param plan the fingerprint of the plan that the rows were made of, where the commit is to
    *   say it: that of the staging of a batch (`CommitMetadata.plan`)
    */
+  /**
+   * What the commit of the rows of a write is held to (ADR-0032): a count of its operation, which
+   * the LogStore reads in the commit and refuses the commit for where it is not as expected; and
+   * what a test does to the rows that the write is given, after they were counted
+   * (`FaultHooks.given`).
+   */
+  final case class Held(
+      expected: Option[CommitContext.Expected],
+      given: DataFrame => DataFrame = identity
+  )
+
+  object Held {
+
+    /** A write held to no count: what is not a batch of a sequence, or no count of it is known. */
+    val Nothing: Held = Held(None)
+  }
+
   final case class Shaped(
       rows: DataFrame,
       change: SchemaChange = SchemaChange.Unchanged,

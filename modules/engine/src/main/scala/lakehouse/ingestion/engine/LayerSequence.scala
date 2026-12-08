@@ -9,7 +9,7 @@ import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 
 /**
  * What the sequences of a source in a layer bring to the engine that runs them (ADR-0028 §1):
@@ -148,6 +148,10 @@ object LayerSequence {
    * @param commits the context of the run, in which every write of it is made
    * @param afterShape what a test does once the rows of an attempt of the write are shaped
    *   (`FaultHooks.afterShape`): nothing, outside tests
+   * @param counted what the run counted of the rows (ADR-0032 §3), which the commit of the write
+   *   is held to as its sequence says
+   * @param given what a test does to the rows that the write is given, after they were counted
+   *   (`FaultHooks.given`): nothing, outside tests
    */
   /**
    * The run that a sequence is run by, for what it does of its own beside its batches.
@@ -167,8 +171,22 @@ object LayerSequence {
       lake: Lake,
       tables: DeltaTableTransactions,
       commits: CommitContext,
-      afterShape: () => Unit
+      afterShape: () => Unit,
+      counted: Counted,
+      given: DataFrame => DataFrame
   )
+
+  /** What a run counted of the rows of a batch that it gives to be written (ADR-0032 §3). */
+  sealed trait Counted
+
+  object Counted {
+
+    /** As many rows, counted before they were given. */
+    final case class Before(rows: Long) extends Counted
+
+    /** As many as the write reads, counted as it reads them, and whole at its commit. */
+    final case class AsWritten(rows: () => Long) extends Counted
+  }
 
   /**
    * The sequences of a source in Bronze: read by the connector of the source, and appended to
@@ -185,7 +203,7 @@ object LayerSequence {
     override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
       Option
         .when(writesNoRows(rows.batch.plan)) {
-          new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
+          new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held(rows))
             .transactionAlone(
               rows.to,
               BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
@@ -195,6 +213,22 @@ object LayerSequence {
         .flatten
 
     override val afterItsCommit: FaultPoint = FaultPoint.AfterBronzeCommit
+
+    /**
+     * What the commit of the rows of a batch of Bronze says that it wrote is what the run read
+     * of its source (ADR-0032 §3): counted before the write, of what the read keeps apart from
+     * its source, or as the write reads them, of a source that is read as it is written.
+     */
+    private def held(rows: Rows): BatchWrite.Held =
+      BatchWrite.Held(
+        Some(rows.counted match {
+          case Counted.Before(count) =>
+            CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, count)
+          case Counted.AsWritten(count) =>
+            CommitContext.Expected.askedAtCommit(DeltaTableTransactions.RowsWritten, count)
+        }),
+        rows.given
+      )
 
     override val setApartAs: String =
       "as records that could " +
@@ -209,7 +243,7 @@ object LayerSequence {
 
     // A writer for each write: what a test does after the shape of its rows is of its batch.
     override def write(rows: Rows): BatchWrite.Result =
-      new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
+      new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held(rows))
         .write(
           rows.to,
           BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),

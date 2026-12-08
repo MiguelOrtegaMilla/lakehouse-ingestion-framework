@@ -20,6 +20,7 @@ import lakehouse.ingestion.engine.connector.{BoundSource, ReadContext, ReadResul
 import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions.{col, count, lit, when}
 import org.slf4j.LoggerFactory
@@ -81,6 +82,28 @@ final class SilverSequence private (
   private def ofTheBatch(rows: LayerSequence.Rows): Option[ReadContext.Batch] =
     Some(ReadContext.Batch(rows.run, rows.batch.id, rows.commits))
 
+  /**
+   * What the commit of the rows of a batch of Silver says of them is what the run counted of
+   * their changes (ADR-0032 §3): the rows that a rebuild writes, one for each key; and the rows
+   * that a `MERGE` is given, exactly those changes, or at least them where it is given besides
+   * the rows that the last snapshot of a full load does not have. A reconciliation is held to
+   * nothing: what it counts is keys, and what it writes is not of them.
+   */
+  private def heldTo(
+      rows: LayerSequence.Rows,
+      count: Long => CommitContext.Expected
+  ): BatchWrite.Held =
+    BatchWrite.Held(
+      rows.counted match {
+        case LayerSequence.Counted.Before(changes) => Some(count(changes))
+        case _: LayerSequence.Counted.AsWritten => None
+      },
+      rows.given
+    )
+
+  private def writerHeldTo(rows: LayerSequence.Rows, held: BatchWrite.Held): SilverWriter =
+    new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held)
+
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
     val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
@@ -117,7 +140,10 @@ final class SilverSequence private (
                 s"again. Run reconcile-deletes for ${source.id}"
             )
           }
-        writer.rebuild(
+        writerHeldTo(
+          rows,
+          heldTo(rows, CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, _))
+        ).rebuild(
           rows.to,
           batch,
           rows.read.rows,
@@ -129,7 +155,16 @@ final class SilverSequence private (
         val keys = bronze.keys(rows.batch.plan, session)
         val last = bronze.lastSnapshot(rows.batch.plan, session, ofTheBatch(rows))
         last.foreach(warnedOf(rows, keys, _))
-        writer.merge(
+        val given = DeltaTableTransactions.RowsGiven
+        writerHeldTo(
+          rows,
+          heldTo(
+            rows,
+            changes =>
+              if (last.nonEmpty) CommitContext.Expected.atLeast(given, changes)
+              else CommitContext.Expected.exactly(given, changes)
+          )
+        ).merge(
           rows.to,
           batch,
           rows.read.rows,
