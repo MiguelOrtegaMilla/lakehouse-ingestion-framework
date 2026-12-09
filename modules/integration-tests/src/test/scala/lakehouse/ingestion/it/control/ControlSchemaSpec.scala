@@ -308,7 +308,26 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       "a class of failure that is none" ->
         Seq("status" -> "'FAILED'", "finished_at" -> "now()", "error_class" -> "'fatal'"),
       "an epoch before the first" -> Seq("lease_epoch" -> "0"),
-      "rows that are fewer than none" -> Seq("rows_read" -> "-1")
+      "rows that are fewer than none" -> Seq("rows_read" -> "-1"),
+      // ADR-0032 §6: what a batch of Silver took the place of, and what came late to it.
+      "rows taken the place of, of Bronze" -> Seq("rows_superseded" -> "0"),
+      "rows that came late, of Bronze" -> Seq("rows_late" -> "0"),
+      "rows taken the place of that are fewer than none" ->
+        Seq(
+          "layer" -> "'silver'",
+          "txn_app_id" -> text(s"$source/silver"),
+          "rows_superseded" -> "-1"
+        ),
+      "rows that came late that are fewer than none" ->
+        Seq("layer" -> "'silver'", "txn_app_id" -> text(s"$source/silver"), "rows_late" -> "-1"),
+      "rejected records that are no object" -> Seq("rejected_by_type" -> "'[1]'"),
+      "rejected records of a type that are no number" ->
+        Seq("rejected_by_type" -> """'{"unparsed": "2"}'"""),
+      "rejected records of a type that are fewer than none" ->
+        Seq("rejected_by_type" -> """'{"unparsed": -1}'"""),
+      "rejected records of a type that are no whole number" ->
+        Seq("rejected_by_type" -> """'{"unparsed": 1.5}'"""),
+      "what a plan saw that is no object" -> Seq("nothing_planned" -> "'\"nothing\"'")
     )
     notRuns.foreach { case (what, columns) =>
       withClue(s"$what: ")(refused(columns: _*) shouldBe CheckViolation)

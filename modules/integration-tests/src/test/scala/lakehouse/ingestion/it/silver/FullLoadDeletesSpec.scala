@@ -382,6 +382,10 @@ final class FullLoadDeletesSpec
     deletedAt(source, 2) should not be null
     // Six images, which are four changes; the merge was given one row more, which it marked.
     (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(6L), Some(5L)))
+    // Two images that a later one of their key took the place of, and no change that came
+    // late: a row that the merge marks is no change of the source (ADR-0032 §6). Read is
+    // rejected + written + superseded + late - marked: 0 + 5 + 2 + 0 - 1.
+    (done.counts.rowsSuperseded, done.counts.rowsLate) shouldBe ((Some(2L), Some(0L)))
     logged.map(_.message).filter(_.contains("marked deleted")) shouldBe Seq(
       s"the merge of ${batch(source, 2).id} into ${silver(source).uri} marked deleted 1 rows " +
         "that the table had of the source as there, and that the last snapshot of the source " +

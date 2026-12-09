@@ -140,6 +140,10 @@ final case class RunStart(
  * @param retries steps that were run again after a transient failure
  * @param writeConflicts writes that were run again because another writer changed the table
  * @param commitContention versions of a table that another writer took first
+ * @param rowsSuperseded of a run into Silver: the images that a later image of the same key in
+ *   the batch took the place of (ADR-0032 §6)
+ * @param rowsLate of a run into Silver: the changes that were not after the row that the table
+ *   had of their key, and changed nothing (ADR-0028 §4, ADR-0032 §6)
  */
 final case class RunCounts(
     rowsRead: Option[Long] = None,
@@ -148,7 +152,9 @@ final case class RunCounts(
     bytesRead: Option[Long] = None,
     retries: Option[Int] = None,
     writeConflicts: Option[Int] = None,
-    commitContention: Option[Int] = None
+    commitContention: Option[Int] = None,
+    rowsSuperseded: Option[Long] = None,
+    rowsLate: Option[Long] = None
 )
 
 object RunCounts {

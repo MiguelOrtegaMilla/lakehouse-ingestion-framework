@@ -156,8 +156,8 @@ final class ControlSchemaUpgradeSpec
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // And V7 to V10 on top of them: the engine works on the schema that it was built for.
-    ran.lines.head shouldBe s"control: version 10, 4 migrations applied (${pg.jdbcUrl(Database)})"
+    // And V7 to V11 on top of them: the engine works on the schema that it was built for.
+    ran.lines.head shouldBe s"control: version 11, 5 migrations applied (${pg.jdbcUrl(Database)})"
     as(Engine) { c =>
       ControlSchema.verify(c) shouldBe Right(())
 
@@ -192,6 +192,14 @@ final class ControlSchemaUpgradeSpec
         "SELECT count(*)::text FROM control.ingestion_run " +
           "WHERE (run_kind = 'regular') <> (reason IS NULL)"
       ) shouldBe Seq(Seq("0"))
+      // V11: a run of before says nothing of what its batch took the place of, of what came late
+      // to it, of its records set apart by type, nor of what its plan saw.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_run WHERE rows_superseded IS NOT NULL " +
+          "OR rows_late IS NOT NULL OR rejected_by_type IS NOT NULL OR nothing_planned IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
+      Runs.find(c, plannedBy).value.counts.rowsSuperseded shouldBe None
       val reprocess = Batches.find(c, BatchId(committed.app, BatchSeq.First.next)).value
       reprocess.kind shouldBe RunKind.Reprocess
       reprocess.reprocessOf shouldBe Some(BatchSeq.First)

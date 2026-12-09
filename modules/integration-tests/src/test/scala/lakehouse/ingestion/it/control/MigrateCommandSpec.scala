@@ -108,7 +108,7 @@ final class MigrateCommandSpec
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
     ran.lines shouldBe Seq(
-      s"control: version 10, 10 migrations applied (${pg.jdbcUrl(Database)})",
+      s"control: version 11, 11 migrations applied (${pg.jdbcUrl(Database)})",
       s"delta_coordination: version 6, 6 migrations applied (${pg.jdbcUrl(Database)})"
     )
     (ran.out + ran.err) should not include pg.password(Migrator)
@@ -131,7 +131,7 @@ final class MigrateCommandSpec
       query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe
         Seq(Seq(PostgresCoordinationStore.SchemaVersion.toString))
     }
-    ControlSchema.Version shouldBe 10
+    ControlSchema.Version shouldBe 11
   }
 
   test("migrating again changes nothing, with the password in a file as a deployment has it") {
@@ -151,7 +151,7 @@ final class MigrateCommandSpec
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
     ran.lines shouldBe Seq(
-      s"control: version 10, nothing to apply (${pg.jdbcUrl(Database)})",
+      s"control: version 11, nothing to apply (${pg.jdbcUrl(Database)})",
       s"delta_coordination: version 6, nothing to apply (${pg.jdbcUrl(Database)})"
     )
   }
@@ -166,10 +166,10 @@ final class MigrateCommandSpec
 
     try {
       at(7).left.value shouldBe
-        "the schema control is at version 7, and this application needs version 10: apply the " +
+        "the schema control is at version 7, and this application needs version 11: apply the " +
         "migrations (the command migrate) before it runs"
-      at(11).left.value shouldBe
-        "the schema control is at version 11, and this application was built for version 10: " +
+      at(12).left.value shouldBe
+        "the schema control is at version 12, and this application was built for version 11: " +
         "it is older than the database, and must be upgraded before it runs"
     } finally (at(ControlSchema.Version) shouldBe Right(())): Unit
   }
@@ -177,14 +177,14 @@ final class MigrateCommandSpec
   test("migrations that do not make the version the application needs are refused") {
     // An application put together from a LogStore and an engine of two different builds.
     val loaded = ConfigLoader.loadProfile(profile(pg)).value.value
-    val control = Migrations.targets(loaded).head.copy(version = 11)
+    val control = Migrations.targets(loaded).head.copy(version = 12)
 
     val refused = Migrations
       .migrate(control, SqlIdentifier.parse(Migrator).value, new Secret(pg.password(Migrator)))
 
     refused.left.value shouldBe DatabaseFailure.Refused(
-      "the schema control is at version '10' with every migration applied, and this application " +
-        "needs version 11: it was not built whole"
+      "the schema control is at version '11' with every migration applied, and this application " +
+        "needs version 12: it was not built whole"
     )
   }
 
