@@ -1086,9 +1086,19 @@ final class IngestionService(
       )
       val outputs = apart.toVector :+
         BatchOutput(sequence.table, versionOf(table, batch))
-      // This run read nothing, which it knows. What the batch wrote, and what of it was
-      // rejected, were counted by the run that did, if it got to say so: not by this one.
-      val read = RunCounts(rowsRead = Some(0L), bytesRead = Some(0L))
+      // The counts of a run are those of the batch that it commits (ADR-0032 §5): what its
+      // commits say it wrote and set apart, which the guard held to what the run that wrote it
+      // counted, and what it read where that follows; the bytes, of its plan. A commit that the
+      // log no longer keeps says nothing, and nothing is recorded of it.
+      val written = tables.commit(table, batch.id).flatMap(_.rows)
+      val rejected =
+        if (apart.isEmpty) Some(0L) else tables.commit(quarantine, batch.id).flatMap(_.rows)
+      val read = RunCounts(
+        rowsRead = sequence.readOf(batch.plan, written, rejected),
+        rowsWritten = written,
+        rowsRejected = rejected,
+        bytesRead = progress.bytes
+      )
       // And what the run that wrote it kept of its rows, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
 
@@ -1219,12 +1229,10 @@ final class IngestionService(
       val known = RunCounts(rowsRejected = Some(0L), bytesRead = progress.bytes)
       val counts = data match {
         case None => known.copy(rowsRead = Some(0L), rowsWritten = Some(0L))
-        // Read and written are one pass, and one count: that of the commit.
-        case Some(write) if write.byThisRun =>
-          known.copy(rowsRead = write.rows, rowsWritten = write.rows)
-        // Another writer of this sequence wrote the batch, from the same plan: what it read
-        // and wrote was that writer's to count, and this run counted nothing.
-        case Some(_) => known
+        // Read and written are one pass, and one count: that of the commit, which the guard
+        // held to what the write read (ADR-0032). So it is where another writer of the
+        // sequence wrote the batch, from the same plan: its commit is the batch's.
+        case Some(write) => known.copy(rowsRead = write.rows, rowsWritten = write.rows)
       }
       val outputs =
         data.map(write => BatchOutput(sequence.table, write.version)).toVector
@@ -1557,14 +1565,20 @@ final class IngestionService(
                 "as not known. A session of the engine has Delta say it"
             )
           Written(Some(version), byThisRun = true, conflicts, rows)
-        // A run before this one wrote it: the quarantine of a batch that is run again.
+        // A run before this one wrote it, or another writer of its sequence did: what its commit
+        // counts is the batch's (ADR-0032 §5).
         case BatchWrite.AlreadyThere(version) =>
           if (version.isEmpty)
             log.warn(
               s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
                 "holds it: the batch is recorded with a version that is not known"
             )
-          Written(version, byThisRun = false, conflicts = 0, rows = None)
+          Written(
+            version,
+            byThisRun = false,
+            conflicts = 0,
+            rows = version.flatMap(_ => tables.commit(to, batch.id)).flatMap(_.rows)
+          )
       }
     }
 

@@ -52,6 +52,14 @@ final class SilverSequence private (
 
   override val afterItsCommit: FaultPoint = FaultPoint.AfterSilverCommit
 
+  // What a range read is what the log of Bronze said of it, which the guard held its read to
+  // (ADR-0032 §1). What a rebuild read is not known of its commits nor of its plan, whose count
+  // is a bound, nor what a reconciliation read, which is keys.
+  override def readOf(plan: Json, written: Option[Long], rejected: Option[Long]): Option[Long] =
+    SilverPlan.of(plan).toOption.collect { case _: SilverPlan.Range => plan }.flatMap { range =>
+      SilverPlan.bronzeRowsOf(range).toOption.flatten
+    }
+
   override val setApartAs: String =
     "as rows of Bronze with a value that is no value of the type that its column declares, " +
       "or with nothing in a column of its key"
