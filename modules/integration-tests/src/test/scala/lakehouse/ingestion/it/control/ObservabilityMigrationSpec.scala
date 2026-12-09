@@ -46,6 +46,10 @@ final class ObservabilityMigrationSpec
       .value
   }
 
+  /** The views of the control plane alone, by their names. */
+  private val EveryViewButCommits =
+    Seq("batches", "files", "freshness", "runs", "runs_in_flight", "table_versions")
+
   private def views: Seq[String] = as(Migrator) { c =>
     query(
       c,
@@ -58,7 +62,7 @@ final class ObservabilityMigrationSpec
     migrated(ControlSchema.Name).version shouldBe ControlSchema.Version.toString
     migrated(ObservabilitySchema.Name).version shouldBe ObservabilitySchema.Version.toString
 
-    views shouldBe Seq("batches", "files", "table_versions")
+    views shouldBe EveryViewButCommits
     as("ingest_reader")(c => query(c, "SELECT count(*)::text FROM observability.batches")) shouldBe
       Seq(Seq("0"))
 
@@ -67,6 +71,6 @@ final class ObservabilityMigrationSpec
     migrated("delta_coordination").version shouldBe
       PostgresCoordinationStore.SchemaVersion.toString
     migrated(ObservabilitySchema.Name).applied shouldBe 0
-    views shouldBe Seq("batches", "files", "table_versions")
+    views shouldBe EveryViewButCommits
   }
 }
