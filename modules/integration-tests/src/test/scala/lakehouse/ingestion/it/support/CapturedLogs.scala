@@ -20,8 +20,19 @@ object CapturedLogs {
   /**
    * @param thrown what the line was logged with, whole: its causes are those of the failure
    * @param logger the name of the logger that logged it
+   * @param context the context of the line (the MDC of the thread that logged it), as log4j
+   *   gave it to its appenders
    */
-  final case class Logged(level: Level, message: String, thrown: Option[Throwable], logger: String)
+  final case class Logged(
+      level: Level,
+      message: String,
+      thrown: Option[Throwable],
+      logger: String,
+      context: Map[String, String] = Map.empty
+  )
+
+  private def contextOf(event: LogEvent): Map[String, String] =
+    event.getContextData.toMap.asScala.toMap
 
   /** What `by` logs while `body` runs, with what `body` gave. */
   def of[T](by: Class[_])(body: => T): (T, Seq[Logged]) =
@@ -75,7 +86,13 @@ object CapturedLogs {
             .map(cause => String.valueOf(cause.getMessage))
           if ((Iterator(message) ++ causes).exists(keep))
             kept.add(
-              Logged(event.getLevel, message, Option(event.getThrown), event.getLoggerName)
+              Logged(
+                event.getLevel,
+                message,
+                Option(event.getThrown),
+                event.getLoggerName,
+                contextOf(event)
+              )
             ): Unit
         }
       }
@@ -108,7 +125,8 @@ object CapturedLogs {
                 event.getLevel,
                 event.getMessage.getFormattedMessage,
                 Option(event.getThrown),
-                event.getLoggerName
+                event.getLoggerName,
+                contextOf(event)
               )
             ): Unit
       }
