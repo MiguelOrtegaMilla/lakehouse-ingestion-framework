@@ -15,7 +15,7 @@ object ObservabilitySchema {
   val Name = "observability"
 
   /** The version of the schema that this application was built for: its last migration. */
-  val Version = 2
+  val Version = 3
 
   /** Where the migrations of the schema are, on the classpath of whatever applies them. */
   val Migrations = "classpath:db/migration/observability"

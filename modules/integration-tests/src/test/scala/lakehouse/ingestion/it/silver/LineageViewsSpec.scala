@@ -1,13 +1,9 @@
 package lakehouse.ingestion.it.silver
 
-import java.sql.Connection
-
-import scala.util.Using
-
 import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, TxnAppId}
 import lakehouse.ingestion.engine.silver.MaskKey
-import lakehouse.ingestion.it.support.ControlPlaneSchema
+import lakehouse.ingestion.it.control.ReadsTheViews
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -18,13 +14,11 @@ import org.scalatest.matchers.should.Matchers
  * changed a table for a batch, each commit of the LogStore with its run, and the plan of a batch
  * of Silver without the fingerprint of the key that masked it.
  */
-final class LineageViewsSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
-
-  private def asReader[A](body: Connection => A): A =
-    Using.resource(pg.connect("ingest_reader", ControlPlaneSchema.Database))(body)
-
-  private def read(sql: String, parameters: AnyRef*): Seq[Seq[String]] =
-    asReader(ControlPlaneSchema.query(_, sql, parameters: _*))
+final class LineageViewsSpec
+    extends AnyFunSuite
+    with Matchers
+    with SilverRunsSuite
+    with ReadsTheViews {
 
   private def directory(of: Source): String = of.id.value.replace('.', '_')
 
