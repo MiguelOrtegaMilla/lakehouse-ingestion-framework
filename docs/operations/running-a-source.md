@@ -245,16 +245,44 @@ The run 019a… of sales.orders reconciled the deletes of the source by the batc
 
 ### Where a command logs
 
-**Every command logs to its error output, the application at INFO and Spark, Delta, Parquet and Hadoop at WARN, and its standard output has what the command writes and nothing else**: the records of `quarantine --records` among them. The command line has a configuration of log4j2 of its own (`modules/cli/src/main/resources/log4j2.properties`), with the pattern of Spark's default, and a deployment may give another with `-Dlog4j2.configurationFile`. Without one, log4j2 logs errors alone, to the standard output, until Spark sets its own default the first time that it logs: what a command logs before then is lost, or written among what it prints.
+**Every command logs to its error output, the application at INFO and Spark, Delta, Parquet and Hadoop at WARN, and its standard output has what the command writes and nothing else**: the records of `quarantine --records` among them. The command line has a configuration of log4j2 of its own (`modules/cli/src/main/resources/log4j2.properties`), and a deployment may give another with `-Dlog4j2.configurationFile`. Without one, log4j2 logs errors alone, to the standard output, until Spark sets its own default the first time that it logs: what a command logs before then is lost, or written among what it prints.
 
-**A configuration of its own is to take out what univocity parsed.** When a value of CSV is longer than the bound, univocity, Spark's parser of CSV, fails with what it had parsed in its message, after `content parsed=`: up to 1003 characters of the source. Spark logs that failure at WARN and at ERROR with each task that fails, so the configuration of the application replaces those characters in every line, of the message and of its stack trace, and writes no stack trace outside its pattern. A deployment that gives another configuration copies both:
+**Each line of the log is a JSON object** (from P11.6; `modules/cli/src/main/resources/lakehouse-ingestion/log-layout.json`), on one line whatever its message or its stack holds:
 
-```properties
-appender.console.layout.alwaysWriteExceptions = false
-appender.console.layout.pattern = %d{yy/MM/dd HH:mm:ss} %p %c{1}: %replace{%m%n%ex}{(?s)content parsed=.{0,1003}(?<![\\r\\n])}{content parsed=<not logged>}
+```json
+{"@timestamp":"2026-12-09T10:15:30.123Z","log":{"level":"INFO","logger":"lakehouse.ingestion.engine.IngestionService"},"process":{"thread":{"name":"main"}},"message":"the run 01a25063-de8b-7c1e-9a52-3f0c2d1b8e41 planned sales.orders/bronze#1","error":{"stack_trace":""},"batch_seq":"1","layer":"bronze","run_id":"01a25063-de8b-7c1e-9a52-3f0c2d1b8e41","source_id":"sales.orders"}
 ```
 
-Without `alwaysWriteExceptions = false`, log4j2 writes the stack trace again, whole, after the pattern. `RunCommandLogsSpec` runs a command with the configuration of the application, and finds none of what was parsed in its log. Such a configuration keeps the levels of the application's too (`logger.*`: `org.apache.spark`, `org.sparkproject`, `io.delta`, `org.apache.parquet` and `org.apache.hadoop`).
+- `@timestamp` is in UTC; `error.stack_trace` is the stack of what the line was logged with, and empty where nothing was.
+- `run_id`, `source_id`, `layer` and `batch_seq` say what the line is of, where it is of something: a line of a run has the first three, and its batch from the moment that the run plans it or finds it planned, to the end of the run. The lines of the command before its first run have its source alone. The tasks of the jobs of a run, and the threads of the heartbeat of its lease, log as the run. A line that Spark logs on a thread of its own, as its scheduler's warning that a task was lost, is of nothing (discovery §20): the engine's line of how the run ended names the run. The four are those of `observability.runs` ([the views](#lineage-and-observability-the-views)), so a line is joined with its run by `run_id`, and a reader of the log alone tells the runs, the sources and the layers apart.
+- A run that does not get its lease, because another holds it, has its id in its lines and in what the command prints, and no row: it never ran.
+- What the command prints to its error output for whoever runs it (a problem of its arguments or of its configuration, a warning, what it did not do) is not of its log: it is text, and starts with no brace.
+
+To read it, with `jq`: `-R` and `fromjson?` take the lines of the log and leave out those of text.
+
+```bash
+sbt -error "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders" 2> run.log
+
+# The log as lines of text.
+jq -rR 'fromjson? | "\(.["@timestamp"]) \(.log.level) \(.log.logger | split(".") | last): \(.message)"' run.log
+# The lines of one run, or of the runs into Silver.
+jq -cR 'fromjson? | select(.run_id == "01a25063-de8b-7c1e-9a52-3f0c2d1b8e41")' run.log
+jq -cR 'fromjson? | select(.layer == "silver")' run.log
+# What failed, with its stack.
+jq -rR 'fromjson? | select(.error.stack_trace != "") | .message, .error.stack_trace' run.log
+# What the command printed to its error output.
+grep -v '^{' run.log
+```
+
+**A configuration of its own is to take out what univocity parsed.** When a value of CSV is longer than the bound, univocity, Spark's parser of CSV, fails with what it had parsed in its message, after `content parsed=`: up to 1003 characters of the source. Spark logs that failure at WARN and at ERROR with each task that fails, so the template of the application replaces those characters in the message and in the stack of every line, each written by a pattern that writes no stack of its own (`stackTraceEnabled: false`): one that writes them is followed by the stack, whole, after what it replaced. A deployment that gives another configuration takes the application's template, which is on the classpath of the command line, and keeps the bound of a string, which log4j2 cuts at 16384 characters by default, and a stack of Spark may be longer:
+
+```properties
+appender.console.layout.type = JsonTemplateLayout
+appender.console.layout.eventTemplateUri = classpath:lakehouse-ingestion/log-layout.json
+appender.console.layout.maxStringLength = 1048576
+```
+
+A template of its own copies the two patterns of the application's, and names the fields of the context that it writes (`"pattern"` of the resolver `mdc`): the template that log4j2 uses where it is given none (ECS) writes the message and the stack as they were logged, and every field of the context, those that Spark puts in it among them (`JsonLogLayoutContractSpec`). `RunCommandLogsSpec` runs a command with the configuration of the application, and finds none of what was parsed in its log; `CommandLogLayoutSpec` reads the configuration apart. Such a configuration keeps the levels of the application's too (`logger.*`: `org.apache.spark`, `org.sparkproject`, `io.delta`, `org.apache.parquet` and `org.apache.hadoop`).
 
 **Spark, Delta, Parquet and Hadoop log at WARN, unless `INGEST_SPARK_LOG_LEVEL` gives them another level** (from P10.12): libraries of others, which may log paths of the lake at INFO. At INFO they say what a slow run does: its jobs, stages and tasks, the address of the UI of Spark, each snapshot and commit of Delta, what a `VACUUM` deletes, the time of each phase of a `MERGE`. None of it is needed to decide anything about a run, which says what it did itself; `INGEST_SPARK_LOG_LEVEL=info` gives the four that level for the command that it is set for. **With it, the log has values of the source**: Spark says the path of each file that it reads, and the path of a file of a table of Silver partitioned by a column of its source has a value of that column (`targets.silver.partition_by`). Below INFO, Parquet says each value that it writes (below).
 
