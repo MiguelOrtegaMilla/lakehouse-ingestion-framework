@@ -6,7 +6,7 @@ import scala.util.Try
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, RunId, TxnAppId}
 import lakehouse.ingestion.engine.control.StoredJson
 
 /**
@@ -27,6 +27,13 @@ import lakehouse.ingestion.engine.control.StoredJson
  * (ADR-0025 §11): atomic with the rows, and exact even where the run dies before its state is
  * committed. Names and types alone, and never a value.
  *
+ * '''A commit that changes a table and not its rows''' says the same of itself, and what it
+ * changes (`tableChange`): one that turns change data or type widening on, or gives the table
+ * another partitioning, for a batch that needs it; and those that empty a staging
+ * (`emptiedStaging`). It holds no transaction, which only the commit of the rows of a batch
+ * does: whatever asks the log for the commit of a batch, by its transaction, never takes one of
+ * these for it (discovery §17, P11.4).
+ *
  * @param run the attempt that wrote the commit, which need not be the run that commits the
  *   batch in the control plane
  * @param schema what the rows change of the schema of the table; said only where there is
@@ -34,6 +41,7 @@ import lakehouse.ingestion.engine.control.StoredJson
  * @param sourceClock what the source said the time was when it was asked for what the rows of
  *   the commit are made of, for the commit of a reconciliation (ADR-0028 §8): what it marks is
  *   true of the source at that moment. Said only by a commit that has one
+ * @param tableChange what the commit changes of its table, for one that changes no row of it
  */
 final case class CommitMetadata(
     run: RunId,
@@ -41,28 +49,81 @@ final case class CommitMetadata(
     batch: BatchId,
     schema: SchemaChange = SchemaChange.Unchanged,
     sourceClock: Option[Instant] = None,
-    plan: Option[String] = None
+    plan: Option[String] = None,
+    tableChange: Option[CommitMetadata.TableChange] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
-  def text: String = Json
-    .fromFields(
-      Seq(
-        "run_id" -> Json.fromString(run.toString),
-        "source_id" -> Json.fromString(source.value),
-        "txn_app_id" -> Json.fromString(batch.app.value),
-        "batch_seq" -> Json.fromLong(batch.seq.value)
-      ) ++ Option.when(!schema.isEmpty)("schema" -> schema.json) ++
+  def text: String =
+    CommitMetadata.said(
+      run,
+      source,
+      batch.app,
+      Some(batch.seq),
+      tableChange.map(CommitMetadata.changed).toSeq ++
+        Option.when(!schema.isEmpty)("schema" -> schema.json) ++
         sourceClock.map(at => "source_clock" -> Json.fromString(at.toString)) ++
         plan.map(of => "plan" -> Json.fromString(of))
     )
-    .noSpaces
 }
 
 object CommitMetadata {
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"
+
+  /** What a commit that changes a table and not its rows changes, as the commit names it. */
+  sealed abstract class TableChange(val name: String)
+
+  object TableChange {
+
+    /** Change data turned on, for a layer that follows the table by its versions. */
+    case object ChangeData extends TableChange("change_data")
+
+    /** Type widening turned on, for rows that widen a column of the table. */
+    case object TypeWidening extends TableChange("type_widening")
+
+    /** Every row of the table written again, under the partitioning of a batch of it whole. */
+    case object Partitioning extends TableChange("partitioning")
+
+    /** The rows of a staging taken away, and its files deleted, by a `VACUUM`. */
+    case object StagingEmptied extends TableChange("staging_emptied")
+  }
+
+  /**
+   * What the commits that empty the staging of a sequence say of themselves, each of them: the
+   * run that empties it, the source and the sequence whose staging it is, and the last batch of
+   * the sequence that it has the transaction of, which is the batch whose rows it holds, where it
+   * holds any. A staging that the engine made has one, as the commit that makes it is that of
+   * the rows of a batch, and a table keeps the transactions of its batches when it is emptied
+   * (`DeltaStagingContractSpec`); where it has none, no batch is said.
+   */
+  def emptiedStaging(
+      run: RunId,
+      source: SourceId,
+      sequence: TxnAppId,
+      lastStaged: Option[BatchSeq]
+  ): String = said(run, source, sequence, lastStaged, Seq(changed(TableChange.StagingEmptied)))
+
+  /** What a commit of the engine says, whatever it is: these names, in this order. */
+  private def said(
+      run: RunId,
+      source: SourceId,
+      sequence: TxnAppId,
+      seq: Option[BatchSeq],
+      rest: Seq[(String, Json)]
+  ): String = Json
+    .fromFields(
+      Seq(
+        "run_id" -> Json.fromString(run.toString),
+        "source_id" -> Json.fromString(source.value),
+        "txn_app_id" -> Json.fromString(sequence.value)
+      ) ++ seq.map(number => "batch_seq" -> Json.fromLong(number.value)) ++ rest
+    )
+    .noSpaces
+
+  private def changed(change: TableChange): (String, Json) =
+    "table_change" -> Json.fromString(change.name)
 
   /**
    * What a commit says that its source said the time was (`sourceClock`), where it says it as

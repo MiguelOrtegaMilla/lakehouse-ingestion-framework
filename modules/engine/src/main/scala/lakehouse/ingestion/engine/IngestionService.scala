@@ -1279,7 +1279,7 @@ final class IngestionService(
 
     /** This run, for what its sequence does of its own beside its batches. */
     private def asItsRun: LayerSequence.Run =
-      LayerSequence.Run(spark, commits, () => leased.verify())
+      LayerSequence.Run(start.id, spark, commits, () => leased.verify())
 
     /**
      * The commit of a batch that is written: step 7.

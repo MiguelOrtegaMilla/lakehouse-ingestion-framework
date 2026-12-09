@@ -97,11 +97,11 @@ final class SilverSequence private (
    * its disks is let go, with nothing asked of the staging.
    */
   override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
-    bronze.letGo(batch.plan, by.spark, by.commits, by.verify)
+    bronze.letGo(batch.plan, by.run, by.spark, by.commits, by.verify)
 
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
-    bronze.emptied(by.spark, by.commits, by.verify).foreach { done =>
+    bronze.emptied(by.run, by.spark, by.commits, by.verify).foreach { done =>
       log.info(
         s"the staging of ${source.id} in Silver had what a batch that is no longer planned " +
           s"left in it, and was emptied: ${done.said}"

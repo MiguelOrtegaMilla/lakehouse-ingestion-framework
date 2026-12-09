@@ -7,7 +7,7 @@ import scala.util.control.NonFatal
 
 import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{Deletes, EngineColumns, Load, Source, TableLocation}
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
@@ -376,7 +376,13 @@ final class BronzeAsSource(
           made
         }
       case (Some(where), Some(read)) =>
-        val kept = new SilverStaging(spark, where.lake, tables, read.commits)
+        val kept = new SilverStaging(
+          spark,
+          where.lake,
+          tables,
+          read.commits,
+          SilverStaging.By(read.run, of.id, sequence)
+        )
         val staged =
           try
             kept.stage(where.table, BatchWrite.Batch(read.run, of.id, read.id), plan)(
@@ -472,12 +478,18 @@ final class BronzeAsSource(
    * @param verify stops a run that has lost its lease, before anything is deleted of a staging
    * @throws lakehouse.ingestion.engine.control.LeaseLostException as `emptied`
    */
-  def letGo(plan: Json, spark: SparkSession, commits: CommitContext, verify: () => Unit): Unit =
+  def letGo(
+      plan: Json,
+      run: RunId,
+      spark: SparkSession,
+      commits: CommitContext,
+      verify: () => Unit
+  ): Unit =
     keepsOf(plan) match {
       case SilverPlan.Keeps.Local =>
         onItsDisks.getAndSet(None).foreach { case (_, copy) => KeptRows.letGo(copy) }
       case SilverPlan.Keeps.Staged =>
-        emptied(spark, commits, verify).foreach { done =>
+        emptied(run, spark, commits, verify).foreach { done =>
           log.info(s"the staging of $sequence was emptied once its batch was written: ${done.said}")
         }
     }
@@ -493,12 +505,14 @@ final class BronzeAsSource(
    *   with the staging as it was
    */
   def emptied(
+      run: RunId,
       spark: SparkSession,
       commits: CommitContext,
       verify: () => Unit
   ): Option[SilverStaging.Emptied] =
     staging.flatMap { where =>
-      new SilverStaging(spark, where.lake, tables, commits).emptied(where.table, verify)
+      new SilverStaging(spark, where.lake, tables, commits, SilverStaging.By(run, of.id, sequence))
+        .emptied(where.table, verify)
     }
 
   /**

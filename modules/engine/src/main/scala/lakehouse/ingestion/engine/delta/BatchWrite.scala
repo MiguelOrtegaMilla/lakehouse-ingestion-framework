@@ -13,13 +13,21 @@ import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{EngineColumns, Profile, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.engine.delta.CommitMetadata.TableChange
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.DeltaTableFeatureException
 import org.apache.spark.sql.functions.{col, lit, raise_error}
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.sql.{AnalysisException, Column, DataFrame, DataFrameWriter, Row}
+import org.apache.spark.sql.{
+  AnalysisException,
+  Column,
+  DataFrame,
+  DataFrameWriter,
+  Row,
+  SparkSession
+}
 import org.slf4j.LoggerFactory
 
 /**
@@ -546,12 +554,7 @@ final class BatchWrite(
       case TableShape.Setting.Unset =>
         try {
           context.basedOn(table.uri, shape.version) {
-            shaped.rows.sparkSession
-              .sql(
-                s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
-                  s"('${TableShape.ChangeDataProperty}' = 'true')"
-              )
-              .collect(): Unit
+            setOn(table, batch, shaped, TableShape.ChangeDataProperty, TableChange.ChangeData)
           }
           log.info(
             s"change data was turned on for the table at ${table.uri} by the run ${batch.run}, " +
@@ -600,7 +603,8 @@ final class BatchWrite(
    * every row that it has, read whole and as it is, of every source, under the schema that it
    * has, which Delta asks of another partitioning (`overwriteSchema`). It takes no row away. It is
    * made inside the context of the run and named against the version of `shape` (ADR-0026), as
-   * type widening is turned on, and the rows of the batch are then shaped again, against a table
+   * type widening is turned on, and says the run and the batch that it is made for, and what it
+   * changes (`CommitMetadata`). The rows of the batch are then shaped again, against a table
    * of their partitioning. Delta does not let an overwrite that changes the partitioning of its
    * table read it by a column that partitioned it before, which the overwrite of the rows does to
    * find a row of another source (`DeltaReplaceWhereContractSpec`).
@@ -620,6 +624,15 @@ final class BatchWrite(
           )
           .partitionBy(whole.partitionBy: _*)
           .option("overwriteSchema", "true")
+          .option(
+            CommitMetadata.WriteOption,
+            CommitMetadata(
+              batch.run,
+              batch.source,
+              batch.id,
+              tableChange = Some(TableChange.Partitioning)
+            ).text
+          )
           .save(table.uri)
       }
       log.info(
@@ -671,12 +684,7 @@ final class BatchWrite(
     case TableShape.TypeWidening.Unset =>
       try {
         context.basedOn(table.uri, shape.version) {
-          shaped.rows.sparkSession
-            .sql(
-              s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES " +
-                s"('${TableShape.TypeWideningProperty}' = 'true')"
-            )
-            .collect(): Unit
+          setOn(table, batch, shaped, TableShape.TypeWideningProperty, TableChange.TypeWidening)
         }
         log.info(
           s"type widening was turned on for the table at ${table.uri} by the run ${batch.run}, " +
@@ -705,6 +713,55 @@ final class BatchWrite(
 
   /** A path as a name of a table of Delta in SQL: quoted, a grave accent in it written twice. */
   private def quoted(path: String): String = "`" + path.replace("`", "``") + "`"
+
+  /**
+   * Sets a property of a table on, in a commit of its own that says the run and the batch that
+   * it is made for, and what it changes (`CommitMetadata`). A statement of SQL takes no option of
+   * a write: what its commit says is set on the session of the rows for the statement alone, and
+   * taken off when it returns, as a `MERGE` has it (`inTheSession`,
+   * `DeltaUserMetadataContractSpec`).
+   */
+  private def setOn(
+      table: TableLocation,
+      batch: Batch,
+      shaped: Shaped,
+      property: String,
+      change: TableChange
+  ): Unit = {
+    val session = shaped.rows.sparkSession
+    val said = CommitMetadata(batch.run, batch.source, batch.id, tableChange = Some(change)).text
+    inTheSession(session, Seq(SaidByCommits -> said), s"${batch.id} sets $property on") {
+      session
+        .sql(s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES ('$property' = 'true')")
+        .collect(): Unit
+    }
+  }
+
+  /**
+   * Runs `body` with `settings` set on `session` for it alone, and takes them off when it
+   * returns, whatever it did. A setting is of a session, and every thread of the session sees it
+   * (`DeltaUserMetadataContractSpec`): a session is of one run, and of one write of it at a time,
+   * and none of the settings may be set before.
+   *
+   * @param what what is run, as a refusal says it: "<what> in"
+   * @throws IllegalStateException for a session that has one of the settings already, with
+   *   nothing run
+   */
+  private def inTheSession[A](session: SparkSession, settings: Seq[(String, String)], what: String)(
+      body: => A
+  ): A = {
+    val set = settings.map(_._1).filter(session.conf.getOption(_).nonEmpty)
+    if (set.nonEmpty)
+      throw new IllegalStateException(
+        s"the session that $what has ${set.mkString(", ")} set, and a write of the engine " +
+          "sets them for itself alone, and takes them off: another write is in the session, " +
+          "which is of one run, and of one write of it at a time. Nothing was written"
+      )
+    try {
+      settings.foreach { case (setting, value) => session.conf.set(setting, value) }
+      body
+    } finally settings.foreach { case (setting, _) => session.conf.unset(setting) }
+  }
 
   /**
    * Runs a write of a table in the context of the run, naming its base if it has one, and held to
@@ -876,23 +933,15 @@ final class BatchWrite(
       SaidByCommits ->
         CommitMetadata(batch.run, batch.source, batch.id, shaped.change, shaped.sourceClock).text
     )
-    val set = settings.map(_._1).filter(session.conf.getOption(_).nonEmpty)
-    if (set.nonEmpty)
-      throw new IllegalStateException(
-        s"the session that ${batch.id} is merged in has ${set.mkString(", ")} set, and a merge " +
-          "sets them for itself alone, and takes them off: another write is in the session, " +
-          "which is of one run, and of one write of it at a time. Nothing was merged"
-      )
-    // What the session set, and not Delta's default, which `getOption` gives where nothing is.
-    val copies = session.conf.getAll.get(Merge.Copies)
-    try {
-      settings.foreach { case (setting, value) => session.conf.set(setting, value) }
-      if (how.fixed) session.conf.set(Merge.Copies, Merge.NoCopy)
-      statement.execute(): Unit
-    } finally {
-      settings.foreach { case (setting, _) => session.conf.unset(setting) }
-      if (how.fixed)
-        copies.fold(session.conf.unset(Merge.Copies))(session.conf.set(Merge.Copies, _))
+    inTheSession(session, settings, s"${batch.id} is merged in") {
+      // What the session set, and not Delta's default, which `getOption` gives where nothing is.
+      val copies = session.conf.getAll.get(Merge.Copies)
+      try {
+        if (how.fixed) session.conf.set(Merge.Copies, Merge.NoCopy)
+        statement.execute(): Unit
+      } finally
+        if (how.fixed)
+          copies.fold(session.conf.unset(Merge.Copies))(session.conf.set(Merge.Copies, _))
     }
   }
 }

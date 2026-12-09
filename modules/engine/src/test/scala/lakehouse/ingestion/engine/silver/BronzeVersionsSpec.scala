@@ -62,6 +62,20 @@ final class BronzeVersionsSpec
     BronzeVersions.runOf(commit(Some(said)), orders) shouldBe None
   }
 
+  test("a commit that changes the table for a batch, and holds no transaction, is of no run") {
+    // What the engine writes before the rows of a batch that turns change data or type widening
+    // on, or that gives the table another partitioning: its run and its batch, and no
+    // transaction, which the commit of the rows alone holds (discovery §17, P11.4).
+    import CommitMetadata.TableChange
+    Seq(TableChange.ChangeData, TableChange.TypeWidening, TableChange.Partitioning).foreach {
+      change =>
+        val said =
+          CommitMetadata(RunId.generate(), orders, batch(3), tableChange = Some(change)).text
+        BronzeVersions.runOf(commit(Some(said)), orders) shouldBe None
+        BronzeVersions.saidBy(commit(Some(said))) shouldBe None
+    }
+  }
+
   test("a commit of another source of the table, or that says nothing to read, is of no run") {
     val ofReturns = CommitMetadata(RunId.generate(), returns, batch(3)).text
 

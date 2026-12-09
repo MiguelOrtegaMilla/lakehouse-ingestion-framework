@@ -7,8 +7,8 @@ import scala.concurrent.duration.FiniteDuration
 
 import io.circe.Json
 import io.delta.tables.DeltaTable
-import lakehouse.ingestion.core.config.TableLocation
-import lakehouse.ingestion.core.control.RunId
+import lakehouse.ingestion.core.config.{Profile, SourceId, TableLocation}
+import lakehouse.ingestion.core.control.{BatchSeq, RunId, TxnAppId}
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
@@ -47,25 +47,29 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
  * away, and a `VACUUM` with no retention, which deletes them. Both inside the context of the
  * run: a `VACUUM` says in the log what it is about to delete before it deletes it, and a run
  * that lost its lease has that refused, and deletes nothing (`PostgresLogStoreVacuumSpec`).
+ * Each of their commits says the run that empties the table, its source and sequence, and the
+ * batch whose rows it holds (`CommitMetadata.emptiedStaging`), and none names a transaction.
  * A run empties after its batch, and never while it stages: a `VACUUM` with no retention takes
  * the files that no commit holds yet. What a run empties is what the log says that the table
  * holds; an operator's action deletes all that is there (`swept`), the files that a write that
  * stopped before its commit left among them.
  *
- * '''The `VACUUM` is run in a session of its own''' (`forItsVacuum`), for a setting that is of a
- * session and that the `VACUUM` alone is to have: in how many tasks the files of the table are
- * listed. The session of the run is not written to.
+ * '''The `VACUUM` is run in a session of its own''' (`forItsVacuum`), for settings that are of
+ * a session and that the `VACUUM` alone is to have: in how many tasks the files of the table are
+ * listed, and what its commits say. The session of the run is not written to.
  *
  * @param spark the session of the run, whose configuration names the LogStore
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches
  * @param context the context of the run that stages and empties
+ * @param by the run that stages and empties, and the source and the sequence whose staging it is
  */
 final class SilverStaging(
     spark: SparkSession,
     lake: Lake,
     tables: DeltaTableTransactions,
-    context: CommitContext
+    context: CommitContext,
+    by: SilverStaging.By
 ) {
   import SilverStaging._
 
@@ -122,10 +126,10 @@ final class SilverStaging(
         batch,
         "the rows that it has under the number of the batch were made of another plan"
       )
-    val by = said.flatMap(CommitMetadata.runOf).getOrElse {
+    val stagedBy = said.flatMap(CommitMetadata.runOf).getOrElse {
       throw unusable(table, batch, "their commit does not say which run staged them")
     }
-    Staged(version, by, byThisRun = by == batch.run)
+    Staged(version, stagedBy, byThisRun = stagedBy == batch.run)
   }
 
   /**
@@ -250,10 +254,16 @@ final class SilverStaging(
       case None => false
       case Some(shape) =>
         lake.confine(table)
+        val said = CommitMetadata.emptiedStaging(
+          by.run,
+          by.source,
+          by.sequence,
+          tables.lastVersion(table, by.sequence).flatMap(BatchSeq.of(_).toOption)
+        )
         context.attribute {
           if (DeltaLog.forTable(spark, new Path(table.uri)).update().numOfFiles > 0)
-            emptied(table, shape)
-          DeltaTable.forPath(forItsVacuum(), table.uri).vacuum(NoRetention): Unit
+            emptied(table, shape, said)
+          DeltaTable.forPath(forItsVacuum(said), table.uri).vacuum(NoRetention): Unit
         }
         true
     }
@@ -261,7 +271,7 @@ final class SilverStaging(
   /**
    * The session that the `VACUUM` of a table is run in: one made of the session of the run, with
    * its context of Spark, its LogStore and what Delta knows of each table, and a configuration of
-   * its own.
+   * its own, in which its commits say `said` of themselves (`DeltaUserMetadataContractSpec`).
    *
    * Delta lists the files of a table in as many tasks as Spark lists the files of a source in at
    * the most (`ListedIn`: 10,000, unless a session says otherwise), however few the table has: a
@@ -277,23 +287,24 @@ final class SilverStaging(
    * before it deletes it among them: the `VACUUM` has both, and a run that lost its lease is
    * refused as before. What is set afterwards is not handed on, and need not be: a `MERGE` sets
    * the transaction of its commit and what the commit says of itself in the session of the run,
-   * for itself alone, and takes them off, and the commits of a `VACUUM` name no transaction and
-   * say nothing of themselves, here as there. They are of their run by the context of its
-   * thread, which is how the LogStore records them and holds them to its epoch; and the jobs of
-   * the `VACUUM` are stopped with the run, whose tag is of its thread too.
+   * for itself alone, and takes them off, and the commits of a `VACUUM` name no transaction, here
+   * as there. They are of their run by the context of its thread, which is how the LogStore
+   * records them and holds them to its epoch; and the jobs of the `VACUUM` are stopped with the
+   * run, whose tag is of its thread too.
    */
-  private def forItsVacuum(): SparkSession = {
+  private def forItsVacuum(said: String): SparkSession = {
     val own = spark.newSession()
     own.conf.set(ListedIn, spark.sparkContext.defaultParallelism.toString)
+    own.conf.set(Profile.EngineSpark.CommitUserMetadata, said)
     own
   }
 
-  private def emptied(table: TableLocation, shape: TableShape): Unit =
+  private def emptied(table: TableLocation, shape: TableShape, said: String): Unit =
     BatchWrite
       .inPlaceOfEveryRow(
         spark.createDataFrame(java.util.List.of[Row](), shape.schema).write.format("delta")
       )
-      .option(CommitMetadata.WriteOption, EmptiedSays)
+      .option(CommitMetadata.WriteOption, said)
       .save(table.uri)
 
   private def saidBy(log: DeltaLog, version: Long): Option[String] =
@@ -329,6 +340,12 @@ object SilverStaging {
    *   before it did
    */
   final case class Staged(version: Long, by: RunId, byThisRun: Boolean)
+
+  /**
+   * The run that stages and empties a staging, and the source and the sequence whose staging it
+   * is, as the commits that empty it say them.
+   */
+  final case class By(run: RunId, source: SourceId, sequence: TxnAppId)
 
   /**
    * What the table is made with: no first and last value of a column in its log, and no file
@@ -367,9 +384,6 @@ object SilverStaging {
       case n => s"$n files were deleted"
     }
   }
-
-  /** What the commit that empties the table says of itself. */
-  private val EmptiedSays = """{"staging":"emptied"}"""
 
   /**
    * The fingerprint of a plan: of its text with its fields in one order, so that a plan read
