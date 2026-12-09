@@ -59,6 +59,23 @@ final class JsonLogLayoutContractSpec extends AnyFunSuite with Matchers {
     json.get("stack").asText should startWith("java.lang.IllegalStateException: one\ntwo\n\tat ")
   }
 
+  test("a string longer than 16384 characters is cut, unless the layout is given a longer bound") {
+    val template = s"""{"message": ${resolver("%m", stacks = false)}}"""
+    val long = "x" * 20000
+    def message(layout: JsonTemplateLayout) =
+      parse(layout.toSerializable(event(long, None))).get("message").asText
+
+    message(layoutOf(template)) shouldBe ("x" * 16384) + "…"
+    message(
+      JsonTemplateLayout
+        .newBuilder()
+        .setConfiguration(new DefaultConfiguration)
+        .setEventTemplate(template)
+        .setMaxStringLength(1 << 20)
+        .build()
+    ) shouldBe long
+  }
+
   test(
     "where the resolver of a pattern writes stacks, the stack of a failure follows the pattern " +
       "whole, even where the pattern writes it replaced"

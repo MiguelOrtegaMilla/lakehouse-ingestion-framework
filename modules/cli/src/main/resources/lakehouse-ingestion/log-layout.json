@@ -1,0 +1,45 @@
+{
+  "@timestamp": {
+    "$resolver": "timestamp",
+    "pattern": {
+      "format": "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+      "timeZone": "UTC"
+    }
+  },
+  "log": {
+    "level": {
+      "$resolver": "level",
+      "field": "name"
+    },
+    "logger": {
+      "$resolver": "logger",
+      "field": "name"
+    }
+  },
+  "process": {
+    "thread": {
+      "name": {
+        "$resolver": "thread",
+        "field": "name"
+      }
+    }
+  },
+  "message": {
+    "$resolver": "pattern",
+    "pattern": "%replace{%m}{(?s)content parsed=.{0,1003}(?<![\\r\\n])}{content parsed=<not logged>}",
+    "stackTraceEnabled": false
+  },
+  "error": {
+    "stack_trace": {
+      "$resolver": "pattern",
+      "pattern": "%replace{%ex}{(?s)content parsed=.{0,1003}(?<![\\r\\n])}{content parsed=<not logged>}",
+      "stackTraceEnabled": false
+    }
+  },
+  "context": {
+    "$resolver": "mdc",
+    "flatten": true,
+    "pattern": "(?:mdc\\.)?(run_id|source_id|layer|batch_seq)",
+    "replacement": "$1"
+  }
+}

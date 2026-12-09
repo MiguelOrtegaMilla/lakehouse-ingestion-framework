@@ -253,12 +253,18 @@ final class RunCommandLogsSpec
       .start(arguments(of), out, errors = Some(err), classpath = CommandProcess.Deployed)
       .await()
 
-    val logged = Files.readAllLines(err, UTF_8).asScala.toSeq
-    withClue(logged.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Permanent)
-    logged.filter(_.contains(held)).map(_.take(200)) shouldBe empty
+    // Each line whole, with every field of a line of the log.
+    val lines = Files.readAllLines(err, UTF_8).asScala.toSeq
+    withClue(lines.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Permanent)
+    lines.filter(_.contains(held)).map(_.take(200)) shouldBe empty
     // Spark logged the failure of each task, with what univocity said of it, and the
     // configuration of the application took out what follows the marker.
-    logged.count(_.contains("content parsed=<not logged>")) should be > 0
+    CommandProcess
+      .loggedIn(err)
+      .count(line =>
+        (line.message + line.stackTrace).contains("content parsed=<not logged>")
+      ) should
+      be > 0
     Files.readAllLines(out, UTF_8).asScala.filter(_.contains(held)) shouldBe empty
   }
 
@@ -275,11 +281,14 @@ final class RunCommandLogsSpec
 
     // Refused by its name, which a table of Delta cannot have: it is named, by its escape, in
     // the log and in what the command prints, and no line starts with what followed the feed.
-    val logged = Files.readAllLines(err, UTF_8).asScala.toSeq
+    val lines = Files.readAllLines(err, UTF_8).asScala.toSeq
     val printed = Files.readAllLines(out, UTF_8).asScala.toSeq
-    withClue(logged.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Permanent)
-    (logged ++ printed).filter(_.startsWith(forged)) shouldBe empty
-    logged.count(_.contains(s"the column a\\n$forged of the source")) should be >= 2
+    withClue(lines.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Permanent)
+    (lines ++ printed).filter(_.startsWith(forged)) shouldBe empty
+    // In a message, in the stack of what a line was logged with, or in what the command printed.
+    val logged = CommandProcess.loggedIn(err)
+    (logged.map(_.message) ++ logged.map(_.stackTrace) ++ CommandProcess.printedIn(err))
+      .count(_.contains(s"the column a\\n$forged of the source")) should be >= 2
     // And the control plane keeps the message of the run on one line, with the escape.
     val kept = asSuperuser { c =>
       query(
