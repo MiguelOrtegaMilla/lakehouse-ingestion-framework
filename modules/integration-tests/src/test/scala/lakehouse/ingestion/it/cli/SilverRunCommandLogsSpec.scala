@@ -118,9 +118,10 @@ final class SilverRunCommandLogsSpec
 
   /**
    * A run of a source into Silver in a process of its own, as it is deployed, with the
-   * environment given: what its two outputs have, once it ended well.
+   * environment given: what its two outputs have, once it ended well, a line at a time, with
+   * the lines of its log read back.
    */
-  private def deployed(of: Source, environment: Map[String, String]): Seq[String] = {
+  private def deployed(of: Source, environment: Map[String, String]): Outputs = {
     val (out, err) = (files.newLog(), files.newLog())
     val ended = CommandProcess
       .start(
@@ -135,7 +136,7 @@ final class SilverRunCommandLogsSpec
     withClue(logged.takeRight(30).mkString("\n"))(ended.exit shouldBe Main.Exit.Ok)
     val printed = Files.readAllLines(out, UTF_8).asScala.toSeq
     printed.exists(_.contains("committed the batch")) shouldBe true
-    logged ++ printed
+    Outputs(logged ++ printed, CommandProcess.loggedIn(err))
   }
 
   /** The values under `hmac` of the table of Silver of a source, by its key. */
@@ -240,9 +241,9 @@ final class SilverRunCommandLogsSpec
     // A range, which reads the table of Silver, in a process of its own as it is deployed and
     // told nothing of its log: no line of its two outputs has a value of the source.
     val asDeployed = deployed(source, Map.empty)
-    asDeployed.filter(line => Held.exists(line.contains)).map(_.take(200)) shouldBe empty
+    asDeployed.lines.filter(line => Held.exists(line.contains)).map(_.take(200)) shouldBe empty
     // The application logs at INFO, and the switch is off.
-    asDeployed.exists(_.contains(" INFO ")) shouldBe true
+    asDeployed.logged.exists(_.level == "INFO") shouldBe true
 
     // With Spark, Delta, Parquet and Hadoop at INFO, as the switch gives them, Spark logs the
     // path of each file of the table of Silver that it reads, which has the value of its
@@ -250,12 +251,14 @@ final class SilverRunCommandLogsSpec
     drop(source, "c.csv", rows(3, 4))
     command(Map.empty)(runOf(source): _*).exit shouldBe Main.Exit.Ok
     val atInfo = deployed(source, Map(SparkLogLevel -> "info"))
-    val withAValue = atInfo.filter(line => Held.exists(line.contains))
+    val withAValue = atInfo.lines.filter(line => Held.exists(line.contains))
     withClue(withAValue.map(_.take(200)).mkString("\n")) {
       withAValue should not be empty
       withAValue.foreach { line =>
-        line should include("FileScanRDD: Reading File path:")
-        line should include(s"/customer=${Customer.start}")
+        val logged = CommandProcess.logLine(line).getOrElse(fail("not a line of the log"))
+        logged.logger should endWith(".FileScanRDD")
+        logged.message should startWith("Reading File path:")
+        logged.message should include(s"/customer=${Customer.start}")
       }
       withAValue.exists(_.contains(Amount)) shouldBe false
     }
@@ -263,6 +266,14 @@ final class SilverRunCommandLogsSpec
 }
 
 object SilverRunCommandLogsSpec {
+
+  /**
+   * What the two outputs of a process have.
+   *
+   * @param lines every line of both, whole
+   * @param logged the lines of its log, read back
+   */
+  final private case class Outputs(lines: Seq[String], logged: Seq[CommandProcess.LogLine])
 
   /** What gives Spark, Delta, Parquet and Hadoop another level than WARN in the log. */
   private val SparkLogLevel = "INGEST_SPARK_LOG_LEVEL"

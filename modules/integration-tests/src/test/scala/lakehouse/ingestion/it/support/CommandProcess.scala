@@ -8,6 +8,7 @@ import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import lakehouse.ingestion.cli.Main
 import org.apache.spark.launcher.JavaModuleOptions
 import org.scalatest.Assertions
@@ -131,4 +132,52 @@ object CommandProcess {
 
   private def tail(log: Path): String =
     Files.readAllLines(log, UTF_8).asScala.takeRight(40).mkString("\n")
+
+  /**
+   * A line of the log of a process that logs as the application is configured to, a JSON
+   * object a line (`log4j2.properties` of the command line), read back.
+   *
+   * @param stackTrace the stack of what the line was logged with, empty where nothing was
+   * @param context the run, the source, the layer and the batch that the line is of, by the
+   *   names of their fields (`ContextFields`), those that it has
+   */
+  final case class LogLine(
+      level: String,
+      logger: String,
+      thread: String,
+      message: String,
+      stackTrace: String,
+      context: Map[String, String]
+  )
+
+  /** The fields of a line of the log that say what it is of. */
+  val ContextFields: Seq[String] = Seq("run_id", "source_id", "layer", "batch_seq")
+
+  private val mapper = new ObjectMapper
+
+  /**
+   * A line of the error output of such a process, as a line of its log if it is one: what its
+   * command prints there for whoever runs it is not JSON, and starts with no brace. A line that
+   * starts with one and is no JSON fails the test.
+   */
+  def logLine(line: String): Option[LogLine] =
+    Option.when(line.startsWith("{")) {
+      val json = mapper.readTree(line)
+      LogLine(
+        level = json.at("/log/level").asText,
+        logger = json.at("/log/logger").asText,
+        thread = json.at("/process/thread/name").asText,
+        message = json.get("message").asText,
+        stackTrace = json.at("/error/stack_trace").asText,
+        context = ContextFields.flatMap(name => Option(json.get(name)).map(name -> _.asText)).toMap
+      )
+    }
+
+  /** The lines of the log in a file of the error output of such a process. */
+  def loggedIn(errors: Path): Seq[LogLine] =
+    Files.readAllLines(errors, UTF_8).asScala.toSeq.flatMap(logLine)
+
+  /** The lines that its command printed to its error output, for whoever runs it. */
+  def printedIn(errors: Path): Seq[String] =
+    Files.readAllLines(errors, UTF_8).asScala.toSeq.filter(logLine(_).isEmpty)
 }

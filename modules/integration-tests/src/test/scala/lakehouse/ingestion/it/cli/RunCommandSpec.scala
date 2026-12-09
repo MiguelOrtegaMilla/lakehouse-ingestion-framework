@@ -448,12 +448,13 @@ final class RunCommandSpec
     // The warning is the connector's, as the application logs, with what to do in either case:
     // the batch committed, as the run that warns of it commits it, and the batch still planned,
     // if that run fails before its commit.
-    val warned = logged.filter(_.contains(asPlanned)).loneElement
-    val ofTheConnector = """\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} WARN FileSourceConnector: .*"""
-    warned should fullyMatch regex ofTheConnector
-    warned should include(s"${orders.id.value}: $asPlanned, as ")
-    warned should include("reprocess it (reprocess)")
-    warned should include("give it up (abandon-batch)")
+    val warned = CommandProcess.loggedIn(errors).filter(_.message.contains(asPlanned)).loneElement
+    CommandProcess.printedIn(errors).filter(_.contains(asPlanned)) shouldBe empty
+    warned.level shouldBe "WARN"
+    warned.logger shouldBe classOf[FileSourceConnector].getName
+    warned.message should include(s"${orders.id.value}: $asPlanned, as ")
+    warned.message should include("reprocess it (reprocess)")
+    warned.message should include("give it up (abandon-batch)")
     printed.filter(_.contains(asPlanned)) shouldBe empty
     assertLedger(orders)
   }

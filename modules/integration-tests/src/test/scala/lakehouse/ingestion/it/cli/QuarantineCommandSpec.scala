@@ -108,12 +108,6 @@ final class QuarantineCommandSpec
 
   private def read(line: String): JsonNode = new ObjectMapper().readTree(line)
 
-  /**
-   * A line of a log in the pattern of Spark's default (`%d{yy/MM/dd HH:mm:ss} %p %c{1}: %m`),
-   * as its level and the last part of the name of its logger.
-   */
-  private val Logged = """\d\d/\d\d/\d\d \d\d:\d\d:\d\d ([A-Z]+) ([^ :]+): .*""".r
-
   /** Whether a terminal, or a reader of lines, acts on a character of a text. */
   private def actedOn(text: String): Boolean =
     text.codePoints.toArray.exists { codePoint =>
@@ -405,10 +399,10 @@ final class QuarantineCommandSpec
     withClue(written.take(5).mkString("\n")) {
       written.map(read(_).get("raw_record").asText) shouldBe Seq(Quoted, Trailing, Acted)
     }
-    // Its error output has the warning, and the log in the pattern of Spark's own default.
+    // Its error output has the warning, and the log, a JSON object a line.
     errors should contain(QuarantineCommand.PersonalData)
     Held.foreach(held => errors.mkString("\n") should not include held)
-    val logged = errors.collect { case Logged(level, logger) => level -> logger }
+    val logged = CommandProcess.loggedIn(err).map(line => line.level -> line.logger)
     withClue(logged.take(40).mkString("\n")) {
       logged.map(_._1).toSet should contain("INFO")
       logged.map(_._1).toSet -- Set("INFO", "WARN", "ERROR") shouldBe empty
@@ -418,7 +412,7 @@ final class QuarantineCommandSpec
     // lost (log4j2 logs errors alone until Spark sets its default). Spark logs at WARN in it,
     // with no line of its start: the first line of the log is the pool's, at INFO (P10.12).
     withClue(logged.take(40).mkString("\n")) {
-      logged.headOption shouldBe Some("INFO" -> "HikariDataSource")
+      logged.headOption shouldBe Some("INFO" -> "com.zaxxer.hikari.HikariDataSource")
     }
   }
 
