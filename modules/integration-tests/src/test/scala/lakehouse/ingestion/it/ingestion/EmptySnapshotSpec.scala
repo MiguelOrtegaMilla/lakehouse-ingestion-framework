@@ -164,7 +164,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
       outcome.run,
       batchId(source, 2),
       Seq(BatchOutput(source.targets.bronze.table, 1)),
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(rowsRead = Some(0), rowsWritten = Some(0), rowsRejected = Some(0))
     )
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L))
     assertLedger(source)

@@ -105,6 +105,13 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def write(rows: LayerSequence.Rows): BatchWrite.Result
 
   /**
+   * What a batch read, of what its commits say that it wrote and set apart, and of what its plan
+   * said, where the guard of its counts held them to it (ADR-0032 §5): for a batch that a run
+   * commits with nothing read, as one that it rolls forward. None, where they do not say it.
+   */
+  def readOf(plan: Json, written: Option[Long], rejected: Option[Long]): Option[Long]
+
+  /**
    * What a sequence does once the rows of a batch are in its table, before the batch is
    * committed, and for a batch that a run before wrote and this one commits: nothing, but for a
    * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
@@ -213,6 +220,10 @@ object LayerSequence {
         .flatten
 
     override val afterItsCommit: FaultPoint = FaultPoint.AfterBronzeCommit
+
+    // Each row that a batch read is in its table or in its quarantine, as the guard holds it.
+    override def readOf(plan: Json, written: Option[Long], rejected: Option[Long]): Option[Long] =
+      for (in <- written; apart <- rejected) yield in + apart
 
     /**
      * What the commit of the rows of a batch of Bronze says that it wrote is what the run read

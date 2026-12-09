@@ -343,7 +343,7 @@ final class JdbcIngestionSpec
       outcome.run,
       batchId(source, 1),
       Seq(BatchOutput(source.targets.bronze.table, 0)),
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(rowsRead = Some(2), rowsWritten = Some(2), rowsRejected = Some(0))
     )
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L))
     // No connection to the source was opened: nothing was logged of it.
@@ -802,7 +802,7 @@ final class JdbcIngestionSpec
         outcome.run,
         batchId(source, 1),
         Seq(BatchOutput(source.targets.bronze.table, 0)),
-        RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+        RunCounts(rowsRead = Some(2), rowsWritten = Some(2), rowsRejected = Some(0))
       )
       // The watermark is the upper bound of the plan, which is said from the plan alone: no
       // connection to the source was opened.

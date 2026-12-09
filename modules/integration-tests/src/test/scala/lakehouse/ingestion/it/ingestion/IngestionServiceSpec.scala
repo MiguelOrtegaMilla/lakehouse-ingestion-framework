@@ -408,7 +408,12 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       first,
       Seq(BatchOutput(orders.targets.bronze.table, 0)),
       // It read nothing, which it knows; what the batch wrote was the dead run's to count.
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(
+        rowsRead = Some(2),
+        rowsWritten = Some(2),
+        rowsRejected = Some(0),
+        bytesRead = Some(size)
+      )
     )
     // The table is as the dead run left it: the same rows, written by that run, at one version.
     tableVersion(orders) shouldBe 0L
@@ -435,7 +440,12 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val ended = runOf(outcome.run)
     ended.status shouldBe RunStatus.Succeeded
     ended.batch shouldBe Some(first.seq)
-    ended.counts shouldBe RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+    ended.counts shouldBe RunCounts(
+      rowsRead = Some(2),
+      rowsWritten = Some(2),
+      rowsRejected = Some(0),
+      bytesRead = Some(size)
+    )
     holderOf(orders) shouldBe None
 
     // The source goes on from there: nothing new now, and a new file is the next batch.
@@ -537,7 +547,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val orders = fileSource(rejected = Some("0.5"))
     drop(orders, "a.csv", "id,amount\n1,2\n3\n")
     ingested(launch(orders)).batch shouldBe batchId(orders, 1)
-    drop(orders, "b.csv", "id,amount\n4,5\n6\n")
+    val b = drop(orders, "b.csv", "id,amount\n4,5\n6\n")
     val second = batchId(orders, 2)
     dies(orders, FaultPoint.BeforeStateCommit)
 
@@ -551,7 +561,12 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       outcome.run,
       second,
       outputs,
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(
+        rowsRead = Some(2),
+        rowsWritten = Some(1),
+        rowsRejected = Some(1),
+        bytesRead = Some(Files.size(b))
+      )
     )
     batchOf(second).outputs shouldBe Some(outputs.toVector)
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"), (2L, "b.csv", "6"))
@@ -716,7 +731,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
   test("a batch whose commit the log no longer keeps is rolled forward at a version not known") {
     val orders = fileSource()
-    drop(orders, "a.csv", "id\n1\n")
+    val a = drop(orders, "a.csv", "id\n1\n")
     val first = batchId(orders, 1)
     dies(orders, FaultPoint.AfterBronzeCommit)
     // The source is not run for forty days, in which its table is written by others: an
@@ -744,7 +759,12 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       outcome.run,
       first,
       unknown,
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(
+        rowsRead = None,
+        rowsWritten = None,
+        rowsRejected = Some(0),
+        bytesRead = Some(Files.size(a))
+      )
     )
     batchOf(first).outputs shouldBe Some(unknown.toVector)
     asSuperuser { c =>

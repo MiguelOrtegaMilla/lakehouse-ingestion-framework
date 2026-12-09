@@ -19,6 +19,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.{col, udf}
 import org.scalatest.funsuite.AnyFunSuite
@@ -224,7 +225,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
       outcome.run,
       batchId(source, 1),
       Seq(BatchOutput(source.targets.bronze.table, 0)),
-      RunCounts(rowsRead = Some(0), bytesRead = Some(0))
+      RunCounts(rowsRead = Some(5), rowsWritten = Some(5), rowsRejected = Some(0))
     )
     written(source) shouldBe (0L until 5L).map(_ -> 1L)
     stateOf(source).value.watermark shouldBe Some(Json.fromLong(5))
@@ -234,7 +235,13 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     assertLedger(source)
   }
 
-  test("a batch that another writer of its sequence wrote is not read, nor counted") {
+  test(
+    "a batch that another writer of its sequence wrote is not read, and has its commit's counts"
+  ) {
+    // Supersedes the rule of P6.5, by which what the batch read and wrote was the other writer's
+    // to count, and this run counted nothing: by ADR-0032 §5, the counts of a run are those of
+    // the batch that it commits, as its commit says them, which the guard held to what the
+    // writer of the commit read.
     val source = numbersSource()
     val other = RunId.generate()
     // A run that lost its lease and went on writes the batch, between the first row and the
@@ -258,11 +265,11 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     val done = ingested(launch(source, overtaken))
 
     done.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 0))
-    // What the batch read and wrote was the other writer's to count. No row of such a source
-    // is ever rejected, which this run knows.
+    // What the commit of the other writer says, which is the batch's. No row of such a source
+    // is ever rejected.
     done.counts shouldBe RunCounts(
-      rowsRead = None,
-      rowsWritten = None,
+      rowsRead = Some(5),
+      rowsWritten = Some(5),
       rowsRejected = Some(0),
       writeConflicts = Some(0),
       commitContention = Some(0)
@@ -322,25 +329,39 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     ingested(launch(numbersSource(), numbers(whole = true))).next shouldBe Outcome.Next.Ends
   }
 
-  test("a commit that does not count its rows leaves the counts of its run not known") {
+  test("a commit that does not count its rows is refused, and its batch stays planned") {
+    // Supersedes the rule of P6.5, by which a count was not what a batch stood on, and the batch
+    // was committed with the counts of its run not known: by ADR-0032 §2, a commit with no count,
+    // under the count that its run expects of it, is refused (fail closed). The session of a run
+    // has Delta count them (`RunSession`), which a profile may not change; this one is made not to.
     val source = numbersSource()
-    // The session of a run has Delta count them (`RunSession`); this one is made not to.
     spark.conf.set(MetricsEnabled, "false")
-    val done =
-      try ingested(launch(source, numbers()))
+    val outcome =
+      try launch(source, numbers())
       finally spark.conf.unset(MetricsEnabled)
 
-    // The batch is in its table, and is committed: a count is not what a batch stands on.
-    done.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 0))
-    done.counts.rowsRead shouldBe None
-    done.counts.rowsWritten shouldBe None
-    done.counts.rowsRejected shouldBe Some(0)
-    runOf(done.run).status shouldBe RunStatus.Succeeded
+    val failed = outcome match {
+      case failed: Outcome.Failed => failed
+      case other => fail(s"the run did not fail: $other")
+    }
+    failed.failure shouldBe FailureClass.Internal
+    failed.message should include("its commitInfo says no count numOutputRows")
+    runOf(failed.run).status shouldBe RunStatus.Failed
+    batchesOf(source) shouldBe Seq((1L, "PLANNED"))
+    // No commit: what the write wrote of its files is no table.
+    DeltaLog.forTable(spark, bronze(source).uri).update().version shouldBe -1L
+
+    // The session as a run has it, and the batch is written.
+    ingested(launch(source, numbers()))
     written(source) shouldBe (0L until 5L).map(_ -> 1L)
     assertLedger(source)
   }
 
-  test("what a run wrote is what the commit says, and not what the run counted before") {
+  test("a batch whose commit says other rows than its run counted is refused, and stays planned") {
+    // Supersedes the rule of P6.5, by which two counts of a batch, made apart, that differed were
+    // each recorded as they were made, and the batch went on: by ADR-0032 §4, the commit is
+    // refused, nothing of the batch reaches its table, and the run ends as a mistake of the
+    // application (70).
     val source = numbersSource()
     // A connector that says that its rows are held apart, and whose source is asked again all
     // the same: a row is gone between the count and the write.
@@ -349,14 +370,20 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
       held = true
     )
 
-    val done = ingested(launch(source, losing))
+    val failed = launch(source, losing) match {
+      case failed: Outcome.Failed => failed
+      case other => fail(s"the run did not fail: $other")
+    }
+    failed.failure shouldBe FailureClass.Internal
+    failed.message should include("expected the count numOutputRows 5, and it says 4")
+    batchesOf(source) shouldBe Seq((1L, "PLANNED"))
+    // No commit: what the write wrote of its files is no table.
+    DeltaLog.forTable(spark, bronze(source).uri).update().version shouldBe -1L
 
-    // Two counts, made apart, that differ: each is recorded as it was made, and the batch
-    // goes on. What is to come of such a batch is not decided here (discovery §20).
-    done.counts.rowsRead shouldBe Some(5)
+    // The next run reads the source as it is by then, and counts and writes the same rows.
+    val done = ingested(launch(source, numbers(held = true)))
+    done.counts.rowsRead shouldBe Some(4)
     done.counts.rowsWritten shouldBe Some(4)
-    done.counts.rowsRejected shouldBe Some(0)
-    runOf(done.run).counts shouldBe done.counts
     written(source) shouldBe Seq(0L, 1L, 2L, 4L).map(_ -> 1L)
     assertLedger(source)
   }
