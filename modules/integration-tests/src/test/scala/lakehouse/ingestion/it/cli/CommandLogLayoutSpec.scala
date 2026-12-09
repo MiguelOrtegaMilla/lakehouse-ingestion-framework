@@ -2,9 +2,10 @@ package lakehouse.ingestion.it.cli
 
 import java.nio.file.{Files, Paths}
 
+import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import lakehouse.ingestion.it.support.CommandProcess
 import lakehouse.ingestion.it.support.CommandProcess.LogLine
 import org.apache.logging.log4j.Level
@@ -14,7 +15,13 @@ import org.apache.logging.log4j.core.config.{Configuration, ConfigurationSource}
 import org.apache.logging.log4j.core.impl.{ContextDataFactory, Log4jLogEvent}
 import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
 import org.apache.logging.log4j.layout.template.json.JsonTemplateLayout
-import org.apache.logging.log4j.message.SimpleMessage
+import org.apache.logging.log4j.message.{
+  Message,
+  ObjectMessage,
+  ParameterizedMessage,
+  SimpleMessage,
+  StringMapMessage
+}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -141,6 +148,28 @@ final class CommandLogLayoutSpec extends AnyFunSuite with Matchers {
     read.message shouldBe s"the column $forged"
     read.stackTrace should startWith(s"java.lang.IllegalStateException: $forged\n")
   }
+
+  test(
+    "a number that is not finite, in a message of any kind, a map of log4j's among them, is " +
+      "written as text: every value of a line is a string, and the line is JSON"
+  ) {
+    // What the advisories of log4j on numbers that are not finite are of (the register of
+    // dependencies, T-08): a value of a line written as a number of JSON.
+    val messages = Seq(
+      new ParameterizedMessage("a share of {}, a rate of {}", Double.NaN, Double.PositiveInfinity),
+      new ObjectMessage(java.lang.Double.valueOf(Double.NegativeInfinity)),
+      new StringMapMessage().`with`("share", Double.NaN).`with`("rate", Double.PositiveInfinity)
+    )
+
+    messages.foreach { message =>
+      val written = layout.toSerializable(eventOf(message, context = Map("run_id" -> "r-1")))
+      withClue(written) {
+        val json = mapper.readTree(written)
+        all(leaves(json).map(_.isTextual)) shouldBe true
+        json.get("message").asText should (include("NaN") or include("Infinity"))
+      }
+    }
+  }
 }
 
 object CommandLogLayoutSpec {
@@ -175,10 +204,21 @@ object CommandLogLayoutSpec {
       wrapped
     }
 
+  /** Every value of a line that is not an object: its fields, and theirs. */
+  private def leaves(node: JsonNode): Seq[JsonNode] =
+    if (node.isObject) node.properties.asScala.toSeq.flatMap(entry => leaves(entry.getValue))
+    else Seq(node)
+
   private def event(
       message: String,
       thrown: Option[Throwable],
       context: Map[String, String] = Map.empty
+  ): LogEvent = eventOf(new SimpleMessage(message), thrown, context)
+
+  private def eventOf(
+      message: Message,
+      thrown: Option[Throwable] = None,
+      context: Map[String, String]
   ): LogEvent = {
     val data = ContextDataFactory.createContextData()
     context.foreach { case (key, value) => data.putValue(key, value) }
@@ -188,7 +228,7 @@ object CommandLogLayoutSpec {
       .setLevel(Level.INFO)
       .setThreadName("main")
       .setTimeMillis(java.time.Instant.parse("2026-12-09T10:15:30.123Z").toEpochMilli)
-      .setMessage(new SimpleMessage(message))
+      .setMessage(message)
       .setThrown(thrown.orNull)
       .setContextData(data)
       .build()
