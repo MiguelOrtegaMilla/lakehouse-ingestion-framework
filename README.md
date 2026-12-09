@@ -136,7 +136,7 @@ The invocation of sales.orders made 13 runs and committed 13 batches.
 
 The numbers are of a table made on 2026-12-07: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
 
-Each command says what it did on the standard output, as above. Its log goes to the error output: the application's at `INFO`, and Spark's, Delta's, Parquet's and Hadoop's at `WARN`. `INGEST_SPARK_LOG_LEVEL=info` gives theirs back, with the values of the columns that partition a table of Silver in the paths of the files that they read ([Running it](docs/operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)).
+Each command says what it did on the standard output, as above. Its log goes to the error output, a JSON object a line with the run, the source, the layer and the batch that the line is of ([Running it](docs/operations/running-a-source.md#where-a-command-logs), with how to read it with `jq`): the application's at `INFO`, and Spark's, Delta's, Parquet's and Hadoop's at `WARN`. `INGEST_SPARK_LOG_LEVEL=info` gives theirs back, with the values of the columns that partition a table of Silver in the paths of the files that they read ([Running it](docs/operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)).
 
 **Silver, of what Bronze has.** The same command with `--layer silver` makes the rows of the source in Silver: one for each order, with the types and the names that the source declares, and the email of the customer as a token of the key of the masks:
 
