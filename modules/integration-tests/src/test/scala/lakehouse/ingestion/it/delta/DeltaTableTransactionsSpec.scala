@@ -374,6 +374,40 @@ final class DeltaTableTransactionsSpec
     rowsOf(table) should have size 15
   }
 
+  test("the commits that changed a table for a batch are found in a log that was cleaned up") {
+    val table = newTable("changed-and-cleaned-up")
+    def changing(seq: Long, change: TableChange): Option[String] =
+      Some(
+        CommitMetadata(
+          RunId.generate(),
+          returns,
+          batch(returns, seq),
+          tableChange = Some(change)
+        ).text
+      )
+    (1L to 4L).map(seq => writeBatch(table, returns, seq).value) shouldBe (0L to 3L)
+    foreign(table, changing(5, TableChange.ChangeData)) shouldBe 4
+
+    // Forty days pass, and a checkpoint cleans the log up: it keeps the commit of version 4.
+    val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    (0L to 4L).foreach(version =>
+      Files.setLastModifiedTime(commitFile(table.uri, version), fortyDaysAgo)
+    )
+    val log = DeltaLog.forTable(spark, table.uri)
+    log.checkpoint(log.update())
+    (0L to 4L).filter(version => Files.exists(commitFile(table.uri, version))) shouldBe Seq(4L)
+    DeltaLog.clearCache()
+
+    // The batch that it changed the table for, written after it: its first batch in the table
+    // as far as the log can tell, which is read from the first commit of the log.
+    foreign(table, changing(5, TableChange.TypeWidening)) shouldBe 5
+    writeBatch(table, returns, 5).value shouldBe 6
+    delta.changesWithin(table, batch(returns, 5), 0L, 5L) shouldBe
+      Vector(4L -> TableChange.ChangeData, 5L -> TableChange.TypeWidening)
+    // A range that the log no longer keeps a commit of has nothing that is known.
+    delta.changesWithin(table, batch(returns, 5), 0L, 3L) shouldBe empty
+  }
+
   test("a commit that took its version and is not published yet is in what a table says") {
     val app = TxnAppId.of(returns, Layer.Bronze)
     // The commit of a batch as Delta writes one: what it did, and the transaction of the batch.

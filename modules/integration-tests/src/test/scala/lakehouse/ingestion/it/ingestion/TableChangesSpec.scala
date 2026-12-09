@@ -1,7 +1,10 @@
 package lakehouse.ingestion.it.ingestion
 
-import java.nio.file.Files
+import java.net.URI
 import java.nio.file.attribute.FileTime
+import java.nio.file.{Files, Paths}
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
@@ -168,6 +171,36 @@ final class TableChangesSpec
     batchOf(finished.batch).tableChanges shouldBe
       Some(Vector(changed(followed, 1L, TableChange.ChangeData)))
     assertLedger(followed, alone)
+  }
+
+  test("the first batch of a source in a table whose log was cleaned up records its change") {
+    // A table of Bronze that another source has written for a long time.
+    val shared = s"bronze/shared/${newSourceId().value.replace('.', '_')}"
+    val old = fileSource(table = Some(shared))
+    (1 to 3).foreach { n =>
+      drop(old, s"$n.csv", s"id,amount\n$n,10\n")
+      ingested(launch(old))
+    }
+    // Forty days pass, and a checkpoint cleans the log up: it keeps the last commit alone.
+    val log = Paths.get(URI.create(bronze(old).uri)).resolve("_delta_log")
+    val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    (0L to 2L).foreach(version =>
+      Files.setLastModifiedTime(log.resolve(f"$version%020d.json"), fortyDaysAgo)
+    )
+    val table = DeltaLog.forTable(spark, bronze(old).uri)
+    table.checkpoint(table.update())
+    (0L to 2L).filter(version => Files.exists(log.resolve(f"$version%020d.json"))) shouldBe
+      Seq(2L)
+    DeltaLog.clearCache()
+
+    // A new source of the table, with a table of Silver: its first batch turns change data on,
+    // and finds no batch of its sequence before it, so it reads what the log keeps.
+    val newcomer = withSilver(fileSource(table = Some(shared)))
+    drop(newcomer, "a.csv", "id,amount\n9,90\n")
+    val first = ingested(launch(newcomer))
+    first.outputs.map(_.version) shouldBe Seq(Some(4L))
+    batchOf(first.batch).tableChanges shouldBe
+      Some(Vector(changed(newcomer, 3L, TableChange.ChangeData)))
   }
 
   test("a batch rolled forward records the commits that changed its table before its rows") {
