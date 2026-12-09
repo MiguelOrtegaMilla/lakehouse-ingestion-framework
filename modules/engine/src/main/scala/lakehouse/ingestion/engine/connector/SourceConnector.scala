@@ -84,6 +84,16 @@ abstract class SourceConnector[C <: ConnectorConfig](implicit configClass: Class
   def plan(source: Source, config: C, context: PlanContext): Option[Json]
 
   /**
+   * The next batch of a source, as `plan` has it, or what the plan saw of the source where it
+   * has nothing new: why, which the run records. What the engine asks; a connector that says
+   * nothing of what it saw need not have it.
+   *
+   * @param config as for `plan`
+   */
+  def planned(source: Source, config: C, context: PlanContext): Planned =
+    Planned.of(plan(source, config, context))
+
+  /**
    * The rows of a plan that this connector wrote, for this source.
    *
    * @throws lakehouse.ingestion.engine.failure.RunFailedException a permanent failure, if the plan is
@@ -195,6 +205,9 @@ abstract class SourceConnector[C <: ConnectorConfig](implicit configClass: Class
     override def plan(context: PlanContext): Option[Json] =
       SourceConnector.this.plan(source, config, context)
 
+    override def planned(context: PlanContext): Planned =
+      SourceConnector.this.planned(source, config, context)
+
     override def read(plan: Json, context: ReadContext): ReadResult =
       SourceConnector.this.read(source, config, plan, context)
 
@@ -227,6 +240,9 @@ abstract class BoundSource private[engine] (val source: Source) {
 
   /** @see [[SourceConnector.plan]] */
   def plan(context: PlanContext): Option[Json]
+
+  /** @see [[SourceConnector.planned]] */
+  def planned(context: PlanContext): Planned = Planned.of(plan(context))
 
   /** @see [[SourceConnector.read]] */
   def read(plan: Json, context: ReadContext): ReadResult

@@ -9,7 +9,7 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ConnectorKind,
@@ -24,12 +24,12 @@ import lakehouse.ingestion.core.config.{
   SqlIdentifier
 }
 import lakehouse.ingestion.core.control.Quarantine
-import lakehouse.ingestion.core.files.FilePlanner.{NothingNew, Planned}
 import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, FilePlanner, LandedFile, ReadAs}
 import lakehouse.ingestion.engine.bronze.{SchemaDecision, Shapes}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
   PlanContext,
+  Planned,
   Progress,
   ReadContext,
   ReadNames,
@@ -217,7 +217,19 @@ final class FileSourceConnector(
       source: Source,
       config: FileConnectorConfig,
       context: PlanContext
-  ): Option[Json] = {
+  ): Option[Json] = planned(source, config, context).batch
+
+  /**
+   * Where nothing is new, the plan saw the files of the directory: how many there are, how many
+   * a batch took before, and how many are new and not complete yet (`min_file_age`). A file that
+   * is new and complete, and that no batch took, is one that the chain of an invocation had no
+   * room for.
+   */
+  override def planned(
+      source: Source,
+      config: FileConnectorConfig,
+      context: PlanContext
+  ): Planned = {
     val listed = landing.list(config)
     val taken = context.files.processed(config.path, listed.map(_.name))
     val horizon = context.horizon.map { document =>
@@ -238,10 +250,16 @@ final class FileSourceConnector(
           s"the directory ${config.path} of the landing zone has files whose names no run may " +
             s"read, and nothing was planned: ${problems.toChain.toList.mkString("; ")}"
         )
-      case Right(NothingNew(waiting)) =>
+      case Right(FilePlanner.NothingNew(waiting)) =>
         log.info(s"${source.id}: no new file is complete in ${config.path}; $waiting not yet")
-        None
-      case Right(Planned(plan, waiting, leftOver)) =>
+        Planned.NothingNew(
+          JsonObject(
+            "files" -> Json.fromInt(listed.size),
+            "taken_before" -> Json.fromInt(taken.size),
+            "not_complete_yet" -> Json.fromInt(waiting)
+          )
+        )
+      case Right(FilePlanner.Planned(plan, waiting, leftOver)) =>
         val chain = plan.horizon.fold("")(at =>
           s"; the invocation takes ${at.remaining} more of those changed by ${at.completeBy}"
         )
@@ -249,7 +267,7 @@ final class FileSourceConnector(
           s"${source.id}: planned ${plan.files.size} files of ${config.path}, " +
             s"${plan.bytes} bytes; $waiting not complete yet, $leftOver complete beyond it$chain"
         )
-        Some(plan.toJson)
+        Planned.Batch(plan.toJson)
     }
   }
 

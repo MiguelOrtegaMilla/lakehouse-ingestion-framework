@@ -6,7 +6,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
 import scala.util.Using
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.state.StoredWatermark
@@ -359,6 +359,14 @@ final class BackfillSpec extends AnyFunSuite with Matchers with JdbcIngestionSui
     // Once complete it reads nothing more, and is not refused under any configuration.
     val done = backfill(after, "h", day(1), day(3))
     done shouldBe Outcome.NothingNew(done.run)
+    // Which its run says, with the range that it has read whole (P11.3).
+    runOf(done.run).nothingPlanned shouldBe Some(
+      JsonObject(
+        "backfill_complete" -> Json.True,
+        "from" -> Json.fromString(day(1).toString),
+        "to" -> Json.fromString(day(3).toString)
+      )
+    )
     assertLedger(after, before)
   }
 

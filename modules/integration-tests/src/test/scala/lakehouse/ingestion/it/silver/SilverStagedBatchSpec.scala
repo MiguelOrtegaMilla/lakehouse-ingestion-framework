@@ -21,7 +21,7 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -81,6 +81,21 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
       .getChanges(0L)
       .toSeq
       .flatMap(_._2.collectFirst { case info: CommitInfo => info.operation })
+
+  /** What each `VACUUM` of the staging of a source deleted, as the commit that ends it says. */
+  private def vacuumed(of: Source): Seq[Long] =
+    DeltaLog
+      .forTable(spark, staging(of).uri)
+      .getChanges(0L)
+      .toSeq
+      .flatMap(_._2.collectFirst {
+        case info: CommitInfo if info.operation == "VACUUM END" =>
+          info.operationMetrics.value("numDeletedFiles").toLong
+      })
+
+  /** As a run says what the `VACUUM` of a staging deleted. */
+  private def deleted(files: Long): String =
+    if (files == 1L) "1 file was deleted" else s"$files files were deleted"
 
   private def emptyAndDeleted(of: Source): Unit = {
     staged(of) shouldBe 0L
@@ -270,12 +285,29 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n2,21\n")
 
-    ingested(toSilver(source))
+    val (_, logged) =
+      CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(ingested(toSilver(source)))
 
     silverRows(source).map(_._1) shouldBe Seq("1", "2")
     emptyAndDeleted(source)
     // One commit of the rows, one that takes them away, and a VACUUM that deletes their files.
     operations(source) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
+    // Which the run says, with the files that its VACUUM deleted, as the end of the VACUUM
+    // says them (P11.3): the file of the rows, and the one with none that the commit that took
+    // them away wrote, which no version holds.
+    val added = DeltaLog
+      .forTable(spark, staging(source).uri)
+      .getChanges(0L)
+      .next()
+      ._2
+      .count(_.isInstanceOf[AddFile])
+      .toLong
+    vacuumed(source).head should be > added
+    logged.map(_.message).filter(_.contains("was emptied once its batch was written")) shouldBe
+      Seq(
+        s"the staging of ${source.id}/silver was emptied once its batch was written: " +
+          deleted(vacuumed(source).head)
+      )
     // And the next batch is one more of each, in the table that is there.
     toBronze(source, "b.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(60))
     ingested(toSilver(source))
@@ -389,11 +421,19 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     givenUpInTheControlPlane(strict, 1)
     staged(strict) shouldBe 3L
 
+    val left = files(strict).size
+
     val lenient = typed(rejected = "0.9", id = strict.id.value)
     val (_, logged) =
       CapturedLogs.under(classOf[SilverSequence].getName, Level.INFO)(ingested(toSilver(lenient)))
 
-    logged.map(_.message).filter(_.contains("left in it, and was emptied")) should have size 1
+    // With the files that its VACUUM deleted (P11.3), the first of the run: the rows of the
+    // batch that was given up, and more.
+    vacuumed(lenient).head should be > left.toLong
+    logged.map(_.message).filter(_.contains("left in it, and was emptied")) shouldBe Seq(
+      s"the staging of ${strict.id} in Silver had what a batch that is no longer planned left " +
+        s"in it, and was emptied: ${deleted(vacuumed(lenient).head)}"
+    )
     statuses(lenient) shouldBe Seq(1L -> "ABANDONED", 2L -> "COMMITTED")
     emptyAndDeleted(lenient)
   }

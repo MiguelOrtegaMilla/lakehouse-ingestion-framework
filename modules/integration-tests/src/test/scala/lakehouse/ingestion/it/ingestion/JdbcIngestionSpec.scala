@@ -631,6 +631,12 @@ final class JdbcIngestionSpec
 
     outcome shouldBe Outcome.NothingNew(outcome.run)
     runOf(outcome.run).status shouldBe RunStatus.Succeeded
+    // What its plan saw, with it (P11.3): how far a batch could read, the moment that the source
+    // starts at, after it, and the clock of the source, which is no clock behind a watermark.
+    val saw = runOf(outcome.run).nothingPlanned.value
+    saw.keys.toSet shouldBe Set("horizon", "start", "clock", "clock_behind_watermark")
+    saw("start") shouldBe Some(Json.fromString("2999-01-01T00:00:00Z"))
+    saw("clock_behind_watermark") shouldBe Some(Json.False)
     batchesOf(notYet) shouldBe empty
     stateOf(notYet) shouldBe None
     holderOf(notYet) shouldBe None

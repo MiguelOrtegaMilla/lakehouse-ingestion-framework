@@ -5,6 +5,7 @@ import java.time.{Instant, OffsetDateTime}
 
 import scala.util.Using
 
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Secret, Source}
 import lakehouse.ingestion.core.control.{
   BatchStatus,
@@ -562,7 +563,11 @@ final class ReconcileDeletesSpec
     val source = changing("rec_first")
     ingested(toBronze(source))
 
-    reconcile(source) shouldBe a[Outcome.NothingNew]
+    val nothing = reconcile(source)
+    nothing shouldBe a[Outcome.NothingNew]
+    // Its plan saw no cursor of Silver, which its run says (P11.3).
+    runOf(nothing.asInstanceOf[Outcome.NothingNew].run).nothingPlanned shouldBe
+      Some(JsonObject("cursor" -> Json.Null))
 
     statuses(source) shouldBe empty
     isThere(silver(source)) shouldBe false

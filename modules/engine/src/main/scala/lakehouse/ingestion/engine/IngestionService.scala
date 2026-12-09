@@ -4,7 +4,7 @@ import java.time.{Clock, Instant}
 
 import scala.util.control.NonFatal
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{
   ConfigVersion,
   Durations,
@@ -20,6 +20,7 @@ import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.connector.{
   ConnectorRegistry,
   PlanContext,
+  Planned,
   PlanOfAnotherKindException,
   Progress,
   RangePlanner,
@@ -863,7 +864,14 @@ final class IngestionService(
         s"the backfill ${start.txnAppId} is complete: it has read (${backfill.from}, " +
           s"${backfill.to}], and the run ${start.id} has nothing to read"
       )
-      if (leased.finish(RunEnd.Succeeded(retried.into(Idle)))) Outcome.NothingNew(start.id)
+      // What its plan saw: the range that the backfill has read whole.
+      val saw = JsonObject(
+        "backfill_complete" -> Json.fromBoolean(true),
+        "from" -> Json.fromString(backfill.from.toString),
+        "to" -> Json.fromString(backfill.to.toString)
+      )
+      if (leased.finish(RunEnd.Succeeded(retried.into(Idle), Some(saw))))
+        Outcome.NothingNew(start.id)
       else fenced(start, "another run ended it")
     }
 
@@ -939,12 +947,14 @@ final class IngestionService(
       sequence.beforeItsPlan(asItsRun)
       val state = database.run(SourceStates.find(_, source.id, start.layer))
       val context = PlanContext(clock.instant(), state.flatMap(_.watermark), leased, horizon)
-      bound.plan(context) match {
-        case None =>
+      bound.planned(context) match {
+        // What the plan saw is recorded with the run: why it has no batch (P11.3).
+        case Planned.NothingNew(saw) =>
           log.info(s"the run ${start.id} found nothing new in ${source.id}, and has no batch")
-          if (leased.finish(RunEnd.Succeeded(retried.into(Idle)))) Outcome.NothingNew(start.id)
+          if (leased.finish(RunEnd.Succeeded(retried.into(Idle), Some(saw))))
+            Outcome.NothingNew(start.id)
           else fenced(start, "another run ended it")
-        case Some(plan) =>
+        case Planned.Batch(plan) =>
           // The write-ahead step: from here on, the plan is what is read, and the table is
           // where it is written.
           val batch = leased.plan(plan, table)

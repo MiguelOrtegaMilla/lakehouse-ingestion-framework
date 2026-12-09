@@ -2,10 +2,11 @@ package lakehouse.ingestion.engine.jdbc
 
 import java.time.Instant
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{JdbcConnectorConfig, Load, Source}
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.core.state.StoredWatermark
+import lakehouse.ingestion.engine.connector.Planned
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -43,6 +44,9 @@ final class JdbcWindowSpec extends AnyFunSuite with Matchers with EitherValues w
     .value
 
   private def window(of: Source, watermark: Option[Json], clock: Instant): Option[Json] =
+    planned(of, watermark, clock).batch
+
+  private def planned(of: Source, watermark: Option[Json], clock: Instant): Planned =
     JdbcSourceConnector.nextWindow(
       of,
       of.connector.asInstanceOf[JdbcConnectorConfig],
@@ -98,6 +102,26 @@ final class JdbcWindowSpec extends AnyFunSuite with Matchers with EitherValues w
     window(orders(""), stored("2026-11-21T11:59:00.123455Z"), Noon).value.noSpaces should include(
       """"lower":"2026-11-21T11:59:00.123455Z","upper":"2026-11-21T11:59:00.123456Z""""
     )
+  }
+
+  test("where it has no window, the plan says how far a batch could read, from where, and why") {
+    def saw(from: (String, String), behind: Boolean) = Planned.NothingNew(
+      JsonObject(
+        "horizon" -> Json.fromString("2026-11-21T11:59:00.123456Z"),
+        from._1 -> Json.fromString(from._2),
+        "clock" -> Json.fromString("2026-11-21T12:00:00.123456Z"),
+        "clock_behind_watermark" -> Json.fromBoolean(behind)
+      )
+    )
+    // Within the margin of the clock: nothing new, as a source read up to its horizon is.
+    planned(orders(""), stored("2026-11-21T11:59:30Z"), Noon) shouldBe
+      saw("watermark" -> "2026-11-21T11:59:30Z", behind = false)
+    // Behind the watermark by more than the margin: the clock of the source went back.
+    planned(orders(""), stored("2026-11-22T00:00:00Z"), Noon) shouldBe
+      saw("watermark" -> "2026-11-22T00:00:00Z", behind = true)
+    // A source that has not started is no clock that went back.
+    planned(orders(", start: \"2027-01-01T00:00:00Z\""), watermark = None, Noon) shouldBe
+      saw("start" -> "2027-01-01T00:00:00Z", behind = false)
   }
 
   test("a watermark that this application did not write plans nothing") {
