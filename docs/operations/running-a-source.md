@@ -93,7 +93,7 @@ Run it again and it finds nothing new. A source with more than one batch takes (
 | 5 | More records were rejected than the source allows: nothing was committed, and they are in quarantine |
 | 128 + n | The signal n came before the first run: nothing was run. A run stopped after one ends in the code of its last run |
 | 64 | The command line is not one |
-| 70 | A mistake of the application, which nothing classified: the run is recorded as failed with the class `internal`, and its lease is free. The log has the failure whole. Alert |
+| 70 | A mistake of the application, which nothing classified: the run is recorded as failed with the class `internal`, and its lease is free. The log has the failure whole. Alert. Also a batch whose counts do not agree (below): its message has both numbers |
 | 52 | Not the application's: Spark ended the process for want of memory (`SparkExitCode.OOM`), as it does when an `OutOfMemoryError` reaches a task, a read of CSV among them. The run is as a process that died leaves it: its lease expires, and the next run recovers its batch. Give the process more memory, or find the file that needs it |
 
 A run that runs out of memory as it reads the footers of a file of Parquet does not end at all: Spark waits for the read without a bound, and the lease of the run is renewed all the while. Only a timeout from outside ends it, as a process that died ([discovery §20](../architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions)).
@@ -101,6 +101,24 @@ A run that runs out of memory as it reads the footers of a file of Parquet does 
 **Under sbt the code is sbt's.** A command run as `sbt "cli/run …"` that ends in anything but 0 has sbt write two lines of its own to the standard output, `[error] nonzero exit code returned from runner: 4` and the same with the task, and sbt itself ends in 1, whatever the code: the code of the command is the one in that line. The codes of this guide, and the contract of §14.1, are those of the command run without sbt, as a deployment runs it.
 
 The whole contract is in [discovery §14.1](../architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator). `RunCommandSpec` runs the command as an orchestrator does, a process of its own among them; `JdbcRunCommandSpec`, with a table of a database, cut for real by a proxy.
+
+### What a run records of its batch
+
+Each run is a row of `control.ingestion_run`, written as it ends ([discovery §15](../architecture/00-architecture-discovery.md#15-observability-summary)). Beside what it read, wrote and set apart, its bytes and its retries:
+
+- **`rejected_by_type`**: the records that its batch set apart, by why, as its quarantine has them (`{"unparsed": 2, "trailing_text": 1}`). None where it set none apart, which `rows_rejected` says, and none for a run that finished a batch that a run before wrote, whose commits say how many and not why.
+- **`rows_superseded` and `rows_late`**, of a run into Silver alone: the images of Bronze that a later image of the same key took the place of, and the changes that were not after the row that Silver had of their key, which changed nothing. Read is rejected + written + superseded + late, less the rows that the last snapshot of a full load does not have, which the batch marks.
+- **`nothing_planned`**, of a run that planned no batch: what its plan saw of the source. Of files, how many there are, how many a batch took before and how many are not complete yet; of a table by its watermark, how far a batch could read (`horizon`), the `watermark` or the `start`, the clock of the source and whether it is behind the watermark; into Silver, the version of Bronze that Silver has up to and the one that Bronze is at.
+
+```bash
+docker compose -f docker/docker-compose.yml exec postgres psql -U ingest_control -d ingestion_control -c \
+  "SELECT finished_at, layer, status, rows_read, rows_written, rows_rejected, rejected_by_type, nothing_planned
+     FROM control.ingestion_run WHERE source_id = 'sales.returns' ORDER BY started_at DESC LIMIT 5"
+```
+
+The counts of a run are those of the batch that it committed: a run that finds a batch written by a run that died, and commits it, records what the commits of the batch say ([ADR-0032](../adr/0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) §5).
+
+**A batch whose counts do not agree ends in 70.** Every commit of a batch is held to what its run counted of it: the rows that a read of files kept, those that a read of a database gave as the write read them, the changes of a batch of Silver, the records set apart. A commit that says other rows, or none, is refused before it is made, and the run ends in 70, with both numbers in its message; a read of Bronze into Silver with other rows than the log of Bronze said is stopped before anything is written. Nothing of the batch is in its table, and it stays planned: the next run reads it again and meets the same. It is a mistake of the application, to be reported; an operator who needs the source to move on gives the batch up (`abandon-batch`, below), which is recorded with who and why.
 
 ### A source into Silver: `run --layer silver`
 

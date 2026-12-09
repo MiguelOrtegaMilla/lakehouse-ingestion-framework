@@ -4,6 +4,7 @@
 |---|---|
 | **Status** | Accepted (P9.10b, 2026-11-29) |
 | **Amends** | [ADR-0025](0025-the-schema-policy-of-a-source.md) §1: a read is compared with "the snapshot on which its write commits", which was not so as built, where Delta takes the rows. It is so now, for the metadata and the protocol of the table. [ADR-0004](0004-postgresql-coordinated-delta-logstore.md) §3.1, §3.2 and §3.7: an entry records what its commit may change and the base that it names, the claim of a version has one more condition, and a commit context names a base on the thread of a write. And a fact of Delta that the LogStore now stands on, beside those of ADR-0004 §8. |
+| **Amended by** | [ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) (P11.2, 2026-12-08; built in P11.3): a commit names, beside its base, the count that its run expects of it, by the same context of the thread that writes it, and the LogStore reads it in the first line of the commit, as it reads the actions of the commit here. The first commit of the table in the block is held to both; a commit of the table after it, as a compaction that Delta makes after a write, to neither. |
 | **Related** | [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0010](0010-concurrent-write-conflict-handling.md), [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md), [ADR-0012](0012-module-structure.md), [ADR-0016](0016-delta-storage-provided-to-the-logstore-module.md), [ADR-0014](0014-stack-versions-pinned-at-p1.md) |
 
 ## Context
