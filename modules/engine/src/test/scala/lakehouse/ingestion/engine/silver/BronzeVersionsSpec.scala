@@ -66,7 +66,6 @@ final class BronzeVersionsSpec
     // What the engine writes before the rows of a batch that turns change data or type widening
     // on, or that gives the table another partitioning: its run and its batch, and no
     // transaction, which the commit of the rows alone holds (discovery §17, P11.4).
-    import CommitMetadata.TableChange
     Seq(TableChange.ChangeData, TableChange.TypeWidening, TableChange.Partitioning).foreach {
       change =>
         val said =

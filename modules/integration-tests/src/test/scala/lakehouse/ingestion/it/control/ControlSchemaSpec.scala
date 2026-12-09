@@ -377,6 +377,68 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("what a batch changed of its table is a list of commits, of a batch that is committed") {
+    val source = newSource()
+    val run = RunId.generate()
+    val one = """{"table": "bronze/t", "version": 3, "change": "type_widening"}"""
+    def committedWith(changes: String): Seq[(String, String)] = Seq(
+      "status" -> "'COMMITTED'",
+      "committed_by_run" -> text(run),
+      "committed_at" -> "now()",
+      "outputs" -> "'[]'::jsonb",
+      "table_changes" -> s"'$changes'::jsonb"
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      insertRun(c, source, run)()
+
+      // Written by the engine's role with the commit of the batch (discovery §17, P11.4).
+      insertBatch(c, source, 1, run)()
+      update(
+        c,
+        s"UPDATE control.ingestion_batch SET $Committed, committed_by_run = ?, " +
+          "table_changes = ?::jsonb WHERE txn_app_id = ? AND batch_seq = 1",
+        run.uuid,
+        s"""[$one, {"table": "bronze/t", "version": 4, "change": "change_data"}]""",
+        s"$source/bronze"
+      ) shouldBe 1
+
+      val notChanges = Seq(
+        "no list" -> one,
+        "an empty list" -> "[]",
+        "an entry that is no object" -> "[3]",
+        "an entry with no table" -> """[{"version": 3, "change": "partitioning"}]""",
+        "an entry with no version" -> """[{"table": "bronze/t", "change": "partitioning"}]""",
+        "an entry with no change" -> """[{"table": "bronze/t", "version": 3}]""",
+        "an entry that says more" ->
+          """[{"table": "bronze/t", "version": 3, "change": "partitioning", "run": "r"}]""",
+        "a table that is no text" -> """[{"table": 7, "version": 3, "change": "partitioning"}]""",
+        "a table that says nothing" ->
+          """[{"table": " ", "version": 3, "change": "partitioning"}]""",
+        "a version that is no number" ->
+          """[{"table": "bronze/t", "version": "3", "change": "partitioning"}]""",
+        "a version below the first" ->
+          """[{"table": "bronze/t", "version": -1, "change": "partitioning"}]""",
+        "a version that is no whole number" ->
+          """[{"table": "bronze/t", "version": 1.5, "change": "partitioning"}]""",
+        "a change that is none" -> """[{"table": "bronze/t", "version": 3, "change": "drop"}]""",
+        "a change that no table of a batch is made" ->
+          """[{"table": "bronze/t", "version": 3, "change": "staging_emptied"}]""",
+        "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]"""
+      )
+      notChanges.foreach { case (what, changes) =>
+        withClue(s"$what: ")(
+          sqlState(insertBatch(c, source, 2, run)(committedWith(changes): _*)) shouldBe
+            CheckViolation
+        )
+      }
+      withClue("of a batch that is planned: ") {
+        violated(insertBatch(c, source, 2, run)("table_changes" -> s"'[$one]'::jsonb")) shouldBe
+          "table_changes_of_a_batch_that_is_committed"
+      }
+    }
+  }
+
   test("an operator's action is a run that says who asked for it and why, and keeps both") {
     val source = newSource()
     val run = RunId.generate()

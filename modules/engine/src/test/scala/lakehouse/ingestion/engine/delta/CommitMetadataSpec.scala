@@ -2,7 +2,7 @@ package lakehouse.ingestion.engine.delta
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TableChange, TxnAppId}
 import lakehouse.ingestion.engine.control.StoredJson
 import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType, StructField}
 import org.scalatest.{EitherValues, OptionValues}
@@ -165,7 +165,6 @@ final class CommitMetadataSpec
   }
 
   test("a commit that changes a table and not its rows says what, by name, after its batch") {
-    import CommitMetadata.TableChange
     // Discovery §17, P11.4: the same line as the commit of the rows of a batch, and what it
     // changes, which no commit of rows says.
     CommitMetadata(run, source, batch, tableChange = Some(TableChange.TypeWidening)).text shouldBe
@@ -188,7 +187,6 @@ final class CommitMetadataSpec
   }
 
   test("the commits that empty a staging say the last batch that it staged, where it has one") {
-    import CommitMetadata.TableChange
     val sequence = TxnAppId.of(source, Layer.Silver)
     val seven = BatchSeq.of(7).value
 
@@ -206,6 +204,28 @@ final class CommitMetadataSpec
     CommitMetadata.emptiedStaging(run, source, sequence, None) shouldBe
       """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
       """"txn_app_id":"sales.returns/silver","table_change":"staging_emptied"}"""
+  }
+
+  test("a commit is read for what it changed of its table for a batch, and for no other") {
+    val said = CommitMetadata(run, source, batch, tableChange = Some(TableChange.Partitioning)).text
+
+    CommitMetadata.tableChangeOf(said, batch) shouldBe Some(TableChange.Partitioning)
+    // Another number, or another sequence.
+    CommitMetadata.tableChangeOf(said, BatchId(batch.app, BatchSeq.of(43).value)) shouldBe None
+    CommitMetadata.tableChangeOf(
+      said,
+      BatchId(TxnAppId.of(source, Layer.Silver), batch.seq)
+    ) shouldBe
+      None
+    // The commit of the rows of the batch, and what no line of the engine says.
+    CommitMetadata.tableChangeOf(CommitMetadata(run, source, batch).text, batch) shouldBe None
+    CommitMetadata.tableChangeOf("the notes of an operator", batch) shouldBe None
+    CommitMetadata.tableChangeOf(said.replace("partitioning", "dropped"), batch) shouldBe None
+    // And the emptying of a staging, for the batch that it names.
+    CommitMetadata.tableChangeOf(
+      CommitMetadata.emptiedStaging(run, source, batch.app, Some(batch.seq)),
+      batch
+    ) shouldBe Some(TableChange.StagingEmptied)
   }
 
   test("a commit that changes nothing says nothing of a schema") {

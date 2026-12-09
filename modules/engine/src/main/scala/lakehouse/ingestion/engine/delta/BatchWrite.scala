@@ -12,8 +12,7 @@ import io.delta.exceptions.{
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{EngineColumns, Profile, SourceId, TableLocation}
-import lakehouse.ingestion.core.control.{BatchId, RunId}
-import lakehouse.ingestion.engine.delta.CommitMetadata.TableChange
+import lakehouse.ingestion.core.control.{BatchId, RunId, TableChange}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{CommitContext, TableChangedSinceBaseException}
 import org.apache.spark.SparkThrowable

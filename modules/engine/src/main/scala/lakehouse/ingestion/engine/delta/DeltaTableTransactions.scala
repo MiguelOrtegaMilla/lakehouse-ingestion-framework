@@ -5,7 +5,7 @@ import java.time.Instant
 import scala.annotation.tailrec
 
 import lakehouse.ingestion.core.config.TableLocation
-import lakehouse.ingestion.core.control.{BatchId, TableTransactions, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, TableChange, TableTransactions, TxnAppId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -168,6 +168,37 @@ final class DeltaTableTransactions(
     val snapshot = DeltaLog.forTable(spark, new Path(table.uri)).getSnapshotAt(version)
     remembering(table, snapshot).transactions.get(app.value)
   }
+
+  /**
+   * The commits of a table from version `first` to version `last` that say that they changed it
+   * for `batch`, and not its rows (`CommitMetadata.tableChangeOf`), each with its version, in the
+   * order of the log (discovery §17, P11.4). What each commit says of itself is all that is read
+   * of it, as Delta reads the history of a table: none of its files. Those of the commits that
+   * the log no longer keeps are not known.
+   */
+  def changesWithin(
+      table: TableLocation,
+      batch: BatchId,
+      first: Long,
+      last: Long
+  ): Vector[(Long, TableChange)] =
+    if (first > last) Vector.empty
+    else {
+      val log = DeltaLog.forTable(spark, new Path(table.uri))
+      // The history goes no further than the snapshot that the log has, which this asks for.
+      log.update(): Unit
+      log.history
+        .getHistory(first, Some(last))
+        .flatMap { commit =>
+          for {
+            version <- commit.version
+            said <- commit.userMetadata
+            change <- CommitMetadata.tableChangeOf(said, batch)
+          } yield version -> change
+        }
+        .sortBy(_._1)
+        .toVector
+    }
 
   /**
    * The batches of a sequence that the commits of a table from version `first` to version `last`

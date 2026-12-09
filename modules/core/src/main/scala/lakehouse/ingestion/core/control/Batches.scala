@@ -59,6 +59,48 @@ object BatchOutput {
 }
 
 /**
+ * What a commit that changes a table and not its rows changes, as the commit names it in what it
+ * says of itself (discovery §17, P11.4).
+ *
+ * @param name as the commit says it
+ */
+sealed abstract class TableChange(val name: String) {
+  override def toString: String = name
+}
+
+object TableChange {
+
+  /** Change data turned on, for a layer that follows the table by its versions. */
+  case object ChangeData extends TableChange("change_data")
+
+  /** Type widening turned on, for rows that widen a column of the table. */
+  case object TypeWidening extends TableChange("type_widening")
+
+  /** Every row of the table written again, under the partitioning of a batch of it whole. */
+  case object Partitioning extends TableChange("partitioning")
+
+  /** The rows of a staging taken away, and its files deleted. */
+  case object StagingEmptied extends TableChange("staging_emptied")
+
+  val All: Seq[TableChange] = Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied)
+
+  def parse(name: String): Either[String, TableChange] =
+    All.find(_.name == name).toRight(s"'$name' is no change of a table")
+}
+
+/**
+ * A commit that changed the table of a batch for the batch, and not its rows: one of the commits
+ * before the commit of its rows, made by the run that wrote the batch or by one of the batch
+ * before it that died (discovery §17, P11.4).
+ *
+ * @param table the table, by the name its source gives it, as the outputs of the batch name it
+ * @param version the version of the table that the commit made
+ */
+final case class BatchTableChange(table: RelativePath, version: Long, change: TableChange) {
+  require(version >= 0, s"a table has no version $version")
+}
+
+/**
  * Who gave a batch up, when and why (ADR-0018): what an abandoned batch says of itself, next to
  * the plan that was never run.
  *
@@ -86,6 +128,10 @@ final case class BatchAbandonment(
  * @param sourceClock what the source said the time was before its keys were read, for a
  *   reconciliation that is committed (ADR-0028 §8); none, for any other, and for one whose
  *   commit a run found written, in a log that no longer says it
+ * @param tableChanges the commits that changed the table of the batch for it and not its rows,
+ *   in the order of the log, for a batch that is committed and had any (discovery §17, P11.4);
+ *   none, for any other, and for one committed before the control plane kept them (schema
+ *   version 12)
  */
 final case class BatchRecord(
     id: BatchId,
@@ -103,7 +149,8 @@ final case class BatchRecord(
     abandoned: Option[BatchAbandonment],
     reprocessOf: Option[BatchSeq] = None,
     inputs: Option[Json] = None,
-    sourceClock: Option[Instant] = None
+    sourceClock: Option[Instant] = None,
+    tableChanges: Option[Vector[BatchTableChange]] = None
 )
 
 /**

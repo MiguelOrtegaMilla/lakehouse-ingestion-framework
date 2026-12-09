@@ -202,6 +202,12 @@ final class ControlSchemaUpgradeSpec
           "OR rows_late IS NOT NULL OR rejected_by_type IS NOT NULL OR nothing_planned IS NOT NULL"
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.counts.rowsSuperseded shouldBe None
+      // V12: a batch of before says nothing of the commits that changed its table.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_batch WHERE table_changes IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
+      Batches.find(c, committed).value.tableChanges shouldBe None
       val reprocess = Batches.find(c, BatchId(committed.app, BatchSeq.First.next)).value
       reprocess.kind shouldBe RunKind.Reprocess
       reprocess.reprocessOf shouldBe Some(BatchSeq.First)
