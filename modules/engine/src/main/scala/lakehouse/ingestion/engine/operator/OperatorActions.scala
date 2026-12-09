@@ -32,7 +32,7 @@ import lakehouse.ingestion.engine.delta.BatchLookup.Found
 import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverCursor, SilverStaging}
-import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, RunRetries}
+import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, LogContext, RunRetries}
 import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
@@ -116,6 +116,8 @@ final class OperatorActions(
     // attempts: said however it then fails, in place of that nothing was changed.
     val deleted = new AtomicReference[Option[Deleted]](None)
     held(start, config, () => deleted.get) { (leased, retried) =>
+      // Its lines are of the batch that it is asked to give up.
+      LogContext.batch(Some(seq), spark.sparkContext)
       val missing =
         backfill.filter(id => database.run(Backfills.find(_, source.id, start.layer, id)).isEmpty)
       missing match {
@@ -516,7 +518,7 @@ final class OperatorActions(
       deleted: () => Option[Deleted]
   )(
       body: (LeasedRun, RunRetries) => Outcome
-  ): Outcome = {
+  ): Outcome = LogContext.ofRun(start, spark.sparkContext) {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
     opened(start, config, retried) match {
       case Left(notOpened) => notOpened

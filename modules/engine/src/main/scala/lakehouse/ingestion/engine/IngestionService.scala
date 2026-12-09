@@ -417,7 +417,7 @@ final class IngestionService(
       horizon: Option[Json]
   )(
       body: Attempt => Outcome
-  ): Outcome = {
+  ): Outcome = LogContext.ofRun(start, spark.sparkContext) {
     val source = sequence.source
     val retried = new RunRetries(retries, s"the run ${start.id} of ${source.id}", draw)
     opened(start, config, retried) match {
@@ -429,8 +429,13 @@ final class IngestionService(
           jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
         }
         val attempt = new Attempt(leased, sequence, config, horizon, retried)
-        // Tried again where the run is durable: its body, which recovers what it planned.
-        try jobs.during(retried(leased.lost.isEmpty && !leased.ending)(body(attempt)))
+        // Tried again where the run is durable: its body, which recovers what it planned. Each
+        // time with no batch, until it plans one or finds one planned.
+        try
+          jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
+            LogContext.batch(None, spark.sparkContext)
+            body(attempt)
+          })
         catch {
           // Before anything else: whatever it is wrapped in, it says that the lease is lost.
           case refused: Throwable if outOfTurn(refused).nonEmpty =>
@@ -969,6 +974,7 @@ final class IngestionService(
      * §3, step 2).
      */
     private def recover(left: PlannedBatch): Outcome = {
+      LogContext.batch(Some(left.id.seq), spark.sparkContext)
       // The table that is asked is the one that the batch was planned for, and no other.
       left.target.filter(_ != table.uri).foreach { planned =>
         throw RunFailedException.permanent(
@@ -1087,8 +1093,11 @@ final class IngestionService(
      * read just before: every commit that a write of the batch makes comes after its plan, and
      * so after that version (`PlannedBatch.plannedAtVersion`). None, where there is no table yet.
      */
-    private def planned(plan: Json, reprocessOf: Option[BatchSeq] = None): PlannedBatch =
-      leased.plan(plan, table, reprocessOf, tables.shapeOf(table).map(_.version))
+    private def planned(plan: Json, reprocessOf: Option[BatchSeq] = None): PlannedBatch = {
+      val batch = leased.plan(plan, table, reprocessOf, tables.shapeOf(table).map(_.version))
+      LogContext.batch(Some(batch.id.seq), spark.sparkContext)
+      batch
+    }
 
     /**
      * The commits that changed the table of a batch for it, and not its rows, which come before
