@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.ingestion
 import java.nio.file.Files
 
 import lakehouse.ingestion.core.config.Source
-import lakehouse.ingestion.core.control.{FailureClass, RunCounts, RunStatus}
+import lakehouse.ingestion.core.control.{FailureClass, Quarantine, RunCounts, RunStatus}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -80,6 +80,13 @@ final class JsonRecordsSpec extends AnyFunSuite with Matchers with IngestionSuit
       rowsRead = Some(8),
       rowsWritten = Some(2),
       rowsRejected = Some(6),
+      rejectedByType = Some(
+        Map(
+          Quarantine.ErrorType.Unparsed -> 4L,
+          Quarantine.ErrorType.TrailingText -> 1L,
+          Quarantine.ErrorType.DuplicateField -> 1L
+        )
+      ),
       bytesRead = Some(Files.size(file)),
       writeConflicts = Some(0),
       commitContention = Some(0)
@@ -140,6 +147,7 @@ final class JsonRecordsSpec extends AnyFunSuite with Matchers with IngestionSuit
       rowsRead = Some(3),
       rowsWritten = Some(2),
       rowsRejected = Some(1),
+      rejectedByType = Some(Map(Quarantine.ErrorType.DuplicateField -> 1L)),
       bytesRead = Some(Files.size(file)),
       writeConflicts = Some(0),
       commitContention = Some(0)

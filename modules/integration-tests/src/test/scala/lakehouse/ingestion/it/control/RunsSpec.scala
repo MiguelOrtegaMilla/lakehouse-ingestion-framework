@@ -94,6 +94,35 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     find(start.id).value.counts shouldBe counts
   }
 
+  test("a run that set records apart says how many of each type, read back as it was written") {
+    val start = starting(source(newSourceId().value))
+    database.run(Runs.open(_, start, epoch(1)))
+    val counts = RunCounts(
+      rowsRead = Some(10),
+      rowsWritten = Some(6),
+      rowsRejected = Some(4),
+      rejectedByType = Some(
+        Map(
+          Quarantine.ErrorType.Unparsed -> 2L,
+          Quarantine.ErrorType.TrailingText -> 1L,
+          Quarantine.ErrorType.DuplicateField -> 1L
+        )
+      )
+    )
+
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts))) shouldBe true
+
+    find(start.id).value.counts shouldBe counts
+    // A document of one object, each type once.
+    database.run(
+      query(
+        _,
+        "SELECT rejected_by_type::text FROM control.ingestion_run WHERE run_id = ?",
+        start.id.uuid
+      )
+    ) shouldBe Seq(Seq("""{"unparsed": 2, "trailing_text": 1, "duplicate_field": 1}"""))
+  }
+
   test("a run of Bronze says neither: its rows are written or set apart") {
     Seq(RunCounts(rowsSuperseded = Some(0)), RunCounts(rowsLate = Some(0))).foreach { counts =>
       val start = starting(source(newSourceId().value))

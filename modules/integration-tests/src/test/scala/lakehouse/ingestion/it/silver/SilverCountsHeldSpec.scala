@@ -1,6 +1,6 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.control.{FailureClass, RunCounts}
+import lakehouse.ingestion.core.control.{FailureClass, Quarantine, RunCounts}
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.silver.SilverPlan
@@ -85,6 +85,8 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with SilverRu
 
     rebuilt.counts.rowsRead shouldBe Some(4)
     rebuilt.counts.rowsRejected shouldBe Some(1)
+    // Set apart for a key with nothing in it, as its quarantine has it.
+    rebuilt.counts.rejectedByType shouldBe Some(Map(Quarantine.ErrorType.MissingKey -> 1L))
     rebuilt.counts.rowsSuperseded shouldBe Some(1)
     rebuilt.counts.rowsLate shouldBe Some(0)
     rebuilt.counts.rowsWritten shouldBe Some(2)

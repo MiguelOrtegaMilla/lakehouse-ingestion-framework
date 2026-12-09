@@ -1099,6 +1099,8 @@ final class IngestionService(
         rowsRead = sequence.readOf(batch.plan, written, rejected),
         rowsWritten = written,
         rowsRejected = rejected,
+        // Of its records set apart, its commit says how many, and not why: that is in the
+        // records, which it does not read.
         bytesRead = progress.bytes,
         rowsLate = sequence.lateOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
       )
@@ -1344,8 +1346,8 @@ final class IngestionService(
       val ofTheRead = overItsRows {
         read.counts.fold {
           val rows = read.rows.count()
-          val unparsed = read.unparsed.fold(0L)(_.count())
-          ReadResult.Counted(rows + unparsed, rows, unparsed)
+          val apart = read.unparsed.fold(Map.empty[String, Long])(ReadResult.setApartByType)
+          ReadResult.Counted(rows + apart.values.sum, rows, apart)
         }(count => count())
       }
       val (rows, unparsed) = (ofTheRead.rows, ofTheRead.unparsed)
@@ -1354,7 +1356,8 @@ final class IngestionService(
         rowsWritten = Some(0L),
         rowsRejected = Some(unparsed),
         bytesRead = progress.bytes,
-        rowsSuperseded = sequence.supersededOf(batch.plan, ofTheRead)
+        rowsSuperseded = sequence.supersededOf(batch.plan, ofTheRead),
+        rejectedByType = Option.when(unparsed > 0)(ofTheRead.setApart)
       )
       hooks.at(FaultPoint.AfterCounts, batch)
 
