@@ -156,8 +156,10 @@ final class ControlSchemaUpgradeSpec
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // And V7 to V11 on top of them: the engine works on the schema that it was built for.
-    ran.lines.head shouldBe s"control: version 11, 5 migrations applied (${pg.jdbcUrl(Database)})"
+    // And those after V6 on top of them: the engine works on the schema that it was built for.
+    ran.lines.head shouldBe
+      s"control: version ${ControlSchema.Version}, ${ControlSchema.Version - 6} migrations " +
+      s"applied (${pg.jdbcUrl(Database)})"
     as(Engine) { c =>
       ControlSchema.verify(c) shouldBe Right(())
 
