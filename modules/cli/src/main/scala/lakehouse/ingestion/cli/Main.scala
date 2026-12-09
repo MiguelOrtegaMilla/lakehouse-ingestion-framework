@@ -288,7 +288,7 @@ object Main {
        |            5 more records were rejected than the source allows: nothing committed;
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
-       |              has it whole;
+       |              has it whole; or a batch whose counts do not agree, which stays planned;
        |            128 + n run, reconcile-deletes or backfill was stopped by the signal n before
        |              its first run: nothing was run. One stopped after a run ends in the code
        |              of its last""".stripMargin

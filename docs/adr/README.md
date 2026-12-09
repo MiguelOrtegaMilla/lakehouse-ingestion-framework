@@ -35,7 +35,7 @@ Each ADR records one decision: its context, the decision, the alternatives consi
 | [0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md) | A batch of Silver keeps the rows that it makes of Bronze while it is written: in the staging of its source from a size, and on the disks of its run below it | Accepted · built in P10.12 |
 | [0030](0030-a-batch-is-finished-under-the-configuration-it-was-planned-under.md) | A batch is finished under the configuration that it was planned under | Accepted · built in P10.12 |
 | [0031](0031-a-compaction-beside-ingestion.md) | A compaction beside ingestion | Accepted · to be built in P11.8 |
-| [0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) | A commit is held to the rows that its run counted, and the LogStore refuses one that counts others | Accepted · to be built in P11.3 |
+| [0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) | A commit is held to the rows that its run counted, and the LogStore refuses one that counts others | Accepted · built in P11.3 |
 
 Superseded decisions:
 - *ADR-0002, version rows* (Spark 4.1.3, Delta 4.4.0, Scala and sbt to be pinned): replaced by ADR-0014 in P1.
