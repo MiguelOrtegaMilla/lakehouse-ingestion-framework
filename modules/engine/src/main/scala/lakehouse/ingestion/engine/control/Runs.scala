@@ -6,6 +6,7 @@ import java.util.UUID
 
 import scala.util.Using
 
+import io.circe.Json
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control._
@@ -41,7 +42,7 @@ object Runs {
     """run_id, source_id, layer, run_kind, txn_app_id, batch_seq, status, instance_id, app_version,
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
-      |requested_by, reason, rows_superseded, rows_late""".stripMargin
+      |requested_by, reason, rows_superseded, rows_late, rejected_by_type""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
@@ -105,7 +106,8 @@ object Runs {
           |   SET status = ?, finished_at = now(),
           |       rows_read = ?, rows_written = ?, rows_rejected = ?, bytes_read = ?,
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
-          |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?
+          |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?,
+          |       rejected_by_type = ?::jsonb
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
     ) { statement =>
@@ -125,7 +127,8 @@ object Runs {
       statement.setString(10, failure.map(f => stored(f.message)).orNull)
       setLong(statement, 11, end.counts.rowsSuperseded)
       setLong(statement, 12, end.counts.rowsLate)
-      statement.setObject(13, run.uuid)
+      statement.setString(13, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
+      statement.setObject(14, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -235,13 +238,34 @@ object Runs {
         writeConflicts = long("write_conflicts").map(_.toInt),
         commitContention = long("commit_contention").map(_.toInt),
         rowsSuperseded = long("rows_superseded"),
-        rowsLate = long("rows_late")
+        rowsLate = long("rows_late"),
+        rejectedByType = optional("rejected_by_type", byTypeOf)
       ),
       failure = optional("error_class", FailureClass.parse).map { failure =>
         RunFailure(failure, Option(row.getString("error_message")).getOrElse(""))
       }
     )
   }
+
+  /** The records that a run set apart by type, as a document of one object: by name, each once. */
+  private def byType(counts: Map[String, Long]): Json =
+    Json.fromFields(counts.toSeq.sortBy(_._1).map { case (name, n) => name -> Json.fromLong(n) })
+
+  private def byTypeOf(text: String): Either[String, Map[String, Long]] =
+    StoredJson.parse(text).flatMap { document =>
+      document.asObject.toRight("is no object").flatMap { fields =>
+        fields.toList.foldLeft[Either[String, Map[String, Long]]](Right(Map.empty)) {
+          case (counted, (name, n)) =>
+            counted.flatMap { so =>
+              n.asNumber
+                .flatMap(_.toLong)
+                .filter(_ > 0)
+                .map(count => so + (name -> count))
+                .toRight(s"says of $name what is no count of records")
+            }
+        }
+      }
+    }
 
   private def setLong(statement: PreparedStatement, index: Int, value: Option[Long]): Unit =
     value.fold(statement.setNull(index, Types.BIGINT))(statement.setLong(index, _))

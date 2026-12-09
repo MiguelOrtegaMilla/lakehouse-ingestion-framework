@@ -7,7 +7,7 @@ import scala.util.control.NonFatal
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{Deletes, EngineColumns, Load, Source, TableLocation}
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
@@ -533,7 +533,7 @@ final class BronzeAsSource(
             "of the key or a value that is no value of its type, and are the key of no row " +
             "of Silver"
         )
-        ReadResult.Counted(read = read, rows = told, unparsed = 0L)
+        ReadResult.Counted(read = read, rows = told, setApart = Map.empty)
       },
       asOf = Some(said.asOf)
     )
@@ -905,7 +905,14 @@ final class BronzeAsSource(
                        s"; $notInTheSnapshot changes are deletes of keys that the last snapshot " +
                          "of the source does not have")
     )
-    ReadResult.Counted(read = images, rows = changes, unparsed = failedCast + missingKey)
+    ReadResult.Counted(
+      read = images,
+      rows = changes,
+      setApart = Map(
+        Quarantine.ErrorType.FailedCast -> failedCast,
+        Quarantine.ErrorType.MissingKey -> missingKey
+      ).filter(_._2 > 0)
+    )
   }
 
   private def unmade(reasons: Vector[String]): RunFailedException =

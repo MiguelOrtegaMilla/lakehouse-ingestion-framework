@@ -270,6 +270,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
 
   test("a run is refused that says of itself what cannot be") {
     val source = newSource()
+    // Records set apart by type, of a run that set two apart.
+    def rejected(byType: String) = Seq("rows_rejected" -> "2", "rejected_by_type" -> byType)
     def refused(columns: (String, String)*): String = as(Engine) { c =>
       snapshot(c)
       sqlState(insertRun(c, source, RunId.generate())(columns: _*))
@@ -320,13 +322,18 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         ),
       "rows that came late that are fewer than none" ->
         Seq("layer" -> "'silver'", "txn_app_id" -> text(s"$source/silver"), "rows_late" -> "-1"),
-      "rejected records that are no object" -> Seq("rejected_by_type" -> "'[1]'"),
-      "rejected records of a type that are no number" ->
-        Seq("rejected_by_type" -> """'{"unparsed": "2"}'"""),
+      "rejected records that are no object" -> rejected("'[1]'"),
+      "rejected records of no type" -> rejected("'{}'"),
+      "rejected records of a type that are no number" -> rejected("""'{"unparsed": "2"}'"""),
+      "rejected records of a type that has none" -> rejected("""'{"unparsed": 0}'"""),
       "rejected records of a type that are fewer than none" ->
-        Seq("rejected_by_type" -> """'{"unparsed": -1}'"""),
+        rejected("""'{"unparsed": -1}'"""),
       "rejected records of a type that are no whole number" ->
-        Seq("rejected_by_type" -> """'{"unparsed": 1.5}'"""),
+        rejected("""'{"unparsed": 1.5}'"""),
+      "rejected records by type, of a run that set none apart" ->
+        Seq("rows_rejected" -> "0", "rejected_by_type" -> """'{"unparsed": 1}'"""),
+      "rejected records by type, of a run that did not count them" ->
+        Seq("rejected_by_type" -> """'{"unparsed": 1}'"""),
       "what a plan saw that is no object" -> Seq("nothing_planned" -> "'\"nothing\"'")
     )
     notRuns.foreach { case (what, columns) =>

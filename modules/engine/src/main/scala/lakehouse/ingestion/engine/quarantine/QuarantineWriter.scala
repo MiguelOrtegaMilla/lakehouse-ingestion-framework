@@ -88,8 +88,8 @@ final class QuarantineWriter(
           lit(batch.run.toString).as(Quarantine.RunId),
           lit(batch.id.seq.value).as(Quarantine.BatchSeq),
           col(EngineColumns.SourceFile).cast(StringType).as(Quarantine.SourceFile),
-          said(ReadResult.ErrorType, lit(Quarantine.ErrorType.Unparsed))
-            .as(Quarantine.ErrorTypeColumn),
+          // As the run counted them, by why (`ReadResult.Counted`).
+          ReadResult.errorTypeOf(unparsed).as(Quarantine.ErrorTypeColumn),
           said(ReadResult.ErrorDetail, lit(null).cast(StringType)).as(Quarantine.ErrorDetail),
           col(ReadResult.Record).cast(StringType).as(Quarantine.RawRecord),
           lit(Timestamp.from(batch.quarantinedAt)).as(Quarantine.QuarantinedAt)

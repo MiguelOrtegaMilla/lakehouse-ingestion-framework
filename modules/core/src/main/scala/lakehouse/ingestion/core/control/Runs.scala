@@ -144,6 +144,10 @@ final case class RunStart(
  *   the batch took the place of (ADR-0032 §6)
  * @param rowsLate of a run into Silver: the changes that were not after the row that the table
  *   had of their key, and changed nothing (ADR-0028 §4, ADR-0032 §6)
+ * @param rejectedByType the records of `rowsRejected` by why, as their quarantine names them
+ *   (`Quarantine.ErrorType`), each once, and a type that has none is not there. None where the
+ *   run set nothing apart, which `rowsRejected` says, or does not know why: a run that rolls a
+ *   batch forward, whose commits say how many records it set apart, and not why
  */
 final case class RunCounts(
     rowsRead: Option[Long] = None,
@@ -154,7 +158,8 @@ final case class RunCounts(
     writeConflicts: Option[Int] = None,
     commitContention: Option[Int] = None,
     rowsSuperseded: Option[Long] = None,
-    rowsLate: Option[Long] = None
+    rowsLate: Option[Long] = None,
+    rejectedByType: Option[Map[String, Long]] = None
 )
 
 object RunCounts {

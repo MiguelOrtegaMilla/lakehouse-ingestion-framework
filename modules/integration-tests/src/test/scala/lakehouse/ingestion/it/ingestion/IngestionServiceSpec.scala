@@ -535,6 +535,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       rowsRead = Some(2),
       rowsWritten = Some(1),
       rowsRejected = Some(1),
+      rejectedByType = Some(Map(Quarantine.ErrorType.Unparsed -> 1L)),
       bytesRead = Some(Files.size(a)),
       writeConflicts = Some(0),
       commitContention = Some(0)
@@ -1487,6 +1488,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       rowsRead = Some(3),
       rowsWritten = Some(2),
       rowsRejected = Some(1),
+      rejectedByType = Some(Map(Quarantine.ErrorType.Unparsed -> 1L)),
       bytesRead = Some(Files.size(a)),
       writeConflicts = Some(0),
       commitContention = Some(0)
@@ -1536,6 +1538,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       rowsRead = Some(2),
       rowsWritten = Some(0),
       rowsRejected = Some(1),
+      rejectedByType = Some(Map(Quarantine.ErrorType.Unparsed -> 1L)),
       bytesRead = Some(Files.size(a)),
       writeConflicts = Some(0),
       commitContention = Some(0)
@@ -1588,6 +1591,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       rowsRead = Some(2),
       rowsWritten = Some(0),
       rowsRejected = Some(2),
+      rejectedByType = Some(Map(Quarantine.ErrorType.Unparsed -> 2L)),
       bytesRead = Some(Files.size(a)),
       writeConflicts = Some(0),
       commitContention = Some(0)

@@ -7,13 +7,14 @@ import scala.reflect.ClassTag
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{ConnectorConfig, ConnectorKind, RelativePath, Source}
-import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.core.control.{BatchId, Quarantine, RunId}
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.functions.{coalesce, col, lit}
+import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 
 /**
  * What reads one kind of source for the engine (discovery §12.2): it plans a batch, and reads
@@ -496,9 +497,30 @@ object ReadResult {
    * @param read the records of its source that the read is of: what a share of rejected records
    *   is a share of
    * @param rows how many `rows` there are
-   * @param unparsed how many records were set apart
+   * @param setApart how many records were set apart, by why, as their quarantine names it
+   *   (`errorTypeOf`): a type that has none is not there
    */
-  final case class Counted(read: Long, rows: Long, unparsed: Long)
+  final case class Counted(read: Long, rows: Long, setApart: Map[String, Long]) {
+    require(setApart.values.forall(_ > 0), s"a type of records set apart has none: $setApart")
+
+    /** How many records were set apart. */
+    def unparsed: Long = setApart.values.sum
+  }
+
+  /**
+   * Why a record set apart is, as its quarantine has it: what the connector said
+   * (`ErrorType`), and `unparsed` where it says nothing, as a record that could not be parsed.
+   */
+  def errorTypeOf(records: DataFrame): Column =
+    if (records.columns.contains(ErrorType))
+      coalesce(col(ErrorType).cast(StringType), lit(Quarantine.ErrorType.Unparsed))
+    else lit(Quarantine.ErrorType.Unparsed)
+
+  /** How many records set apart there are of each type, in one job over them. */
+  def setApartByType(records: DataFrame): Map[String, Long] = {
+    val byType = records.groupBy(errorTypeOf(records).as(ErrorType)).count().collect()
+    byType.map(row => row.getString(0) -> row.getLong(1)).toMap
+  }
 
   /**
    * Rows that are read from the source each time they are gone over: a table of a database,

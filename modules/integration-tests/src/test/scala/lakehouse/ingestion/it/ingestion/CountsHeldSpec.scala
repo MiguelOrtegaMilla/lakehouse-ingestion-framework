@@ -1,6 +1,6 @@
 package lakehouse.ingestion.it.ingestion
 
-import lakehouse.ingestion.core.control.{FailureClass, PlannedBatch, RunStatus}
+import lakehouse.ingestion.core.control.{FailureClass, PlannedBatch, Quarantine, RunStatus}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import org.apache.spark.sql.DataFrame
@@ -49,6 +49,44 @@ final class CountsHeldSpec extends AnyFunSuite with Matchers with OptionValues w
     ingested(launch(orders))
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3", "4")
     batchesOf(orders) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"))
+  }
+
+  test("a run says the records that its batch set apart by why, as its quarantine has them") {
+    val of = fileSource("json", rejected = Some("0.9"))
+    drop(
+      of,
+      "a.json",
+      Seq("""{"id":"1"}""", """{"id":"2"} {"id":"3"}""", """{"id":"4","id":"5"}""", "{", "}")
+        .mkString("", "\n", "\n"),
+      anHourAgo
+    )
+
+    val done = ingested(launch(of))
+
+    done.counts.rowsRejected shouldBe Some(4)
+    done.counts.rejectedByType shouldBe Some(
+      Map(
+        Quarantine.ErrorType.Unparsed -> 2L,
+        Quarantine.ErrorType.TrailingText -> 1L,
+        Quarantine.ErrorType.DuplicateField -> 1L
+      )
+    )
+    runOf(done.run).counts shouldBe done.counts
+    // The records are in its quarantine under the same types, as many of each.
+    spark.read
+      .format("delta")
+      .load(quarantine(of).uri)
+      .groupBy(col(Quarantine.ErrorTypeColumn))
+      .count()
+      .collect()
+      .map(row => row.getString(0) -> row.getLong(1))
+      .toMap shouldBe done.counts.rejectedByType.value
+
+    // A batch that sets nothing apart says no type: its rows_rejected says none.
+    drop(of, "b.json", "{\"id\":\"6\"}\n", anHourAgo.plusSeconds(60))
+    val clean = ingested(launch(of))
+    clean.counts.rowsRejected shouldBe Some(0)
+    clean.counts.rejectedByType shouldBe None
   }
 
   private def failure(outcome: Outcome): Outcome.Failed = outcome match {

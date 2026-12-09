@@ -14,7 +14,7 @@ import lakehouse.ingestion.core.config.{
   Secret,
   Source
 }
-import lakehouse.ingestion.core.control.{FailureClass, RunId}
+import lakehouse.ingestion.core.control.{FailureClass, Quarantine, RunId}
 import lakehouse.ingestion.core.files.LandedFile
 import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.engine.connector.{
@@ -233,7 +233,7 @@ final class BronzeAsSourceSpec
 
     // The key 2 has two images: the one of the later commit is its change.
     changesOf(read) shouldBe Seq(("1", "10", first), ("2", "21", second), ("3", "30", second))
-    read.counts.value.apply() shouldBe ReadResult.Counted(read = 4, rows = 3, unparsed = 0)
+    read.counts.value.apply() shouldBe ReadResult.Counted(read = 4, rows = 3, setApart = Map.empty)
     read.unparsed.value.count() shouldBe 0
     // The columns that a change has, and none that Bronze adds to a row.
     read.rows.columns.toSeq shouldBe Seq(
@@ -322,7 +322,7 @@ final class BronzeAsSourceSpec
     // The image of the engine is the change of its key, of the first version as it is: the one
     // of no version is before it. A key with no other image has that one, as of the first.
     changes shouldBe Seq(("1", "10", 0L), ("2", "20", 0L), ("7", "70", 0L))
-    counted shouldBe ReadResult.Counted(read = 4, rows = 3, unparsed = 0)
+    counted shouldBe ReadResult.Counted(read = 4, rows = 3, setApart = Map.empty)
     val warned = logged.filter(_.level == Level.WARN).map(_.message)
     warned should have size 1
     warned.head should include(s"2 rows of ${source.id} in its table of Bronze were written by")
@@ -366,7 +366,11 @@ final class BronzeAsSourceSpec
     val read = kept(source, planned(source, state = None).value)
 
     typedChangesOf(read) shouldBe Seq(("1", 10))
-    read.counts.value.apply() shouldBe ReadResult.Counted(read = 3, rows = 1, unparsed = 2)
+    read.counts.value.apply() shouldBe ReadResult.Counted(
+      read = 3,
+      rows = 1,
+      setApart = Map(Quarantine.ErrorType.FailedCast -> 1L, Quarantine.ErrorType.MissingKey -> 1L)
+    )
     val apart = read.unparsed.value
     apart.columns.toSeq shouldBe Seq(
       EngineColumns.SourceFile,
@@ -481,7 +485,7 @@ final class BronzeAsSourceSpec
     read.rows.collect().map(_.getLong(0)).sorted.toSeq shouldBe Seq(1L, 3L)
     read.rows.count() shouldBe 2
     // What it counts of itself: the keys that it read, and those that tell a row of Silver.
-    read.counts.value.apply() shouldBe ReadResult.Counted(read = 4, rows = 2, unparsed = 0)
+    read.counts.value.apply() shouldBe ReadResult.Counted(read = 4, rows = 2, setApart = Map.empty)
     goneOver.value shouldBe 4L
   }
 
