@@ -4,7 +4,7 @@ import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, Threa
 import java.util.concurrent.atomic.AtomicInteger
 
 import lakehouse.ingestion.core.control.{LeaseLoss, LeaseTiming}
-import org.slf4j.LoggerFactory
+import org.slf4j.{LoggerFactory, MDC}
 
 /** A run went on after its lease was lost, and was stopped where it asked. */
 final class LeaseLostException(val lease: String, val loss: LeaseLoss)
@@ -59,6 +59,10 @@ final class LeaseHeartbeat(lease: String, timing: LeaseTiming, askedAt: Long, re
   // Made here, on the thread that makes the heartbeat: no thread of the heartbeat is the first
   // of the process to log, with a lease running out while logging is being set up.
   private val logger = LoggerFactory.getLogger(classOf[LeaseHeartbeat])
+
+  // What the lines of the thread that makes the heartbeat are of, the run among it: those of its
+  // threads are of the same, which a thread does not take from the one that starts it.
+  private val context = Option(MDC.getCopyOfContextMap)
 
   // One thread for the renewals, which may wait on the database, and one to see the time run out.
   private val scheduler = {
@@ -239,13 +243,19 @@ final class LeaseHeartbeat(lease: String, timing: LeaseTiming, askedAt: Long, re
         logged(logger.error(s"a reaction to the loss of the lease of $lease failed", failure))
     }
 
-  /** A task that ends in an error is said, and not dropped by the scheduler without a word. */
-  private def guarded(what: String)(work: => Unit): Runnable = () =>
+  /**
+   * A task that ends in an error is said, and not dropped by the scheduler without a word. Its
+   * lines are of what those of the thread that made the heartbeat are of.
+   */
+  private def guarded(what: String)(work: => Unit): Runnable = () => {
+    // A context that cannot be set is a context that is missing, and nothing else.
+    logged(context.foreach(MDC.setContextMap))
     try work
     catch {
       case failure: Throwable =>
         logged(logger.error(s"the heartbeat of the lease of $lease failed in $what", failure))
-    }
+    } finally logged(MDC.clear())
+  }
 
   /** A log line that fails is a log line that is missing, and nothing else. */
   private def logged(log: => Unit): Unit =

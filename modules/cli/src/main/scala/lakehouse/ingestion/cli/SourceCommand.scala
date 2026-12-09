@@ -5,6 +5,7 @@ import java.nio.file.Path
 
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
+import lakehouse.ingestion.engine.LogContext
 import lakehouse.ingestion.engine.control.{ControlDatabase, DatabaseFailure}
 import lakehouse.ingestion.logstore.{StartupGuard, StartupRefusedException}
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -135,8 +136,9 @@ private[cli] object SourceCommand {
             )
             Main.Exit.Ok
 
+          // What it logs from here on is of the source, and of a run once it has one.
           case Some(source) =>
-            before(profile, source) match {
+            LogContext.ofSource(source.id)(before(profile, source) match {
               case Left(problems) =>
                 problems.foreach(problem => err.println(s"error: ${Text.printable(problem)}"))
                 err.println(nothing)
@@ -177,7 +179,7 @@ private[cli] object SourceCommand {
                         )(body(_, asked))
                       finally database.close()
                   }
-            }
+            })
         }
     }
   }
