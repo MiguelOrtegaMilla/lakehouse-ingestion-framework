@@ -112,6 +112,23 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def readOf(plan: Json, written: Option[Long], rejected: Option[Long]): Option[Long]
 
   /**
+   * The rows that the read of a batch kept, and that its pass took the place of with a later
+   * row of the same key: what was read and is neither given to the write nor set apart (ADR-0032
+   * §6). None, for a sequence whose write is given every row that it keeps.
+   */
+  def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long]
+
+  /**
+   * The rows that the write of a batch was given and did not write, as its commit says them:
+   * those that were not after the row of their key (ADR-0032 §6). None, for a sequence whose
+   * write writes every row that it is given.
+   *
+   * @param written the rows that the commit says that it wrote
+   * @param rowsGiven the rows that the commit says that it was given, where it says it
+   */
+  def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long]
+
+  /**
    * What a sequence does once the rows of a batch are in its table, before the batch is
    * committed, and for a batch that a run before wrote and this one commits: nothing, but for a
    * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
@@ -224,6 +241,12 @@ object LayerSequence {
     // Each row that a batch read is in its table or in its quarantine, as the guard holds it.
     override def readOf(plan: Json, written: Option[Long], rejected: Option[Long]): Option[Long] =
       for (in <- written; apart <- rejected) yield in + apart
+
+    // A row that Bronze reads is written, or set apart.
+    override def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long] = None
+
+    override def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long] =
+      None
 
     /**
      * What the commit of the rows of a batch of Bronze says that it wrote is what the run read

@@ -78,6 +78,36 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     record.epoch shouldBe Some(epoch(1))
   }
 
+  test("a run into Silver is ended with what its batch took the place of, and what came late") {
+    val start = starting(source(newSourceId().value), Layer.Silver)
+    database.run(Runs.open(_, start, epoch(1)))
+    val counts = RunCounts(
+      rowsRead = Some(9),
+      rowsWritten = Some(5),
+      rowsRejected = Some(1),
+      rowsSuperseded = Some(2),
+      rowsLate = Some(1)
+    )
+
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts))) shouldBe true
+
+    find(start.id).value.counts shouldBe counts
+  }
+
+  test("a run of Bronze says neither: its rows are written or set apart") {
+    Seq(RunCounts(rowsSuperseded = Some(0)), RunCounts(rowsLate = Some(0))).foreach { counts =>
+      val start = starting(source(newSourceId().value))
+      database.run(Runs.open(_, start, epoch(1)))
+
+      withClue(s"$counts: ") {
+        intercept[SQLException](
+          database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts)))
+        ).getSQLState shouldBe "23514"
+      }
+      find(start.id).value.status shouldBe RunStatus.Running
+    }
+  }
+
   test("a run that fails says the class of its failure, and no more than a message of it") {
     val start = starting(source(newSourceId().value))
     database.run(Runs.open(_, start, epoch(1)))

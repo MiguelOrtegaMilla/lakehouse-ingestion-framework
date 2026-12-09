@@ -60,6 +60,27 @@ final class SilverSequence private (
       SilverPlan.bronzeRowsOf(range).toOption.flatten
     }
 
+  // Of a range and of a rebuild, whose pass makes one change of the images of each key: each
+  // image is set apart, or is the change of its key, or was taken the place of by it. A
+  // reconciliation reads keys, and takes none of them the place of another.
+  override def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long] =
+    ofImages(plan).map(_ => read.read - read.unparsed - read.rows)
+
+  // The guard of a `MERGE` leaves out a change that is not after the row of its key, which is
+  // given and not written (ADR-0028 §4); a rebuild writes every change that it is given. What a
+  // reconciliation marks is not of changes.
+  override def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long] =
+    ofImages(plan).flatMap {
+      case _: SilverPlan.Range => for (in <- written; all <- rowsGiven) yield all - in
+      case _ => Some(0L)
+    }
+
+  private def ofImages(plan: Json): Option[SilverPlan] =
+    SilverPlan.of(plan).toOption.filter {
+      case _: SilverPlan.Range | _: SilverPlan.Rebuild => true
+      case _ => false
+    }
+
   override val setApartAs: String =
     "as rows of Bronze with a value that is no value of the type that its column declares, " +
       "or with nothing in a column of its key"

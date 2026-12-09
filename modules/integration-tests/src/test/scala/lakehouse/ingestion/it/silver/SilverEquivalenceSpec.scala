@@ -582,6 +582,8 @@ final class SilverEquivalenceSpec
     planOf(marked, 3) shouldBe Range(second, third, None)
     // The image of the order 3 is not after its row, and changes nothing: the run says it.
     (three.counts.rowsRead, three.counts.rowsWritten) shouldBe ((Some(3L), Some(2L)))
+    // And records it, as a change that came late (ADR-0032 §6).
+    (three.counts.rowsSuperseded, three.counts.rowsLate) shouldBe ((Some(0L), Some(1L)))
     logged
       .filter(_.level == Level.INFO)
       .map(_.message)

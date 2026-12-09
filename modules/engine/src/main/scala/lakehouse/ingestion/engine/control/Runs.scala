@@ -41,7 +41,7 @@ object Runs {
     """run_id, source_id, layer, run_kind, txn_app_id, batch_seq, status, instance_id, app_version,
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
-      |requested_by, reason""".stripMargin
+      |requested_by, reason, rows_superseded, rows_late""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
@@ -105,7 +105,7 @@ object Runs {
           |   SET status = ?, finished_at = now(),
           |       rows_read = ?, rows_written = ?, rows_rejected = ?, bytes_read = ?,
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
-          |       error_class = ?, error_message = ?
+          |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
     ) { statement =>
@@ -123,7 +123,9 @@ object Runs {
       setInt(statement, 8, end.counts.commitContention)
       statement.setString(9, failure.map(_.failure.name).orNull)
       statement.setString(10, failure.map(f => stored(f.message)).orNull)
-      statement.setObject(11, run.uuid)
+      setLong(statement, 11, end.counts.rowsSuperseded)
+      setLong(statement, 12, end.counts.rowsLate)
+      statement.setObject(13, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -231,7 +233,9 @@ object Runs {
         bytesRead = long("bytes_read"),
         retries = long("retries").map(_.toInt),
         writeConflicts = long("write_conflicts").map(_.toInt),
-        commitContention = long("commit_contention").map(_.toInt)
+        commitContention = long("commit_contention").map(_.toInt),
+        rowsSuperseded = long("rows_superseded"),
+        rowsLate = long("rows_late")
       ),
       failure = optional("error_class", FailureClass.parse).map { failure =>
         RunFailure(failure, Option(row.getString("error_message")).getOrElse(""))

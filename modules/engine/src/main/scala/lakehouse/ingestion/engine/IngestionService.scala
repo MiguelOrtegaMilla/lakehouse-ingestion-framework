@@ -1089,15 +1089,18 @@ final class IngestionService(
       // The counts of a run are those of the batch that it commits (ADR-0032 §5): what its
       // commits say it wrote and set apart, which the guard held to what the run that wrote it
       // counted, and what it read where that follows; the bytes, of its plan. A commit that the
-      // log no longer keeps says nothing, and nothing is recorded of it.
-      val written = tables.commit(table, batch.id).flatMap(_.rows)
+      // log no longer keeps says nothing, and nothing is recorded of it. What the pass of the
+      // batch took the place of is not known: the run makes no pass.
+      val ofTheData = tables.commit(table, batch.id)
+      val written = ofTheData.flatMap(_.rows)
       val rejected =
         if (apart.isEmpty) Some(0L) else tables.commit(quarantine, batch.id).flatMap(_.rows)
       val read = RunCounts(
         rowsRead = sequence.readOf(batch.plan, written, rejected),
         rowsWritten = written,
         rowsRejected = rejected,
-        bytesRead = progress.bytes
+        bytesRead = progress.bytes,
+        rowsLate = sequence.lateOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
       )
       // And what the run that wrote it kept of its rows, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
@@ -1350,7 +1353,8 @@ final class IngestionService(
         rowsRead = Some(ofTheRead.read),
         rowsWritten = Some(0L),
         rowsRejected = Some(unparsed),
-        bytesRead = progress.bytes
+        bytesRead = progress.bytes,
+        rowsSuperseded = sequence.supersededOf(batch.plan, ofTheRead)
       )
       hooks.at(FaultPoint.AfterCounts, batch)
 
@@ -1398,7 +1402,14 @@ final class IngestionService(
           // What the commit of the table counted, and not what the run counted before it. If
           // another writer of this sequence wrote the batch, from the same plan, its rows are
           // there once, and this run wrote none of them.
-          counted.copy(rowsWritten = data.fold(Option(0L))(_.rows)),
+          counted.copy(
+            rowsWritten = data.fold(Option(0L))(_.rows),
+            rowsLate = sequence.lateOf(
+              batch.plan,
+              data.fold(Option(0L))(_.rows),
+              data.fold(Option(0L))(_.rowsGiven)
+            )
+          ),
           apart.toSeq ++ data
         )
         commit(batch, progress, outputs, counts, data, read.asOf)
@@ -1552,7 +1563,8 @@ final class IngestionService(
             byThisRun = true,
             conflicts,
             rows,
-            Outcome.TableChanged(change, typeWideningTurnedOn = false)
+            Outcome.TableChanged(change, typeWideningTurnedOn = false),
+            rowsGiven = rowsGiven
           )
         // The merge of a reconciliation (ADR-0028 §8): what its commit counts is the rows that
         // it marked or brought back, which the write said before it made it. The run counted
@@ -1573,11 +1585,13 @@ final class IngestionService(
               s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +
                 "holds it: the batch is recorded with a version that is not known"
             )
+          val commit = version.flatMap(_ => tables.commit(to, batch.id))
           Written(
             version,
             byThisRun = false,
             conflicts = 0,
-            rows = version.flatMap(_ => tables.commit(to, batch.id)).flatMap(_.rows)
+            rows = commit.flatMap(_.rows),
+            rowsGiven = commit.flatMap(_.rowsGiven)
           )
       }
     }
@@ -1894,13 +1908,15 @@ object IngestionService {
    * @param rows how many rows this write put there, as its commit says; none, for a batch that
    *   the table had already, and for a commit that does not say
    * @param changed what this write did to the table beyond its rows
+   * @param rowsGiven for the commit of a `MERGE`, the rows that it says that it was given
    */
   final private case class Written(
       version: Option[Long],
       byThisRun: Boolean,
       conflicts: Int,
       rows: Option[Long],
-      changed: Outcome.TableChanged = Outcome.TableChanged.Nothing
+      changed: Outcome.TableChanged = Outcome.TableChanged.Nothing,
+      rowsGiven: Option[Long] = None
   )
 
   /**
