@@ -9,7 +9,7 @@ import scala.util.Using
 
 import lakehouse.ingestion.cli.{Main, Migrations}
 import lakehouse.ingestion.core.config.{ConfigLoader, Secret, SqlIdentifier}
-import lakehouse.ingestion.engine.control.{ControlSchema, DatabaseFailure}
+import lakehouse.ingestion.engine.control.{ControlSchema, DatabaseFailure, ObservabilitySchema}
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, ControlPlaneSchema}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.logstore.coordination.PostgresCoordinationStore
@@ -38,6 +38,11 @@ final class MigrateCommandSpec
    */
   private val Control = ControlSchema.Version
   private val Coordination = PostgresCoordinationStore.SchemaVersion
+  private val Observability = ObservabilitySchema.Version
+
+  /** How many migrations the command says it applied. */
+  private def applied(migrations: Int): String =
+    if (migrations == 1) "1 migration applied" else s"$migrations migrations applied"
 
   override def beforeAll(): Unit = pg.jdbcUrl(Database): Unit
 
@@ -110,14 +115,17 @@ final class MigrateCommandSpec
     ran.out shouldBe empty
   }
 
-  test("migrate brings both schemas to the versions that the application needs") {
+  test("migrate brings the schemas to the versions that the application needs") {
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // One migration for each version, from the first: an empty schema has them all applied.
+    // One migration for each version, from the first: an empty schema has them all applied. The
+    // views of observability last, as they are over the two others (P11.5).
     ran.lines shouldBe Seq(
-      s"control: version $Control, $Control migrations applied (${pg.jdbcUrl(Database)})",
-      s"delta_coordination: version $Coordination, $Coordination migrations applied " +
+      s"control: version $Control, ${applied(Control)} (${pg.jdbcUrl(Database)})",
+      s"delta_coordination: version $Coordination, ${applied(Coordination)} " +
+        s"(${pg.jdbcUrl(Database)})",
+      s"observability: version $Observability, ${applied(Observability)} " +
         s"(${pg.jdbcUrl(Database)})"
     )
     (ran.out + ran.err) should not include pg.password(Migrator)
@@ -168,7 +176,8 @@ final class MigrateCommandSpec
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
     ran.lines shouldBe Seq(
       s"control: version $Control, nothing to apply (${pg.jdbcUrl(Database)})",
-      s"delta_coordination: version 6, nothing to apply (${pg.jdbcUrl(Database)})"
+      s"delta_coordination: version $Coordination, nothing to apply (${pg.jdbcUrl(Database)})",
+      s"observability: version $Observability, nothing to apply (${pg.jdbcUrl(Database)})"
     )
   }
 
@@ -206,15 +215,17 @@ final class MigrateCommandSpec
     )
   }
 
-  test("the schemas of the profile are the two of a deployment, each in its database") {
+  test("the schemas of the profile are those of a deployment, each in its database") {
     val loaded = ConfigLoader.loadProfile(profile(pg)).value.value
 
     Migrations.targets(loaded).map(target => (target.schema, target.version)) shouldBe
       Seq(
         "control" -> ControlSchema.Version,
-        "delta_coordination" -> PostgresCoordinationStore.SchemaVersion
+        "delta_coordination" -> PostgresCoordinationStore.SchemaVersion,
+        "observability" -> ObservabilitySchema.Version
       )
+    // The views are in the database of the control plane, wherever the coordination is.
     Migrations.targets(loaded).map(_.connection) shouldBe
-      Seq(loaded.databases.control, loaded.databases.coordination)
+      Seq(loaded.databases.control, loaded.databases.coordination, loaded.databases.control)
   }
 }

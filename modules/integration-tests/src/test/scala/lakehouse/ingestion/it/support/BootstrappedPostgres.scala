@@ -116,6 +116,7 @@ object BootstrappedPostgres {
       "ingest_control",
       "ingest_coordination",
       "ingest_maintenance",
+      "ingest_reader",
       "sales_owner",
       "sales_ro"
     )

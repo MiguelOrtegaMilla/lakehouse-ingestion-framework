@@ -1,22 +1,29 @@
 package lakehouse.ingestion.cli
 
 import lakehouse.ingestion.core.config.{DatabaseConnection, Profile, Secret, SqlIdentifier}
-import lakehouse.ingestion.engine.control.{ControlSchema, DatabaseFailure, PostgresJdbc}
+import lakehouse.ingestion.engine.control.{
+  ControlSchema,
+  DatabaseFailure,
+  ObservabilitySchema,
+  PostgresJdbc
+}
 import lakehouse.ingestion.logstore.coordination.PostgresCoordinationStore
 import org.flywaydb.core.Flyway
 import org.flywaydb.core.api.FlywayException
 import org.postgresql.ds.PGSimpleDataSource
 
 /**
- * Applies the migrations of the two schemas of a deployment: the control plane's, which the
- * engine ships, and the commit coordination's, which the LogStore ships (ADR-0003, ADR-0004).
+ * Applies the migrations of the schemas of a deployment: the control plane's, which the engine
+ * ships, and the commit coordination's, which the LogStore ships (ADR-0003, ADR-0004); and then
+ * those of the views of lineage and observability over them, which the engine ships too, in the
+ * database of the control plane (discovery §17, P11.5).
  *
  * It is the one place that runs DDL, and it runs it as the role that owns the schemas, which no
  * other part of the application connects as (ADR-0013 §3). The engine and the LogStore only
  * check the version they find, and refuse to work on another.
  *
- * Each schema has its own history, kept by Flyway in the schema itself, so the two are migrated
- * apart, whether they are in one database or in two.
+ * Each schema has its own history, kept by Flyway in the schema itself, so each is migrated
+ * apart, whether the control plane and the coordination are in one database or in two.
  */
 object Migrations {
 
@@ -47,6 +54,13 @@ object Migrations {
       "classpath:db/migration/delta_coordination",
       PostgresCoordinationStore.SchemaVersion,
       profile.databases.coordination
+    ),
+    // Last, as its views are over the two others.
+    Target(
+      ObservabilitySchema.Name,
+      ObservabilitySchema.Migrations,
+      ObservabilitySchema.Version,
+      profile.databases.control
     )
   )
 
