@@ -15,6 +15,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
+import lakehouse.ingestion.engine.delta.CommitMetadata.TableChange
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
@@ -128,6 +129,22 @@ final class SilverWriterSpec
       actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
     )
   }
+
+  /** What the commit of a version says of itself, and the transactions that it holds. */
+  private def saidAt(table: TableLocation, version: Long): (Option[String], Seq[(String, Long)]) = {
+    val actions = DeltaLog.forTable(spark, table.uri).getChanges(version).next()._2
+    (
+      actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten,
+      actions.collect { case SetTransaction(app, seq, _) => app -> seq }
+    )
+  }
+
+  /**
+   * What a commit that changes the table for a batch says of itself (discovery §17, P11.4), and
+   * the transactions that it holds: none.
+   */
+  private def changing(batch: SilverBatch, change: TableChange): (Option[String], Seq[Nothing]) =
+    (Some(CommitMetadata(batch.run, batch.source, batch.id, tableChange = Some(change)).text), Nil)
 
   private def refusal(body: => Any): RunFailedException = intercept[RunFailedException](body)
 
@@ -440,13 +457,18 @@ final class SilverWriterSpec
     read(target).schema("amount").dataType shouldBe IntegerType
 
     // A long: type widening is turned on in a commit of its own, and the rows widen the column.
-    val wider = rebuild(target, batch(orders, 2), typed(orders, Long.MaxValue, "bigint", 2))
+    val second = batch(orders, 2)
+    val wider = rebuild(target, second, typed(orders, Long.MaxValue, "bigint", 2))
     wider match {
       case done: Written =>
         (done.version, done.typeWideningTurnedOn) shouldBe ((4L, true))
         done.change.widened shouldBe Vector(SchemaChange.Widening("amount", IntegerType, LongType))
       case other => fail(s"the batch was not written by this write: $other")
     }
+    // Which says so of itself, for the batch, with no transaction: the batch is at its rows.
+    saidAt(target, 3L) shouldBe changing(second, TableChange.TypeWidening)
+    delta.commit(target, second.id).map(_.version) shouldBe Some(4L)
+    spark.conf.getOption(SaidByCommits) shouldBe None
     read(target).schema("amount").dataType shouldBe LongType
     amounts shouldBe Seq("shop.orders" -> Long.MaxValue, "shop.returns" -> 71L)
   }
@@ -697,6 +719,10 @@ final class SilverWriterSpec
     spark.read.format("delta").option("versionAsOf", 1L).load(target.uri).count() shouldBe 2L
     log.getChanges(1L).toSeq.head._2.collect { case t: SetTransaction => t } shouldBe empty
     lastCommit(target).transactions shouldBe Seq(next.id.app.value -> 2L)
+    // The commit that partitions the table again says so of itself, for the batch: the batch is
+    // found at its rows, by its transaction.
+    saidAt(target, 1L) shouldBe changing(next, TableChange.Partitioning)
+    delta.commit(target, next.id).map(_.version) shouldBe Some(2L)
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L))
 
     // Written again, nothing is done: the table has the batch.
@@ -846,6 +872,9 @@ final class SilverWriterSpec
 object SilverWriterSpec {
 
   private val BySource: Seq[String] = Seq(EngineColumns.SourceId)
+
+  /** The setting of a session that says what every commit of it says of itself. */
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
 
   private val At = Timestamp.from(Instant.parse("2026-11-30T08:00:00Z"))
 

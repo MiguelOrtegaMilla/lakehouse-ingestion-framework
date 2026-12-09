@@ -180,11 +180,17 @@ object LayerSequence {
   /**
    * The run that a sequence is run by, for what it does of its own beside its batches.
    *
+   * @param run the run, as what it commits says it
    * @param commits the context of the run, in which it commits to a table
    * @param verify stops a run that has lost its lease (`LeasedRun.verify`): what a sequence asks
    *   before it deletes anything
    */
-  final case class Run(spark: SparkSession, commits: CommitContext, verify: () => Unit)
+  final case class Run(
+      run: RunId,
+      spark: SparkSession,
+      commits: CommitContext,
+      verify: () => Unit
+  )
 
   final case class Rows(
       to: TableLocation,

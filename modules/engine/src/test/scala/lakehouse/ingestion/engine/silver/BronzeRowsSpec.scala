@@ -64,6 +64,27 @@ final class BronzeRowsSpec extends AnyFunSuite with Matchers with EitherValues {
     BronzeRanges.rowsOf(compaction, orders).value shouldBe 0L
   }
 
+  test("a commit that changes the table for a batch is of no batch: none of its rows counts") {
+    // What the engine writes for a batch before its rows (discovery §17, P11.4): its run and its
+    // batch, and no transaction.
+    import CommitMetadata.TableChange
+    def ofAChange(change: TableChange): Seq[Action] = {
+      val app = TxnAppId.of(orders, Layer.Bronze)
+      val batch = BatchId(app, BatchSeq.of(3).value)
+      val said = CommitMetadata(RunId.generate(), orders, batch, tableChange = Some(change)).text
+      Seq(CommitInfo.empty(Some(1L)).copy(userMetadata = Some(said)))
+    }
+    // A property of the table set on: no row.
+    BronzeRanges.rowsOf(ofAChange(TableChange.ChangeData), orders).value shouldBe 0L
+    BronzeRanges.rowsOf(ofAChange(TableChange.TypeWidening), orders).value shouldBe 0L
+    // Every row written again under another partitioning, as Delta marks it: rows that no batch
+    // appends, which are not counted.
+    val repartitioned =
+      ofAChange(TableChange.Partitioning) ++ Seq(removed(dataChange = true), added(Some(9L)))
+    BronzeRanges.rowsOf(repartitioned, orders).left.value shouldBe
+      "changes rows, and is the commit of no batch of the engine"
+  }
+
   test("a commit that changes rows and is of no batch of the engine is not counted") {
     val why = "changes rows, and is the commit of no batch of the engine"
 

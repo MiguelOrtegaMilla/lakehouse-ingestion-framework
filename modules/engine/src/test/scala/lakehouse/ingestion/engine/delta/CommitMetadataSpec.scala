@@ -164,6 +164,50 @@ final class CommitMetadataSpec
     change.summary should include("line\\nfeed")
   }
 
+  test("a commit that changes a table and not its rows says what, by name, after its batch") {
+    import CommitMetadata.TableChange
+    // Discovery §17, P11.4: the same line as the commit of the rows of a batch, and what it
+    // changes, which no commit of rows says.
+    CommitMetadata(run, source, batch, tableChange = Some(TableChange.TypeWidening)).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,"table_change":"type_widening"}"""
+    Seq(
+      TableChange.ChangeData,
+      TableChange.TypeWidening,
+      TableChange.Partitioning,
+      TableChange.StagingEmptied
+    ).map(_.name) shouldBe Seq("change_data", "type_widening", "partitioning", "staging_emptied")
+    CommitMetadata(run, source, batch).text should not include "table_change"
+
+    // What a reader of the commit of a batch asks of it, it does not have: no plan, and no
+    // clock of its source.
+    val said = CommitMetadata(run, source, batch, tableChange = Some(TableChange.ChangeData)).text
+    CommitMetadata.planOf(said) shouldBe None
+    CommitMetadata.sourceClockOf(said) shouldBe None
+    CommitMetadata.runOf(said) shouldBe Some(run)
+  }
+
+  test("the commits that empty a staging say the last batch that it staged, where it has one") {
+    import CommitMetadata.TableChange
+    val sequence = TxnAppId.of(source, Layer.Silver)
+    val seven = BatchSeq.of(7).value
+
+    CommitMetadata.emptiedStaging(run, source, sequence, Some(seven)) shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/silver","batch_seq":7,"table_change":"staging_emptied"}"""
+    CommitMetadata.emptiedStaging(run, source, sequence, Some(seven)) shouldBe
+      CommitMetadata(
+        run,
+        source,
+        BatchId(sequence, seven),
+        tableChange = Some(TableChange.StagingEmptied)
+      ).text
+    // A staging that has the transaction of no batch: no batch is said, and nothing else is.
+    CommitMetadata.emptiedStaging(run, source, sequence, None) shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/silver","table_change":"staging_emptied"}"""
+  }
+
   test("a commit that changes nothing says nothing of a schema") {
     CommitMetadata(run, source, batch, SchemaChange.Unchanged).text should not include "schema"
     SchemaChange.Unchanged.isEmpty shouldBe true

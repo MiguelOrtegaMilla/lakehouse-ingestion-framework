@@ -19,13 +19,20 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.CommitMetadata.TableChange
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  CommitMetadata,
+  DeltaTableTransactions,
+  Lake,
+  TableShape
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol, SetTransaction}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, Metadata, Protocol, SetTransaction}
 import org.apache.spark.sql.functions.{col, lit, struct, udf}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -123,6 +130,17 @@ final class BronzeChangeDataSpec
       case _ => false
     }
 
+  /** What a commit says of itself. */
+  private def saidAt(target: TableLocation, version: Long): Option[String] =
+    actionsOf(target, version).collectFirst { case info: CommitInfo => info.userMetadata }.flatten
+
+  /** What a commit that changes the table for a batch says of itself (discovery §17, P11.4). */
+  private def changing(batch: BronzeBatch, change: TableChange): Option[String] =
+    Some(CommitMetadata(batch.run, batch.source, batch.id, tableChange = Some(change)).text)
+
+  /** What the session says of every commit of it, which a write sets for itself alone. */
+  private def setForCommits: Option[String] = spark.conf.getOption(SaidByCommits)
+
   private def transactionsIn(target: TableLocation, version: Long): Seq[(String, Long)] =
     actionsOf(target, version).collect { case SetTransaction(app, seq, _) => app -> seq }
 
@@ -192,6 +210,12 @@ final class BronzeChangeDataSpec
     changedTheTable(target, 1) shouldBe true
     transactionsIn(target, 1) shouldBe empty
     entry(target.uri, 1).runId shouldBe Some(second.run.uuid)
+    // And it says so of itself: the run and the batch that it was made for, and what it changed.
+    // The batch is still found at the commit of its rows, which holds its transaction, and the
+    // session is left saying nothing of the commits after it.
+    saidAt(target, 1) shouldBe changing(second, TableChange.ChangeData)
+    delta.commit(target, second.id).map(_.version) shouldBe Some(2L)
+    setForCommits shouldBe None
     // Version 2: the rows. Each commit names the version that it was shaped against: the rows,
     // the one that turned change data on, and so are not refused for it (ADR-0026).
     (entry(target.uri, 1).basedOn, entry(target.uri, 2).basedOn) shouldBe ((Some(0L), Some(1L)))
@@ -286,6 +310,14 @@ final class BronzeChangeDataSpec
     }
     changesOfTheTable(target) shouldBe Seq(0L, 1L, 2L, 3L)
     (1L to 3L).map(entry(target.uri, _).basedOn) shouldBe Seq(Some(0L), Some(1L), Some(2L))
+    // Each says what it changed, for the batch, with no transaction; the rows, the batch.
+    (1L to 2L).map(saidAt(target, _)) shouldBe
+      Seq(changing(second, TableChange.ChangeData), changing(second, TableChange.TypeWidening))
+    (1L to 3L).map(transactionsIn(target, _)) shouldBe
+      Seq(Nil, Nil, Seq("shop.orders/bronze" -> 2L))
+    saidAt(target, 3).value should not include "table_change"
+    delta.commit(target, second.id).map(_.version) shouldBe Some(3L)
+    setForCommits shouldBe None
     changeDataOf(target) shouldBe Some("true")
     spark.read.format("delta").load(target.uri).schema("v").dataType.sql shouldBe "INT"
   }
@@ -555,6 +587,9 @@ final class BronzeChangeDataSpec
 }
 
 object BronzeChangeDataSpec {
+
+  /** The setting of a session that says what every commit of it says of itself. */
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
 
   /**
    * A point that rows pass as they are computed, where a test holds a write: after Delta has

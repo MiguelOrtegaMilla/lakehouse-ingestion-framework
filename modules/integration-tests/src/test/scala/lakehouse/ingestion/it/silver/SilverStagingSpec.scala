@@ -9,7 +9,7 @@ import scala.util.Using
 import io.circe.Json
 import lakehouse.ingestion.core.config.{PathTableLocator, RootUri, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.SilverStaging
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
@@ -48,6 +48,17 @@ final class SilverStagingSpec
   /** In how many tasks, at the most, a session lists the files of a source. */
   private val ListedIn = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
 
+  /** The setting of a session that says what every commit of it says of itself. */
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
+
+  /** What each commit of the versions after `after` says of itself. */
+  private def saidAfter(table: TableLocation, after: Long): Seq[Option[String]] =
+    DeltaLog
+      .forTable(spark, table.uri)
+      .getChanges(after + 1)
+      .toSeq
+      .map(_._2.collectFirst { case info: CommitInfo => info.userMetadata }.flatten)
+
   /** A source of its own, and where its staging is. */
   private def source(): (SourceId, TableLocation) = {
     val id = SourceId.parse(s"shop.orders_${UUID.randomUUID().toString.take(8)}").value
@@ -69,7 +80,8 @@ final class SilverStagingSpec
       spark,
       lake,
       delta,
-      epoch.fold(CommitContext.forRun(batch.run.uuid))(CommitContext.forRun(batch.run.uuid, _))
+      epoch.fold(CommitContext.forRun(batch.run.uuid))(CommitContext.forRun(batch.run.uuid, _)),
+      SilverStaging.By(batch.run, batch.source, batch.id.app)
     )
 
   private def made(from: Long, until: Long): DataFrame =
@@ -233,11 +245,54 @@ final class SilverStagingSpec
     // it: the session that a commit is made in has no say in it.
     commits.map { case (version, _) => entry(table.uri, version).runId } shouldBe
       Seq.fill(3)(Some(first.run.uuid))
-    // The commits say no more of themselves than that: the one that takes the rows away, what
-    // it is, and those of the `VACUUM`, nothing; and none names the transaction of a batch.
+    // Each says of itself the run that empties the table, its source and its sequence, the
+    // batch whose rows it held, and what it does (discovery §17, P11.4); and none names the
+    // transaction of a batch.
     commits.map(_._2.collectFirst { case info: CommitInfo => info.userMetadata }.flatten) shouldBe
-      Seq(Some("""{"staging":"emptied"}"""), None, None)
+      Seq.fill(3)(
+        Some(CommitMetadata.emptiedStaging(first.run, orders, first.id.app, Some(first.id.seq)))
+      )
     commits.flatMap(_._2.collect { case txn: SetTransaction => txn }) shouldBe empty
+    // The session of the run is left saying nothing of its commits.
+    spark.conf.getOption(SaidByCommits) shouldBe None
+  }
+
+  test("a table emptied by another run says that run, and the last batch that it staged") {
+    val (orders, table) = source()
+    val first = batch(orders, 1)
+    stagingOf(first).stage(table, first, plan(7))(made(0L, 100L))
+
+    // What the run after it, or an operator's action, empties of what the first left.
+    val after = batch(orders, 1)
+    val before = versionOf(table.uri)
+    stagingOf(after).clear(table) shouldBe true
+    saidAfter(table, before) shouldBe Seq.fill(3)(
+      Some(CommitMetadata.emptiedStaging(after.run, orders, first.id.app, Some(first.id.seq)))
+    )
+
+    // And once the table staged the next batch, that one is the batch said, by its own run.
+    val second = batch(orders, 2)
+    stagingOf(second).stage(table, second, plan(9))(made(0L, 5L))
+    val staged = versionOf(table.uri)
+    stagingOf(second).clear(table) shouldBe true
+    saidAfter(table, staged) shouldBe Seq.fill(3)(
+      Some(CommitMetadata.emptiedStaging(second.run, orders, second.id.app, Some(second.id.seq)))
+    )
+  }
+
+  test("a table that has the transaction of no batch of its sequence is emptied saying none") {
+    val (orders, table) = source()
+    // A table that no batch staged: what the engine never makes, as its first commit is that of
+    // the rows of a batch.
+    made(0L, 10L).write.format("delta").options(SilverStaging.Properties).save(table.uri)
+    val run = batch(orders, 1)
+
+    stagingOf(run).clear(table) shouldBe true
+
+    saidAfter(table, 0L) shouldBe Seq.fill(3)(
+      Some(CommitMetadata.emptiedStaging(run.run, orders, run.id.app, None))
+    )
+    dataFiles(table) shouldBe empty
   }
 
   test("a batch whose rows were taken away is finished by no run: the table still says it has it") {

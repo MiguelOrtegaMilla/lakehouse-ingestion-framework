@@ -452,8 +452,13 @@ final class OperatorActions(
     val start = leased.start
     val commits =
       CommitContext.forRun(start.id.uuid, WriterEpoch(start.leaseKey.value, leased.epoch.value))
-    new SilverStaging(spark, confinement, tables, commits)
-      .swept(stagingOf(source), () => leased.verify(), timing.ttl)
+    new SilverStaging(
+      spark,
+      confinement,
+      tables,
+      commits,
+      SilverStaging.By(start.id, source.id, start.txnAppId)
+    ).swept(stagingOf(source), () => leased.verify(), timing.ttl)
   }
 
   /** The staging of `source` in Silver, where the lake of the profile has it. */
