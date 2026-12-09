@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.util.control.NonFatal
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{Deletes, EngineColumns, Load, Source, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, Quarantine, TxnAppId}
 import lakehouse.ingestion.engine.bronze.BronzeWriter
@@ -14,6 +14,7 @@ import lakehouse.ingestion.engine.connector.{
   BoundSource,
   KeyReader,
   PlanContext,
+  Planned,
   PlanOfAnotherKindException,
   Progress,
   RangePlanner,
@@ -107,7 +108,14 @@ final class BronzeAsSource(
    * The next batch of the sequence: what is new in Bronze, for a run into Silver; and for a run
    * that is given the source itself, a reconciliation of its deletes (ADR-0028 §8).
    */
-  override def plan(context: PlanContext): Option[Json] = {
+  override def plan(context: PlanContext): Option[Json] = planned(context).batch
+
+  /**
+   * Where nothing is new, the plan saw the version of Bronze that Silver has the changes of the
+   * source up to (`cursor`, none before its first batch and after a reset), and the version
+   * that the table of Bronze is at (`bronze_version`, none where it has no table).
+   */
+  override def planned(context: PlanContext): Planned = {
     val state = context.watermark.map { json =>
       SilverCursor
         .of(json)
@@ -128,7 +136,7 @@ final class BronzeAsSource(
    *   are not found so, one whose connector reads no keys, and a key of `hmac` that is not the
    *   one that masked the rows
    */
-  private def reconciliation(state: Option[SilverCursor], source: BoundSource): Option[Json] = {
+  private def reconciliation(state: Option[SilverCursor], source: BoundSource): Planned = {
     if (!of.deletes.contains(Deletes.KeyReconciliation))
       throw RunFailedException.permanent(
         s"the deletes of ${of.id} are not found by its keys: " +
@@ -144,14 +152,14 @@ final class BronzeAsSource(
       )
     readerOf(source): Unit
     SilverPlan.reconciliation(state, fingerprint) match {
-      case Right(Some(plan)) => Some(plan.json)
+      case Right(Some(plan)) => Planned.Batch(plan.json)
       case Right(None) =>
         log.info(
           s"Silver has no cursor of ${of.id}: no batch of $sequence was committed, or its " +
             "state was reset, and there is nothing to hold to the keys of the source until a " +
             "run of the source into Silver makes its rows: that run comes first"
         )
-        None
+        Planned.NothingNew(JsonObject("cursor" -> Json.Null))
       case Left(SilverPlan.Refused.KeyIsAnother(ofTheState, ofTheRun)) =>
         throw keyIsAnother(
           s"the state of $sequence",
@@ -174,7 +182,7 @@ final class BronzeAsSource(
       )
     }
 
-  private def whatIsNew(state: Option[SilverCursor]): Option[Json] = {
+  private def whatIsNew(state: Option[SilverCursor]): Planned = {
     val latest = tables.shapeOf(bronze)
     // One pass over the commits of a range says whether it is read as change data, and how many
     // rows it has: the plan is asked for the first, and its document says the second.
@@ -183,8 +191,15 @@ final class BronzeAsSource(
       ranges.getOrElseUpdate((from, to), latest.map(changeData.read(bronze, of.id, from, to, _)))
     val unreadable = (from: Long, to: Long) => range(from, to).flatMap(_.unreadable)
     SilverPlan.next(state, latest.map(_.version), fingerprint, unreadable) match {
-      case Right(next) =>
-        next.map { plan =>
+      case Right(None) =>
+        Planned.NothingNew(
+          JsonObject(
+            "cursor" -> state.fold(Json.Null)(cursor => Json.fromLong(cursor.bronzeVersion)),
+            "bronze_version" -> latest.fold(Json.Null)(shape => Json.fromLong(shape.version))
+          )
+        )
+      case Right(Some(plan)) =>
+        Planned.Batch {
           val rows = plan match {
             case read: SilverPlan.Range =>
               range(read.from, read.to).fold[Either[String, Long]](Left("it has no table"))(_.rows)
@@ -461,7 +476,10 @@ final class BronzeAsSource(
     keepsOf(plan) match {
       case SilverPlan.Keeps.Local =>
         onItsDisks.getAndSet(None).foreach { case (_, copy) => KeptRows.letGo(copy) }
-      case SilverPlan.Keeps.Staged => emptied(spark, commits, verify): Unit
+      case SilverPlan.Keeps.Staged =>
+        emptied(spark, commits, verify).foreach { done =>
+          log.info(s"the staging of $sequence was emptied once its batch was written: ${done.said}")
+        }
     }
 
   /**
@@ -470,12 +488,16 @@ final class BronzeAsSource(
    * for its lease first, and only where there is something to empty (`SilverStaging.emptied`).
    *
    * @param verify stops a run that has lost its lease
-   * @return whether there was something to empty
+   * @return what was emptied, where there was something to empty
    * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease,
    *   with the staging as it was
    */
-  def emptied(spark: SparkSession, commits: CommitContext, verify: () => Unit): Boolean =
-    staging.exists { where =>
+  def emptied(
+      spark: SparkSession,
+      commits: CommitContext,
+      verify: () => Unit
+  ): Option[SilverStaging.Emptied] =
+    staging.flatMap { where =>
       new SilverStaging(spark, where.lake, tables, commits).emptied(where.table, verify)
     }
 

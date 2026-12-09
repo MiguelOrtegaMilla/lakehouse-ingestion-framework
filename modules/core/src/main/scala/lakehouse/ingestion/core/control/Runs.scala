@@ -2,6 +2,8 @@ package lakehouse.ingestion.core.control
 
 import java.time.Instant
 
+import io.circe.JsonObject
+
 import lakehouse.ingestion.core.config.{SourceId, Unwritten}
 
 /**
@@ -174,7 +176,14 @@ sealed trait RunEnd {
 
 object RunEnd {
 
-  final case class Succeeded(counts: RunCounts = RunCounts.Nothing) extends RunEnd {
+  /**
+   * @param nothingPlanned for a run that planned no batch, what its plan saw of the source: why
+   *   there was nothing to read, as the connector of the source says it
+   */
+  final case class Succeeded(
+      counts: RunCounts = RunCounts.Nothing,
+      nothingPlanned: Option[JsonObject] = None
+  ) extends RunEnd {
     override def status: RunStatus = RunStatus.Succeeded
   }
 
@@ -207,5 +216,6 @@ final case class RunRecord(
     startedAt: Instant,
     finishedAt: Option[Instant],
     counts: RunCounts,
-    failure: Option[RunFailure]
+    failure: Option[RunFailure],
+    nothingPlanned: Option[JsonObject] = None
 )

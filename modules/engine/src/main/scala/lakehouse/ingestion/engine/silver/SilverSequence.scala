@@ -101,11 +101,12 @@ final class SilverSequence private (
 
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
-    if (bronze.emptied(by.spark, by.commits, by.verify))
+    bronze.emptied(by.spark, by.commits, by.verify).foreach { done =>
       log.info(
         s"the staging of ${source.id} in Silver had what a batch that is no longer planned " +
-          "left in it, and was emptied"
+          s"left in it, and was emptied: ${done.said}"
       )
+    }
 
   /** The batch that is written, as its read was given it: its rows are those that it staged. */
   private def ofTheBatch(rows: LayerSequence.Rows): Option[ReadContext.Batch] =

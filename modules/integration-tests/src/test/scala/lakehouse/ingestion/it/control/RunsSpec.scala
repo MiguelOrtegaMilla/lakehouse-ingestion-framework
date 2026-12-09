@@ -2,6 +2,8 @@ package lakehouse.ingestion.it.control
 
 import java.sql.SQLException
 
+import io.circe.{Json, JsonObject}
+
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{Application, Runs}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -121,6 +123,21 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
         start.id.uuid
       )
     ) shouldBe Seq(Seq("""{"unparsed": 2, "trailing_text": 1, "duplicate_field": 1}"""))
+  }
+
+  test("a run that planned nothing says what its plan saw, read back as it was written") {
+    val start = starting(source(newSourceId().value))
+    database.run(Runs.open(_, start, epoch(1)))
+    val saw = JsonObject(
+      "horizon" -> Json.fromString("2026-11-21T11:59:00Z"),
+      "watermark" -> Json.fromString("2026-11-21T11:59:30Z"),
+      "clock_behind_watermark" -> Json.False
+    )
+
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(nothingPlanned = Some(saw)))) shouldBe
+      true
+
+    find(start.id).value.nothingPlanned shouldBe Some(saw)
   }
 
   test("a run of Bronze says neither: its rows are written or set apart") {

@@ -7,7 +7,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 import scala.util.control.NonFatal
 
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{
   ConnectorKind,
@@ -36,6 +36,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
   KeyReader,
   PlanContext,
+  Planned,
   Progress,
   RangePlanner,
   ReadContext,
@@ -129,11 +130,23 @@ final class JdbcSourceConnector(secrets: SecretResolver)
       source: Source,
       config: JdbcConnectorConfig,
       context: PlanContext
-  ): Option[Json] =
+  ): Option[Json] = planned(source, config, context).batch
+
+  /**
+   * A table loaded whole always has a batch. Where a table loaded by its watermark has nothing
+   * new, the plan saw how far a batch could read (`horizon`), and from where (`watermark`, or
+   * `start` before the first batch), the clock of the source where it asked it, and whether that
+   * clock is behind the watermark by more than `safety_margin` (ADR-0020).
+   */
+  override def planned(
+      source: Source,
+      config: JdbcConnectorConfig,
+      context: PlanContext
+  ): Planned =
     source.load match {
       case Load.Full =>
         columnsOf(source, config): Unit
-        Some(FullLoadPlan(config.table).toJson)
+        Planned.Batch(FullLoadPlan(config.table).toJson)
       case incremental: Load.Incremental =>
         // The horizon of the chain that this run is in, after its first: the clock is not
         // asked again, so that the chain ends though the source goes on writing (ADR-0020, 9).
@@ -594,13 +607,13 @@ object JdbcSourceConnector {
   // ---------------------------------------------------------------------------------------------
 
   /** What a plan of a source has it read. */
-  sealed private trait Planned
+  sealed private trait ReadPlan
 
   /** The table, whole: one snapshot of it. */
-  final private case class Whole(plan: FullLoadPlan) extends Planned
+  final private case class Whole(plan: FullLoadPlan) extends ReadPlan
 
   /** The rows of a window of the watermark of the source. */
-  final private case class Window(plan: WatermarkPlan) extends Planned
+  final private case class Window(plan: WatermarkPlan) extends ReadPlan
 
   /**
    * The plan of a batch of a source, read in the form of the load that the source has: a plan
@@ -609,7 +622,7 @@ object JdbcSourceConnector {
    * @throws RunFailedException a permanent failure, if the plan is of another load, of another
    *   watermark column, or of no form that this connector wrote
    */
-  private def planOf(source: Source, plan: Json): Planned = {
+  private def planOf(source: Source, plan: Json): ReadPlan = {
 
     /** @param plannedAs what the plan is, if it is one of the other load of a table */
     def notRead(problem: String, plannedAs: Option[String]): Nothing =
@@ -686,7 +699,7 @@ object JdbcSourceConnector {
       load: Load.Incremental,
       stored: Option[Json],
       clock: Instant
-  ): Option[Json] = {
+  ): Planned = {
     stored.foreach(storedWatermark(source, _))
     windowUpTo(source, load, stored, horizonBy(source, config, load, clock), Some(clock))
   }
@@ -727,16 +740,17 @@ object JdbcSourceConnector {
       stored: Option[Json],
       horizon: Instant,
       clock: Option[Instant]
-  ): Option[Json] = {
+  ): Planned = {
     val watermark = stored.map(storedWatermark(source, _))
     WatermarkPlanner.plan(load, watermark, horizon) match {
-      case WatermarkPlanner.Planned(plan) => Some(plan.toJson)
+      case WatermarkPlanner.Planned(plan) => Planned.Batch(plan.toJson)
       case nothing: WatermarkPlanner.NothingNew =>
         val margin = load.watermark.safetyMargin
+        // Further behind than the margin: it is the clock that is behind the watermark.
+        val clockBehind = watermark.nonEmpty && clock.nonEmpty &&
+          nothing.behind.compareTo(Span.ofMillis(margin.toMillis)) > 0
         watermark match {
-          // Further behind than the margin: it is the clock that is behind the watermark.
-          case Some(reached)
-              if clock.nonEmpty && nothing.behind.compareTo(Span.ofMillis(margin.toMillis)) > 0 =>
+          case Some(reached) if clockBehind =>
             log.warn(
               s"${source.id}: the clock of its source says ${clock.get}, which is before the " +
                 s"watermark of the source, ${reached.value}. The clock went back, or it is " +
@@ -754,7 +768,16 @@ object JdbcSourceConnector {
                  else "where the source starts (load.watermark.start)")
             )
         }
-        None
+        Planned.NothingNew(
+          JsonObject.fromIterable(
+            Seq(
+              "horizon" -> Json.fromString(nothing.horizon.toString),
+              (if (watermark.nonEmpty) "watermark" else "start") ->
+                Json.fromString(nothing.from.toString)
+            ) ++ clock.map(said => "clock" -> Json.fromString(said.toString)) :+
+              ("clock_behind_watermark" -> Json.fromBoolean(clockBehind))
+          )
+        )
     }
   }
 

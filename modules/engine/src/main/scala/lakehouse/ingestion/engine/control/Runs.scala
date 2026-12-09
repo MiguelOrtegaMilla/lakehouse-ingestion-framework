@@ -42,7 +42,8 @@ object Runs {
     """run_id, source_id, layer, run_kind, txn_app_id, batch_seq, status, instance_id, app_version,
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
-      |requested_by, reason, rows_superseded, rows_late, rejected_by_type""".stripMargin
+      |requested_by, reason, rows_superseded, rows_late, rejected_by_type,
+      |nothing_planned""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
@@ -107,13 +108,13 @@ object Runs {
           |       rows_read = ?, rows_written = ?, rows_rejected = ?, bytes_read = ?,
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
           |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?,
-          |       rejected_by_type = ?::jsonb
+          |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
     ) { statement =>
-      val failure = end match {
-        case RunEnd.Failed(failure, message, _) => Some(RunFailure(failure, message))
-        case _: RunEnd.Succeeded => None
+      val (failure, nothingPlanned) = end match {
+        case RunEnd.Failed(failure, message, _) => (Some(RunFailure(failure, message)), None)
+        case RunEnd.Succeeded(_, nothing) => (None, nothing)
       }
       statement.setString(1, end.status.name)
       setLong(statement, 2, end.counts.rowsRead)
@@ -128,7 +129,8 @@ object Runs {
       setLong(statement, 11, end.counts.rowsSuperseded)
       setLong(statement, 12, end.counts.rowsLate)
       statement.setString(13, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
-      statement.setObject(14, run.uuid)
+      statement.setString(14, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
+      statement.setObject(15, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -243,7 +245,11 @@ object Runs {
       ),
       failure = optional("error_class", FailureClass.parse).map { failure =>
         RunFailure(failure, Option(row.getString("error_message")).getOrElse(""))
-      }
+      },
+      nothingPlanned = optional(
+        "nothing_planned",
+        text => StoredJson.parse(text).flatMap(_.asObject.toRight("is no object"))
+      )
     )
   }
 

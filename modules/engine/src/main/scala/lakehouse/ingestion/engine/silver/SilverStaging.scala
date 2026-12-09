@@ -160,15 +160,31 @@ final class SilverStaging(
    * and nobody but the run knows that its own count ran out.
    *
    * @param verify stops a run that has lost its lease
-   * @return whether there was something to empty
+   * @return none, where there was nothing to empty; and where there was, how many files its
+   *   `VACUUM` deleted, as the commit that ends it says (`DeltaVacuumContractSpec`)
    * @throws lakehouse.ingestion.engine.control.LeaseLostException for a run that lost its lease,
    *   with the table as it was
    */
-  def emptied(table: TableLocation, verify: () => Unit): Boolean =
-    holdsSomething(table) && {
+  def emptied(table: TableLocation, verify: () => Unit): Option[SilverStaging.Emptied] =
+    Option.when(holdsSomething(table)) {
       verify()
-      clear(table)
+      clear(table): Unit
+      SilverStaging.Emptied(deletedFiles(table))
     }
+
+  /** How many files the `VACUUM` whose end is the last commit of the table deleted. */
+  private def deletedFiles(table: TableLocation): Option[Long] = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    log
+      .getChanges(log.update().version)
+      .next()
+      ._2
+      .collectFirst {
+        case info: CommitInfo if info.operation == SilverStaging.EndOfAVacuum =>
+          info.operationMetrics.flatMap(_.get(SilverStaging.DeletedFiles)).flatMap(_.toLongOption)
+      }
+      .flatten
+  }
 
   /**
    * Deletes all that the table holds, whatever its log says: the rows that a batch left there,
@@ -277,7 +293,7 @@ final class SilverStaging(
       .inPlaceOfEveryRow(
         spark.createDataFrame(java.util.List.of[Row](), shape.schema).write.format("delta")
       )
-      .option(CommitMetadata.WriteOption, Emptied)
+      .option(CommitMetadata.WriteOption, EmptiedSays)
       .save(table.uri)
 
   private def saidBy(log: DeltaLog, version: Long): Option[String] =
@@ -335,8 +351,25 @@ object SilverStaging {
   /** What Delta calls the commit that ends a `VACUUM`. */
   private val EndOfAVacuum = "VACUUM END"
 
+  /** The count of the commit that ends a `VACUUM` of the files that it deleted. */
+  private val DeletedFiles = "numDeletedFiles"
+
+  /**
+   * A staging that a run emptied.
+   *
+   * @param deletedFiles how many files its `VACUUM` deleted; none, where its commit does not say
+   */
+  final case class Emptied(deletedFiles: Option[Long]) {
+
+    /** As a log says it. */
+    def said: String = deletedFiles.fold("its files were deleted") {
+      case 1L => "1 file was deleted"
+      case n => s"$n files were deleted"
+    }
+  }
+
   /** What the commit that empties the table says of itself. */
-  private val Emptied = """{"staging":"emptied"}"""
+  private val EmptiedSays = """{"staging":"emptied"}"""
 
   /**
    * The fingerprint of a plan: of its text with its fields in one order, so that a plan read

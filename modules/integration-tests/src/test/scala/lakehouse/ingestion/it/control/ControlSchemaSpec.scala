@@ -351,6 +351,32 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("what a plan saw is of a run that planned no batch") {
+    val source = newSource()
+    as(Engine) { c =>
+      snapshot(c)
+      val (planned, idle) = (RunId.generate(), RunId.generate())
+      insertRun(c, source, idle)(): Unit
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET $Ended, nothing_planned = '{\"files\": 0}'::jsonb " +
+          "WHERE run_id = ?",
+        idle.uuid
+      ) shouldBe 1
+
+      insertRun(c, source, planned)(): Unit
+      insertBatch(c, source, 1, planned)(): Unit
+      violated(
+        update(
+          c,
+          "UPDATE control.ingestion_run SET batch_seq = 1, nothing_planned = '{}'::jsonb " +
+            "WHERE run_id = ?",
+          planned.uuid
+        )
+      ) shouldBe "nothing_planned_is_of_a_run_with_no_batch"
+    }
+  }
+
   test("an operator's action is a run that says who asked for it and why, and keeps both") {
     val source = newSource()
     val run = RunId.generate()
