@@ -29,6 +29,10 @@ final case class BatchId(app: TxnAppId, seq: BatchSeq) {
  * @param reprocessOf the batch of the sequence whose files it reads again, for a batch that an
  *   operator's reprocess planned (ADR-0021 §4); none, for any other. Its commit records no file
  *   as taken: they were taken by that batch
+ * @param plannedAtVersion the version that its table had when its plan was written, read just
+ *   before it: every commit of a write of the batch is after it (discovery §17, P11.4). None,
+ *   where there was no table yet, and for a batch planned before the control plane kept it
+ *   (schema version 12)
  */
 final case class PlannedBatch(
     id: BatchId,
@@ -36,7 +40,8 @@ final case class PlannedBatch(
     plannedBy: RunId,
     plannedAt: Instant,
     target: Option[String] = None,
-    reprocessOf: Option[BatchSeq] = None
+    reprocessOf: Option[BatchSeq] = None,
+    plannedAtVersion: Option[Long] = None
 )
 
 /**
@@ -128,6 +133,8 @@ final case class BatchAbandonment(
  * @param sourceClock what the source said the time was before its keys were read, for a
  *   reconciliation that is committed (ADR-0028 §8); none, for any other, and for one whose
  *   commit a run found written, in a log that no longer says it
+ * @param plannedAtVersion the version that its table had when its plan was written
+ *   (`PlannedBatch.plannedAtVersion`)
  * @param tableChanges the commits that changed the table of the batch for it and not its rows,
  *   in the order of the log, for a batch that is committed and had any (discovery §17, P11.4);
  *   none, for any other, and for one committed before the control plane kept them (schema
@@ -150,6 +157,7 @@ final case class BatchRecord(
     reprocessOf: Option[BatchSeq] = None,
     inputs: Option[Json] = None,
     sourceClock: Option[Instant] = None,
+    plannedAtVersion: Option[Long] = None,
     tableChanges: Option[Vector[BatchTableChange]] = None
 )
 

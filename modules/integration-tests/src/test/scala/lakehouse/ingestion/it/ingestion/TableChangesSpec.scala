@@ -35,6 +35,9 @@ final class TableChangesSpec
     with OptionValues
     with IngestionSuite {
 
+  /** The setting of a session that says what every commit of it says of itself. */
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
+
   /** A source of Parquet whose policy widens a type. */
   private def widening(): Source =
     fileSource(format = "parquet", schema = Some("on_type_change: widen"))
@@ -194,13 +197,52 @@ final class TableChangesSpec
     DeltaLog.clearCache()
 
     // A new source of the table, with a table of Silver: its first batch turns change data on,
-    // and finds no batch of its sequence before it, so it reads what the log keeps.
+    // and the log is read after the version that the table had when the batch was planned.
     val newcomer = withSilver(fileSource(table = Some(shared)))
     drop(newcomer, "a.csv", "id,amount\n9,90\n")
     val first = ingested(launch(newcomer))
     first.outputs.map(_.version) shouldBe Seq(Some(4L))
+    batchOf(first.batch).plannedAtVersion shouldBe Some(2L)
     batchOf(first.batch).tableChanges shouldBe
       Some(Vector(changed(newcomer, 3L, TableChange.ChangeData)))
+  }
+
+  test("a commit that says it changed the table for a batch before its plan is not taken for it") {
+    val orders = widening()
+    dropIds(orders, "a.parquet", 1, "INT")
+    val first = ingested(launch(orders))
+    // Its table was not there when it was planned.
+    batchOf(first.batch).plannedAtVersion shouldBe None
+
+    // A commit of another writer, which says what a commit of the engine for the next batch says,
+    // before that batch is planned: it changes a property of the table that the engine has
+    // nothing to do with.
+    val forged =
+      CommitMetadata(
+        RunId.generate(),
+        orders.id,
+        batchId(orders, 2),
+        tableChange = Some(TableChange.TypeWidening)
+      ).text
+    spark.conf.set(SaidByCommits, forged)
+    try
+      spark
+        .sql(s"ALTER TABLE delta.`${bronze(orders).uri}` SET TBLPROPERTIES ('note' = 'by hand')")
+        .collect(): Unit
+    finally spark.conf.unset(SaidByCommits)
+    tableVersion(orders) shouldBe 1L
+
+    // The next batch is planned at that version, turns type widening on and writes its rows:
+    // what it records is the commit that it made, and not the one before its plan.
+    dropIds(orders, "b.parquet", 9000000000L, "BIGINT")
+    val second = ingested(launch(orders))
+    second.batch shouldBe batchId(orders, 2)
+    batchOf(second.batch).plannedAtVersion shouldBe Some(1L)
+    second.outputs.map(_.version) shouldBe Seq(Some(3L))
+    saidAt(orders, 1L) shouldBe Some(forged)
+    batchOf(second.batch).tableChanges shouldBe
+      Some(Vector(changed(orders, 2L, TableChange.TypeWidening)))
+    assertLedger(orders)
   }
 
   test("a batch rolled forward records the commits that changed its table before its rows") {

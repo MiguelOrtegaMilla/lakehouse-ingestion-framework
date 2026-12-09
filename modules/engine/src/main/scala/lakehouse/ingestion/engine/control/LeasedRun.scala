@@ -103,6 +103,9 @@ final class LeasedRun private (
    * @param target the table that the batch is to write its data to: the one that the run that
    *   finishes the batch asks whether it has it
    * @param reprocessOf the batch whose files it reads again, for a run of the kind `reprocess`
+   * @param tableAt the version that `target` had, read just before: every commit that a write
+   *   of the batch makes comes after it (`PlannedBatch.plannedAtVersion`); none, where there is
+   *   no table there yet
    * @throws LeaseLostException if the lease is another run's by now
    * @throws java.sql.SQLException with state 23505 if a batch is planned already: it is to be
    *   finished first (`planned`)
@@ -112,9 +115,10 @@ final class LeasedRun private (
   def plan(
       plan: Json,
       target: TableLocation,
-      reprocessOf: Option[BatchSeq] = None
+      reprocessOf: Option[BatchSeq] = None,
+      tableAt: Option[Long] = None
   ): PlannedBatch = holding { connection =>
-    val batch = Batches.plan(connection, start, plan, target, reprocessOf)
+    val batch = Batches.plan(connection, start, plan, target, reprocessOf, tableAt)
     Runs.took(connection, start.id, batch.id)
     batch
   }
@@ -143,15 +147,6 @@ final class LeasedRun private (
           LeasedRun.Backfill.Created(Backfills.create(connection, start, from, to, chunk))
       }
     }
-
-  /**
-   * The version at which the last batch of the sequence of the run before `batch` that is
-   * committed wrote `table`, as the control plane has it: where the commits that changed the
-   * table for `batch` come after (`Batches.versionBefore`, discovery §17, P11.4).
-   */
-  @throws[SQLException]
-  def versionBefore(batch: BatchId, table: RelativePath): Option[Long] =
-    database.run(Batches.versionBefore(_, batch, table))
 
   /**
    * The files of `directory` with these names that batches of the source have taken: what a
