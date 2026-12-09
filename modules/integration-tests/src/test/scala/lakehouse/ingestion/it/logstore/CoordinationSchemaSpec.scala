@@ -5,6 +5,7 @@ import java.sql.{Connection, SQLException}
 import scala.util.Using
 
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, CoordinationSchema}
+import lakehouse.ingestion.logstore.coordination.PostgresCoordinationStore
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -51,11 +52,12 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     """INSERT INTO delta_coordination.table_taint (table_uri, reason) VALUES (?, ?)
       |ON CONFLICT DO NOTHING""".stripMargin
 
-  test("the migrations build version 6 of the schema, and applying them again changes nothing") {
+  test("the migrations build the version that the LogStore needs, and again change nothing") {
     CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 0
 
     as(CommitPath) { c =>
-      query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe Seq(Seq("6"))
+      query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe
+        Seq(Seq(PostgresCoordinationStore.SchemaVersion.toString))
     }
     Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
       val owners = query(

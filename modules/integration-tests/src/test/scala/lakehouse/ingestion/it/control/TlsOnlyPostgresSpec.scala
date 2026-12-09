@@ -6,7 +6,12 @@ import scala.util.Using
 
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.{DatabaseConnection, PostgresUrl, SecretResolver, Tls}
-import lakehouse.ingestion.engine.control.{ControlDatabase, DatabaseFailure, LogStoreSettings}
+import lakehouse.ingestion.engine.control.{
+  ControlDatabase,
+  ControlSchema,
+  DatabaseFailure,
+  LogStoreSettings
+}
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, ControlPlaneSchema}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.logstore.coordination.{
@@ -80,8 +85,8 @@ final class TlsOnlyPostgresSpec
     val again = ControlPlaneSchema.migrate(pg, rootCertificate = Some(pg.rootCertificate))
     withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
     again.lines.map(_.takeWhile(_ != '(').trim) shouldBe Seq(
-      "control: version 10, nothing to apply",
-      "delta_coordination: version 6, nothing to apply"
+      s"control: version ${ControlSchema.Version}, nothing to apply",
+      s"delta_coordination: version ${PostgresCoordinationStore.SchemaVersion}, nothing to apply"
     )
 
     // The example profile as it is: TLS off, for a database on the machine.

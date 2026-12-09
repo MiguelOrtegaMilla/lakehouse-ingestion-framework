@@ -32,6 +32,13 @@ final class MigrateCommandSpec
 
   private lazy val pg = BootstrappedPostgres.start()
 
+  /**
+   * The versions of the two schemas that the application was built for, as the application has
+   * them: a test that wrote them down would be broken by the next migration, and pin nothing more.
+   */
+  private val Control = ControlSchema.Version
+  private val Coordination = PostgresCoordinationStore.SchemaVersion
+
   override def beforeAll(): Unit = pg.jdbcUrl(Database): Unit
 
   override def afterAll(): Unit = pg.stop()
@@ -107,9 +114,11 @@ final class MigrateCommandSpec
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    // One migration for each version, from the first: an empty schema has them all applied.
     ran.lines shouldBe Seq(
-      s"control: version 11, 11 migrations applied (${pg.jdbcUrl(Database)})",
-      s"delta_coordination: version 6, 6 migrations applied (${pg.jdbcUrl(Database)})"
+      s"control: version $Control, $Control migrations applied (${pg.jdbcUrl(Database)})",
+      s"delta_coordination: version $Coordination, $Coordination migrations applied " +
+        s"(${pg.jdbcUrl(Database)})"
     )
     (ran.out + ran.err) should not include pg.password(Migrator)
 
@@ -131,7 +140,14 @@ final class MigrateCommandSpec
       query(c, "SELECT version FROM delta_coordination.schema_version") shouldBe
         Seq(Seq(PostgresCoordinationStore.SchemaVersion.toString))
     }
-    ControlSchema.Version shouldBe 11
+    // The version that the application was built for is that of the last of its migrations.
+    as(Migrator) { c =>
+      query(
+        c,
+        "SELECT max(version::int)::text, count(*)::text FROM control.flyway_schema_history " +
+          "WHERE success"
+      ) shouldBe Seq(Seq(Control.toString, Control.toString))
+    }
   }
 
   test("migrating again changes nothing, with the password in a file as a deployment has it") {
@@ -151,7 +167,7 @@ final class MigrateCommandSpec
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
     ran.lines shouldBe Seq(
-      s"control: version 11, nothing to apply (${pg.jdbcUrl(Database)})",
+      s"control: version $Control, nothing to apply (${pg.jdbcUrl(Database)})",
       s"delta_coordination: version 6, nothing to apply (${pg.jdbcUrl(Database)})"
     )
   }
@@ -165,11 +181,13 @@ final class MigrateCommandSpec
     }
 
     try {
-      at(7).left.value shouldBe
-        "the schema control is at version 7, and this application needs version 11: apply the " +
+      at(Control - 1).left.value shouldBe
+        s"the schema control is at version ${Control - 1}, and this application needs version " +
+        s"$Control: apply the " +
         "migrations (the command migrate) before it runs"
-      at(12).left.value shouldBe
-        "the schema control is at version 12, and this application was built for version 11: " +
+      at(Control + 1).left.value shouldBe
+        s"the schema control is at version ${Control + 1}, and this application was built for " +
+        s"version $Control: " +
         "it is older than the database, and must be upgraded before it runs"
     } finally (at(ControlSchema.Version) shouldBe Right(())): Unit
   }
@@ -177,14 +195,14 @@ final class MigrateCommandSpec
   test("migrations that do not make the version the application needs are refused") {
     // An application put together from a LogStore and an engine of two different builds.
     val loaded = ConfigLoader.loadProfile(profile(pg)).value.value
-    val control = Migrations.targets(loaded).head.copy(version = 12)
+    val control = Migrations.targets(loaded).head.copy(version = Control + 1)
 
     val refused = Migrations
       .migrate(control, SqlIdentifier.parse(Migrator).value, new Secret(pg.password(Migrator)))
 
     refused.left.value shouldBe DatabaseFailure.Refused(
-      "the schema control is at version '11' with every migration applied, and this application " +
-        "needs version 12: it was not built whole"
+      s"the schema control is at version '$Control' with every migration applied, and this " +
+        s"application needs version ${Control + 1}: it was not built whole"
     )
   }
 
