@@ -81,12 +81,15 @@ Discovery v2 §11 rated separate roles as *Recommended*. **They are now Required
 | `ingest_coordination` | `SELECT` and `INSERT` on `coordinated_table`, `commit_entry` and `table_taint`. `UPDATE` only of `complete` and `completed_at` on `commit_entry`. `SELECT` on `schema_version`. **No `DELETE`, no other `UPDATE`, no DDL, no access to `control`.** ¹ | `PostgresLogStore` |
 | `ingest_maintenance` | `SELECT` and `DELETE` on `commit_entry`, `table_taint` and `coordinated_table`. `INSERT` on `coordinated_table`, and `UPDATE` of its `registered_version`, `delta_table_id`, `registered_at` and `generation`. `SELECT` on `schema_version`. Nothing else. ¹ ² ³ | Adopting a table and adopting it again, registry reset (F9), entry pruning, in maintenance mode and runbooks |
 | `<source>_ro` | `SELECT` on the source tables | JDBC connector |
+| `ingest_reader` ⁴ | `USAGE` on schema `observability`, and `SELECT` on its views alone. Nothing in `control` or `delta_coordination` | Whoever reads lineage and observability: an operator, a dashboard. Never the application |
 
 ¹ *Updated in P2a.3 (2026-11-14) to the privileges the migration grants, which are narrower than first written. The rows said "`SELECT`, `INSERT`, `UPDATE` on `commit_entry` and `coordinated_table`" and "`DELETE` on the coordination tables". The commit path can now only add rows and mark an entry complete: it cannot rewrite an entry, change a registration or clear a taint. The decision is unchanged.*
 
 ² *Updated in P2a.11 (2026-11-16) to the privileges of migration V2. The row said "`SELECT` and `DELETE` on `commit_entry`, `table_taint` and `coordinated_table`" and nothing more. Adopting a table registers it, and adopting it again moves its version, so the operator's role may now insert a registration and update those three columns of it. It still cannot make or change an entry, taint a table, or rename one in the registry. The decision is unchanged.*
 
 ³ *Updated on 2026-11-16 to the privileges of migration V3. The row did not name `generation`. Adopting a table again gives its registration a new generation, which holds a writer to the registration it read (ADR-0004 §3.5); the value is the database's, and the role can only ask for the next one. The commit path gets nothing: it can neither change a generation nor lock a registration. The decision is unchanged.*
+
+⁴ *Added in P11.5 (2026-12-09).* The views of lineage and observability are in a schema of their own, owned by `ingest_migrator`, which reads the tables of the other two with the privileges of their owner (discovery §13.5). The engine has no access to the entries of the commits, which the row of `ingest_control` foresaw for views of lineage (`v_table_commits`): those views are `observability.commits`, and `ingest_reader` reads them.
 
 - **Why a separate maintenance role:** a bug on the commit path cannot erase a commit entry, because the role it runs as is not allowed to.
 - **Where it lives:**

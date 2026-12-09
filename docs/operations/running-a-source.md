@@ -17,12 +17,12 @@ The bootstrap script (`docker/postgres/init/`) runs only on an empty volume. Aft
 
 | Database | Contents | Roles that can connect |
 |---|---|---|
-| `ingestion_control` | Schemas `control` (control plane) and `delta_coordination` (commit coordination), both owned by `ingest_migrator` | `ingest_migrator` (DDL through migrations), `ingest_control`, `ingest_coordination`, `ingest_maintenance` |
+| `ingestion_control` | Schemas `control` (control plane), `delta_coordination` (commit coordination) and `observability` (the views of lineage and observability, from P11.5), all owned by `ingest_migrator` | `ingest_migrator` (DDL through migrations), `ingest_control`, `ingest_coordination`, `ingest_maintenance`, `ingest_reader` (reads the views, and nothing else) |
 | `sales` | Demo source system for the JDBC connector. Its tables are in `public`, which `sales_owner` owns | `sales_owner` (the source system's own role: it creates and writes the tables, and the engine never connects as it), `sales_ro` (the JDBC connector: it reads what `sales_owner` creates, and nothing else) |
 
 Least-privilege roles: [ADR-0013](../adr/0013-application-security-baseline.md) §3. `PostgresBootstrapSpec` tests the bootstrap against the same image and scripts.
 
-The tables of the two schemas, and the privileges on them, come from migrations: `engine` ships those of `control`, and `delta-pg-logstore` those of `delta_coordination` (`src/main/resources/db/migration/` in each). The command `migrate` applies them, as the role that owns the schemas. Its password is in no profile: the command is told where it is.
+The tables of the schemas, and the privileges on them, come from migrations: `engine` ships those of `control` and `observability`, and `delta-pg-logstore` those of `delta_coordination` (`src/main/resources/db/migration/` in each). The command `migrate` applies them, as the role that owns the schemas, `observability` last, as its views are over the two others. Its password is in no profile: the command is told where it is.
 
 ```bash
 export INGEST_MIGRATOR_PASSWORD="$(cat docker/secrets/ingest_migrator_password)"
@@ -30,9 +30,23 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 10, 10 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 12, 12 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 3, 3 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
+
+**A volume made before P11.5 has neither the schema `observability` nor the role `ingest_reader`**, which the bootstrap makes, and `migrate` refuses it (`the schema observability was not migrated`). Run `scripts/dev-secrets.sh` again, which makes the secret of the role, and either recreate the volume (`down -v`, then `up` and `migrate`), which deletes its data, or make both as the superuser, keeping the data:
+
+```bash
+docker compose -f docker/docker-compose.yml exec -T postgres psql -U postgres -d ingestion_control \
+  -v pw="$(cat docker/secrets/ingest_reader_password)" <<'SQL'
+CREATE ROLE ingest_reader LOGIN PASSWORD :'pw';
+GRANT CONNECT ON DATABASE ingestion_control TO ingest_reader;
+CREATE SCHEMA observability AUTHORIZATION ingest_migrator;
+SQL
+```
+
+Then run `migrate`.
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
 
@@ -58,6 +72,34 @@ What a process of a version before 6 does once version 6 is applied ([ADR-0026](
 Either way, running it again at its version changes nothing. Stop it, and start it at the version of the schema: its next run writes the batch that was left planned. The entries of the commits made before version 6 say nothing of what each changed. A write whose rows were shaped against a version before one of them is refused once, shaped again and written, and counted as a conflict (`write_conflicts`). A write shapes its rows against the table as it is when it starts, so where every writer was stopped for the migration, none is.
 
 `ControlSchemaSpec` and `CoordinationSchemaSpec` test what the constraints of each schema guarantee whatever the code does, and what each role may and may not do; `MigrateCommandSpec`, the command against a database as the bootstrap leaves it.
+
+### Lineage and observability: the views
+
+The schema `observability` has views over the control plane, for whoever looks at a deployment, read as `ingest_reader`, which reads them and nothing else of the database (from P11.5; [discovery §13.5](../architecture/00-architecture-discovery.md#135-lineage-and-observability--schema-observability-views-p115)). Nothing of the application reads them. A dashboard reads them as that role too.
+
+```bash
+export PGPASSWORD="$(cat docker/secrets/ingest_reader_password)"
+psql -h 127.0.0.1 -U ingest_reader -d ingestion_control
+```
+
+- **Which batch made a version of a table**, and with which run: `table_versions` (`rows`, or the change of the table that the batch made first), and `commits`, every commit of a table with the run that made it, where the coordination is in this database. A deployment whose coordination is in a database of its own has no `commits`: join `delta_coordination.commit_entry`, there, with `batches` by `run_id`.
+
+  ```sql
+  SELECT table_path, version, made_by, source_id, layer, batch_seq, committed_by_run
+    FROM observability.table_versions
+   WHERE table_path = 'bronze/sales/returns' ORDER BY version;
+  ```
+- **What a batch read and wrote**: `batches` (its plan, the versions of Bronze that a batch of Silver read, its outputs and table changes), and `files`, each file with the batch that took it, or that could not read it.
+- **How fresh each source is**: `freshness`, by source and layer, the last batch committed and how long ago, the last run and how it ended, and for Silver how many versions of Bronze it is behind (made by batches: a compaction is not counted).
+
+  ```sql
+  SELECT source_id, layer, last_batch, since_last_commit, last_run_status, bronze_versions_behind
+    FROM observability.freshness ORDER BY since_last_commit DESC NULLS FIRST;
+  ```
+- **A run that holds its lease and moves nothing**: `runs_in_flight`, each run that holds the lease of its sequence, with the time since it last moved, the plan of its batch or its start. A run whose time grows while its lease is renewed is stuck: what is long enough is yours to say. A run that met an error of the JVM reading the footer of a file of Parquet is one (discovery §20); stopping its process lets its lease run out, and the next run finishes its batch.
+- **Each run with what it counted**: `runs`, with how long it took.
+
+`LineageViewsSpec`, `ObservabilityViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
 
 ## Running a source
 
