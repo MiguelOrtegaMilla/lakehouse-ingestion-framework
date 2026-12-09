@@ -20,6 +20,7 @@ services:
       - ingest_control_password
       - ingest_coordination_password
       - ingest_maintenance_password
+      - ingest_reader_password
       - sales_owner_password
       - sales_ro_password
     volumes:
@@ -56,6 +57,8 @@ secrets:
     file: ./secrets/ingest_coordination_password
   ingest_maintenance_password:
     file: ./secrets/ingest_maintenance_password
+  ingest_reader_password:
+    file: ./secrets/ingest_reader_password
   sales_owner_password:
     file: ./secrets/sales_owner_password
   sales_ro_password:

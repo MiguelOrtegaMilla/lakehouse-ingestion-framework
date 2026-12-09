@@ -35,6 +35,7 @@ final class PostgresBootstrapSpec extends AnyFunSuite with Matchers with BeforeA
     "ingest_control" -> "ingestion_control",
     "ingest_coordination" -> "ingestion_control",
     "ingest_maintenance" -> "ingestion_control",
+    "ingest_reader" -> "ingestion_control",
     "sales_owner" -> "sales",
     "sales_ro" -> "sales"
   )
@@ -114,13 +115,15 @@ final class PostgresBootstrapSpec extends AnyFunSuite with Matchers with BeforeA
     ) shouldBe InvalidPassword
   }
 
-  test("schemas control and delta_coordination exist and belong to ingest_migrator") {
+  test("schemas control, delta_coordination and observability belong to ingest_migrator") {
     Using.resource(pg.connect("ingest_migrator", "ingestion_control")) { c =>
       queryOne(
         c,
         """select string_agg(nspname || ':' || nspowner::regrole::text, ',' order by nspname)
-          |from pg_namespace where nspname in ('control', 'delta_coordination')""".stripMargin
-      ) shouldBe "control:ingest_migrator,delta_coordination:ingest_migrator"
+          |from pg_namespace
+          |where nspname in ('control', 'delta_coordination', 'observability')""".stripMargin
+      ) shouldBe
+        "control:ingest_migrator,delta_coordination:ingest_migrator,observability:ingest_migrator"
     }
   }
 
@@ -135,7 +138,7 @@ final class PostgresBootstrapSpec extends AnyFunSuite with Matchers with BeforeA
   }
 
   test("no runtime role can create objects in schema public of ingestion_control") {
-    Seq("ingest_control", "ingest_coordination").foreach { role =>
+    Seq("ingest_control", "ingest_coordination", "ingest_reader").foreach { role =>
       Using.resource(pg.connect(role, "ingestion_control")) { c =>
         withClue(s"$role: ") {
           sqlState(update(c, "create table public.rogue (i int)")) shouldBe InsufficientPrivilege

@@ -10,7 +10,8 @@ import lakehouse.ingestion.engine.control.{
   ControlDatabase,
   ControlSchema,
   DatabaseFailure,
-  LogStoreSettings
+  LogStoreSettings,
+  ObservabilitySchema
 }
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, ControlPlaneSchema}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -86,7 +87,8 @@ final class TlsOnlyPostgresSpec
     withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
     again.lines.map(_.takeWhile(_ != '(').trim) shouldBe Seq(
       s"control: version ${ControlSchema.Version}, nothing to apply",
-      s"delta_coordination: version ${PostgresCoordinationStore.SchemaVersion}, nothing to apply"
+      s"delta_coordination: version ${PostgresCoordinationStore.SchemaVersion}, nothing to apply",
+      s"observability: version ${ObservabilitySchema.Version}, nothing to apply"
     )
 
     // The example profile as it is: TLS off, for a database on the machine.
