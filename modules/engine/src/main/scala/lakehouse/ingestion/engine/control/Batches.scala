@@ -29,7 +29,7 @@ object Batches {
       |planned_by_run, planned_at, committed_by_run, committed_at, outputs::text AS outputs,
       |abandoned_by_run, abandoned_at, abandon_reason, abandon_detail::text AS abandon_detail,
       |target_table, reprocess_of, input_bronze_versions::text AS input_bronze_versions,
-      |source_clock""".stripMargin
+      |source_clock, table_changes::text AS table_changes""".stripMargin
 
   /**
    * The batch of a sequence that is planned and not committed. There is one at most: the next
@@ -235,6 +235,8 @@ object Batches {
    *
    * @param sourceClock what the source said the time was before the keys of a reconciliation
    *   were read (ADR-0028 §8); none, for any other batch
+   * @param tableChanges the commits that changed the table of the batch for it and not its rows
+   *   (`BatchTableChange`), in the order of the log; none recorded where there are none
    * @return false if the batch was not planned: it was committed already, or given up
    */
   @throws[SQLException]
@@ -244,14 +246,16 @@ object Batches {
       run: RunId,
       outputs: Seq[BatchOutput],
       inputs: Option[Json] = None,
-      sourceClock: Option[Instant] = None
+      sourceClock: Option[Instant] = None,
+      tableChanges: Seq[BatchTableChange] = Nil
   ): Boolean = {
     inputs.foreach(readable("input_bronze_versions", _))
     Using.resource(
       connection.prepareStatement(
         """UPDATE control.ingestion_batch
           |   SET status = 'COMMITTED', committed_by_run = ?, committed_at = now(),
-          |       outputs = ?::jsonb, input_bronze_versions = ?::jsonb, source_clock = ?
+          |       outputs = ?::jsonb, input_bronze_versions = ?::jsonb, source_clock = ?,
+          |       table_changes = ?::jsonb
           | WHERE txn_app_id = ? AND batch_seq = ? AND status = 'PLANNED'""".stripMargin
       )
     ) { statement =>
@@ -265,11 +269,49 @@ object Batches {
         case Some(said) => statement.setObject(4, OffsetDateTime.ofInstant(said, ZoneOffset.UTC))
         case None => statement.setNull(4, java.sql.Types.TIMESTAMP_WITH_TIMEZONE)
       }
-      statement.setString(5, batch.app.value)
-      statement.setLong(6, batch.seq.value)
+      if (tableChanges.isEmpty) statement.setNull(5, java.sql.Types.VARCHAR)
+      else statement.setString(5, changed(tableChanges).noSpaces)
+      statement.setString(6, batch.app.value)
+      statement.setLong(7, batch.seq.value)
       statement.executeUpdate() == 1
     }
   }
+
+  /**
+   * The version at which the last batch of a sequence before `batch` that is committed, and says
+   * the version at which it wrote `table`, wrote it: where the commits that changed the table for
+   * `batch` come after, as `batch` was planned once that one was committed (discovery §17,
+   * P11.4). None, where no batch before it says one.
+   */
+  @throws[SQLException]
+  def versionBefore(connection: Connection, batch: BatchId, table: RelativePath): Option[Long] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT batch_seq, outputs::text AS outputs
+          |  FROM control.ingestion_batch
+          | WHERE txn_app_id = ? AND batch_seq < ? AND status = 'COMMITTED'
+          |   AND jsonb_path_exists(
+          |         outputs,
+          |         '$[*] ? (@.table == $named && @.version.type() == "number")',
+          |         jsonb_build_object('named', ?::text))
+          | ORDER BY batch_seq DESC
+          | LIMIT 1""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, batch.app.value)
+      statement.setLong(2, batch.seq.value)
+      statement.setString(3, table.value)
+      Using.resource(statement.executeQuery()) { row =>
+        Option
+          .when(row.next()) {
+            val before =
+              BatchId(batch.app, known("batch_seq", BatchSeq.of(row.getLong("batch_seq"))))
+            outputsOf(before, row.getString("outputs"))
+          }
+          .flatMap(_.find(_.table == table))
+          .flatMap(_.version)
+      }
+    }
 
   /**
    * Marks a planned batch as given up by `run`, with why (ADR-0018). Its plan stays as it was
@@ -343,6 +385,35 @@ object Batches {
       "version" -> output.version.fold(Json.Null)(Json.fromLong)
     )
   })
+
+  // The commits that changed the table of a batch, as a list in the order of the log.
+  private def changed(tableChanges: Seq[BatchTableChange]): Json =
+    Json.fromValues(tableChanges.map { change =>
+      Json.obj(
+        "table" -> Json.fromString(change.table.value),
+        "version" -> Json.fromLong(change.version),
+        "change" -> Json.fromString(change.change.name)
+      )
+    })
+
+  private def tableChangesOf(batch: BatchId, text: String): Vector[BatchTableChange] = {
+    def wrong(why: String) = throw new IllegalStateException(
+      s"the table changes of the batch $batch $why"
+    )
+    val entries = stored(batch, "table_changes", text).asArray.getOrElse(wrong("are not a list"))
+    entries.map { entry =>
+      val fields = entry.hcursor
+      val change = for {
+        table <- fields.get[String]("table").left.map(_ => "have an entry with no table")
+        path <- RelativePath.stored(table).left.map(reason => s"name a table that $reason")
+        version <- fields.get[Long]("version").left.map(_ => "have an entry with no version")
+        _ <- Either.cond(version >= 0, (), "have an entry with a version below 0")
+        name <- fields.get[String]("change").left.map(_ => "have an entry that says no change")
+        what <- TableChange.parse(name)
+      } yield BatchTableChange(path, version, what)
+      change.fold(wrong, identity)
+    }
+  }
 
   private def outputsOf(batch: BatchId, text: String): Vector[BatchOutput] = {
     def wrong(why: String) = throw new IllegalStateException(
@@ -462,7 +533,8 @@ object Batches {
         .map(seq => known("reprocess_of", BatchSeq.of(seq.longValue))),
       inputs = Option(row.getString("input_bronze_versions"))
         .map(stored(id, "input_bronze_versions", _)),
-      sourceClock = instant("source_clock")
+      sourceClock = instant("source_clock"),
+      tableChanges = Option(row.getString("table_changes")).map(tableChangesOf(id, _))
     )
   }
 

@@ -683,6 +683,50 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     batch(again.id).status shouldBe BatchStatus.Committed
   }
 
+  test("a batch records the commits that changed its table, which the next looks for after it") {
+    val orders = newSource()
+    val table = orders.targets.bronze.table
+    val quarantine = quarantineOf(orders)
+    val changes = Vector(
+      BatchTableChange(table, 3L, TableChange.ChangeData),
+      BatchTableChange(table, 4L, TableChange.TypeWidening)
+    )
+
+    // The first batch of its sequence has no batch before it that wrote its table.
+    val first = open(orders)
+    val one = first.plan(range(0, 4))
+    first.versionBefore(one.id, table) shouldBe None
+    first.commit(
+      one.id,
+      Some(watermarkAfter(one.plan)),
+      Seq(BatchOutput(quarantine, None), BatchOutput(table, 5L)),
+      tableChanges = changes
+    ) shouldBe true
+    // Read back as they were written, in their order (discovery §17, P11.4).
+    batch(one.id).tableChanges shouldBe Some(changes)
+
+    // The next: after the rows of the batch before it in its table, and nowhere in a table that
+    // it wrote at a version that is not known, or did not write. One that changed nothing of
+    // its table records nothing.
+    val second = open(orders)
+    val two = second.plan(range(4, 8))
+    second.versionBefore(two.id, table) shouldBe Some(5L)
+    second.versionBefore(two.id, quarantine) shouldBe None
+    second.versionBefore(two.id, RelativePath.parse("bronze/elsewhere").value) shouldBe None
+    second.commit(
+      two.id,
+      Some(watermarkAfter(two.plan)),
+      Seq(BatchOutput(table, None))
+    ) shouldBe true
+    batch(two.id).tableChanges shouldBe None
+
+    // A batch whose version of the table is not known is passed over, for the last that says it.
+    val third = open(orders)
+    val three = third.plan(range(8, 12))
+    third.versionBefore(three.id, table) shouldBe Some(5L)
+    third.finish(RunEnd.Failed(FailureClass.Transient, "the source did not answer")) shouldBe true
+  }
+
   test("a reconciliation plans a batch of its kind in the sequence of its source in Silver") {
     val orders = newSource()
     def reconciling(): LeasedRun = {

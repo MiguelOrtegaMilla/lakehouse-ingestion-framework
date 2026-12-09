@@ -13,9 +13,16 @@ import lakehouse.ingestion.core.config.{
   SourceId,
   TableLocation
 }
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
+  FailureClass,
+  Layer,
+  RunId,
+  TableChange,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
-import lakehouse.ingestion.engine.delta.CommitMetadata.TableChange
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,

@@ -1083,6 +1083,38 @@ final class IngestionService(
     }
 
     /**
+     * The commits that changed the table of a batch for it, and not its rows, which come before
+     * the commit of its rows (discovery §17, P11.4): read from the log of the table, from the
+     * commit of the batch of its sequence before it that wrote the table, as the control plane
+     * has it, or from the first commit of the log, to that of the rows of the batch, each by what
+     * it says of itself alone. Those that a run of the batch made before it died are among them.
+     * Of the table of the batch alone: its quarantine is appended to and never changed so, and
+     * its staging is no table that it writes. None, where the batch wrote no row there, or the
+     * version of its rows is not known.
+     */
+    private def tableChangesOf(
+        batch: PlannedBatch,
+        outputs: Seq[BatchOutput]
+    ): Vector[BatchTableChange] = {
+      val changed = outputs
+        .find(_.table == sequence.table)
+        .flatMap(_.version)
+        .toVector
+        .flatMap { rows =>
+          val from = leased.versionBefore(batch.id, sequence.table).fold(0L)(_ + 1)
+          tables.changesWithin(table, batch.id, from, rows - 1).map { case (version, change) =>
+            BatchTableChange(sequence.table, version, change)
+          }
+        }
+      if (changed.nonEmpty)
+        log.info(
+          s"the table at ${table.uri} was changed for ${batch.id} before its rows: " +
+            changed.map(done => s"${done.change} at version ${done.version}").mkString(", ")
+        )
+      changed
+    }
+
+    /**
      * Commits a batch whose data a run before this one wrote, with nothing read and nothing
      * written: what that run did not get to say is said.
      */
@@ -1116,6 +1148,7 @@ final class IngestionService(
       )
       // And what the run that wrote it kept of its rows, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
+      val changed = tableChangesOf(batch, outputs)
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
@@ -1131,7 +1164,8 @@ final class IngestionService(
           last,
           progress.inputs,
           // What the run that wrote a reconciliation was told the time was, as its commit says.
-          tables.commit(table, batch.id).flatMap(_.sourceClock)
+          tables.commit(table, batch.id).flatMap(_.sourceClock),
+          changed
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}, rolled forward${completed(last)}")
@@ -1303,6 +1337,7 @@ final class IngestionService(
       val sourceClock =
         if (readByThisRun) asOf
         else asOf.flatMap(_ => tables.commit(table, batch.id).flatMap(_.sourceClock))
+      val changed = tableChangesOf(batch, outputs)
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
       // As in `rollForward`: the counts are made for each time the commit is, and once it is.
@@ -1315,7 +1350,8 @@ final class IngestionService(
           progress.files,
           last,
           progress.inputs,
-          sourceClock
+          sourceClock,
+          changed
         )
       ) {
         log.info(s"the run ${start.id} committed ${batch.id}${completed(last)}")

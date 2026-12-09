@@ -145,6 +145,15 @@ final class LeasedRun private (
     }
 
   /**
+   * The version at which the last batch of the sequence of the run before `batch` that is
+   * committed wrote `table`, as the control plane has it: where the commits that changed the
+   * table for `batch` come after (`Batches.versionBefore`, discovery §17, P11.4).
+   */
+  @throws[SQLException]
+  def versionBefore(batch: BatchId, table: RelativePath): Option[Long] =
+    database.run(Batches.versionBefore(_, batch, table))
+
+  /**
    * The files of `directory` with these names that batches of the source have taken: what a
    * file source plans its next batch without (`FilePlanner`).
    */
@@ -175,6 +184,8 @@ final class LeasedRun private (
    *   recorded with the batch (`ingestion_batch.input_bronze_versions`)
    * @param sourceClock what the source said the time was before the keys of a reconciliation
    *   were read: recorded with the batch (`ingestion_batch.source_clock`, ADR-0028 §8)
+   * @param tableChanges the commits that changed the table of the batch for it and not its rows:
+   *   recorded with the batch (`ingestion_batch.table_changes`, discovery §17, P11.4)
    * @return false if the lease is another run's: this process was a zombie, and nothing was
    *   changed. The batch is the other run's to finish, and the data that this one wrote is
    *   in the table once all the same, by the number of the batch
@@ -193,7 +204,8 @@ final class LeasedRun private (
       files: Option[FilePlan] = None,
       completes: Boolean = false,
       inputs: Option[Json] = None,
-      sourceClock: Option[Instant] = None
+      sourceClock: Option[Instant] = None,
+      tableChanges: Seq[BatchTableChange] = Nil
   ): Boolean = {
     require(batch.app == start.txnAppId, s"the batch $batch is not of ${start.txnAppId}")
     inputs.foreach(Batches.readable("input_bronze_versions", _))
@@ -244,7 +256,7 @@ final class LeasedRun private (
             )
         }
         must(
-          Batches.commit(connection, batch, start.id, outputs, inputs, sourceClock),
+          Batches.commit(connection, batch, start.id, outputs, inputs, sourceClock, tableChanges),
           "it is not a planned batch"
         )
         must(

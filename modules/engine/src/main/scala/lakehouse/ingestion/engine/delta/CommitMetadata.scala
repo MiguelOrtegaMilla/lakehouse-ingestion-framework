@@ -6,7 +6,7 @@ import scala.util.Try
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, RunId, TableChange, TxnAppId}
 import lakehouse.ingestion.engine.control.StoredJson
 
 /**
@@ -32,7 +32,9 @@ import lakehouse.ingestion.engine.control.StoredJson
  * another partitioning, for a batch that needs it; and those that empty a staging
  * (`emptiedStaging`). It holds no transaction, which only the commit of the rows of a batch
  * does: whatever asks the log for the commit of a batch, by its transaction, never takes one of
- * these for it (discovery §17, P11.4).
+ * these for it. The run that commits the batch finds those of the table of the batch in its log,
+ * by what they say (`tableChangeOf`), and records them with the batch
+ * (`ingestion_batch.table_changes`, discovery §17, P11.4).
  *
  * @param run the attempt that wrote the commit, which need not be the run that commits the
  *   batch in the control plane
@@ -50,7 +52,7 @@ final case class CommitMetadata(
     schema: SchemaChange = SchemaChange.Unchanged,
     sourceClock: Option[Instant] = None,
     plan: Option[String] = None,
-    tableChange: Option[CommitMetadata.TableChange] = None
+    tableChange: Option[TableChange] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -71,24 +73,6 @@ object CommitMetadata {
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"
-
-  /** What a commit that changes a table and not its rows changes, as the commit names it. */
-  sealed abstract class TableChange(val name: String)
-
-  object TableChange {
-
-    /** Change data turned on, for a layer that follows the table by its versions. */
-    case object ChangeData extends TableChange("change_data")
-
-    /** Type widening turned on, for rows that widen a column of the table. */
-    case object TypeWidening extends TableChange("type_widening")
-
-    /** Every row of the table written again, under the partitioning of a batch of it whole. */
-    case object Partitioning extends TableChange("partitioning")
-
-    /** The rows of a staging taken away, and its files deleted, by a `VACUUM`. */
-    case object StagingEmptied extends TableChange("staging_emptied")
-  }
 
   /**
    * What the commits that empty the staging of a sequence say of themselves, each of them: the
@@ -152,6 +136,23 @@ object CommitMetadata {
       .flatMap(_.hcursor.get[String]("run_id").toOption)
       .flatMap(said => Try(java.util.UUID.fromString(said)).toOption)
       .flatMap(RunId.of(_).toOption)
+
+  /**
+   * What a commit says that it changed of its table for `batch`, where it says so as the engine
+   * writes it: none, for the commit of the rows of a batch, for one that says another batch, and
+   * for any commit of another writer, which says what it likes and is asked for nothing more.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def tableChangeOf(text: String, batch: BatchId): Option[TableChange] =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).flatMap { said =>
+      for {
+        app <- said.get[String]("txn_app_id").toOption if app == batch.app.value
+        seq <- said.get[Long]("batch_seq").toOption if seq == batch.seq.value
+        name <- said.get[String]("table_change").toOption
+        change <- TableChange.parse(name).toOption
+      } yield change
+    }
 
   // What a commit says of itself is a line of a few fields.
   private val Said = StoredJson.Limits.copy(maxCodePoints = 64 * 1024, maxDepth = 8)

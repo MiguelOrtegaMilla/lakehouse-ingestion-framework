@@ -1,0 +1,100 @@
+package lakehouse.ingestion.it.silver
+
+import lakehouse.ingestion.core.config.{ConnectorKind, Source}
+import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
+import lakehouse.ingestion.it.support.Died
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.CommitInfo
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * The commits that change the table of a batch of Silver for it, and not its rows, as the batch
+ * records them when it is committed (`ingestion_batch.table_changes`, discovery §17, P11.4): the
+ * partitioning that the configuration changes, given to the table by the rebuild after a reset,
+ * by the run that writes it and by the one after a run that died after that commit. By the
+ * service, on real tables through the coordinated LogStore, with a real control plane.
+ */
+final class SilverTableChangesSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+
+  private lazy val actions =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+
+  private val asked = OperatorRequest.of("ops.oncall", "the source changed in Silver").value
+
+  /** A source whose table of Silver has a batch, given another partitioning, and reset. */
+  private def repartitionedAfterAReset(): Source = {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(source))
+    val byKey = orders(id = source.id.value, partitionBy = "[id]")
+    actions.resetSilver(byKey, versionOf(byKey), asked) shouldBe a[OperatorActions.Outcome.Done]
+    byKey
+  }
+
+  /** What the commit of a version of the table of Silver of a source says of itself. */
+  private def saidAt(of: Source, version: Long): Option[String] =
+    DeltaLog
+      .forTable(spark, silver(of).uri)
+      .getChanges(version)
+      .next()
+      ._2
+      .collectFirst { case info: CommitInfo => info.userMetadata }
+      .flatten
+
+  private def repartitioned(of: Source, version: Long) =
+    BatchTableChange(of.targets.silver.value.table, version, TableChange.Partitioning)
+
+  test("the rebuild that partitions its table again records the commit that did, before its rows") {
+    val byKey = repartitionedAfterAReset()
+    val rebuilt = ingested(toSilver(byKey))
+
+    // Version 1 wrote every row again under the partitioning of now; version 2 is the rebuild.
+    versionAt(silver(byKey)) shouldBe 2L
+    rebuilt.batch.seq.value shouldBe 2L
+    batch(byKey, 1).tableChanges shouldBe None
+    batch(byKey, 2).tableChanges shouldBe Some(Vector(repartitioned(byKey, 1L)))
+    saidAt(byKey, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(rebuilt.run)
+  }
+
+  test(
+    "a run into Silver that died after it partitioned its table leaves it to the next to record"
+  ) {
+    val byKey = repartitionedAfterAReset()
+
+    // The rows of the rebuild shaped once, before the table was partitioned again, and once
+    // after: the run dies there.
+    var shapes = 0
+    val dying = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def afterShape(batch: PlannedBatch): Unit = {
+        shapes += 1
+        if (shapes == 2) throw new Died
+      }
+    }
+    intercept[Died](toSilver(byKey, hooks = dying))
+    versionAt(silver(byKey)) shouldBe 1L
+    val planner = batch(byKey, 2).plannedBy
+    saidAt(byKey, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(planner)
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        LeaseKey.of(byKey.id, Layer.Silver).value
+      ) shouldBe 1: Unit
+    }
+
+    // The next run finds the table partitioned as the configuration says, writes the rebuild,
+    // and records the commit of the run that died.
+    val rebuilt = ingested(toSilver(byKey))
+    rebuilt.batch.seq.value shouldBe 2L
+    rebuilt.run should not be planner
+    versionAt(silver(byKey)) shouldBe 2L
+    batch(byKey, 2).tableChanges shouldBe Some(Vector(repartitioned(byKey, 1L)))
+  }
+}

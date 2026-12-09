@@ -67,7 +67,6 @@ final class BronzeRowsSpec extends AnyFunSuite with Matchers with EitherValues {
   test("a commit that changes the table for a batch is of no batch: none of its rows counts") {
     // What the engine writes for a batch before its rows (discovery §17, P11.4): its run and its
     // batch, and no transaction.
-    import CommitMetadata.TableChange
     def ofAChange(change: TableChange): Seq[Action] = {
       val app = TxnAppId.of(orders, Layer.Bronze)
       val batch = BatchId(app, BatchSeq.of(3).value)

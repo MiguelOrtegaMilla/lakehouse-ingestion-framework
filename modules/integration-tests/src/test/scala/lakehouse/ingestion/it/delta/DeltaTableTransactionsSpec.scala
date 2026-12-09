@@ -21,6 +21,7 @@ import lakehouse.ingestion.core.control.{
   FailureClass,
   Layer,
   RunId,
+  TableChange,
   TableTransactions,
   TxnAppId
 }
@@ -304,6 +305,45 @@ final class DeltaTableTransactionsSpec
     delta.committedAt(table, batch(returns, 2)) shouldBe Some(1)
     delta.lastVersion(table, TxnAppId.of(orders, Layer.Bronze)) shouldBe None
     delta.committedAt(table, batch(orders, 7)) shouldBe None
+  }
+
+  test("the commits that changed a table for a batch are found in a range, and no other") {
+    val table = newTable("changed-for-a-batch")
+    def changing(source: SourceId, seq: Long, change: TableChange): Option[String] =
+      Some(
+        CommitMetadata(
+          RunId.generate(),
+          source,
+          batch(source, seq),
+          tableChange = Some(change)
+        ).text
+      )
+
+    writeBatch(table, returns, 1).value shouldBe 0
+    // Two for batch 2, as a run that turns two properties on writes them, one of them by a run
+    // that died; one for another batch, and one for a batch of another source; then the rows.
+    foreign(table, changing(returns, 2, TableChange.ChangeData)) shouldBe 1
+    foreign(table, changing(returns, 3, TableChange.TypeWidening)) shouldBe 2
+    foreign(table, changing(orders, 2, TableChange.TypeWidening)) shouldBe 3
+    foreign(table, None) shouldBe 4
+    foreign(table, changing(returns, 2, TableChange.TypeWidening)) shouldBe 5
+    writeBatch(table, returns, 2).value shouldBe 6
+
+    delta.changesWithin(table, batch(returns, 2), 1L, 5L) shouldBe
+      Vector(1L -> TableChange.ChangeData, 5L -> TableChange.TypeWidening)
+    // Within the range alone, from the first commit of the log.
+    delta.changesWithin(table, batch(returns, 2), 0L, 4L) shouldBe
+      Vector(1L -> TableChange.ChangeData)
+    delta.changesWithin(table, batch(returns, 2), 2L, 5L) shouldBe
+      Vector(5L -> TableChange.TypeWidening)
+    delta.changesWithin(table, batch(returns, 3), 0L, 6L) shouldBe
+      Vector(2L -> TableChange.TypeWidening)
+    // A range of nothing, and the commit of the rows of the batch, which changes nothing.
+    delta.changesWithin(table, batch(returns, 2), 6L, 5L) shouldBe empty
+    delta.changesWithin(table, batch(returns, 2), 6L, 6L) shouldBe empty
+    // None of them is the batch, whose transaction is in the commit of its rows.
+    delta.committedAt(table, batch(returns, 2)) shouldBe Some(6)
+    delta.committedAt(table, batch(returns, 3)) shouldBe None
   }
 
   test("a batch whose commit the log no longer keeps is known to be written, and not where") {
