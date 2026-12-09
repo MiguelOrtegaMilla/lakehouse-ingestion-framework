@@ -683,47 +683,50 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     batch(again.id).status shouldBe BatchStatus.Committed
   }
 
-  test("a batch records the commits that changed its table, which the next looks for after it") {
+  test(
+    "a batch is planned with the version of its table, and records the commits that changed it"
+  ) {
     val orders = newSource()
     val table = orders.targets.bronze.table
-    val quarantine = quarantineOf(orders)
     val changes = Vector(
       BatchTableChange(table, 3L, TableChange.ChangeData),
       BatchTableChange(table, 4L, TableChange.TypeWidening)
     )
 
-    // The first batch of its sequence has no batch before it that wrote its table.
+    // The first batch of a source, whose table is not there yet: no version.
     val first = open(orders)
-    val one = first.plan(range(0, 4))
-    first.versionBefore(one.id, table) shouldBe None
+    val one = first.plan(range(0, 4), bronze(orders))
+    one.plannedAtVersion shouldBe None
+    batch(one.id).plannedAtVersion shouldBe None
     first.commit(
       one.id,
       Some(watermarkAfter(one.plan)),
-      Seq(BatchOutput(quarantine, None), BatchOutput(table, 5L)),
+      Seq(BatchOutput(quarantineOf(orders), None), BatchOutput(table, 5L)),
       tableChanges = changes
     ) shouldBe true
     // Read back as they were written, in their order (discovery §17, P11.4).
     batch(one.id).tableChanges shouldBe Some(changes)
 
-    // The next: after the rows of the batch before it in its table, and nowhere in a table that
-    // it wrote at a version that is not known, or did not write. One that changed nothing of
-    // its table records nothing.
+    // The next, at the version that its table had, which the run that finishes it finds with
+    // its plan. One that changed nothing of its table records nothing.
     val second = open(orders)
-    val two = second.plan(range(4, 8))
-    second.versionBefore(two.id, table) shouldBe Some(5L)
-    second.versionBefore(two.id, quarantine) shouldBe None
-    second.versionBefore(two.id, RelativePath.parse("bronze/elsewhere").value) shouldBe None
+    val two = second.plan(range(4, 8), bronze(orders), tableAt = Some(5L))
+    two.plannedAtVersion shouldBe Some(5L)
+    second.planned().value.plannedAtVersion shouldBe Some(5L)
+    batch(two.id).plannedAtVersion shouldBe Some(5L)
     second.commit(
       two.id,
       Some(watermarkAfter(two.plan)),
-      Seq(BatchOutput(table, None))
+      Seq(BatchOutput(table, 6L))
     ) shouldBe true
     batch(two.id).tableChanges shouldBe None
+    batch(two.id).plannedAtVersion shouldBe Some(5L)
 
-    // A batch whose version of the table is not known is passed over, for the last that says it.
+    // A version that no table has is refused, and nothing is planned.
     val third = open(orders)
-    val three = third.plan(range(8, 12))
-    third.versionBefore(three.id, table) shouldBe Some(5L)
+    an[IllegalArgumentException] should be thrownBy
+      third.plan(range(8, 12), bronze(orders), tableAt = Some(-1L))
+    third.planned() shouldBe None
     third.finish(RunEnd.Failed(FailureClass.Transient, "the source did not answer")) shouldBe true
   }
 

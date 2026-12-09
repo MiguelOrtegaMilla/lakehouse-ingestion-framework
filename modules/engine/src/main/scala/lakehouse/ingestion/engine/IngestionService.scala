@@ -696,7 +696,7 @@ final class IngestionService(
                   "or written"
               )
             // The files of the batch, read as the source says to read them now (ADR-0024 §3).
-            val batch = leased.plan(bound.again(record.plan), table, Some(of))
+            val batch = planned(bound.again(record.plan), Some(of))
             log.info(
               s"the run ${start.id} planned ${batch.id}, which reads the files of $earlier again"
             )
@@ -894,7 +894,7 @@ final class IngestionService(
           )
         case Some(plan) =>
           // The write-ahead step, as for any batch.
-          val batch = leased.plan(plan, table)
+          val batch = planned(plan)
           log.info(s"the run ${start.id} planned ${batch.id}, a chunk of its backfill")
           hooks.at(FaultPoint.AfterPlan, batch)
           ingest(batch)
@@ -957,7 +957,7 @@ final class IngestionService(
         case Planned.Batch(plan) =>
           // The write-ahead step: from here on, the plan is what is read, and the table is
           // where it is written.
-          val batch = leased.plan(plan, table)
+          val batch = planned(plan)
           log.info(s"the run ${start.id} planned ${batch.id}")
           hooks.at(FaultPoint.AfterPlan, batch)
           ingest(batch)
@@ -1083,14 +1083,23 @@ final class IngestionService(
     }
 
     /**
+     * Writes the plan of a batch down (`LeasedRun.plan`), with the version that its table has,
+     * read just before: every commit that a write of the batch makes comes after its plan, and
+     * so after that version (`PlannedBatch.plannedAtVersion`). None, where there is no table yet.
+     */
+    private def planned(plan: Json, reprocessOf: Option[BatchSeq] = None): PlannedBatch =
+      leased.plan(plan, table, reprocessOf, tables.shapeOf(table).map(_.version))
+
+    /**
      * The commits that changed the table of a batch for it, and not its rows, which come before
-     * the commit of its rows (discovery §17, P11.4): read from the log of the table, from the
-     * commit of the batch of its sequence before it that wrote the table, as the control plane
-     * has it, or from the first commit of the log, to that of the rows of the batch, each by what
-     * it says of itself alone. Those that a run of the batch made before it died are among them.
-     * Of the table of the batch alone: its quarantine is appended to and never changed so, and
-     * its staging is no table that it writes. None, where the batch wrote no row there, or the
-     * version of its rows is not known.
+     * the commit of its rows (discovery §17, P11.4): read from the log of the table, after the
+     * version that the table had when the batch was planned, or from the first commit of the log
+     * where it had none, to that of the rows of the batch, each by what it says of itself alone.
+     * Those that a run of the batch made before it died are among them. Of the table of the batch
+     * alone: its quarantine is appended to and never changed so, and its staging is no table
+     * that it writes. None, where the batch wrote no row there, or the version of its rows is not
+     * known; and none, accepted, where the table was deleted and made again after the plan, and
+     * started its versions again below that of the plan.
      */
     private def tableChangesOf(
         batch: PlannedBatch,
@@ -1101,7 +1110,7 @@ final class IngestionService(
         .flatMap(_.version)
         .toVector
         .flatMap { rows =>
-          val from = leased.versionBefore(batch.id, sequence.table).fold(0L)(_ + 1)
+          val from = batch.plannedAtVersion.fold(0L)(_ + 1)
           tables.changesWithin(table, batch.id, from, rows - 1).map { case (version, change) =>
             BatchTableChange(sequence.table, version, change)
           }

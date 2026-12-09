@@ -29,7 +29,7 @@ object Batches {
       |planned_by_run, planned_at, committed_by_run, committed_at, outputs::text AS outputs,
       |abandoned_by_run, abandoned_at, abandon_reason, abandon_detail::text AS abandon_detail,
       |target_table, reprocess_of, input_bronze_versions::text AS input_bronze_versions,
-      |source_clock, table_changes::text AS table_changes""".stripMargin
+      |source_clock, planned_at_version, table_changes::text AS table_changes""".stripMargin
 
   /**
    * The batch of a sequence that is planned and not committed. There is one at most: the next
@@ -51,7 +51,8 @@ object Batches {
             batch.plannedBy,
             batch.plannedAt,
             batch.target,
-            batch.reprocessOf
+            batch.reprocessOf,
+            batch.plannedAtVersion
           )
         }
       }
@@ -66,6 +67,8 @@ object Batches {
    *   batch, by whichever run finishes it
    * @param reprocessOf the batch whose files it reads again, for a run of the kind `reprocess`,
    *   which names one, and for no other (ADR-0021 §4)
+   * @param tableAt the version that `target` had, read just before the plan is written; none,
+   *   where there is no table there yet (`PlannedBatch.plannedAtVersion`)
    * @throws java.lang.IllegalArgumentException if the plan could not be read back (`StoredJson`):
    *   it is not written, since a plan that cannot be read is a source that cannot be recovered
    * @throws java.sql.SQLException with state 23505 if the sequence has a planned batch already
@@ -76,8 +79,10 @@ object Batches {
       start: RunStart,
       plan: Json,
       target: TableLocation,
-      reprocessOf: Option[BatchSeq] = None
+      reprocessOf: Option[BatchSeq] = None,
+      tableAt: Option[Long] = None
   ): PlannedBatch = {
+    require(tableAt.forall(_ >= 0), s"a table has no version ${tableAt.getOrElse(0L)}")
     require(
       (start.kind == RunKind.Reprocess) == reprocessOf.nonEmpty,
       s"a batch of the kind ${start.kind.name} reprocesses ${reprocessOf.fold("none")(_.toString)}"
@@ -87,8 +92,8 @@ object Batches {
       connection.prepareStatement(
         """INSERT INTO control.ingestion_batch
           |  (txn_app_id, batch_seq, source_id, layer, run_kind, plan, planned_by_run, target_table,
-          |   reprocess_of)
-          |SELECT ?, COALESCE(max(batch_seq), 0) + 1, ?, ?, ?, ?::jsonb, ?, ?, ?
+          |   reprocess_of, planned_at_version)
+          |SELECT ?, COALESCE(max(batch_seq), 0) + 1, ?, ?, ?, ?::jsonb, ?, ?, ?, ?
           |  FROM control.ingestion_batch WHERE txn_app_id = ?
           |RETURNING batch_seq, planned_at""".stripMargin
       )
@@ -104,7 +109,11 @@ object Batches {
         case Some(seq) => statement.setLong(8, seq.value)
         case None => statement.setNull(8, java.sql.Types.BIGINT)
       }
-      statement.setString(9, start.txnAppId.value)
+      tableAt match {
+        case Some(version) => statement.setLong(9, version)
+        case None => statement.setNull(9, java.sql.Types.BIGINT)
+      }
+      statement.setString(10, start.txnAppId.value)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next())
           throw new IllegalStateException(s"no batch was written for ${start.txnAppId}")
@@ -114,7 +123,8 @@ object Batches {
           start.id,
           row.getObject("planned_at", classOf[OffsetDateTime]).toInstant,
           Some(target.uri),
-          reprocessOf
+          reprocessOf,
+          tableAt
         )
       }
     }
@@ -276,42 +286,6 @@ object Batches {
       statement.executeUpdate() == 1
     }
   }
-
-  /**
-   * The version at which the last batch of a sequence before `batch` that is committed, and says
-   * the version at which it wrote `table`, wrote it: where the commits that changed the table for
-   * `batch` come after, as `batch` was planned once that one was committed (discovery §17,
-   * P11.4). None, where no batch before it says one.
-   */
-  @throws[SQLException]
-  def versionBefore(connection: Connection, batch: BatchId, table: RelativePath): Option[Long] =
-    Using.resource(
-      connection.prepareStatement(
-        """SELECT batch_seq, outputs::text AS outputs
-          |  FROM control.ingestion_batch
-          | WHERE txn_app_id = ? AND batch_seq < ? AND status = 'COMMITTED'
-          |   AND jsonb_path_exists(
-          |         outputs,
-          |         '$[*] ? (@.table == $named && @.version.type() == "number")',
-          |         jsonb_build_object('named', ?::text))
-          | ORDER BY batch_seq DESC
-          | LIMIT 1""".stripMargin
-      )
-    ) { statement =>
-      statement.setString(1, batch.app.value)
-      statement.setLong(2, batch.seq.value)
-      statement.setString(3, table.value)
-      Using.resource(statement.executeQuery()) { row =>
-        Option
-          .when(row.next()) {
-            val before =
-              BatchId(batch.app, known("batch_seq", BatchSeq.of(row.getLong("batch_seq"))))
-            outputsOf(before, row.getString("outputs"))
-          }
-          .flatMap(_.find(_.table == table))
-          .flatMap(_.version)
-      }
-    }
 
   /**
    * Marks a planned batch as given up by `run`, with why (ADR-0018). Its plan stays as it was
@@ -534,6 +508,8 @@ object Batches {
       inputs = Option(row.getString("input_bronze_versions"))
         .map(stored(id, "input_bronze_versions", _)),
       sourceClock = instant("source_clock"),
+      plannedAtVersion =
+        Option(row.getObject("planned_at_version", classOf[java.lang.Long])).map(_.longValue),
       tableChanges = Option(row.getString("table_changes")).map(tableChangesOf(id, _))
     )
   }

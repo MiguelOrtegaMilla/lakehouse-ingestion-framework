@@ -436,6 +436,30 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         violated(insertBatch(c, source, 2, run)("table_changes" -> s"'[$one]'::jsonb")) shouldBe
           "table_changes_of_a_batch_that_is_committed"
       }
+
+      // The version that its table had when it was planned: written with the plan, by the
+      // engine's role, never below the first, and never changed after.
+      insertBatch(c, source, 2, run)("planned_at_version" -> "7")
+      query(
+        c,
+        "SELECT planned_at_version::text FROM control.ingestion_batch " +
+          "WHERE txn_app_id = ? AND batch_seq = 2",
+        s"$source/bronze"
+      ) shouldBe Seq(Seq("7"))
+      withClue("planned at a version below the first: ") {
+        sqlState(insertBatch(c, source, 3, run)("planned_at_version" -> "-1")) shouldBe
+          CheckViolation
+      }
+      withClue("planned at another version, afterwards: ") {
+        sqlState(
+          update(
+            c,
+            "UPDATE control.ingestion_batch SET planned_at_version = 8 " +
+              "WHERE txn_app_id = ? AND batch_seq = 2",
+            s"$source/bronze"
+          )
+        ) shouldBe InsufficientPrivilege
+      }
     }
   }
 
