@@ -1,0 +1,63 @@
+# ADR-0033 — How a compaction takes the leases of its writers, and no compaction after a write
+
+| | |
+|---|---|
+| **Status** | Proposed (P11.8, 2026-12-10): for the review of the user, before the control plane has a lease of a compaction (P11.8 c) |
+| **Amends** | [ADR-0031](0031-a-compaction-beside-ingestion.md) §2: how the last attempt of a compaction comes to hold the leases of its writers, for how long it waits for them, and which epochs its commit is held to; and §3: a table that asks to be compacted after a write is compacted by no run of the engine. [ADR-0006](0006-source-leases-with-epoch-fencing.md): a lease may be asked for ahead by a compaction that waits for it, and is then busy for every other run. [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md): a commit may be held to more than one epoch. Each keeps its text and points here. |
+| **Related** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md), discovery §17 (P11.8), §20 |
+
+## Context
+
+ADR-0031 was accepted before a line of the compaction was written, and four things of it did not hold once the plan of P11.8 was made against the code, and its facts were pinned (P11.8 a; `DeltaOptimizeContractSpec`, `PostgresLogStoreDeltaSpec`).
+
+- **A compaction that waits for a lease may never get it.** §2 has the last attempt take the leases of its writers "as a run takes a lease", and wait "for the runs that hold them to end". An invocation of `run` is a chain of runs, each with its own lease (`Chain`, P6.10): the lease is given up and asked for again within milliseconds, for as long as the source has more. A compaction that asks now and then loses to it almost every time, and meanwhile keeps the leases that it already took.
+- **Taken one at a time, each kept while the next is waited for, the leases pause a source for the sum of the waits.** The first source of a table in the order of the keys waits for the runs in flight of every other, one after another, each of which may have just started.
+- **A run that never ends keeps its lease for ever**: one that hangs renews it (§20, the inference of Parquet). A compaction that waits for that lease with others in its hands blocks their sources for as long.
+- **A session that says whether Delta compacts after a write is obeyed whatever its table says**, on or off (P11.8 a). §3 fixes the setting off in every session of the engine and says that a table that asks for it "is compacted all the same": it is not, by that very setting.
+
+And one risk was named in the plan and left open: the commit of the last attempt is held to the epoch of the lease of the table alone, so a compaction that lost the lease of a source as it committed would commit all the same.
+
+## Decision
+
+### 1. A compaction that waits for a lease marks it, and the lease is then busy for every other run
+
+A row of a lease may say that a compaction waits for it: the run that waits, the epoch of the lease of that run, which is that of the table that it compacts, and until when, by the clock of the database.
+
+- **While a mark is in force, the lease is busy for every run but the one that set it.** A run of the source that asks for it is skipped, as for a lease that is held (ADR-0006): no run waits for a lease, and that stands. The run that holds the lease is not touched: it renews it, commits its batch and gives it up as it would.
+- **The compaction takes the lease the moment it is free**, or has run out, as a run takes a lease: the run that held it and let it run out is ended as abandoned, the epoch of the lease is one more, and the compaction announces it to the LogStore before it compacts (ADR-0019), so that a run of the source that lost its lease to it commits nothing after.
+- **A mark runs out by itself.** It is set for the time to live of a lease, and renewed with the leases of the compaction, by its heartbeat. A compaction that dies leaves its marks to run out, and no source is kept from its lease beyond that.
+- **Only the run that set a mark takes it away, under its epoch.** A mark that ran out is anybody's to replace.
+- **The marks are set on the leases of every writer at once, in the order of their keys, and the leases are then taken as they come free**, in whatever order (*decided by the user, 2026-12-10*). Where a lease has the mark of another compaction that is alive, the compaction waits for that mark to go before it sets the next: what is waited for is in one order for every compaction, so no two wait for each other. The pause of a source is then from the mark to the commit of the compaction, the longest run in flight among the writers and not their sum.
+- **Only the last attempt of a compaction marks a lease** (ADR-0031 §2). A run of a source marks nothing.
+
+### 2. The wait has a bound
+
+`compaction.lease_wait`, in the profile: five minutes unless it says otherwise, which is a judgment and no measurement. It is counted from the first mark. A compaction that does not hold every lease by then takes its marks away, gives up the leases that it took, and ends as a conflict, in 3, for its next trigger, with nothing compacted in that attempt and the run that it waited for named.
+
+### 3. The commit of the last attempt is held to the epoch of every lease that it holds
+
+The lease of the table and those of its writers. A context of commits takes more than one epoch, and the claim of a version takes it only while each is the one in force under its key: the rows of the keys are locked together in the transaction of the claim, in the order of the keys. A compaction that lost the lease of a source, which a run of the source took and announced, is refused at its commit and commits nothing (*decided by the user, 2026-12-10*). The entry of the commit says the epoch of the lease of its own run, that of the table, as before.
+
+An attempt with no lease of a writer, and a compaction of Bronze, are held to the epoch of the table alone, as ADR-0031 has it.
+
+### 4. No run of the engine compacts a table after it writes to it
+
+The session of a run has `spark.databricks.delta.autoCompact.enabled` off, as ADR-0031 §3 has it, and so a table that asks to be compacted after a write (`delta.autoOptimize.autoCompact`) is not, by any run (*decided by the user on the fact, 2026-12-10*). A run that writes to such a table says so, once for each table: that the table asks for it, that the engine does not do it, and that the command `compact` is what puts the files of a table together. A session that is not the engine's compacts the table as the table says. Built in P11.8 b (`TableThatAsksToBeCompactedSpec`).
+
+## Alternatives
+
+- **To ask for the lease again and again, with no mark.** Nothing to build in the path of a run. Whether the compaction ever takes the lease is then a matter of timing, against a chain that gives it up for milliseconds.
+- **The leases one at a time, each kept while the next is waited for** (ADR-0031 §2 as written). The pause of a source is the sum of the waits, and the first in the order pays for every other.
+- **All the leases or none, tried again.** No source is paused while the compaction waits. It may never find them all free at once.
+- **A queue on the lease for every run.** It would have runs wait for a lease, which ADR-0006 decided against, for a need that the last attempt of a compaction alone has.
+- **No bound on the wait.** One setting less, and a run that hangs would block the sources of every lease that the compaction took.
+- **The commit held to the epoch of the table alone.** A compaction changes no row, so one that commits after it lost a lease harms no data. Its last attempt would then be safe from the writers of its table by timing and not by construction, and would leave a commit named by a run that the control plane ended.
+- **The setting of the session left unset, and refused in a profile.** The table would decide, as ADR-0031 §3 describes: compacted at almost every run, in the time of its batch, under the lease of its source alone.
+
+## Consequences
+
+- The table of the leases has a mark (migration V13 of the control plane), and `Leases.acquire` one more reason to answer that a lease is busy. It is in the path of every run.
+- The claim of a version of the LogStore checks one epoch or several. It is in the path of every commit that names an epoch.
+- A source whose lease is marked skips its triggers until the compaction commits, or its wait runs out: for the longest run in flight among the writers of the table and the compaction itself, and never for longer than `compaction.lease_wait` and a compaction.
+- The writers of a table are those of the configuration (ADR-0031 §2). One that the configuration does not name is not marked, and may still fail the last attempt, which then ends in 3 and names the run that won.
+- A table that asks to be compacted after a write is compacted by `compact` alone, when whoever schedules its sources runs it.
