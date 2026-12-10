@@ -175,6 +175,33 @@ final class TableThatAsksToBeCompactedSpec
     }
   }
 
+  test("a quarantine that asks to be compacted is warned of with the command that compacts one") {
+    val of = files.fileSource(newSourceId(), rejected = Some("0.9"))
+    val quarantine = files.lake.resolve(s"_quarantine/bronze/${of.id.value}")
+    drop(of, "f1.csv", "id,name\n1,a\n91,b,one value too many\n")
+    run(of, "bronze") shouldBe Told(Nil, Nil)
+    asAnOperator(
+      s"ALTER TABLE delta.`${quarantine.toUri}` SET TBLPROPERTIES ('$Property' = 'true')"
+    )
+    val made = operationsOf(quarantine)
+    drop(of, "f2.csv", "id,name\n2,a\n92,b,one value too many\n")
+
+    val said = run(of, "bronze")
+
+    // It is written as any other, and nothing compacts it (ADR-0033 §4, §5).
+    operationsOf(quarantine).drop(made.size) shouldBe Seq("WRITE")
+    withClue(s"${said.onTheErrorOutput}: ") {
+      said.onTheErrorOutput should have size 1
+      said.onTheErrorOutput.head should (startWith("warning: the table at ") and sayIt(quarantine))
+      // The command, as it is told that what it compacts is the quarantine of the source.
+      said.onTheErrorOutput.head should include(
+        "the source that the quarantine is of and its layer (compact --source <id> --layer " +
+          "<layer> --quarantine)"
+      )
+    }
+    said.logged.map(_.message).foreach(_ should include("--layer <layer> --quarantine"))
+  }
+
   test("an invocation that makes several runs warns of its table once, and each run in its log") {
     val id = newSourceId()
     val of = files.fileSource(id, options = ", max_files_per_batch: 1")

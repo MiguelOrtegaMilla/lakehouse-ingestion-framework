@@ -21,6 +21,7 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.{col, concat, lit}
 import org.apache.spark.sql.types.LongType
@@ -149,6 +150,51 @@ final class DeltaOptimizeContractSpec
         first should include(s""""$name":"$count"""")
       }
     }
+  }
+
+  test("an OPTIMIZE writes again the files smaller than its session says, and leaves the others") {
+    // What a compaction has to write again is what of a table is in files smaller than the
+    // size at which Delta leaves a file alone, which is of the session: a gigabyte, unless it
+    // says otherwise (ADR-0033, Consequences).
+    spark.sessionState.conf.getConf(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE) shouldBe
+      1024L * 1024 * 1024
+    def sized(name: String): String = made(
+      name,
+      (1 to 20000).map(id => (Orders, id, s"a value of the row $id")),
+      Seq((Orders, 20001, "b")),
+      Seq((Orders, 20002, "c"))
+    )
+
+    // Every file of a table that is smaller than that is written again, the large one too.
+    val all = sized("under-a-gigabyte")
+    compact(spark, all, None)
+    lastCommit(all).removed should have size 3
+    lastCommit(all).added should have size 1
+
+    // A session that says a size between those of its files has the smaller ones put together,
+    // and the file that is as large as it says, or larger, is neither read nor written.
+    val path = sized("sized")
+    val before = rowsOf(path)
+    val files = snapshot(path).allFiles.collect().toSeq.map(file => file.path -> file.size)
+    val (large, small) = files.sortBy(-_._2).splitAt(1)
+    large.head._2 should be > small.map(_._2).max * 4
+    val session = spark.newSession()
+    session.conf.set(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key, large.head._2.toString)
+
+    compact(session, path, None)
+
+    val commit = lastCommit(path)
+    commit.operation shouldBe Some("OPTIMIZE")
+    commit.removed.map(_.path).sorted shouldBe small.map(_._1).sorted
+    commit.added should have size 1
+    snapshot(path).allFiles.collect().toSeq.map(_.path) should contain(large.head._1)
+    rowsOf(path) shouldBe before
+    // And a session that says a size that none of them reaches finds nothing to put together.
+    val none = spark.newSession()
+    none.conf.set(DeltaSQLConf.DELTA_OPTIMIZE_MIN_FILE_SIZE.key, "1")
+    val version = snapshot(path).version
+    compact(none, path, None)
+    snapshot(path).version shouldBe version
   }
 
   test("an OPTIMIZE says what its session says of its commits, and takes no transaction of it") {

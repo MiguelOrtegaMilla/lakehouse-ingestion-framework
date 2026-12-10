@@ -61,7 +61,8 @@ final class QuarantineWriter(
     warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
 
-  private val writes = new BatchWrite(lake, tables, context, held = held, warnings = warnings)
+  private val writes =
+    new BatchWrite(lake, tables, context, held = held, warnings = warnings, ofQuarantines = true)
 
   /**
    * @param unparsed the records that a read set apart (`ReadResult.unparsed`): the file of

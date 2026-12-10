@@ -21,6 +21,7 @@ import lakehouse.ingestion.logstore.{
   CommitMissingException,
   CommitPublicationPendingException,
   CountNotExpectedException,
+  EpochNotInForceException,
   RegistrationChangedException,
   StaleRegistrationException,
   TableChangedSinceBaseException,
@@ -258,6 +259,14 @@ object Failures {
       }
     }
   }
+
+  /**
+   * The refusal of a commit that a run made under an epoch that is no longer the one in force
+   * for its lease (ADR-0019), in whatever Spark and Delta wrapped it. It says that the lease of
+   * the run is another's, and it has no class: the run stops, and is not tried again.
+   */
+  def outOfTurn(error: Throwable): Option[EpochNotInForceException] =
+    chain(error).collectFirst { case refused: EpochNotInForceException => refused }
 
   /** The failure and its causes, outermost first, each once and no more than `MaxCauses`. */
   private def chain(error: Throwable): Vector[Throwable] =

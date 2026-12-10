@@ -5,7 +5,14 @@ import java.time.Instant
 import scala.annotation.tailrec
 
 import lakehouse.ingestion.core.config.TableLocation
-import lakehouse.ingestion.core.control.{BatchId, TableChange, TableTransactions, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  Compaction,
+  RunId,
+  TableChange,
+  TableTransactions,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -202,6 +209,49 @@ final class DeltaTableTransactions(
     }
 
   /**
+   * The commit that a compaction of `run` made in `table` after version `after`, with what it
+   * counts of the files and the bytes that it took away and added; none, if the run made none:
+   * an `OPTIMIZE` that finds nothing to put together commits nothing
+   * (`DeltaOptimizeContractSpec`). It is found by what the commit says of itself
+   * (`CommitMetadata.compaction`), among the commits that the run made under its own lease,
+   * which no other run makes. A run that compacted, failed before its end and compacted again
+   * made two, and the last is given.
+   *
+   * @param after the version that the table had before the run compacted anything; -1, for the
+   *   log from its first commit
+   * @throws IllegalStateException for a commit of a compaction that does not count one of the
+   *   four: Delta counts them all (`DeltaOptimizeContractSpec`)
+   */
+  def compactionBy(table: TableLocation, run: RunId, after: Long): Option[Compaction.Commit] = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    val last = log.update().version
+    if (last <= after) None
+    else
+      log.history
+        .getHistory(after + 1, Some(last))
+        .filter(_.userMetadata.exists(CommitMetadata.isCompactionOf(_, run)))
+        .flatMap(commit => commit.version.map(_ -> commit.operationMetrics.getOrElse(Map.empty)))
+        .sortBy(_._1)
+        .lastOption
+        .map { case (version, counted) =>
+          def count(name: String): Long =
+            counted.get(name).flatMap(_.toLongOption).getOrElse {
+              throw new IllegalStateException(
+                s"the commit $version of the compaction of the run $run in ${table.uri} does " +
+                  s"not count $name"
+              )
+            }
+          Compaction.Commit(
+            version,
+            filesRemoved = count(FilesRemoved),
+            bytesRemoved = count(BytesRemoved),
+            filesAdded = count(FilesAdded),
+            bytesAdded = count(BytesAdded)
+          )
+        }
+  }
+
+  /**
    * The batches of a sequence that the commits of a table from version `first` to version `last`
    * hold, each with the version of its commit, in the order of the log: read from the log one
    * commit at a time, as Delta recorded each transaction with its commit, a commit of no file
@@ -331,6 +381,15 @@ object DeltaTableTransactions {
 
   /** The metric of a write that counts the rows it put in the table. */
   val RowsWritten = "numOutputRows"
+
+  /**
+   * What the commit of an `OPTIMIZE` counts of the files that it took away and of those that it
+   * added, and of their bytes (`DeltaOptimizeContractSpec`).
+   */
+  val FilesRemoved = "numRemovedFiles"
+  val BytesRemoved = "numRemovedBytes"
+  val FilesAdded = "numAddedFiles"
+  val BytesAdded = "numAddedBytes"
 
   /** The metric of a write that counts the files it added to the table. */
   private val FilesWritten = "numFiles"

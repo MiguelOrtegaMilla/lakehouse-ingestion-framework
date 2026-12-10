@@ -59,6 +59,18 @@ final class Lake(root: RootUri, conf: Configuration) {
     }
   }
 
+  /**
+   * The key that the commits of a table of the lake are coordinated under, which is one however
+   * the path of the table is spelled (`TableIdentity`): what the lease of its compaction is
+   * named by (ADR-0031 §1).
+   *
+   * @throws RunFailedException as `confine`
+   */
+  def keyOf(table: TableLocation): String = {
+    confine(table)
+    resolved(table.uri)
+  }
+
   private def under(directory: String): String =
     if (directory.endsWith("/")) directory else s"$directory/"
 

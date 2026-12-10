@@ -290,6 +290,57 @@ final class QuarantineWriterSpec
       contain theSameElementsAs Seq(s"$held,1,extra", s"zz $held", s"$held again")
   }
 
+  test(
+    "a compaction of a quarantine leaves no text of a record in its log, nor in what Delta logs"
+  ) {
+    // ADR-0033 §5: the files that an OPTIMIZE writes keep the statistics that the table says,
+    // those of the columns that a record is asked for by, and none of its text.
+    val source = newSource()
+    val table = quarantineOf(source)
+    val held = "PERSON-SIGMA"
+    write(batch(source, 1), unparsed("returns/a.csv" -> s"$held,1,extra"))
+    write(batch(source, 2), unparsed("returns/b.csv" -> s"zz $held"))
+    write(batch(source, 3), unparsed("returns/c.csv" -> s"$held again"))
+    def files: Long = DeltaLog.forTable(spark, table.uri).update().numOfFiles
+    files shouldBe 3L
+
+    val (_, heard) = CapturedLogs.everything(Level.ALL)(_.contains(held)) {
+      CommitContext.forRun(RunId.generate().uuid).attribute {
+        DeltaTable.forPath(spark, table.uri).optimize().executeCompaction(): Unit
+      }
+      read(table).where("batch_seq = 2").count() shouldBe 1L
+    }
+    withClue(heard.kept.map(line => s"${line.level} ${line.message.take(120)}").mkString("\n")) {
+      heard.kept shouldBe empty
+    }
+
+    // It put the files of the three batches together, in a commit of its own.
+    files shouldBe 1L
+    val log = Using.resource(Files.list(Paths.get(new URI(table.uri)).resolve("_delta_log"))) {
+      _.iterator.asScala.filter(Files.isRegularFile(_)).toVector
+    }
+    val commits = log.filter(_.toString.endsWith(".json")).sorted
+    commits should have size 4
+    val compaction = new String(Files.readAllBytes(commits.last), UTF_8)
+    compaction should include(""""operation":"OPTIMIZE"""")
+    // The file that it wrote has the statistics of the columns that the quarantine says, and of
+    // no other: nothing of the text of a record, nor of its detail.
+    compaction should include("minValues")
+    compaction should include("quarantined_at")
+    compaction should not include "raw_record"
+    compaction should not include "error_detail"
+    log.foreach { file =>
+      withClue(s"${file.getFileName}: ") {
+        new String(Files.readAllBytes(file), UTF_8) should not include held
+      }
+    }
+    // And the records are in the table, whole, each under the batch that set it apart.
+    read(table).select("batch_seq", "raw_record").collect().toSeq.map { row =>
+      row.getLong(0) -> row.getString(1)
+    } should contain theSameElementsAs
+      Seq(1L -> s"$held,1,extra", 2L -> s"zz $held", 3L -> s"$held again")
+  }
+
   test("the quarantine and the data of a batch are two tables, each with the batch once") {
     // One sequence, and each table keeps its own place in it (ADR-0005 §2): a batch whose
     // quarantine is written is not one whose data is.

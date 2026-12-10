@@ -575,6 +575,39 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     lease(orders).holder.value.run shouldBe ended.start.id
   }
 
+  test("a compaction ends as succeeded beside a batch that a run of its source has planned") {
+    val orders = newSource()
+    val leased = open(orders)
+    val planned = leased.plan(range(0, 10))
+    val name = s"bronze/${orders.id.value.replace('.', '/')}"
+    val table = CompactedTable(
+      RelativePath.parse(name).value,
+      LeaseKey.compaction(s"file:/srv/lake/$name").value
+    )
+    val compacting = LeasedRun
+      .open(
+        database,
+        starting(orders).copy(kind = RunKind.Compact, compacts = Some(table)),
+        versionOf(orders),
+        timing,
+        TakenAtItsWord
+      )
+      .value
+
+    // ADR-0031 §1: it is seen beside the runs of the sequence of its source, and holds the lease
+    // of its table, not theirs. The batch is of the run that planned it, and is in its way no
+    // more than that run is.
+    val did = Compaction(whole = true, underLeases = false, commit = None)
+    compacting.finish(RunEnd.Succeeded(compaction = Some(did))) shouldBe true
+    run(compacting.start.id).status shouldBe RunStatus.Succeeded
+    run(compacting.start.id).compaction shouldBe Some(did)
+    batch(planned.id).status shouldBe BatchStatus.Planned
+    lease(orders).holder.value.run shouldBe leased.start.id
+    // And the run of the source is held to its batch as before.
+    intercept[IllegalStateException](leased.finish(RunEnd.Succeeded())).getMessage should
+      include(s"the batch ${planned.id} is planned and not committed")
+  }
+
   test(
     "a run does not end as succeeded past a batch that is planned: the way past it is to commit it"
   ) {

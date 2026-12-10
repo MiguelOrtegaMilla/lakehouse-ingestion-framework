@@ -758,6 +758,69 @@ final class MainSpec
     usage should include("the deletes were reconciled, or Silver has nothing of the source")
   }
 
+  test("compact: a source, its layer and whether its quarantine, or the command line is not one") {
+    def compact(more: String*): Ran =
+      run(Seq("compact", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    compact().errors.head shouldBe "error: --source must be given"
+    compact("--source", "Sales.Orders").errors.head should startWith(
+      "error: --source must be words of lower-case letters"
+    )
+    compact("--source", "sales.orders", "--layer", "gold").errors.head shouldBe
+      "error: --layer 'gold' must be one of bronze, silver"
+    // It is no action of an operator, and it compacts once: neither is said.
+    compact("--source", "sales.orders", "--reason", "x").errors.head shouldBe
+      "error: '--reason' is not an option of this command"
+    compact("--source", "sales.orders", "--max-batches", "1").errors.head shouldBe
+      "error: '--max-batches' is not an option of this command"
+    // The quarantine is said, or not: it takes no value.
+    compact("--source", "sales.orders", "--quarantine", "--quarantine").errors.head shouldBe
+      "error: --quarantine is given twice"
+    compact("--source", "sales.orders", "--quarantine", "yes").errors.head shouldBe
+      "error: 'yes' is not an option of this command"
+    Seq(
+      compact(),
+      compact("--source", "sales.orders", "--layer", "gold"),
+      compact("--source", "sales.orders", "--reason", "x"),
+      compact("--source", "sales.orders", "--quarantine", "yes")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    usage should include(
+      "lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>"
+    )
+    usage should include("[--layer <layer>] [--quarantine]")
+    usage should include("--quarantine compact: the quarantine of the source in the layer")
+    usage should include("or another compaction that of the table: nothing was done")
+  }
+
+  test(
+    "compact: a source with no table of Silver has no Silver to compact: 4, before any database"
+  ) {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("compact")
+    val sources = runSources("compact")
+    def compact(more: String*): Ran = {
+      val ran = run(
+        Seq("compact", "--profile", profile.toString, "--sources", sources.toString) ++
+          Seq("--source", "sales.returns") ++ more: _*
+      )
+      ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+    }
+    // Its table of Silver, and the quarantine of its Silver: it has neither.
+    Seq(compact("--layer", "silver"), compact("--layer", "silver", "--quarantine")).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Permanent
+      ran.errors shouldBe Seq(
+        "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+          "Silver of it to compact",
+        "Nothing was compacted."
+      )
+      ran.out shouldBe empty
+    }
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
   test("reconcile-deletes: what run --layer silver is refused for ends in 4, before any database") {
     // The databases of the profile are nowhere: a command that connected would end in 3.
     val profile = runProfile("reconcile")

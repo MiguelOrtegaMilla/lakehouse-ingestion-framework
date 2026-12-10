@@ -20,10 +20,15 @@ import lakehouse.ingestion.logstore.coordination.CoordinationSchemaException.Sta
   Missing,
   Newer
 }
-import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, TableUri}
+import lakehouse.ingestion.logstore.coordination.{
+  CoordinationSchemaException,
+  TableUri,
+  WriterEpoch
+}
 import lakehouse.ingestion.logstore.{
   CommitMissingException,
   CommitPublicationPendingException,
+  EpochNotInForceException,
   RegistrationChangedException,
   StaleRegistrationException,
   TableChangedSinceBaseException,
@@ -263,6 +268,25 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
         Failures.classify(error) shouldBe None
       }
     }
+  }
+
+  test("a commit refused for its epoch has no class, and is found in whatever wraps it") {
+    // ADR-0019: it says that the lease of the run is another's. The run stops, and is not
+    // tried again, which a failure with a class that passes would be.
+    val refused = new EpochNotInForceException(
+      table,
+      7L,
+      WriterEpoch(s"compaction:${table.value}", 3L),
+      Some(4L)
+    )
+    Failures.outOfTurn(refused) shouldBe Some(refused)
+    Failures.outOfTurn(inAJob(refused)) shouldBe Some(refused)
+    Failures.outOfTurn(new RuntimeException("an OPTIMIZE failed", inAJob(refused))) shouldBe
+      Some(refused)
+    Failures.classify(inAJob(refused)) shouldBe None
+
+    Failures.outOfTurn(new IOException("Stream closed")) shouldBe None
+    Failures.outOfTurn(new SQLException("connection lost", "08006")) shouldBe None
   }
 
   test("a fatal error of the JVM is never known, even around a failure that has a class") {
