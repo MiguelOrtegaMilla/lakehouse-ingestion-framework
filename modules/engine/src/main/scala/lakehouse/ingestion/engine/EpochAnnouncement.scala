@@ -48,10 +48,14 @@ private[engine] object EpochAnnouncement {
       s"the coordination store has the epoch $inForce in force for ${start.leaseKey}, and " +
         s"this run holds its lease under ${turn.epoch}, which no run of this control plane " +
         "gave up to a later one: the store remembers the epochs of another control plane, " +
-        "as it does when this one was made anew over it. Every run of the source is " +
+        s"as it does when this one was made anew over it. Every ${refusedOf(start)} is " +
         "refused until an operator forgets them with the maintenance role (ADR-0019): " +
         "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = " +
         s"'${start.leaseKey}'. Nothing was read or written"
     )
   }
+
+  /** What takes the lease of a run, again and again: the runs that are refused with it. */
+  private def refusedOf(start: RunStart): String =
+    if (start.compacts.isEmpty) "run of the source" else "compaction of the table"
 }

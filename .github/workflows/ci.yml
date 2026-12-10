@@ -128,7 +128,10 @@ jobs:
       # and let go once the attempt at a batch is over (P11.7), which the eighth, at 878 seconds,
       # would have had. The first takes Delta on the LogStore, which the eighth had, at 1,084
       # seconds on a runner, and which the facts of P11.8 add a compaction to. The fifth takes
-      # the table that asks to be compacted after a write, which no run does (P11.8).
+      # the table that asks to be compacted after a write, which no run does (P11.8). The
+      # compaction of a table beside the runs that write it is in the first, and its command in
+      # the sixth (P11.8 d): some 170 and 145 seconds on a machine of two cores, which the
+      # eighth has no room for, and which one part would not take with what it has.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -140,6 +143,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.SchemaPolicySpec
         lakehouse.ingestion.it.cli.BackfillCommandSpec
         lakehouse.ingestion.it.ingestion.RetriesSpec
+        lakehouse.ingestion.it.compaction.CompactionSpec
         lakehouse.ingestion.it.delta.DeltaTableTransactionsSpec
         lakehouse.ingestion.it.ingestion.UnreadableFilesSpec
         lakehouse.ingestion.it.ingestion.BackfillSpec
@@ -184,6 +188,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
         lakehouse.ingestion.it.silver.SilverLocalBatchSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
+        lakehouse.ingestion.it.cli.CompactCommandSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec

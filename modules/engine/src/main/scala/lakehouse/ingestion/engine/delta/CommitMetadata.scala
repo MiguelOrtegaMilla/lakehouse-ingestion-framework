@@ -89,6 +89,28 @@ object CommitMetadata {
       lastStaged: Option[BatchSeq]
   ): String = said(run, source, sequence, lastStaged, Seq(changed(TableChange.StagingEmptied)))
 
+  /**
+   * What the commit of a compaction says of itself (ADR-0031 §1): the run that compacts, the
+   * source that asked for it and the regular sequence of that source in its layer, beside whose
+   * runs the compaction is seen, and that it is a compaction. It says no batch, as it is of
+   * none: whatever asks the log for what was changed for a batch, by what a commit says
+   * (`tableChangeOf`), never takes it for one of those.
+   */
+  def compaction(run: RunId, source: SourceId, sequence: TxnAppId): String =
+    said(run, source, sequence, None, Seq(changed(TableChange.Compaction)))
+
+  /**
+   * Whether a commit says that it is a compaction of `run`, as the engine writes it. It is asked
+   * of the commits that a run made under its own lease, to find its own among them.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def isCompactionOf(text: String, run: RunId): Boolean =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).exists { said =>
+      said.get[String]("run_id").toOption.contains(run.toString) &&
+      said.get[String]("table_change").toOption.contains(TableChange.Compaction.name)
+    }
+
   /** What a commit of the engine says, whatever it is: these names, in this order. */
   private def said(
       run: RunId,

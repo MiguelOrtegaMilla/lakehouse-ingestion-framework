@@ -449,7 +449,8 @@ final class LeasedRun private (
    *   stays `RUNNING` and its lease expires: the next run of the source takes it over
    * @throws java.lang.IllegalStateException if it is to end as succeeded with a batch of its
    *   sequence planned and not committed: the only way past a batch is `commit`. Nothing was
-   *   changed, and the lease is no longer renewed
+   *   changed, and the lease is no longer renewed. Not for a compaction, which holds the lease
+   *   of its table and not that of the sequence: the batch is of a run of its source
    * @throws java.lang.Exception a failure that may pass, once a run that succeeds could not
    *   learn within its budget whether the transaction was committed
    */
@@ -467,7 +468,10 @@ final class LeasedRun private (
       // takes the lease over locks the lease and then ends this run; this one, ending itself
       // first and giving the lease up after, would wait for it while it waits for this.
       val held = Leases.holds(connection, start.leaseKey, start.id, epoch)
-      if (held && end.status == RunStatus.Succeeded)
+      // A compaction holds the lease of its table, and not that of the sequence that it is seen
+      // beside (ADR-0031 §1): a batch that a run of its source has planned there is that run's
+      // to commit, and is in the way of no compaction.
+      if (held && end.status == RunStatus.Succeeded && start.compacts.isEmpty)
         Batches.planned(connection, start.txnAppId).foreach { batch =>
           throw new IllegalStateException(
             s"the run ${start.id} cannot end as succeeded: the batch ${batch.id} is planned and " +

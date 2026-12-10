@@ -228,6 +228,39 @@ final class CommitMetadataSpec
     ) shouldBe Some(TableChange.StagingEmptied)
   }
 
+  test("the commit of a compaction says its run and that it is one, and is of no batch") {
+    // ADR-0031 §1: of the source that asked for it and of the regular sequence of that source
+    // in its layer, beside whose runs it is seen.
+    val sequence = TxnAppId.of(source, Layer.Silver)
+    val said = CommitMetadata.compaction(run, source, sequence)
+    said shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/silver","table_change":"compaction"}"""
+    TableChange.Compaction.name shouldBe "compaction"
+    TableChange.parse("compaction") shouldBe Right(TableChange.Compaction)
+    CommitMetadata.runOf(said) shouldBe Some(run)
+
+    // It is found by its run, among the commits that its run made.
+    CommitMetadata.isCompactionOf(said, run) shouldBe true
+    CommitMetadata.isCompactionOf(said, RunId.generate()) shouldBe false
+    // Not the commit of the rows of a batch of that run, nor one that changes its table for
+    // it, nor what no line of the engine says.
+    CommitMetadata.isCompactionOf(CommitMetadata(run, source, batch).text, run) shouldBe false
+    CommitMetadata.isCompactionOf(
+      CommitMetadata(run, source, batch, tableChange = Some(TableChange.ChangeData)).text,
+      run
+    ) shouldBe false
+    CommitMetadata.isCompactionOf("the notes of an operator", run) shouldBe false
+
+    // And no batch takes it for a commit that changed its table for it, whatever its number:
+    // a compaction that commits in the middle of a batch of its source is none of that batch's.
+    Seq(1L, 42L).foreach { seq =>
+      CommitMetadata.tableChangeOf(said, BatchId(sequence, BatchSeq.of(seq).value)) shouldBe None
+    }
+    CommitMetadata.planOf(said) shouldBe None
+    CommitMetadata.sourceClockOf(said) shouldBe None
+  }
+
   test("a commit that changes nothing says nothing of a schema") {
     CommitMetadata(run, source, batch, SchemaChange.Unchanged).text should not include "schema"
     SchemaChange.Unchanged.isEmpty shouldBe true

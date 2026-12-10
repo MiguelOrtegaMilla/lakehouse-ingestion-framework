@@ -128,6 +128,8 @@ import org.slf4j.LoggerFactory
  *   does to the rows that it is given
  * @param warnings where a write says, beside the log of its run, what whoever started the run
  *   is to look at in its table: a table that asks to be compacted after each write (ADR-0033 §4)
+ * @param ofQuarantines whether the tables written to are quarantines, which the command that
+ *   compacts a table is told of (ADR-0033 §5): what a warning of one names the command with
  */
 final class BatchWrite(
     lake: Lake,
@@ -135,7 +137,8 @@ final class BatchWrite(
     context: CommitContext,
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
-    warnings: TableWarnings = TableWarnings.InTheLogAlone
+    warnings: TableWarnings = TableWarnings.InTheLogAlone,
+    ofQuarantines: Boolean = false
 ) {
   import BatchWrite._
 
@@ -336,8 +339,11 @@ final class BatchWrite(
       val asks = s"the table at ${table.uri} asks to be compacted after each write to it " +
         s"(${TableShape.AutoCompactProperty}), and the engine does not"
       val instead = "Delta would compact the table at almost every run, in the time of its " +
-        "batch. What puts the files of a table together is the command compact, for a source " +
-        "that writes it and its layer (compact --source <id> --layer <layer>)"
+        "batch. What puts the files of a table together is the command compact, for " +
+        (if (ofQuarantines)
+           "the source that the quarantine is of and its layer (compact --source <id> " +
+             "--layer <layer> --quarantine)"
+         else "a source that writes it and its layer (compact --source <id> --layer <layer>)")
       log.warn(
         s"$asks: the run ${batch.run} writes ${batch.id} to it and compacts nothing, as " +
           s"every run does. $instead"
