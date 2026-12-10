@@ -432,6 +432,26 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "compaction among them, fails no write whose commit is written, as its batch is in its " +
         "table"
     )
+    // Off in every session of the engine, whatever a table says of it.
+    settings("spark.databricks.delta.autoCompact.enabled") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.autoCompact.enabled is set by the engine: " +
+        "no run compacts a table after it writes to it, whatever the table says, as Delta " +
+        "would compact it at almost every run, in the time of its batch. The command compact " +
+        "puts the files of a table together (ADR-0031)"
+    )
+    // On in every session of the engine, as by default; and under another case, as every key.
+    Seq(
+      "spark.databricks.delta.retentionDurationCheck.enabled",
+      "spark.databricks.delta.RetentionDurationCheck.enabled"
+    ).foreach { key =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine: a VACUUM that keeps the files of " +
+            "a table for less than the table says deletes those of a write that has not " +
+            "committed, and those of a version that a batch of Silver reads (ADR-0031)"
+        )
+      )
+    }
     settings("spark.sql.session.timeZone") shouldBe Seq(
       s"$File: spark.settings.spark.sql.session.timeZone is set by the engine: every session " +
         "of a run is in UTC, as its JVM is, so that a time means the same to the engine, to " +

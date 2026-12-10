@@ -1335,6 +1335,10 @@ final class MainSpec
     engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
+    // No compaction by Delta after a write, whatever a table says, and no VACUUM that keeps the
+    // files of a table for less than the table says (ADR-0031 §3, §4).
+    engine("spark.databricks.delta.autoCompact.enabled") shouldBe "false"
+    engine("spark.databricks.delta.retentionDurationCheck.enabled") shouldBe "true"
     // What a value of Silver is typed in: as Spark has both by default.
     engine("spark.sql.legacy.timeParserPolicy") shouldBe "CORRECTED"
     engine("spark.sql.timestampType") shouldBe "TIMESTAMP_LTZ"

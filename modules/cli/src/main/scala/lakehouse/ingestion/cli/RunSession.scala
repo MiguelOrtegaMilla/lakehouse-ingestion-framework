@@ -29,6 +29,9 @@ import org.apache.spark.sql.delta.DeltaLog
  *    (`Profile.EngineSpark.RddCompress`);
  *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
  *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`);
+ *  - no compaction by Delta after a write, whatever the table says, and no `VACUUM` that keeps
+ *    the files of a table for less than the table says (`Profile.EngineSpark.AutoCompact`,
+ *    `RetentionCheck`; ADR-0031 §3, §4);
  *  - `PostgresLogStore` for the scheme of the lake, so that every commit to a table of the lake
  *    is coordinated (ADR-0004);
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
@@ -110,6 +113,8 @@ object RunSession {
       Profile.EngineSpark.FilesInChecksum -> "false",
       Profile.EngineSpark.RddCompress -> "true",
       Profile.EngineSpark.VacuumLogged -> "true",
+      Profile.EngineSpark.AutoCompact -> "false",
+      Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>
       s"spark.hadoop.$key" -> value

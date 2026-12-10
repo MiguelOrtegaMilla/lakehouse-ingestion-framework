@@ -127,7 +127,8 @@ jobs:
       # seventh has as well the copies that a run keeps of what it reads, lost with an executor
       # and let go once the attempt at a batch is over (P11.7), which the eighth, at 878 seconds,
       # would have had. The first takes Delta on the LogStore, which the eighth had, at 1,084
-      # seconds on a runner, and which the facts of P11.8 add a compaction to.
+      # seconds on a runner, and which the facts of P11.8 add a compaction to. The fifth takes
+      # the table that asks to be compacted after a write, which no run does (P11.8).
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -177,6 +178,7 @@ jobs:
         lakehouse.ingestion.it.bronze.BronzeWriterSpec
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.silver.SilverRebuildSpec
+        lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
