@@ -12,6 +12,7 @@ import lakehouse.ingestion.engine.bronze.BronzeWriter
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.engine.connector.{
   BoundSource,
+  KeptRows,
   KeyReader,
   PlanContext,
   Planned,

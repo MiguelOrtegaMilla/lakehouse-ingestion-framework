@@ -1,6 +1,6 @@
-package lakehouse.ingestion.it.silver
+package lakehouse.ingestion.it.connector
 
-import lakehouse.ingestion.engine.silver.KeptRows
+import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.it.ingestion.IngestionSuite
 import org.apache.spark.sql.DataFrame
 import org.scalatest.funsuite.AnyFunSuite

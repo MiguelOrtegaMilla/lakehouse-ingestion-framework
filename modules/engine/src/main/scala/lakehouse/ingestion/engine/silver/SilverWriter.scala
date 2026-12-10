@@ -7,6 +7,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
+import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext

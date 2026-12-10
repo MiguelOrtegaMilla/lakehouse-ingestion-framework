@@ -1,4 +1,4 @@
-package lakehouse.ingestion.engine.silver
+package lakehouse.ingestion.engine.connector
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
@@ -6,9 +6,11 @@ import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.storage.StorageLevel
 
 /**
- * The rows of a batch that a run keeps on its disks while it writes them
- * (`SilverPlan.Keeps.Local`): made once, by Spark, apart from what they were read of
- * (`Dataset.localCheckpoint`, on disk alone), and let go by hand once they are written.
+ * The rows of a batch that a run keeps on its disks while it writes them, as a batch of Silver
+ * whose plan says so does: made once, by Spark, apart from what they were read of
+ * (`Dataset.localCheckpoint`, on disk alone), and let go by hand once they are written. It is
+ * with the contract of the connectors, so that what reads a source, of any kind, keeps its rows
+ * by it.
  *
  * '''Why by hand.''' Spark lets go of such a copy when nothing refers to it any more and the
  * driver happens to collect it, which a run that goes on to the next batch does not wait for: a
