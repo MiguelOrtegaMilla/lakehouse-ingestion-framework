@@ -40,13 +40,26 @@ object CapturedLogs {
 
   /**
    * What every logger whose name starts with `prefix` logs at `level` and above while `body`
-   * runs, whatever the configuration of the tests lets through; the level is put back after.
+   * runs, whatever the configuration of the tests lets through. The configuration is put back
+   * as it was found: a prefix that had a logger of its own has its own level again, and one that
+   * had none has none, so that it follows its parents again. (A level put back as the prefix had
+   * it would leave it a logger of its own at that level, which hearing every logger, at any
+   * level, would not reach for the rest of the JVM.)
    */
   def under[T](prefix: String, level: Level)(body: => T): (T, Seq[Logged]) = {
-    val before = LogManager.getLogger(prefix).getLevel
+    val context = LogManager.getContext(false).asInstanceOf[LoggerContext]
+    val configuration = context.getConfiguration
+    val own = Option(configuration.getLoggers.get(prefix))
+    val before = own.map(_.getExplicitLevel)
     Configurator.setLevel(prefix, level)
     try capture(_.startsWith(prefix))(body)
-    finally Configurator.setLevel(prefix, before)
+    finally {
+      own match {
+        case Some(logger) => logger.setLevel(before.orNull)
+        case None => configuration.removeLogger(prefix)
+      }
+      context.updateLoggers()
+    }
   }
 
   /**
@@ -61,14 +74,18 @@ object CapturedLogs {
   /**
    * Hears every logger at `level` and above while `body` runs, whatever the configuration of
    * the tests lets through, and keeps the lines that `keep` says, by all that a line says: its
-   * message, and each message of what it was logged with. The lines are not all kept: at a low
-   * level they are very many. Nor are they printed: the appenders of the configuration hear
-   * nothing meanwhile, and both they and the level are put back after.
+   * message, and each message of what it was logged with. Each logger of the configuration is
+   * set to `level`, the root and those that it gives a level of their own, which do not follow
+   * the root's. The lines are not all kept: at a low level they are very many. Nor are they
+   * printed: the appenders of the root hear nothing meanwhile, and both they and the level of
+   * each logger are put back after.
    */
   def everything[T](level: Level)(keep: String => Boolean)(body: => T): (T, Heard) = {
     val context = LogManager.getContext(false).asInstanceOf[LoggerContext]
-    val root = context.getConfiguration.getRootLogger
-    val before = root.getLevel
+    val configuration = context.getConfiguration
+    val root = configuration.getRootLogger
+    val levels = (configuration.getLoggers.asScala.values.toVector :+ root).distinct
+      .map(logger => logger -> logger.getExplicitLevel)
     val theirs = root.getAppenders.asScala.values.toVector
     val events = new java.util.concurrent.atomic.AtomicLong
     val loggers = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
@@ -99,14 +116,14 @@ object CapturedLogs {
     appender.start()
     theirs.foreach(their => root.removeAppender(their.getName))
     root.addAppender(appender, null, null)
-    root.setLevel(level)
+    levels.foreach { case (logger, _) => logger.setLevel(level) }
     context.updateLoggers()
     val result =
       try body
       finally {
         root.removeAppender(appender.getName)
         theirs.foreach(root.addAppender(_, null, null))
-        root.setLevel(before)
+        levels.foreach { case (logger, before) => logger.setLevel(before) }
         context.updateLoggers()
         appender.stop()
       }
