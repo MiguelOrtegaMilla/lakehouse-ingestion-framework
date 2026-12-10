@@ -2,7 +2,7 @@ package lakehouse.ingestion.core.control
 
 import java.time.Instant
 
-import lakehouse.ingestion.core.config.SourceId
+import lakehouse.ingestion.core.config.{RelativePath, SourceId}
 import org.scalatest.{EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -109,6 +109,68 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
     an[IllegalArgumentException] should be thrownBy reconciling(backfill = Some(history))
   }
 
+  test("a compaction is a run of its source and layer that holds the lease of its table") {
+    val orders = SourceId.parse("sales.orders").value
+    def table(name: String): CompactedTable =
+      CompactedTable(
+        RelativePath.stored(name).value,
+        LeaseKey.compaction(s"file:/srv/lake/$name").value
+      )
+    val ofSilver = table("silver/sales/orders")
+    def compacting(
+        compacts: Option[CompactedTable],
+        kind: RunKind = RunKind.Compact,
+        layer: Layer = Layer.Silver,
+        request: Option[OperatorRequest] = None,
+        backfill: Option[BackfillId] = None
+    ) =
+      RunStart(
+        RunId.generate(),
+        orders,
+        layer,
+        kind,
+        InstanceId.of("host", 1, started),
+        "0.1.0",
+        "0" * 64,
+        request,
+        backfill,
+        compacts
+      )
+
+    // ADR-0031 §1: under the lease of the compaction of its table, so that one runs at a time,
+    // whichever source of the table asked for it; and of the regular sequence of its source,
+    // beside whose runs it is seen, though it plans no batch of it.
+    val start = compacting(Some(ofSilver))
+    start.leaseKey.value shouldBe "compaction:file:/srv/lake/silver/sales/orders"
+    start.txnAppId.value shouldBe "sales.orders/silver"
+    start.leaseKey should not be LeaseKey.of(orders, Layer.Silver)
+    // Of Bronze as of Silver, and of the quarantine of the source in either (ADR-0033 §5):
+    // another table, and so another lease.
+    val quarantine =
+      compacting(Some(table("_quarantine/bronze/sales.orders")), layer = Layer.Bronze)
+    quarantine.leaseKey.value shouldBe "compaction:file:/srv/lake/_quarantine/bronze/sales.orders"
+    quarantine.txnAppId.value shouldBe "sales.orders/bronze"
+
+    // It says its table, and no other run says one.
+    val none = the[IllegalArgumentException] thrownBy compacting(None)
+    none.getMessage shouldBe "requirement failed: a run of the kind compact says the table " +
+      "that it compacts exactly when it is a compaction"
+    an[IllegalArgumentException] should be thrownBy
+      compacting(Some(ofSilver), kind = RunKind.Regular)
+    // It is no action of an operator, and it is of no backfill.
+    an[IllegalArgumentException] should be thrownBy compacting(
+      Some(ofSilver),
+      request = Some(asked)
+    )
+    an[IllegalArgumentException] should be thrownBy
+      compacting(Some(ofSilver), backfill = Some(history))
+    // And its lease is that of a compaction: that of a sequence is its runs'.
+    val ofASequence = the[IllegalArgumentException] thrownBy
+      CompactedTable(ofSilver.name, LeaseKey.of(orders, Layer.Silver))
+    ofASequence.getMessage shouldBe "requirement failed: a compaction runs under the lease of " +
+      "the compaction of its table, and sales.orders/silver is that of a sequence"
+  }
+
   test("a run of a backfill takes the lease and the sequence of its backfill") {
     val chunk = starting(RunKind.Backfill, Some(asked), Some(history))
     chunk.backfill shouldBe Some(history)
@@ -179,6 +241,35 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
     Seq(RunEnd.Succeeded().status, RunEnd.Failed(FailureClass.Data, "").status).foreach { status =>
       RunStatus.mayBecome(RunStatus.Running, status) shouldBe true
     }
+  }
+
+  test("a compaction says what it did when it ends, and its commit where it made one") {
+    val commit = Compaction.Commit(
+      version = 12,
+      filesRemoved = 40,
+      bytesRemoved = 4000,
+      filesAdded = 1,
+      bytesAdded = 3900
+    )
+    val ended =
+      RunEnd.Succeeded(compaction =
+        Some(Compaction(whole = false, underLeases = false, Some(commit)))
+      )
+    ended.compaction.value.commit.value shouldBe commit
+    // One that lost every attempt says how it tried, and no commit.
+    RunEnd
+      .Failed(
+        FailureClass.Conflict,
+        "lost to a run of the source",
+        compaction = Some(Compaction(whole = true, underLeases = true, None))
+      )
+      .compaction
+      .value
+      .commit shouldBe None
+    // And a run that is no compaction says none.
+    RunEnd.Succeeded().compaction shouldBe None
+    RunEnd.Failed(FailureClass.Transient, "").compaction shouldBe None
+    an[IllegalArgumentException] should be thrownBy commit.copy(filesAdded = -1)
   }
 
   test("a count that nothing counted is missing, which is not zero") {

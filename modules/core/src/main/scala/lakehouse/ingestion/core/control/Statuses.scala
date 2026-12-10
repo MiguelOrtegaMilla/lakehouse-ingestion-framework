@@ -53,9 +53,10 @@ object RunStatus {
  * watermark or its files. The others are what an operator does to a source, each a run under
  * the lease of the sequence that it acts on, which says who asked for it and why: giving a
  * planned batch up, resetting the state of a source, reading the files of a committed batch
- * again, and reading a range of its watermark on a sequence of its own, a backfill. And one is
- * neither: a reconciliation of the deletes of a source, which whoever schedules the source runs
- * (ADR-0028 §8). The names are those of `run_kind` in the control plane.
+ * again, and reading a range of its watermark on a sequence of its own, a backfill. And two are
+ * neither, which whoever schedules the source runs: a reconciliation of the deletes of a source
+ * (ADR-0028 §8), and a compaction of a table that the source writes (ADR-0031 §1). The names are
+ * those of `run_kind` in the control plane.
  *
  * A kind acts on the regular sequence of its source, on that of a backfill of it, or on either:
  * a batch is given up in the sequence that it is planned in, and the state of a source, or its
@@ -140,7 +141,23 @@ object RunKind {
     override def of(layer: Layer): Boolean = layer == Layer.Silver
   }
 
-  val All: Seq[RunKind] = Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile)
+  /**
+   * A compaction (ADR-0031 §1, ADR-0033): it puts together the files of a table that its source
+   * writes in its layer, the table of the source or its quarantine. It is a run of the source
+   * and of the layer, beside those of their regular sequence, and it plans no batch, commits
+   * none and moves no state. What it holds the lease of is the table that it compacts, and not
+   * a sequence (`RunStart.compacts`). It is no action of an operator.
+   */
+  case object Compact
+      extends RunKind(
+        "compact",
+        operators = false,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = false
+      )
+
+  val All: Seq[RunKind] = Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact)
 
   /** The kinds that a batch may have: those of the runs that plan one. */
   val OfBatches: Seq[RunKind] = All.filter(_.plans)

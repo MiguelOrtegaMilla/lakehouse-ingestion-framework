@@ -25,7 +25,8 @@ final case class Profile(
     leases: Profile.Leases,
     spark: Profile.Spark,
     masks: Profile.Masks,
-    silver: Profile.Silver
+    silver: Profile.Silver,
+    compaction: Profile.Compaction
 )
 
 object Profile {
@@ -158,6 +159,47 @@ object Profile {
     val Default: Silver = Silver(stagingFromRows = 1000000L)
   }
 
+  /**
+   * How a compaction is coordinated with the runs that write what it compacts, which is of the
+   * place and not of a source (ADR-0031 §2, ADR-0033 §2). All of it is of a compaction of a table
+   * of Silver: one of Bronze, or of a quarantine, takes the lease of no writer.
+   *
+   * @param attemptsWithoutLease how many times a compaction that loses to a commit of what it
+   *   compacts is tried with no lease of its writers, before it takes their leases for one
+   *   attempt more. With 0 it takes them for its first
+   * @param leaseWait for how long it waits for those leases, from the first that it asks for,
+   *   before it gives up
+   * @param leaseHold for how long it holds them: how long it has to commit from the moment it
+   *   holds them all, before it is stopped. The longest that it pauses a source is the two,
+   *   one after the other
+   */
+  final case class Compaction(
+      attemptsWithoutLease: Int,
+      leaseWait: FiniteDuration,
+      leaseHold: FiniteDuration
+  )
+
+  object Compaction {
+
+    /**
+     * Three attempts with no lease: of the compactions that were measured beside a writer that
+     * did not stop, none lost more than one, and none of the five that had three attempts took
+     * a lease (ADR-0031 §2). Measured on one machine, with a local disk and two cores: on
+     * object storage a commit and a compaction take longer and meet more often, and the value
+     * for a deployment is measured there.
+     *
+     * Five minutes of wait and fifteen under the leases are judgments, and no measurement
+     * (ADR-0033 §2): long enough for a run in flight to end and for a partition to be written
+     * again, and short enough that a source is not kept from Silver for longer than whoever
+     * schedules it would notice.
+     */
+    val Default: Compaction =
+      Compaction(attemptsWithoutLease = 3, leaseWait = 5.minutes, leaseHold = 15.minutes)
+
+    /** No more attempts than this: each of them writes again what it compacts. */
+    val MaxAttemptsWithoutLease = 100
+  }
+
   final case class Leases(ttl: FiniteDuration)
 
   object Leases {
@@ -230,7 +272,20 @@ object Profile {
             )
           )
         )
-      )
+      ),
+      top.orElse("compaction", Compaction.Default)(_.obj { compaction =>
+        (
+          compaction.orElse("attempts_without_lease", Compaction.Default.attemptsWithoutLease)(
+            _.integer(0, Compaction.MaxAttemptsWithoutLease)
+          ),
+          compaction.orElse("lease_wait", Compaction.Default.leaseWait)(
+            _.duration(1.second, 1.day)
+          ),
+          compaction.orElse("lease_hold", Compaction.Default.leaseHold)(
+            _.duration(1.second, 1.day)
+          )
+        ).mapN(Compaction.apply)
+      })
     ).mapN(Profile.apply)
   }
 
@@ -583,7 +638,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark, _, _) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _, _, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

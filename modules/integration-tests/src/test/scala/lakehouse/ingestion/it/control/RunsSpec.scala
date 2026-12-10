@@ -4,6 +4,7 @@ import java.sql.SQLException
 
 import io.circe.{Json, JsonObject}
 
+import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{Application, Runs}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -138,6 +139,86 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
       true
 
     find(start.id).value.nothingPlanned shouldBe Some(saw)
+  }
+
+  /** A compaction of `table`, a table of the lake by its name, by a source of its own. */
+  private def compacting(table: String, layer: Layer): RunStart =
+    starting(source(newSourceId().value), layer).copy(
+      kind = RunKind.Compact,
+      compacts = Some(
+        CompactedTable(
+          RelativePath.stored(table).value,
+          LeaseKey.compaction(s"file:/srv/lake/$table").value
+        )
+      )
+    )
+
+  test("a compaction says its table and its lease when it starts, and what it did when it ends") {
+    val start = compacting("silver/sales/orders", Layer.Silver)
+    database.run(Runs.open(_, start, epoch(2)))
+
+    // ADR-0031 §1: a run of its source and layer, of their regular sequence, with no batch.
+    val opened = find(start.id).value
+    opened.start shouldBe start
+    opened.start.leaseKey.value shouldBe "compaction:file:/srv/lake/silver/sales/orders"
+    opened.txnAppId.value shouldBe s"${start.source}/silver"
+    opened.batch shouldBe None
+    opened.compaction shouldBe None
+
+    val did = Compaction(
+      whole = false,
+      underLeases = false,
+      commit = Some(Compaction.Commit(12, filesRemoved = 40, 4096, filesAdded = 1, 4000))
+    )
+    val counts = RunCounts(writeConflicts = Some(1))
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts, compaction = Some(did)))) shouldBe
+      true
+    val ended = find(start.id).value
+    ended.status shouldBe RunStatus.Succeeded
+    ended.compaction shouldBe Some(did)
+    // The conflicts that it lost and tried again are counted as those of every run.
+    ended.counts shouldBe counts
+  }
+
+  test("a compaction that made no commit says how it tried, and one with no table says nothing") {
+    // The quarantine of a source is a table that is compacted too (ADR-0033 §5).
+    val lost = compacting(s"_quarantine/bronze/${newSourceId()}", Layer.Bronze)
+    database.run(Runs.open(_, lost, epoch(1)))
+    val tried = Compaction(whole = true, underLeases = true, commit = None)
+    database.run(
+      Runs.end(
+        _,
+        lost.id,
+        RunEnd.Failed(
+          FailureClass.Conflict,
+          "it lost to a change of its table",
+          compaction = Some(tried)
+        )
+      )
+    ) shouldBe true
+    val failed = find(lost.id).value
+    failed.start shouldBe lost
+    failed.compaction shouldBe Some(tried)
+    failed.failure.value.failure shouldBe FailureClass.Conflict
+
+    // Nothing to put together: no commit, and it ended well.
+    val nothing = compacting("bronze/sales/orders", Layer.Bronze)
+    database.run(Runs.open(_, nothing, epoch(1)))
+    val found = Compaction(whole = true, underLeases = false, commit = None)
+    database.run(Runs.end(_, nothing.id, RunEnd.Succeeded(compaction = Some(found)))) shouldBe true
+    find(nothing.id).value.compaction shouldBe Some(found)
+
+    // A table that is not there yet: the run says none of it.
+    val noTable = compacting("bronze/sales/returns", Layer.Bronze)
+    database.run(Runs.open(_, noTable, epoch(1)))
+    database.run(Runs.end(_, noTable.id, RunEnd.Succeeded())) shouldBe true
+    find(noTable.id).value.compaction shouldBe None
+
+    // And one that found the lease of its table taken says which table it was for.
+    val skipped = compacting("silver/sales/orders", Layer.Silver)
+    database.run(Runs.skip(_, skipped))
+    find(skipped.id).value.start shouldBe skipped
+    find(skipped.id).value.status shouldBe RunStatus.SkippedLocked
   }
 
   test("a run of Bronze says neither: its rows are written or set apart") {
