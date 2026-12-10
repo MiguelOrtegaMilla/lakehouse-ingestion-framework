@@ -10,7 +10,7 @@ import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{Durations, Load, SecretResolver, Source, SourceId}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.BackfillRange
-import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
+import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.Backfills
 
@@ -62,15 +62,7 @@ object BackfillCommand {
       done = "read",
       waits = waits
     ) { ready =>
-      val service = new IngestionService(
-        ready.database,
-        RunCommand.connectors(ready.profile, secrets),
-        ready.spark,
-        ready.profile.lake.uri,
-        LeaseTiming(ready.profile.leases.ttl),
-        ready.profile.retries,
-        hooks = hooks
-      )
+      val service = RunCommand.serviceOf(ready, secrets, hooks, err)
       val backfill = s"the backfill ${request.id} of ${id.value}"
       // What the control plane has of the backfill, to say what it reads. A record that cannot
       // be read is not said: the next run, which needs the control plane too, says why.

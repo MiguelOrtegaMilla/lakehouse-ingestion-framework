@@ -4,8 +4,8 @@ import java.io.PrintStream
 import java.nio.file.Path
 
 import lakehouse.ingestion.core.config.{SecretResolver, SourceId}
-import lakehouse.ingestion.core.control.{BatchSeq, LeaseTiming, OperatorRequest}
-import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
+import lakehouse.ingestion.core.control.{BatchSeq, OperatorRequest}
+import lakehouse.ingestion.engine.FaultHooks
 
 /**
  * The command `reprocess`: an operator has the files of a committed batch of a source read
@@ -47,15 +47,7 @@ object ReprocessCommand {
       done = "read",
       waits = waits
     ) { ready =>
-      val service = new IngestionService(
-        ready.database,
-        RunCommand.connectors(ready.profile, secrets),
-        ready.spark,
-        ready.profile.lake.uri,
-        LeaseTiming(ready.profile.leases.ttl),
-        ready.profile.retries,
-        hooks = hooks
-      )
+      val service = RunCommand.serviceOf(ready, secrets, hooks, err)
       val outcome = service.reprocess(ready.source, ready.config, batch, request)
       val (stream, line) = RunCommand.report(ready.source.id, outcome)
       (if (stream == RunCommand.Stream.Out) out else err).println(line)

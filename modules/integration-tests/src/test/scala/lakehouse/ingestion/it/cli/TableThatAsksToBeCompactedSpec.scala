@@ -22,6 +22,7 @@ import org.apache.logging.log4j.Level
 import org.apache.spark.sql.SparkSession
 import org.scalatest.EitherValues
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.Matcher
 import org.scalatest.matchers.should.Matchers
 
 /**
@@ -30,7 +31,9 @@ import org.scalatest.matchers.should.Matchers
  * session of a run says that Delta compacts nothing after a write, and a session that says is
  * obeyed whatever its table says (`DeltaOptimizeContractSpec`). So the table is written as any
  * other, batch after batch, and its run says once that it asks for what the engine does not do,
- * and that the command `compact` is what puts its files together.
+ * and that the command `compact` is what puts its files together: in its log, as a warning of
+ * the run, and on the error output of its command, as what its configuration is warned of is
+ * said, once for an invocation however many runs it makes (ADR-0033 §4).
  *
  * The commands are in this JVM, through `Main.run`, each with the session that it opens for
  * itself; what they left is read from the logs of their tables on disk. The property is set by
@@ -102,22 +105,36 @@ final class TableThatAsksToBeCompactedSpec
     }
   }
 
-  /** One run of a source into a layer, and what it warned of a table that asks to be compacted. */
-  private def run(of: Source, layer: String): Seq[CapturedLogs.Logged] = {
+  /**
+   * One invocation of `run` on a source into a layer, and what it warned of a table that asks
+   * to be compacted.
+   */
+  private def run(of: Source, layer: String): Told = {
     val (ran, logged) = CapturedLogs.under("lakehouse.ingestion", Level.WARN) {
       command(Map.empty)(arguments(of) ++ Seq("--layer", layer): _*)
     }
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    logged.filter(_.message.contains("asks to be compacted"))
+    Told(
+      logged.filter(_.message.contains("asks to be compacted")),
+      ran.errors.filter(_.contains("asks to be compacted"))
+    )
   }
+
+  /** The table, what asks, that the engine does not, and what does: what every warning says. */
+  private def sayIt(table: Path): Matcher[String] =
+    include("asks to be compacted after each write to it") and
+      include(table.getFileName.toString) and
+      include(Property) and
+      include("the engine does not") and
+      include("compact --source <id> --layer <layer>")
 
   test("a run compacts no table after it writes to it, one that asks for it among them") {
     val of = intoBothLayers()
     val (bronze, silver) = (tableOf(of, "bronze"), tableOf(of, "silver"))
     drop(of, "f1.csv", "id,name\n1,a\n")
     // The tables are made, and say nothing of it: no run is told anything.
-    run(of, "bronze") shouldBe empty
-    run(of, "silver") shouldBe empty
+    run(of, "bronze") shouldBe Told(Nil, Nil)
+    run(of, "silver") shouldBe Told(Nil, Nil)
     asAnOperator(
       Seq(bronze, silver).map(table =>
         s"ALTER TABLE delta.`${table.toUri}` SET TBLPROPERTIES ('$Property' = 'true')"
@@ -139,28 +156,57 @@ final class TableThatAsksToBeCompactedSpec
 
     // And each run said so once, of its table: what asks, that the engine does not, and what does.
     told.foreach { case (ofBronze, ofSilver) =>
-      Seq(ofBronze -> bronze, ofSilver -> silver).foreach { case (lines, table) =>
-        withClue(s"$table: ${lines.map(_.message)}: ") {
-          lines should have size 1
-          val line = lines.head
+      Seq(ofBronze -> bronze, ofSilver -> silver).foreach { case (said, table) =>
+        withClue(s"$table: ${said.logged.map(_.message)}: ") {
+          said.logged should have size 1
+          val line = said.logged.head
           line.level shouldBe Level.WARN
-          line.message should (
-            include("asks to be compacted after each write to it") and
-              include(table.getFileName.toString) and
-              include(Property) and
-              include("the engine does not") and
-              include("compact --source <id> --layer <layer>")
-          )
+          line.message should sayIt(table)
           // It is of its run, as every line of one is.
           line.context.get(LogContext.Source) shouldBe Some(of.id.value)
           line.context.get(LogContext.Run) should not be empty
         }
+        // And to whoever started it, on the error output of the command, as a warning.
+        withClue(s"$table: ${said.onTheErrorOutput}: ") {
+          said.onTheErrorOutput should have size 1
+          said.onTheErrorOutput.head should (startWith("warning: the table at ") and sayIt(table))
+        }
       }
+    }
+  }
+
+  test("an invocation that makes several runs warns of its table once, and each run in its log") {
+    val id = newSourceId()
+    val of = files.fileSource(id, options = ", max_files_per_batch: 1")
+    val bronze = tableOf(of, "bronze")
+    drop(of, "f1.csv", "id\n1\n")
+    run(of, "bronze") shouldBe Told(Nil, Nil)
+    asAnOperator(s"ALTER TABLE delta.`${bronze.toUri}` SET TBLPROPERTIES ('$Property' = 'true')")
+    val made = operationsOf(bronze)
+    (2 to 4).foreach(n => drop(of, s"f$n.csv", s"id\n$n\n"))
+
+    // One invocation, a run for each file.
+    val said = run(of, "bronze")
+
+    operationsOf(bronze).drop(made.size) shouldBe Seq.fill(3)("WRITE")
+    said.logged.map(_.context.get(LogContext.Run)).distinct should have size 3
+    said.logged.foreach(_.message should sayIt(bronze))
+    withClue(s"${said.onTheErrorOutput}: ") {
+      said.onTheErrorOutput should have size 1
+      said.onTheErrorOutput.head should (startWith("warning: the table at ") and sayIt(bronze))
     }
   }
 }
 
 object TableThatAsksToBeCompactedSpec {
+
+  /**
+   * What an invocation warned of a table that asks to be compacted.
+   *
+   * @param logged the lines of its log, each of a run
+   * @param onTheErrorOutput the lines of its error output
+   */
+  final private case class Told(logged: Seq[CapturedLogs.Logged], onTheErrorOutput: Seq[String])
 
   /** The property of a table that asks Delta to compact it after each write to it. */
   private val Property = "delta.autoOptimize.autoCompact"

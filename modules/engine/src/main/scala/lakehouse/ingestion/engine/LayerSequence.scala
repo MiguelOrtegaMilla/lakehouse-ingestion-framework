@@ -7,7 +7,7 @@ import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, Source, Tab
 import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableWarnings}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
@@ -177,6 +177,7 @@ object LayerSequence {
    *   is held to as its sequence says
    * @param given what a test does to the rows that the write is given, after they were counted
    *   (`FaultHooks.given`): nothing, outside tests
+   * @param warnings where a write says what whoever started the run is to look at in its table
    */
   /**
    * The run that a sequence is run by, for what it does of its own beside its batches.
@@ -204,7 +205,8 @@ object LayerSequence {
       commits: CommitContext,
       afterShape: () => Unit,
       counted: Counted,
-      given: DataFrame => DataFrame
+      given: DataFrame => DataFrame,
+      warnings: TableWarnings
   )
 
   /** What a run counted of the rows of a batch that it gives to be written (ADR-0032 §3). */
@@ -234,7 +236,14 @@ object LayerSequence {
     override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
       Option
         .when(writesNoRows(rows.batch.plan)) {
-          new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held(rows))
+          new BronzeWriter(
+            rows.lake,
+            rows.tables,
+            rows.commits,
+            rows.afterShape,
+            held(rows),
+            rows.warnings
+          )
             .transactionAlone(
               rows.to,
               BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
@@ -284,7 +293,14 @@ object LayerSequence {
 
     // A writer for each write: what a test does after the shape of its rows is of its batch.
     override def write(rows: Rows): BatchWrite.Result =
-      new BronzeWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held(rows))
+      new BronzeWriter(
+        rows.lake,
+        rows.tables,
+        rows.commits,
+        rows.afterShape,
+        held(rows),
+        rows.warnings
+      )
         .write(
           rows.to,
           BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),

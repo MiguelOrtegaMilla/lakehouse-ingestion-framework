@@ -133,10 +133,16 @@ final class SilverSequence private (
     )
 
   private def writerHeldTo(rows: LayerSequence.Rows, held: BatchWrite.Held): SilverWriter =
-    new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held)
+    new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held, rows.warnings)
 
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
-    val writer = new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape)
+    val writer = new SilverWriter(
+      rows.lake,
+      rows.tables,
+      rows.commits,
+      rows.afterShape,
+      warnings = rows.warnings
+    )
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
