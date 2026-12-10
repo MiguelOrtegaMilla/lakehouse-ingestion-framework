@@ -5,6 +5,7 @@
 | **Status** | Accepted (P5.10, 2026-11-19) |
 | **Supersedes** | [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), its last two consequences: the known limit of a zombie that writes an abandoned batch, and the tombstone that was to close it in P5.10. The rest of ADR-0018 stands. |
 | **Amends** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md) §3.1, §3.2 and §3.7: the claim of a version has one more condition, and a commit context may hold its commits to it. [ADR-0005](0005-batch-wal-and-idempotent-writes.md) §4 and [ADR-0006](0006-source-leases-with-epoch-fencing.md), consequences: a run that lost its lease no longer commits data that Delta then has to ignore. It commits nothing. |
+| **Amended by** | [ADR-0033](0033-how-a-compaction-takes-the-leases-of-its-writers.md) (P11.8, 2026-12-10): a commit may be held to more than one epoch, each under its key: the last attempt of a compaction, to that of the lease of its table and to those of the leases of its writers. The entry of a commit names the epoch of the lease of its run, as before. The text below is as it was accepted. |
 | **Related** | [ADR-0010](0010-concurrent-write-conflict-handling.md), [ADR-0012](0012-module-structure.md), [ADR-0013](0013-application-security-baseline.md) |
 
 ## Context
