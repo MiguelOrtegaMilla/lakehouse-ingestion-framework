@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.JsonObject
 
-import lakehouse.ingestion.core.config.{SourceId, Unwritten}
+import lakehouse.ingestion.core.config.{RelativePath, SourceId, Unwritten}
 
 /**
  * Which process ran a run: `<host>:<pid>:<when the process started, in milliseconds>`.
@@ -92,6 +92,24 @@ object OperatorRequest {
 }
 
 /**
+ * The table that a compaction puts together (ADR-0031 §1, ADR-0033 §5): the table of its source
+ * in its layer, or the quarantine of the source there.
+ *
+ * @param name the table by the name that its source gives it, relative to the lake, as the
+ *   outputs of a batch name a table (`BatchOutput`). It is what a person reads, and what tells
+ *   the compaction of a quarantine from that of the table of its source
+ * @param lease the lease that the compaction runs under: that of the compaction of the table,
+ *   by the identity of the table (`LeaseKey.compaction`), and of no sequence
+ */
+final case class CompactedTable(name: RelativePath, lease: LeaseKey) {
+  require(
+    lease.ofACompaction,
+    s"a compaction runs under the lease of the compaction of its table, and $lease is that of " +
+      "a sequence"
+  )
+}
+
+/**
  * What is known of a run when it starts, and never changes: who runs, what, with which
  * configuration (discovery §13.2). The control plane lets none of it be written twice.
  *
@@ -100,6 +118,7 @@ object OperatorRequest {
  * @param request who asked for it and why: for an operator's action, and for no other run
  * @param backfill the backfill whose sequence it acts on; none, for the regular sequence of its
  *   source. Which a run may act on is its kind's to say (`RunKind.ofRegular`, `ofBackfills`)
+ * @param compacts the table that it compacts: for a compaction, and for no other run
  */
 final case class RunStart(
     id: RunId,
@@ -110,7 +129,8 @@ final case class RunStart(
     appVersion: String,
     configHash: String,
     request: Option[OperatorRequest] = None,
-    backfill: Option[BackfillId] = None
+    backfill: Option[BackfillId] = None,
+    compacts: Option[CompactedTable] = None
 ) {
   require(
     kind.operators == request.nonEmpty,
@@ -124,13 +144,63 @@ final case class RunStart(
 
   require(kind.of(layer), s"a run of the kind $kind does not act on a sequence of $layer")
 
-  /** The sequence that its batch belongs to: the regular one, or that of its backfill. */
+  require(
+    (kind == RunKind.Compact) == compacts.nonEmpty,
+    s"a run of the kind $kind says the table that it compacts exactly when it is a compaction"
+  )
+
+  /**
+   * The sequence that its batch belongs to: the regular one, or that of its backfill. A run
+   * that plans no batch is of a sequence all the same: the one that it acts on, or, for a
+   * compaction, the regular one of its source and layer, beside whose runs it is seen.
+   */
   def txnAppId: TxnAppId =
     backfill.fold(TxnAppId.of(source, layer))(TxnAppId.backfill(source, layer, _))
 
-  /** What it must hold the lease of: its sequence, by the same name. */
+  /**
+   * What it must hold the lease of: its sequence, by the same name. Or, for a compaction, the
+   * compaction of its table, so that one compaction of a table runs at a time, whichever of
+   * its sources asked for it (ADR-0031 §1).
+   */
   def leaseKey: LeaseKey =
-    backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _))
+    compacts.fold(
+      backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _))
+    )(_.lease)
+}
+
+/**
+ * What a compaction did, as its run says it when it ends (ADR-0031 §1). None of it is counted
+ * by the run: it is what the run asked for, and what its commit says.
+ *
+ * @param whole whether it compacted its table whole, or the partition of its source alone,
+ *   which it does where the table is partitioned by its source when the compaction reads it
+ * @param underLeases whether the attempt that ended it held the leases of what writes what it
+ *   compacted, which a compaction takes once it lost its attempts with none (ADR-0033)
+ * @param commit what its commit says; none where it made none: there was nothing to put
+ *   together, or it failed
+ */
+final case class Compaction(whole: Boolean, underLeases: Boolean, commit: Option[Compaction.Commit])
+
+object Compaction {
+
+  /**
+   * The commit of a compaction, as the log of its table has it: it takes files away and adds
+   * files, and no row.
+   *
+   * @param version the version of the table that it made
+   */
+  final case class Commit(
+      version: Long,
+      filesRemoved: Long,
+      bytesRemoved: Long,
+      filesAdded: Long,
+      bytesAdded: Long
+  ) {
+    require(
+      Seq(version, filesRemoved, bytesRemoved, filesAdded, bytesAdded).forall(_ >= 0),
+      s"the commit of a compaction counts nothing below zero: $this"
+    )
+  }
 }
 
 /**
@@ -172,6 +242,9 @@ object RunCounts {
 sealed trait RunEnd {
   def status: RunStatus
   def counts: RunCounts
+
+  /** What it compacted, and how: of a compaction that got as far as its table, and of no other. */
+  def compaction: Option[Compaction]
 }
 
 object RunEnd {
@@ -182,7 +255,8 @@ object RunEnd {
    */
   final case class Succeeded(
       counts: RunCounts = RunCounts.Nothing,
-      nothingPlanned: Option[JsonObject] = None
+      nothingPlanned: Option[JsonObject] = None,
+      compaction: Option[Compaction] = None
   ) extends RunEnd {
     override def status: RunStatus = RunStatus.Succeeded
   }
@@ -191,7 +265,8 @@ object RunEnd {
   final case class Failed(
       failure: FailureClass,
       message: String,
-      counts: RunCounts = RunCounts.Nothing
+      counts: RunCounts = RunCounts.Nothing,
+      compaction: Option[Compaction] = None
   ) extends RunEnd {
     override def status: RunStatus = RunStatus.Failed
   }
@@ -206,6 +281,7 @@ final case class RunFailure(failure: FailureClass, message: String)
  * @param epoch the epoch of the lease it took; none, if it was skipped
  * @param batch the batch it planned or recovered, once it has one
  * @param startedAt by the clock of the database, as every time of the control plane
+ * @param compaction what a compaction did, once it ended having got as far as its table
  */
 final case class RunRecord(
     start: RunStart,
@@ -217,5 +293,6 @@ final case class RunRecord(
     finishedAt: Option[Instant],
     counts: RunCounts,
     failure: Option[RunFailure],
-    nothingPlanned: Option[JsonObject] = None
+    nothingPlanned: Option[JsonObject] = None,
+    compaction: Option[Compaction] = None
 )

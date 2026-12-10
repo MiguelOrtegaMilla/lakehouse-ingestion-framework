@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.control
 import scala.concurrent.duration._
 import scala.util.Using
 
-import lakehouse.ingestion.core.config.Source
+import lakehouse.ingestion.core.config.{RelativePath, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{
   ControlDatabase,
@@ -167,6 +167,56 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
 
       (together.map(_.value) :+ silver).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
     } finally instances.foreach(_.close())
+  }
+
+  test(
+    "a compaction takes the lease of its table, whichever source asks, and that of no sequence"
+  ) {
+    // ADR-0031 §1: two sources of one table of Silver, and its compaction.
+    val (orders, returns) = (newSource(), newSource())
+    val table = CompactedTable(
+      RelativePath.parse(s"silver/${orders.id.value.replace('.', '/')}").value,
+      LeaseKey.compaction(s"file:/srv/lake/silver/${orders.id.value.replace('.', '/')}").value
+    )
+    def compact(of: Source): Either[LeasedRun.Skipped, LeasedRun] =
+      LeasedRun.open(
+        database,
+        starting(of, Layer.Silver).copy(kind = RunKind.Compact, compacts = Some(table)),
+        versionOf(of),
+        Long,
+        TakenAtItsWord
+      )
+    def held: Leases.Lease = database.run(Leases.find(_, table.lease)).value
+
+    val first = compact(orders).value
+    first.epoch shouldBe epoch(1)
+    held.key shouldBe table.lease
+    held.holder.value.run shouldBe first.start.id
+    val record = run(first.start.id)
+    record.start.kind shouldBe RunKind.Compact
+    record.start.compacts shouldBe Some(table)
+    record.txnAppId.value shouldBe s"${orders.id}/silver"
+
+    // One compaction of a table at a time: that of another of its sources is skipped, and says
+    // which table it was for.
+    val skipped = compact(returns).left.value
+    skipped.holder shouldBe first.start.id
+    run(skipped.start.id).status shouldBe RunStatus.SkippedLocked
+    run(skipped.start.id).start.compacts shouldBe Some(table)
+    // The runs of its sources into Silver are not kept out: the lease of a sequence is another.
+    database.run(Leases.find(_, LeaseKey.of(orders.id, Layer.Silver))) shouldBe None
+    val ingesting = open(orders, Layer.Silver).value
+    ingesting.epoch shouldBe epoch(1)
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+
+    // It ends with what it did, and gives the lease of the table up, for the next to take.
+    val did = Compaction(whole = true, underLeases = false, commit = None)
+    first.finish(RunEnd.Succeeded(compaction = Some(did))) shouldBe true
+    run(first.start.id).compaction shouldBe Some(did)
+    held shouldBe Leases.Lease(table.lease, 1L, None)
+    val next = compact(returns).value
+    next.epoch shouldBe epoch(2)
+    next.finish(RunEnd.Succeeded()) shouldBe true
   }
 
   test("a lease that is renewed outlives its time to live, for as long as its run works") {

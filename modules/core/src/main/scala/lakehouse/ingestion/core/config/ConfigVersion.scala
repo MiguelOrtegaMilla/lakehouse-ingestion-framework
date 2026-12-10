@@ -116,6 +116,16 @@ object ConfigVersion {
     // rows are: no change of it is one that what was ingested cannot follow.
     "silver" -> some(Option(profile.silver).filter(_ != Profile.Silver.Default))(silver =>
       Json.obj("staging" -> Json.obj("from_rows" -> Json.fromLong(silver.stagingFromRows)))
+    ),
+    // The same: said only where it is not the default. It says how a compaction waits for the
+    // runs that write what it compacts, and nothing of what any of them writes.
+    "compaction" -> some(Option(profile.compaction).filter(_ != Profile.Compaction.Default))(
+      compaction =>
+        Json.obj(
+          "attempts_without_lease" -> Json.fromInt(compaction.attemptsWithoutLease),
+          "lease_wait" -> duration(compaction.leaseWait),
+          "lease_hold" -> duration(compaction.leaseHold)
+        )
     )
   )
 

@@ -88,6 +88,37 @@ final class KeysSpec extends AnyFunSuite with Matchers with EitherValues {
     )
   }
 
+  test("the lease of a compaction is that of its table, by the key of the table, and no sequence") {
+    // ADR-0031 §1: one compaction of a table at a time, whichever of its sources asked for it.
+    val table = "file:/srv/lake/silver/sales/orders"
+    val key = LeaseKey.compaction(table).value
+    key.value shouldBe "compaction:file:/srv/lake/silver/sales/orders"
+    key.ofACompaction shouldBe true
+    LeaseKey.parse(key.value).value shouldBe key
+    // Another table is another lease, and so is the quarantine of a source beside its table.
+    LeaseKey.compaction("file:/srv/lake/_quarantine/silver/sales.orders").value should not be key
+    // A path is taken as the LogStore made it: with a space, or with what is no letter of ASCII.
+    LeaseKey.compaction("file:/srv/my lake/silver/pedidos_año").value.value shouldBe
+      "compaction:file:/srv/my lake/silver/pedidos_año"
+
+    // It is the lease of no sequence, and the name of none: no id of a source has a ':'.
+    LeaseKey.of(orders, Layer.Silver).ofACompaction shouldBe false
+    LeaseKey
+      .backfill(orders, Layer.Bronze, BackfillId.parse("history-2024").value)
+      .ofACompaction shouldBe false
+    TxnAppId.parse(key.value).isLeft shouldBe true
+
+    LeaseKey.compaction("").left.value shouldBe
+      "names no table: the lease of a compaction is that of its table"
+    LeaseKey.parse("compaction:").left.value should startWith("names no table")
+    LeaseKey.parse("compaction:  ").left.value should startWith("names no table")
+    // A key is read by a person, in a message and in the row of its lease.
+    LeaseKey.compaction("file:/srv/lake/silver\n/orders").left.value shouldBe
+      "names a table with U+000A LINE FEED (LF) at position 22: a key has no character that " +
+      "is not written"
+    LeaseKey.parse("compaction:file:/srv/lake/a\u202Eb").left.value should include("U+202E")
+  }
+
   // -----------------------------------------------------------------------------------------------
   // Backfills (ADR-0021 §5)
   // -----------------------------------------------------------------------------------------------
