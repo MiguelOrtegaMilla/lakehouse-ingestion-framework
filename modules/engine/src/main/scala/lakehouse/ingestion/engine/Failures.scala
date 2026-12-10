@@ -14,6 +14,7 @@ import io.delta.exceptions.{
   MetadataChangedException,
   ProtocolChangedException
 }
+import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.engine.control.DatabaseFailure
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{
@@ -52,7 +53,12 @@ import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, T
  *  3. the conflicts of Delta, as ADR-0010 §1 has them;
  *  4. an error of a database, by its SQLState (`DatabaseFailure`). The LogStore gives every
  *     failure of its own database as a failure of I/O around it, so one that a failure of I/O
- *     wraps is the coordination database's, and one that nothing wraps is the control plane's.
+ *     wraps is the coordination database's, and one that nothing wraps is the control plane's;
+ *  5. a copy of rows that Spark kept apart from what they were read of (`KeptRows`) and that a
+ *     read found no longer there. One that the run did not let go was lost with the executor
+ *     that had it, and passes: the batch is planned, and the attempt after reads its rows again
+ *     of what they were read of. One that the run let go before it read it is a mistake of the
+ *     application, which says so with its class (`ofACopy`).
  *
  * What none of these is has no class: a mistake of the application, or a failure that nothing
  * has shown the class of yet. It is not guessed: a class is added with the test that shows it.
@@ -75,7 +81,37 @@ object Failures {
       .orElse(causes.iterator.map(ofTheLogStore(_, error)).collectFirst { case Some(c) => c })
       .orElse(causes.iterator.map(ofDelta(_, error)).collectFirst { case Some(c) => c })
       .orElse(ofADatabase(causes, error))
+      .orElse(ofACopy(error))
   }
+
+  /**
+   * What a read of a copy of rows that Spark kept apart from what they were read of fails with,
+   * where the copy is no longer there (`KeptRows.gone`): transient, for a copy lost with the
+   * executor that had it; and a mistake of the application, for one that the run let go before
+   * it read it. None, for any other failure.
+   *
+   * It is asked before what the run kept is let go after the failure, where it is: a copy let go
+   * after a read of it failed is not one that was read after it was let go.
+   */
+  def ofACopy(error: Throwable): Option[RunFailedException] =
+    KeptRows.gone(error).map { copy =>
+      if (KeptRows.readAfterItWasLetGo(error))
+        RunFailedException.internal(
+          s"the run read a copy of rows that it had let go: Spark found no block ${copy.block} " +
+            "of it, a copy that the run kept apart from what its rows were read of and let go " +
+            "before this read. A mistake of the application: the batch stays planned, and a " +
+            "run of this release may meet it again",
+          error
+        )
+      else
+        RunFailedException.transient(
+          s"a copy of rows that the run kept on the disks of its executors, apart from what " +
+            s"they were read of, is no longer there, as when an executor that had it is gone: " +
+            s"Spark found no block ${copy.block} of it. The batch stays planned, and its rows " +
+            "are read again of what they were read of when it is run again",
+          error
+        )
+    }
 
   /**
    * What is said of a failure that nothing classified, where a person reads it: the audit trail

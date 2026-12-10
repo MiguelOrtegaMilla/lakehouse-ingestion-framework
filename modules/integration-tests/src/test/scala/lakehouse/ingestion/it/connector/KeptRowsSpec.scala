@@ -1,18 +1,23 @@
 package lakehouse.ingestion.it.connector
 
+import lakehouse.ingestion.core.control.FailureClass
+import lakehouse.ingestion.engine.Failures
 import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.it.ingestion.IngestionSuite
+import org.apache.spark.SparkEnv
 import org.apache.spark.sql.DataFrame
+import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 /**
  * The contract of Spark that the rows of a batch are kept on the disks of its run by, and let go
  * (`KeptRows`), on a session as the engine makes one: where a copy is, that letting it go
- * deletes it there and then, and what a read of a copy that is no longer there fails with, which
- * is what a batch whose executor is gone is told by.
+ * deletes it there and then, and what a read of a copy that is no longer there fails with: by
+ * the block that Spark did not find, of the RDD of the copy, which tells a copy that the run let
+ * go from one lost with the executor that had it.
  */
-final class KeptRowsSpec extends AnyFunSuite with Matchers with IngestionSuite {
+final class KeptRowsSpec extends AnyFunSuite with Matchers with OptionValues with IngestionSuite {
 
   /** What Spark keeps of rows, by the id of each: its size in memory and on disk. */
   private def kept(): Map[Int, (Long, Long)] =
@@ -42,18 +47,48 @@ final class KeptRowsSpec extends AnyFunSuite with Matchers with IngestionSuite {
     KeptRows.letGo(copy) shouldBe true
   }
 
-  test("a copy that is let go is deleted there and then, and a read of it fails as of one lost") {
+  test(
+    "a copy that is let go is deleted there and then, and a read of it fails as of one let go, " +
+      "a mistake of the application"
+  ) {
     val before = kept().keySet
     val copy = KeptRows.of(rows(1000))
-    (kept() -- before) should have size 1
+    val mine = kept().keySet -- before
+    mine should have size 1
 
     KeptRows.letGo(copy) shouldBe true
 
     (kept() -- before) shouldBe empty
     val failure = intercept[Exception](copy.count())
-    withClue(s"${failure.getClass.getName}: ${failure.getMessage}: ")(
+    withClue(s"${failure.getClass.getName}: ${failure.getMessage}: ") {
+      KeptRows.gone(failure).value.of shouldBe Some(mine.head)
+      KeptRows.readAfterItWasLetGo(failure) shouldBe true
+      KeptRows.lost(failure) shouldBe false
+      Failures.classify(failure).value.failure shouldBe FailureClass.Internal
+    }
+  }
+
+  test(
+    "a copy whose blocks are gone, as with the executor that had them, fails as of one lost, " +
+      "which passes"
+  ) {
+    val before = kept().keySet
+    val copy = KeptRows.of(rows(1000))
+    val mine = kept().keySet -- before
+    mine should have size 1
+
+    // As Spark sees an executor lost: its blocks are gone, and the rows are still said to be
+    // kept.
+    SparkEnv.get.blockManager.master.removeRdd(mine.head, blocking = true)
+
+    val failure = intercept[Exception](copy.count())
+    withClue(s"${failure.getClass.getName}: ${failure.getMessage}: ") {
+      KeptRows.gone(failure).value.of shouldBe Some(mine.head)
       KeptRows.lost(failure) shouldBe true
-    )
+      KeptRows.readAfterItWasLetGo(failure) shouldBe false
+      Failures.classify(failure).value.failure shouldBe FailureClass.Transient
+    }
+    KeptRows.letGo(copy) shouldBe true
   }
 
   test("rows that are no copy are let go of nothing, and no other failure is one of a lost copy") {
@@ -69,7 +104,8 @@ final class KeptRowsSpec extends AnyFunSuite with Matchers with IngestionSuite {
       new RuntimeException(
         "the job failed",
         new IllegalStateException(
-          "Checkpoint block rdd_7_0 not found! Either the executor that originally " +
+          // The block of no copy that was let go.
+          "Checkpoint block rdd_99999_0 not found! Either the executor that originally " +
             "checkpointed this partition is no longer alive, or the original RDD is unpersisted."
         )
       )

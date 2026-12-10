@@ -226,6 +226,31 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       FailureClass.Permanent
   }
 
+  test(
+    "a copy of rows that Spark kept and that a read finds no longer there, as with the executor " +
+      "that had it, passes, whatever it is wrapped in, and says which block is gone"
+  ) {
+    val gone = new SparkException(
+      "[CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND] Checkpoint block rdd_7_0 not found! Either the " +
+        "executor that originally checkpointed this partition is no longer alive, or the " +
+        "original RDD is unpersisted."
+    )
+    Seq(gone, inAJob(gone), new RuntimeException("the write failed", inAJob(gone))).foreach {
+      error =>
+        withClue(error.toString) {
+          val classed = Failures.classify(error).value
+          classed.failure shouldBe FailureClass.Transient
+          classed.getMessage should include("Spark found no block rdd_7_0 of it")
+          classed.getMessage should include("The batch stays planned")
+        }
+    }
+    // A copy whose block Spark names otherwise passes all the same.
+    classOf(new SparkException("Checkpoint block of a partition not found")) shouldBe
+      FailureClass.Transient
+    // And a failure that says its class keeps it.
+    classOf(RunFailedException.permanent("said", gone)) shouldBe FailureClass.Permanent
+  }
+
   test("what nothing knows has no class: a mistake, or a failure of I/O of its own") {
     Seq(
       new IllegalStateException("a mistake of the application"),
