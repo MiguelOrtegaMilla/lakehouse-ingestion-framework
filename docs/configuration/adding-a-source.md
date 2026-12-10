@@ -185,3 +185,7 @@ object RestConnector extends ConnectorKind {
 ```
 
 Its configuration says how it is written down to be stored and hashed, and which of its fields are where the rows come from, for the breaking changes (`ConnectorConfig.canonical`, `ConnectorConfig.origin`). The model of a source names no kind, and neither will the engine: the kinds are given to it where the application is put together. The connector itself, what reads the rows, is the engine's (discovery §12.2).
+
+A read that keeps its rows apart from the source, as the reader of files keeps what it reads on the disks of the executors (`KeptRows.of`), says how what it kept is let go (`ReadResult.Kept.letGo`): the engine asks it once the attempt at a batch is over, whether the batch was written or not, and a read that fails after it kept something lets it go before it says so (`KeptRows.letGoAfterItsReadFailed`). A read that keeps nothing says so with a function that does nothing, `letGo = () => ()`.
+
+*A change that is not compatible (P11.7):* `ReadResult.Kept` takes `letGo` with no default, and a connector written before it does not compile until it says how what it keeps is let go. A default that let go of nothing would leave a connector that keeps its rows to fill the local disks of a run that chains many batches, as the reader of files did, with nothing to say that it was forgotten; a connector that keeps nothing pays one line for it. The contract was changed while no connector but the framework's had it.
