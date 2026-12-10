@@ -620,7 +620,8 @@ object FailureClassesSpec {
       val apart = Option.when(batch > 1 && config.rejected > 0)(
         records(context.spark, batch, config.rejected)
       )
-      ReadResult.Kept(rows, apart)
+      // Nothing is kept apart from the source: there is nothing to let go.
+      ReadResult.Kept(rows, apart, letGo = () => ())
     }
 
     override def progress(source: Source, config: Widening, plan: Json): Progress =

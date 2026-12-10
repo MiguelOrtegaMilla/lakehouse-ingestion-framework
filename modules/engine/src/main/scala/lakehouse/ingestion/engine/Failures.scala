@@ -85,6 +85,16 @@ object Failures {
   }
 
   /**
+   * What a failure of an attempt at a batch is said as before the run lets go of what its read
+   * kept (`ReadResult.Kept.letGo`), which notes each copy as let go: as it is, but for a read of a
+   * copy that is no longer there that nothing gave a class, which is given its class now
+   * (`ofACopy`), while whether the run let the copy go is still what it was when the read failed.
+   */
+  def beforeLettingGo(error: Throwable): Throwable =
+    if (chain(error).exists(_.isInstanceOf[RunFailedException])) error
+    else ofACopy(error).getOrElse(error)
+
+  /**
    * What a read of a copy of rows that Spark kept apart from what they were read of fails with,
    * where the copy is no longer there (`KeptRows.gone`): transient, for a copy lost with the
    * executor that had it; and a mistake of the application, for one that the run let go before
@@ -93,7 +103,7 @@ object Failures {
    * It is asked before what the run kept is let go after the failure, where it is: a copy let go
    * after a read of it failed is not one that was read after it was let go.
    */
-  def ofACopy(error: Throwable): Option[RunFailedException] =
+  private def ofACopy(error: Throwable): Option[RunFailedException] =
     KeptRows.gone(error).map { copy =>
       if (KeptRows.readAfterItWasLetGo(error))
         RunFailedException.internal(

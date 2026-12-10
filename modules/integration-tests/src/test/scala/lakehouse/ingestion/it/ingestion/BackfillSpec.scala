@@ -682,7 +682,9 @@ object BackfillSpec {
         Some(
           Seq((Option.empty[String], Rejecting.recordOf(plan)))
             .toDF(EngineColumns.SourceFile, ReadResult.Record)
-        )
+        ),
+        // What it holds is in the driver, and Spark keeps nothing of it: nothing to let go.
+        letGo = () => ()
       )
     }
 

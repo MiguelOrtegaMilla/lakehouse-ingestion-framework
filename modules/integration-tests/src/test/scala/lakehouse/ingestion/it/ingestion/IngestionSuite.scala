@@ -10,6 +10,7 @@ import scala.concurrent.duration._
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{
+  ConnectorConfig,
   PathTableLocator,
   Profile,
   RelativePath,
@@ -19,7 +20,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.connector.ConnectorRegistry
+import lakehouse.ingestion.engine.connector.{ConnectorRegistry, SourceConnector}
 import lakehouse.ingestion.engine.control._
 import lakehouse.ingestion.engine.delta.DeltaTableTransactions
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
@@ -160,6 +161,23 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       timing,
       tries,
       Clock.fixed(at, ZoneOffset.UTC),
+      hooks
+    )
+
+  /** The service, as `service` puts it together, with a connector of a test's own. */
+  protected def serviceWith(
+      connector: SourceConnector[_ <: ConnectorConfig],
+      hooks: FaultHooks = FaultHooks.Off,
+      tries: Profile.Retries = retries
+  ): IngestionService =
+    new IngestionService(
+      database,
+      ConnectorRegistry(connector),
+      spark,
+      lakeRoot,
+      timing,
+      tries,
+      Clock.fixed(Now, ZoneOffset.UTC),
       hooks
     )
 

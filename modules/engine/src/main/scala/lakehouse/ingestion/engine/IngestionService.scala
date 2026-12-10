@@ -1164,7 +1164,7 @@ final class IngestionService(
         bytesRead = progress.bytes,
         rowsLate = sequence.lateOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
       )
-      // And what the run that wrote it kept of its rows, and did not get to let go.
+      // And what the run that wrote it kept of its rows in the lake, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
       val changed = tableChangesOf(batch, outputs)
 
@@ -1397,9 +1397,70 @@ final class IngestionService(
 
     /**
      * Writes what was read of a batch and is held apart from its source, its quarantine and
-     * then its data, and commits it.
+     * then its data, and commits it; and then lets go of what the read kept of it
+     * (`ReadResult.Kept.letGo`), however the attempt ended: after everything that reads the
+     * rows, the commit of the batch among it. An attempt that failed is said as it failed, and
+     * a read of a copy that is no longer there is told for what it is before anything is let go
+     * (`Failures.beforeLettingGo`). A fatal error of the JVM lets go of nothing.
      */
     private def finish(batch: PlannedBatch, progress: Progress, read: ReadResult.Kept): Outcome = {
+      val outcome =
+        try writeAndCommit(batch, progress, read)
+        catch {
+          case NonFatal(failed) =>
+            val said = Failures.beforeLettingGo(failed)
+            letGoOf(read, batch, failed = Some(said))
+            throw said
+        }
+      letGoOf(read, batch, failed = None)
+      outcome
+    }
+
+    /**
+     * Lets go of what the read of a batch kept apart from its source, once the attempt at the
+     * batch is over. A failure to let it go fails nothing (Spark lets go of what it keeps when
+     * the driver collects it): it is a warning after a batch that the attempt wrote and
+     * committed, and it is logged with the failure of an attempt that failed, which is what the
+     * run says.
+     *
+     * @param failed what the attempt failed with, if it did
+     */
+    private def letGoOf(
+        read: ReadResult.Kept,
+        batch: PlannedBatch,
+        failed: Option[Throwable]
+    ): Unit =
+      try read.letGo()
+      catch {
+        case NonFatal(cannot) =>
+          failed match {
+            case None =>
+              log.warn(
+                s"the attempt at ${batch.id} is over, and what its read kept of it apart from " +
+                  "its source could not be let go: Spark lets go of it when the driver " +
+                  "collects it. The batch is as the attempt left it",
+                cannot
+              )
+            case Some(attempt) =>
+              log.warn(
+                s"the attempt at ${batch.id} failed (${attempt.getClass.getName}), and what its " +
+                  "read kept of it apart from its source could not be let go after it: Spark " +
+                  "lets go of it when the driver collects it. What the attempt failed with is " +
+                  "what the run says",
+                cannot
+              )
+          }
+      }
+
+    /**
+     * Writes what was read of a batch and is held apart from its source, its quarantine and
+     * then its data, and commits it.
+     */
+    private def writeAndCommit(
+        batch: PlannedBatch,
+        progress: Progress,
+        read: ReadResult.Kept
+    ): Outcome = {
       val readAt = clock.instant()
       hooks.at(FaultPoint.AfterRead, batch)
 
@@ -1455,12 +1516,13 @@ final class IngestionService(
               )
             )
           else ofNoRows(batch, readAt, read)
-        // The rows are in their table: what the sequence kept of them while it wrote is let
-        // go, under the lease, before the batch is committed. A run that dies from here on
-        // leaves a batch that its table has, which is committed with nothing read. The lease
-        // is not asked for here: a sequence that deletes what it kept asks, and one that kept
-        // nothing leaves the batch to its commit, which a run whose count ran out still makes
-        // if the control plane has its lease as its own.
+        // The rows are in their table: what the sequence kept of them in the lake while it
+        // wrote is let go, under the lease, before the batch is committed (what the read kept
+        // apart from its source is let go once the attempt is over: `finish`). A run that dies
+        // from here on leaves a batch that its table has, which is committed with nothing
+        // read. The lease is not asked for here: a sequence that deletes what it kept asks,
+        // and one that kept nothing leaves the batch to its commit, which a run whose count ran
+        // out still makes if the control plane has its lease as its own.
         overItsRows(sequence.afterItsRows(asItsRun, batch))
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++

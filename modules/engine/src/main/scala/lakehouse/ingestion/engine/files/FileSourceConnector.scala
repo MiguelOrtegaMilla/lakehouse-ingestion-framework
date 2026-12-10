@@ -28,6 +28,7 @@ import lakehouse.ingestion.core.files.{FileHorizon, FilePlan, FilePlanner, Lande
 import lakehouse.ingestion.engine.bronze.{SchemaDecision, Shapes}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.{
+  KeptRows,
   PlanContext,
   Planned,
   Progress,
@@ -52,7 +53,6 @@ import org.apache.spark.sql.functions.{
 }
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.apache.spark.sql.{AnalysisException, DataFrame, DataFrameReader, SparkSession}
-import org.apache.spark.storage.StorageLevel
 import org.slf4j.LoggerFactory
 
 /**
@@ -277,6 +277,25 @@ final class FileSourceConnector(
       plan: Json,
       context: ReadContext
   ): ReadResult.Kept = {
+    // What the read keeps of the files, each copy: let go by the engine once the attempt at the
+    // batch is over, and here, where the read fails after it kept something.
+    val copies = new Copies
+    try readKept(source, config, plan, context, copies)
+    catch {
+      case NonFatal(failed) =>
+        copies.letGoAfterItsReadFailed()
+        throw failed
+    }
+  }
+
+  /** The read of a plan, with each copy that it keeps noted in `copies`. */
+  private def readKept(
+      source: Source,
+      config: FileConnectorConfig,
+      plan: Json,
+      context: ReadContext,
+      copies: Copies
+  ): ReadResult.Kept = {
     val files = planOf(source, config, plan)
     val as = readAsOf(source, config, files)
     val before = confirmed(config, "since it was planned")(landing.confirm(config, files))
@@ -285,7 +304,7 @@ final class FileSourceConnector(
       throw unreadable(config, before.refused.map { case (file, why) => file -> why.toString })
     val each = files.files.zip(before.paths)
     val read =
-      try readOf(context.spark, config, as, files.directory, each, source.schema.renames)
+      try readOf(context.spark, config, as, files.directory, each, source.schema.renames, copies)
       catch {
         // A file with a line too long cannot be read, unless it changed since it was planned.
         case long: LinesTooLong =>
@@ -322,20 +341,31 @@ final class FileSourceConnector(
             refused
           )
         case NonFatal(failed) =>
-          throw alone(config, as, files, before, each, failed, context, source.schema.renames)
+          throw alone(
+            config,
+            as,
+            files,
+            before,
+            each,
+            failed,
+            context,
+            source.schema.renames,
+            copies
+          )
       }
     afterRead()
     val cannot = notOfItsEncoding(config, as, files, before, each, context)
     if (cannot.nonEmpty) throw unreadableAs(config, as, cannot)
 
     if (as.format == FileConnectorConfig.Format.Parquet)
-      ReadResult.Kept(read.rows, unparsed = None, parts = read.parts)
+      ReadResult.Kept(read.rows, unparsed = None, letGo = () => copies.letGo(), parts = read.parts)
     else
       ReadResult.Kept(
         // The column that stood for the columns of a batch that has none goes with it. A
         // column of the source is kept, whatever it is named.
         rows = read.rows.filter(col(Unparsed).isNull).drop(Unparsed +: read.placeholder.toSeq: _*),
         unparsed = Some(unparsedOf(read)),
+        letGo = () => copies.letGo(),
         parts = read.parts
       )
   }
@@ -438,6 +468,7 @@ final class FileSourceConnector(
    * for JSON, its lines, which are read once and looked at before their fields are (`jsonOf`).
    *
    * @param each the files, each with where it is, as the look before the read found it
+   * @param copies where each copy that the read keeps is noted, to be let go
    * @return what was read, made from what was kept
    */
   private def readOf(
@@ -446,7 +477,8 @@ final class FileSourceConnector(
       as: ReadAs,
       directory: RelativePath,
       each: Vector[(LandedFile, Path)],
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      copies: Copies
   ): Reading = {
     val paths = each.map(_._2)
     paths.map(_.toString).find(_.exists(Globbed.contains(_))).foreach { _ =>
@@ -462,8 +494,8 @@ final class FileSourceConnector(
       val locations = paths.map(path => s"file:$path")
       linesWithin(spark, each, locations)
       val inOrder = each.map { case (file, _) => s"${directory.value}/${file.name.value}" }
-      jsonOf(spark, locations, sourceFileOf, inOrder, renames)
-    } else readable(spark, config, as, paths, sourceFileOf, renames)
+      jsonOf(spark, locations, sourceFileOf, inOrder, renames, copies)
+    } else readable(spark, config, as, paths, sourceFileOf, renames, copies)
   }
 
   /**
@@ -486,8 +518,8 @@ final class FileSourceConnector(
   }
 
   /** The rows of a group of files of CSV or Parquet, read, and kept by Spark apart from them. */
-  private def kept(config: FileConnectorConfig, rows: DataFrame): DataFrame =
-    try rows.localCheckpoint(eager = true, storageLevel = StorageLevel.DISK_ONLY)
+  private def kept(config: FileConnectorConfig, rows: DataFrame, copies: Copies): DataFrame =
+    try copies.of(rows)
     catch {
       case e: Exception if otherHeader(e) =>
         throw RunFailedException.permanent(
@@ -523,22 +555,24 @@ final class FileSourceConnector(
       locations: Seq[String],
       sourceFileOf: Map[String, String],
       inOrder: Vector[String],
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      copies: Copies
   ): Reading = {
     val text = everyFile(spark.read).text(locations: _*)
     val metadata = text.metadataColumn(FileMetadata)
-    val lines = text
-      .select(
-        col("value").as(Line),
-        ofItsFile(sourceFileOf)(metadata.getField("file_path")).as(SourceFile),
-        // Where a line is in its file: the split that has it, and its place among the rows of
-        // the task that reads the split, which has them in the order of the file.
-        metadata.getField("file_block_start").as(Block),
-        monotonically_increasing_id().as(Order)
-      )
-      .withColumn(Look, lookedAt(col(Line)))
-      .filter(col(s"$Look.kind") =!= Kind.Blank)
-      .localCheckpoint(eager = true, storageLevel = StorageLevel.DISK_ONLY)
+    val lines = copies.of(
+      text
+        .select(
+          col("value").as(Line),
+          ofItsFile(sourceFileOf)(metadata.getField("file_path")).as(SourceFile),
+          // Where a line is in its file: the split that has it, and its place among the rows of
+          // the task that reads the split, which has them in the order of the file.
+          metadata.getField("file_block_start").as(Block),
+          monotonically_increasing_id().as(Order)
+        )
+        .withColumn(Look, lookedAt(col(Line)))
+        .filter(col(s"$Look.kind") =!= Kind.Blank)
+    )
 
     val ofEachFile = fieldsOfJson(lines, inOrder)
     val spellings = ofEachFile.flatMap(_._2).distinct
@@ -768,7 +802,8 @@ final class FileSourceConnector(
       each: Vector[(LandedFile, Path)],
       failed: Throwable,
       context: ReadContext,
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      copies: Copies
   ): Throwable = {
     // Spark says that a file which it may not open does not exist: what is gone is known by a
     // look at the files, and not by what Spark raised.
@@ -777,7 +812,7 @@ final class FileSourceConnector(
       s"the batch of ${config.path} could not be read (${said(failed)}): each of its " +
         s"${Landing.files(each.size)} is read alone, to find those that cannot be read"
     )
-    val found = readAlone(config, as, files.directory, each, context, renames)
+    val found = readAlone(config, as, files.directory, each, context, renames, copies)
     confirmed(config, "while its files were read alone")(
       landing.confirmAgain(config, files, before)
     )
@@ -816,7 +851,8 @@ final class FileSourceConnector(
       directory: RelativePath,
       each: Vector[(LandedFile, Path)],
       context: ReadContext,
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      copies: Copies
   ): Vector[(LandedFile, Alone)] = {
     // What one read of a file alone found, at the read `n`: none, for a file to be read again.
     def once(file: LandedFile, path: Path, n: Int): Option[Alone] = {
@@ -824,7 +860,7 @@ final class FileSourceConnector(
       context.verify()
       beforeAlone(file.name.value, n)
       try {
-        readOf(context.spark, config, as, directory, Vector(file -> path), renames)
+        readOf(context.spark, config, as, directory, Vector(file -> path), renames, copies)
         Some(if (n == 1) Alone.Read else Alone.Passed(n - 1))
       } catch {
         // A value, or a line, too long is so at every read: the file cannot be read, from its
@@ -916,7 +952,8 @@ final class FileSourceConnector(
       as: ReadAs,
       paths: Vector[Path],
       sourceFileOf: Map[String, String],
-      renames: Map[String, SqlIdentifier]
+      renames: Map[String, SqlIdentifier],
+      copies: Copies
   ): Reading = {
     val locations = paths.map(path => s"file:$path")
     val text = as.format != FileConnectorConfig.Format.Parquet
@@ -949,7 +986,8 @@ final class FileSourceConnector(
       }
       val rows = kept(
         config,
-        group.read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*)
+        group.read.select(inTheirNames :+ ofItsFile(sourceFileOf)(file).as(SourceFile): _*),
+        copies
       )
       val toBronze = if (text) rows.filter(col(Unparsed).isNull) else rows
       // The part, with the types that its files have, under the names of the read.
@@ -1158,6 +1196,31 @@ final class FileSourceConnector(
 }
 
 object FileSourceConnector {
+
+  /**
+   * The copies that a read of a batch keeps of its files (`KeptRows`): those of the groups of
+   * files of CSV or of Parquet, the lines of JSON, and what each read of a file alone kept,
+   * where a read of a batch failed. Rows of the read need not be made of each: a group of
+   * Parquet with no record is joined to nothing. A copy that Spark failed to make, in the middle
+   * of it, is not noted, and what it made of it is let go by Spark alone.
+   */
+  final private class Copies {
+    private val made = mutable.ArrayBuffer.empty[DataFrame]
+
+    /** A copy of `rows`, made now and noted. */
+    def of(rows: DataFrame): DataFrame = {
+      val copy = KeptRows.of(rows)
+      made += copy
+      copy
+    }
+
+    /** Lets go of each copy, once the engine is done with the rows of the read. */
+    def letGo(): Unit = made.foreach(copy => KeptRows.letGo(copy): Unit)
+
+    /** Lets go of each copy, where the read failed after it kept them. */
+    def letGoAfterItsReadFailed(): Unit =
+      made.foreach(copy => KeptRows.letGoAfterItsReadFailed(copy): Unit)
+  }
 
   private val log = LoggerFactory.getLogger(classOf[FileSourceConnector])
 

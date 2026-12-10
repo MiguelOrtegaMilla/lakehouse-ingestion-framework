@@ -619,7 +619,8 @@ object LeaseLossSpec {
       val session = context.spark
       import session.implicits._
       val numbers = session.sparkContext.parallelize(from until to, 2).map(Pace.paced(pace, millis))
-      ReadResult.Kept(numbers.toDF("id").localCheckpoint(eager = true), unparsed = None)
+      val copy = numbers.toDF("id").localCheckpoint(eager = true)
+      ReadResult.Kept(copy, unparsed = None, letGo = () => KeptRows.letGo(copy): Unit)
     }
 
     override def progress(source: Source, config: Paced, plan: Json): Progress =

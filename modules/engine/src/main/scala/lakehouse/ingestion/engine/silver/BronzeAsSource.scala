@@ -257,8 +257,27 @@ final class BronzeAsSource(
         // The read of an attempt at the batch: its rows are made for it, whatever an attempt
         // before this one kept of them.
         val rows = rowsOf(plan, planned, context.spark, context.batch, anew = true)
-        kept(SilverChanges.from(rows, of.id), planned, plan)
+        // The copy that the read made on the disks of its run, where its plan says so, which the
+        // engine lets go once the attempt is over (`ReadResult.Kept.letGo`). Rows that are
+        // staged, or made of Bronze each time they are gone over, are no copy of Spark's.
+        val copy = Option.when(keptOnItsDisks(plan, context.batch))(rows)
+        try kept(SilverChanges.from(rows, of.id), planned, plan, () => copy.foreach(letGoOf))
+        catch {
+          case NonFatal(failed) =>
+            copy.foreach(KeptRows.letGoAfterItsReadFailed(_): Unit)
+            throw failed
+        }
     }
+  }
+
+  /** Whether a batch of a read keeps its rows on the disks of its run (`rowsOf`). */
+  private def keptOnItsDisks(plan: Json, batch: Option[ReadContext.Batch]): Boolean =
+    staging.nonEmpty && batch.nonEmpty && keepsOf(plan) == SilverPlan.Keeps.Local
+
+  /** Lets go of the copy that a read made on the disks of its run: nothing reads it after. */
+  private def letGoOf(copy: DataFrame): Unit = {
+    onItsDisks.updateAndGet(held => held.filterNot(_._2 eq copy)): Unit
+    KeptRows.letGo(copy): Unit
   }
 
   /**
@@ -353,7 +372,7 @@ final class BronzeAsSource(
       anew: Boolean = false
   ): DataFrame =
     (staging, batch) match {
-      case (Some(_), Some(read)) if keepsOf(plan) == SilverPlan.Keeps.Local =>
+      case (Some(_), Some(read)) if keptOnItsDisks(plan, batch) =>
         // Made once for each attempt at the batch, and kept by Spark on the disks of the run,
         // apart from Bronze: nothing is written to the staging of the source, and a run that
         // finishes the batch makes its rows again, of the same plan and of a configuration that
@@ -366,7 +385,8 @@ final class BronzeAsSource(
               case said @ (_: SourceChangedException | _: RunFailedException) => throw said
               case NonFatal(e) => throw failure(e).getOrElse(e)
             }
-          // The copy of an attempt before this one, which no one reads any more, is let go.
+          // The copy of an attempt before this one, which no one reads any more, is let go,
+          // where its attempt did not let it go once it was over: one whose read failed.
           onItsDisks.getAndSet(Some(read.id -> made)).foreach { case (_, before) =>
             KeptRows.letGo(before)
           }
@@ -471,10 +491,11 @@ final class BronzeAsSource(
    * Lets go of what a batch kept of its rows while it was written, once they are in the table
    * of Silver, as its plan says that it kept them (`SilverPlan.Keeps`).
    *
-   * A batch that kept them on the disks of its run has the copy of this run let go, where this
-   * run made one: a run that commits what another wrote has none. Its staging is not asked
-   * anything: the batch wrote nothing there, and what a batch before it left there was emptied
-   * before it was planned. A batch that staged them has its staging emptied (`emptied`).
+   * A batch that kept them on the disks of its run has nothing let go here: its read lets go of
+   * its copy once the attempt is over (`ReadResult.Kept.letGo`), after its commit. Its staging
+   * is not asked anything: the batch wrote nothing there, and what a batch before it left there
+   * was emptied before it was planned. A batch that staged them has its staging emptied
+   * (`emptied`).
    *
    * @param verify stops a run that has lost its lease, before anything is deleted of a staging
    * @throws lakehouse.ingestion.engine.control.LeaseLostException as `emptied`
@@ -487,8 +508,7 @@ final class BronzeAsSource(
       verify: () => Unit
   ): Unit =
     keepsOf(plan) match {
-      case SilverPlan.Keeps.Local =>
-        onItsDisks.getAndSet(None).foreach { case (_, copy) => KeptRows.letGo(copy) }
+      case SilverPlan.Keeps.Local => ()
       case SilverPlan.Keeps.Staged =>
         emptied(run, spark, commits, verify).foreach { done =>
           log.info(s"the staging of $sequence was emptied once its batch was written: ${done.said}")
@@ -559,6 +579,8 @@ final class BronzeAsSource(
     ReadResult.Kept(
       rows = keys.where(col(SilverChanges.Told)).drop(SilverChanges.Told),
       unparsed = None,
+      // Once the attempt at the reconciliation is over: an attempt after it reads them anew.
+      letGo = () => KeptRows.letGo(keys): Unit,
       counts = Some { () =>
         val counted = keys
           .agg(count(lit(1)).as("read"), count(when(col(SilverChanges.Told), lit(1))).as("told"))
@@ -651,11 +673,18 @@ final class BronzeAsSource(
   /**
    * @param planned the plan of the batch, whose document says how many rows of the source in
    *   Bronze the log of the table has for it (ADR-0032 §1), which its read is held to
+   * @param letGo lets go of what the read kept of the batch on the disks of its run (`read`)
    */
-  private def kept(changes: SilverChanges, planned: SilverPlan, plan: Json): ReadResult.Kept =
+  private def kept(
+      changes: SilverChanges,
+      planned: SilverPlan,
+      plan: Json,
+      letGo: () => Unit
+  ): ReadResult.Kept =
     ReadResult.Kept(
       rows = changes.changes,
       unparsed = Some(asRecords(changes.setApart)),
+      letGo = letGo,
       counts = Some(() => heldToItsPlan(counted(changes.counts), planned, plan))
     )
 

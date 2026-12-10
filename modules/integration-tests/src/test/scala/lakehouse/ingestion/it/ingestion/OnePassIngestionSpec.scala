@@ -495,7 +495,8 @@ object OnePassIngestionSpec {
       }
 
       val rows = asked(rowsKey(source.id))
-      if (held) ReadResult.Kept(rows, unparsed = None)
+      // Nothing is kept apart from the source: there is nothing to let go.
+      if (held) ReadResult.Kept(rows, unparsed = None, letGo = () => ())
       else ReadResult.OnePass(rows, probe = asked(probeKey(source.id)))
     }
 

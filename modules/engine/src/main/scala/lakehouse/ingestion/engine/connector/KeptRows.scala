@@ -50,15 +50,34 @@ object KeptRows {
    * @return whether there was something to let go: not for rows that are no such copy
    */
   def letGo(copy: DataFrame): Boolean = {
-    val kept = copy match {
-      case made: org.apache.spark.sql.classic.Dataset[_] =>
-        made.queryExecution.analyzed.collect { case rows: LogicalRDD => rows.rdd }
-      case _ => Nil
-    }
+    val kept = keptOf(copy)
     kept.foreach(rows => LetGo.noted(rows.sparkContext, rows.id))
     kept.foreach(_.unpersist(blocking = true))
     kept.nonEmpty
   }
+
+  /**
+   * Lets go of a copy that `of` made as `letGo` does, where what made it failed before it gave
+   * it to be read: a read that fails after it kept something lets it go before it says so. The
+   * copy is not noted as let go. The failure is told for what it is after this returns, and one
+   * that a read of the copy met before, for a copy lost with its executor, is so told (`lost`),
+   * and not as of a copy let go.
+   *
+   * @return as for `letGo`
+   */
+  def letGoAfterItsReadFailed(copy: DataFrame): Boolean = {
+    val kept = keptOf(copy)
+    kept.foreach(_.unpersist(blocking = true))
+    kept.nonEmpty
+  }
+
+  /** What Spark keeps of a copy that `of` made: none, for rows that are no such copy. */
+  private def keptOf(copy: DataFrame): Seq[org.apache.spark.rdd.RDD[_]] =
+    copy match {
+      case made: org.apache.spark.sql.classic.Dataset[_] =>
+        made.queryExecution.analyzed.collect { case rows: LogicalRDD => rows.rdd }
+      case _ => Nil
+    }
 
   /**
    * Whether `rows` are read from copies that `of` made and from nothing else, by steps that make

@@ -123,7 +123,10 @@ jobs:
       # in processes, in a deployment of each way that a batch keeps its rows (P10.12). The sixth
       # and the seventh take besides four suites that the eighth had, which the facts of P11.1
       # brought near its budget (1,102 of 1,200 seconds): the batch of Silver on the disks of its
-      # run and the VACUUM of the LogStore, and the contracts of OPTIMIZE and of the staging.
+      # run and the VACUUM of the LogStore, and the contracts of OPTIMIZE and of the staging. The
+      # seventh has as well the copies that a run keeps of what it reads, lost with an executor
+      # and let go once the attempt at a batch is over (P11.7), which the eighth, at 878 seconds,
+      # would have had.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -182,6 +185,8 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
+        lakehouse.ingestion.it.ingestion.LostExecutorSpec
+        lakehouse.ingestion.it.ingestion.KeptCopiesSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
