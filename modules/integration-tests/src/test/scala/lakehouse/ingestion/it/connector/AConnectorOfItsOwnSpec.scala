@@ -20,6 +20,10 @@ import org.scalatest.{EitherValues, OptionValues}
  * configuration, its connector, and one registration (RNF-04). Nothing of the engine changes for
  * it, and its sources are read like any other's: a configuration read with the kinds of the
  * registry, and each source planned and read through what the registry binds it to.
+ *
+ * Its read keeps its rows apart from the source, as the engine's own readers do (`KeptRows`),
+ * and says how what it kept is let go (`ReadResult.Kept.letGo`): a read that holds its rows
+ * apart has no way not to say it, since the contract gives it no default.
  */
 final class AConnectorOfItsOwnSpec
     extends AnyFunSuite
@@ -54,8 +58,21 @@ final class AConnectorOfItsOwnSpec
     .value
     .value
 
+  /** The ids that a read gives, and then what it kept of them let go, as the engine does. */
   private def ids(result: ReadResult): Seq[Long] =
-    result.rows.collect().map(_.getLong(0)).toSeq.sorted
+    try result.rows.collect().map(_.getLong(0)).toSeq.sorted
+    finally
+      result match {
+        case kept: ReadResult.Kept => kept.letGo()
+        case _ => ()
+      }
+
+  /** What Spark keeps of rows, by the id of each, but for what Delta keeps of a table. */
+  private def keptBySpark(): Set[Int] =
+    spark.sparkContext.getRDDStorageInfo.toSeq
+      .filterNot(info => Option(info.name).exists(_.startsWith("Delta Table State")))
+      .map(_.id)
+      .toSet
 
   test("a configuration with the kind is read with the registry's kinds, and not without") {
     numbers.connector shouldBe Counting(3)
@@ -88,6 +105,25 @@ final class AConnectorOfItsOwnSpec
     val plan = bound.plan(planContext(watermark = Some(Json.fromLong(10)))).value
 
     ids(bound.read(plan, ReadContext(spark))) shouldBe ids(bound.read(plan, ReadContext(spark)))
+  }
+
+  test("what its read keeps apart from the source, it says how to let go, and it is gone after") {
+    val bound = registry.bind(numbers)
+    val plan = bound.plan(planContext(watermark = None)).value
+    val before = keptBySpark()
+
+    val read = bound.read(plan, ReadContext(spark)) match {
+      case kept: ReadResult.Kept => kept
+      case other => fail(s"the read does not keep its rows apart from the source: $other")
+    }
+
+    (keptBySpark() -- before) should have size 1
+    read.rows.collect().map(_.getLong(0)).toSeq.sorted shouldBe Seq(0L, 1L, 2L)
+    read.letGo()
+    (keptBySpark() -- before) shouldBe empty
+    // A read of what was let go is a mistake of whatever reads it, and is told as one.
+    val after = intercept[Exception](read.rows.collect())
+    KeptRows.readAfterItWasLetGo(after) shouldBe true
   }
 
   test("a plan that is not of its form is refused, as a permanent failure") {
@@ -151,7 +187,10 @@ object AConnectorOfItsOwnSpec {
         context: ReadContext
     ): ReadResult = {
       val (from, to) = rangeOf(source, plan)
-      ReadResult.Kept(context.spark.range(from, to).toDF("id"), unparsed = None)
+      // Kept apart from the source, as a reader of a source that is costly to ask would keep
+      // them: and let go once the engine is done with them.
+      val copy = KeptRows.of(context.spark.range(from, to).toDF("id"))
+      ReadResult.Kept(copy, unparsed = None, letGo = () => KeptRows.letGo(copy): Unit)
     }
 
     /** The next batch counts on from where this one ends. */

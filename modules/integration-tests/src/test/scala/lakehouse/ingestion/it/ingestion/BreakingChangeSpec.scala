@@ -377,7 +377,8 @@ object BreakingChangeSpec {
         context: ReadContext
     ): ReadResult = {
       val (from, to) = rangeOf(source, plan)
-      ReadResult.Kept(context.spark.range(from, to).toDF("id"), unparsed = None)
+      // Nothing is kept apart from the source: there is nothing to let go.
+      ReadResult.Kept(context.spark.range(from, to).toDF("id"), unparsed = None, letGo = () => ())
     }
 
     override def progress(source: Source, config: Counter, plan: Json): Progress =

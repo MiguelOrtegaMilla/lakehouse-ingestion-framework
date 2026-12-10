@@ -93,8 +93,9 @@ final class SilverSequence private (
 
   /**
    * The rows of a batch are let go once they are in its table, as its plan says that it kept
-   * them: its staging is emptied, by a run that has its lease, or the copy that the run kept on
-   * its disks is let go, with nothing asked of the staging.
+   * them: its staging is emptied, by a run that has its lease. A batch that kept them on the
+   * disks of its run has nothing let go here, and nothing asked of its staging: its read lets go
+   * of its copy once the attempt is over (`ReadResult.Kept.letGo`).
    */
   override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
     bronze.letGo(batch.plan, by.run, by.spark, by.commits, by.verify)

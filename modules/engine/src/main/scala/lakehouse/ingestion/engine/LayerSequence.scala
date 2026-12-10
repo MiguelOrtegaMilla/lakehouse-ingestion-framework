@@ -131,9 +131,10 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   /**
    * What a sequence does once the rows of a batch are in its table, before the batch is
    * committed, and for a batch that a run before wrote and this one commits: nothing, but for a
-   * sequence that keeps the rows of a batch somewhere while it is written, which lets them go
+   * sequence that keeps the rows of a batch in the lake while it is written, which lets them go
    * then, under the lease of its run. A batch that is left planned after it has its rows in its
-   * table, and is committed with nothing read.
+   * table, and is committed with nothing read. What a read keeps apart from its source is not of
+   * this: the read lets it go once the attempt is over (`ReadResult.Kept.letGo`).
    *
    * A sequence that deletes what it kept asks the run for its lease first (`Run.verify`), and
    * only where there is something to delete: a run that lost its lease deletes nothing, and its

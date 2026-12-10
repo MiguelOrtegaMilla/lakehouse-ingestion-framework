@@ -39,6 +39,11 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
  *  - '''A read says whether its rows are held apart from the source''' (`ReadResult`). Rows
  *    that are, the engine counts before it writes one. Rows that are read from the source each
  *    time they are gone over, the engine goes over once, as it writes them.
+ *  - '''A read that holds its rows apart from the source says how what it kept is let go'''
+ *    (`ReadResult.Kept.letGo`), and the engine lets it go once the attempt at the batch is over:
+ *    a run that chains batches leaves nothing of one on the disks of its executors when it reads
+ *    the next. A read that fails after it kept something lets go of it before it says so
+ *    (`KeptRows.letGoAfterItsReadFailed`).
  *  - '''A source that no longer has what a plan names is said so, and nothing of the plan is
  *    read as something else''' (`SourceChangedException`, ADR-0018): a file written again, or
  *    gone. What follows is the engine's: the batch is given up if nothing of it was written,
@@ -496,10 +501,18 @@ object ReadResult {
    * @param asOf what the source said the time was before the rows were read, for a read that
    *   asked it and whose rows are what the source had from then on, as the keys that a
    *   reconciliation reads (ADR-0028 §8): what is written of them says it. None for any other
+   * @param letGo lets go of what the read kept of its rows apart from the source, on the disks of
+   *   the executors or anywhere else (`KeptRows.letGo`). The engine asks it once, when the attempt
+   *   at the batch is over, whether the batch was written or not: after everything that reads
+   *   the rows, the commit of the batch among it. A read that kept nothing, as one whose rows are
+   *   made again at no cost each time that they are gone over, says so with a function that does
+   *   nothing. It has no default, so that a connector that keeps its rows cannot forget to say
+   *   how they are let go. A failure of it fails nothing: the engine logs it
    */
   final case class Kept(
       rows: DataFrame,
       unparsed: Option[DataFrame],
+      letGo: () => Unit,
       parts: Vector[ReadResult.Part] = Vector.empty,
       counts: Option[() => ReadResult.Counted] = None,
       asOf: Option[Instant] = None

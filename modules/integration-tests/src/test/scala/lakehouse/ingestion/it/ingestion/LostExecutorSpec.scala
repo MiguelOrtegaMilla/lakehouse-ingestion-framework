@@ -1,38 +1,19 @@
 package lakehouse.ingestion.it.ingestion
 
-import java.time.{Clock, ZoneOffset}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 
-import io.circe.Json
-import lakehouse.ingestion.core.config.{
-  ConnectorKind,
-  EngineColumns,
-  FileConnectorConfig,
-  Profile,
-  Source
-}
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source}
 import lakehouse.ingestion.core.control.{FailureClass, RunId}
-import lakehouse.ingestion.engine.connector.{
-  ConnectorRegistry,
-  KeptRows,
-  PlanContext,
-  Planned,
-  Progress,
-  ReadContext,
-  ReadResult,
-  SourceConnector
-}
+import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverSequence}
-import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
+import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.silver.SilverRunsSuite
 import lakehouse.ingestion.it.support.CapturedLogs
 import org.apache.logging.log4j.Level
 import org.apache.spark.SparkEnv
-import org.apache.spark.sql.DataFrame
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -266,11 +247,12 @@ final class LostExecutorSpec
   ) {
     val source = orders()
     drop(source, "a.csv", "id,amount\n1,10\n2,20\n3,30\n")
-    val remembering = new Remembering
+    val reads = new WatchedFileReads(landingRoot)
     // Let go before the batch is written, as a run that let it go too soon would.
-    val tooSoon = hookAt(FaultPoint.AfterCounts)(_ => remembering.last.foreach(KeptRows.letGo))
+    val tooSoon =
+      hookAt(FaultPoint.AfterCounts)(_ => reads.last.foreach(read => KeptRows.letGo(read.rows)))
 
-    val outcome = failed(serviceOf(remembering, tooSoon).run(source, versionOf(source), None))
+    val outcome = failed(serviceWith(reads, tooSoon).run(source, versionOf(source), None))
 
     outcome.failure shouldBe FailureClass.Internal
     outcome.message should include("the run read a copy of rows that it had let go")
@@ -280,58 +262,6 @@ final class LostExecutorSpec
     ingested(launch(source))
     rowsOf(source).map(_._1).sorted shouldBe Seq("1", "2", "3")
   }
-
-  /** The reader of files, with the rows of its last read, for a test to let go of too soon. */
-  final private class Remembering extends SourceConnector[FileConnectorConfig] {
-    private val files = new FileSourceConnector(new Landing(landingRoot))
-    @volatile var last: Option[DataFrame] = None
-
-    override val kind: ConnectorKind = files.kind
-
-    override def plan(
-        source: Source,
-        config: FileConnectorConfig,
-        context: PlanContext
-    ): Option[Json] = files.plan(source, config, context)
-
-    override def planned(
-        source: Source,
-        config: FileConnectorConfig,
-        context: PlanContext
-    ): Planned = files.planned(source, config, context)
-
-    override def read(
-        source: Source,
-        config: FileConnectorConfig,
-        plan: Json,
-        context: ReadContext
-    ): ReadResult = {
-      val read = files.read(source, config, plan, context)
-      last = Some(read.rows)
-      read
-    }
-
-    override def progress(source: Source, config: FileConnectorConfig, plan: Json): Progress =
-      files.progress(source, config, plan)
-
-    override def more(source: Source, config: FileConnectorConfig, plan: Json): Option[Json] =
-      files.more(source, config, plan)
-
-    override def again(source: Source, config: FileConnectorConfig, plan: Json): Json =
-      files.again(source, config, plan)
-  }
-
-  private def serviceOf(connector: Remembering, hooks: FaultHooks): IngestionService =
-    new IngestionService(
-      database,
-      ConnectorRegistry(connector),
-      spark,
-      lakeRoot,
-      timing,
-      retries,
-      Clock.fixed(Now, ZoneOffset.UTC),
-      hooks
-    )
 
   /** A source of a table of PostgreSQL whose deletes are reconciled by its keys. */
   private def keyed(table: String): Source = {

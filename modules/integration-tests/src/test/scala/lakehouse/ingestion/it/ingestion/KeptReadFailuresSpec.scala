@@ -180,7 +180,9 @@ object KeptReadFailuresSpec {
       }.asNondeterministic()
       ReadResult.Kept(
         context.spark.range(0L, Rows).toDF("id").filter(unlessItBreaks(col("id"))),
-        unparsed = None
+        unparsed = None,
+        // Nothing is kept apart from the source: there is nothing to let go.
+        letGo = () => ()
       )
     }
 
