@@ -196,14 +196,18 @@ final class RunCommandLogsSpec
         .mkString("\n")
     )(heard.kept shouldBe empty)
 
-    // The loggers were heard, as low as they log, among thousands of lines.
-    heard.events should be > 10000L
+    // The loggers were heard as low as they log: Spark's, Delta's and Parquet's below INFO, and
+    // the application's, which logs nothing below INFO, at INFO.
     Seq(
-      "lakehouse.ingestion",
-      "org.apache.spark.sql.delta",
-      "org.apache.spark.sql.execution",
-      "org.apache.parquet"
-    ).foreach(prefix => withClue(prefix)(heard.loggers.exists(_.startsWith(prefix)) shouldBe true))
+      "lakehouse.ingestion" -> Level.INFO,
+      "org.apache.spark.sql.delta" -> Level.DEBUG,
+      "org.apache.spark.sql.execution" -> Level.DEBUG,
+      "org.apache.parquet" -> Level.DEBUG
+    ).foreach { case (prefix, level) =>
+      withClue(s"$prefix, at most at ${heard.lowest(prefix)}: ")(
+        heard.lowest(prefix).exists(_.isLessSpecificThan(level)) shouldBe true
+      )
+    }
     // And the values were there to be logged: they are in Bronze, and in the statistics that
     // Delta keeps of each file in its commit, which it would log with its snapshots.
     commitsOf(csv) should include(InCsv.start)

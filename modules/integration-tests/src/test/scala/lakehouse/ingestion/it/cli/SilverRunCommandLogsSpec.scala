@@ -209,15 +209,19 @@ final class SilverRunCommandLogsSpec
         .mkString("\n")
     )(heard.kept shouldBe empty)
 
-    // The loggers were heard, as low as they log, among thousands of lines.
-    heard.events should be > 10000L
+    // The loggers were heard as low as they log: Spark's and Delta's below INFO, and the
+    // application's, which logs nothing below INFO, at INFO.
     Seq(
-      "lakehouse.ingestion",
-      "org.apache.spark.sql.delta",
-      "org.apache.spark.sql.execution",
-      "org.apache.spark.sql.catalyst",
-      "org.apache.spark.scheduler"
-    ).foreach(prefix => withClue(prefix)(heard.loggers.exists(_.startsWith(prefix)) shouldBe true))
+      "lakehouse.ingestion" -> Level.INFO,
+      "org.apache.spark.sql.delta" -> Level.DEBUG,
+      "org.apache.spark.sql.execution" -> Level.DEBUG,
+      "org.apache.spark.sql.catalyst" -> Level.DEBUG,
+      "org.apache.spark.scheduler" -> Level.DEBUG
+    ).foreach { case (prefix, level) =>
+      withClue(s"$prefix, at most at ${heard.lowest(prefix)}: ")(
+        heard.lowest(prefix).exists(_.isLessSpecificThan(level)) shouldBe true
+      )
+    }
     // And the key was there to be logged: the values of Silver are the texts that it gives.
     val masks = MaskKey.of(new Secret(TheKey)).value
     maskedOf(source) shouldBe Seq(

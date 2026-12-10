@@ -66,10 +66,20 @@ object CapturedLogs {
    * What `everything` heard.
    *
    * @param events how many lines were logged, by every logger
-   * @param loggers the loggers that logged them
+   * @param levels the loggers that logged them, each by the lowest level that it logged at
    * @param kept those that were asked to be kept
    */
-  final case class Heard(events: Long, loggers: Set[String], kept: Seq[Logged])
+  final case class Heard(events: Long, levels: Map[String, Level], kept: Seq[Logged]) {
+
+    /** The loggers that logged. */
+    def loggers: Set[String] = levels.keySet
+
+    /** The lowest level that a logger whose name starts with `prefix` logged at, if one did. */
+    def lowest(prefix: String): Option[Level] =
+      levels
+        .collect { case (name, level) if name.startsWith(prefix) => level }
+        .reduceOption((one, other) => if (one.isLessSpecificThan(other)) one else other)
+  }
 
   /**
    * Hears every logger at `level` and above while `body` runs, whatever the configuration of
@@ -88,13 +98,17 @@ object CapturedLogs {
       .map(logger => logger -> logger.getExplicitLevel)
     val theirs = root.getAppenders.asScala.values.toVector
     val events = new java.util.concurrent.atomic.AtomicLong
-    val loggers = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+    val lowest = new java.util.concurrent.ConcurrentHashMap[String, Level]
     val kept = new ConcurrentLinkedQueue[Logged]
     val appender =
       new AbstractAppender("heard-by-test", null, null, false, Property.EMPTY_ARRAY) {
         override def append(event: LogEvent): Unit = {
           events.incrementAndGet()
-          loggers.add(event.getLoggerName)
+          lowest.merge(
+            event.getLoggerName,
+            event.getLevel,
+            (one, other) => if (one.isLessSpecificThan(other)) one else other
+          )
           val message = event.getMessage.getFormattedMessage
           val causes = Iterator
             .iterate(event.getThrown)(_.getCause)
@@ -127,7 +141,7 @@ object CapturedLogs {
         context.updateLoggers()
         appender.stop()
       }
-    (result, Heard(events.get, loggers.asScala.toSet, kept.asScala.toSeq))
+    (result, Heard(events.get, lowest.asScala.toMap, kept.asScala.toSeq))
   }
 
   private def capture[T](by: String => Boolean)(body: => T): (T, Seq[Logged]) = {
