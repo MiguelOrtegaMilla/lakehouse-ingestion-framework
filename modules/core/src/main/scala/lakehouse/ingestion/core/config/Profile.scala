@@ -402,6 +402,29 @@ object Profile {
     val PostCommitHookThrows = "spark.databricks.delta.postCommitHook.throwOnError"
 
     /**
+     * Whether Delta compacts a partition after a write to it
+     * (`DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED`), which a table may ask for as well
+     * (`delta.autoOptimize.autoCompact`). It is off in every session of the engine (ADR-0031
+     * §3), and a session that says is obeyed whatever its table says
+     * (`DeltaOptimizeContractSpec`): no run of the engine compacts a table after it writes to
+     * it, one that asks for it among them. Delta remembers what it compacted for the life of a
+     * process, and a run is a process, so it would compact at almost every run, in the time of
+     * its batch and under no lease of the table. What puts the files of a table together is the
+     * command `compact`; a run that writes to a table that asks for it says so.
+     */
+    val AutoCompact = "spark.databricks.delta.autoCompact.enabled"
+
+    /**
+     * Whether Delta refuses a `VACUUM` that is told to keep the files of a table for less than
+     * the table says (`delta.deletedFileRetentionDuration`). It is on in every session of the
+     * engine, as it is by default (ADR-0031 §4): with it off, a `VACUUM` deletes the files of a
+     * write that has not committed, and those of a version that a batch of Silver reads
+     * (`DeltaVacuumContractSpec`). The `VACUUM` of a staging deletes with no retention because
+     * its table says so, which the check allows.
+     */
+    val RetentionCheck = "spark.databricks.delta.retentionDurationCheck.enabled"
+
+    /**
      * How a session reads a text as a date or a moment by a format: as Spark 3 and later do
      * (`CORRECTED`) in every session of the engine, which is what it is by default. A value of
      * Silver is given its type by a format that is read so, and what each format reads is
@@ -494,6 +517,18 @@ object Profile {
         "is set by the engine: a hook that Delta runs after the commit of a write, a checkpoint " +
           "or a compaction among them, fails no write whose commit is written, as its batch is " +
           "in its table"
+      )
+    else if (is(EngineSpark.AutoCompact))
+      Some(
+        "is set by the engine: no run compacts a table after it writes to it, whatever the " +
+          "table says, as Delta would compact it at almost every run, in the time of its " +
+          "batch. The command compact puts the files of a table together (ADR-0031)"
+      )
+    else if (is(EngineSpark.RetentionCheck))
+      Some(
+        "is set by the engine: a VACUUM that keeps the files of a table for less than the " +
+          "table says deletes those of a write that has not committed, and those of a version " +
+          "that a batch of Silver reads (ADR-0031)"
       )
     else if (is(EngineSpark.TimeParserPolicy))
       Some(

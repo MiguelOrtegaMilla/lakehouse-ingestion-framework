@@ -106,6 +106,11 @@ import org.slf4j.LoggerFactory
  * the write: Delta does not write them, and a read of the change data would give the column
  * twice.
  *
+ * '''No write compacts its table''' (ADR-0031 §3). Every session of the engine has Delta's
+ * compaction after a write off, and the session is obeyed whatever its table says. A table that
+ * asks for it (`delta.autoOptimize.autoCompact`) is written as any other, and its run is told
+ * so once: what puts the files of a table together is the command `compact`.
+ *
  * '''A commit of rows shaped against the table names the version that they were shaped against'''
  * (ADR-0026), and so does the commit that turns type widening on for them, or change data: the LogStore refuses
  * either where a commit after that version may have changed the metadata or the protocol of the
@@ -314,6 +319,25 @@ final class BatchWrite(
   private def has(table: TableLocation, batch: BatchId): Boolean =
     tables.lastVersion(table, batch.app).exists(_ >= batch.seq.value)
 
+  // The tables that the run was told of, which ask to be compacted after a write.
+  private val toldOf = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+
+  /**
+   * Says that a table that the run writes to asks Delta to compact it after each write, and
+   * that the run does not (ADR-0031 §3): once for each table of the run, whatever it writes to
+   * it and however often it tries.
+   */
+  private def notCompacted(table: TableLocation, batch: Batch): Unit =
+    if (toldOf.add(table.uri))
+      log.warn(
+        s"the table at ${table.uri} asks to be compacted after each write to it " +
+          s"(${TableShape.AutoCompactProperty}), and the engine does not: the run ${batch.run} " +
+          s"writes ${batch.id} to it and compacts nothing, as every run does. Delta would " +
+          "compact the table at almost every run, in the time of its batch. What puts the " +
+          "files of a table together is the command compact, for a source that writes it and " +
+          "its layer (compact --source <id> --layer <layer>)"
+      )
+
   @tailrec
   private def attempts(
       table: TableLocation,
@@ -334,6 +358,7 @@ final class BatchWrite(
       // attempt before (ADR-0025 §10). A shape that the table as it is now refuses ends the
       // write here, for good.
       val now = tables.shapeOf(table)
+      if (now.exists(_.asksToBeCompacted)) notCompacted(table, batch)
       val against = now.map(_.schema)
       val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
       val shaped = shape(now)

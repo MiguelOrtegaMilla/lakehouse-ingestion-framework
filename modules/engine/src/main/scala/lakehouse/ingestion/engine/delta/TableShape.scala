@@ -12,13 +12,16 @@ import org.apache.spark.sql.types.StructType
  *   and is refused for where a commit after it may have changed the table (ADR-0026)
  * @param changeData what the table says of `delta.enableChangeDataFeed`
  * @param partitionColumns the columns that the table is partitioned by, in their order
+ * @param asksToBeCompacted whether the table asks Delta to compact it after each write to it
+ *   (`delta.autoOptimize.autoCompact`), which no run of the engine does (ADR-0031 §3)
  */
 final case class TableShape(
     schema: StructType,
     typeWidening: TableShape.TypeWidening,
     version: Long,
     changeData: TableShape.Setting,
-    partitionColumns: Seq[String]
+    partitionColumns: Seq[String],
+    asksToBeCompacted: Boolean
 )
 
 object TableShape {
@@ -42,6 +45,20 @@ object TableShape {
    * that their commits changed, each with the version of its commit (change data feed).
    */
   val ChangeDataProperty = "delta.enableChangeDataFeed"
+
+  /**
+   * The property of a table of Delta that has Delta compact a partition after a write to it. A
+   * session that says whether Delta does is obeyed whatever the table says
+   * (`DeltaOptimizeContractSpec`), and every session of the engine says that it does not.
+   */
+  val AutoCompactProperty = "delta.autoOptimize.autoCompact"
+
+  /**
+   * Whether the properties of a table ask Delta to compact it after a write: the property set
+   * to anything but `false`.
+   */
+  def asksToBeCompacted(properties: Map[String, String]): Boolean =
+    properties.get(AutoCompactProperty).exists(value => !value.trim.equalsIgnoreCase("false"))
 
   /**
    * The columns that a read of the change data of a table gives besides those of the table: the
