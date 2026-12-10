@@ -1,7 +1,9 @@
 package lakehouse.ingestion.it.delta
 
 import java.net.URI
+import java.nio.file.{Files, Paths}
 
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import io.delta.exceptions.{ConcurrentAppendException, ConcurrentDeleteReadException}
@@ -20,7 +22,8 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{col, concat, lit}
+import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -28,10 +31,12 @@ import org.scalatest.matchers.should.Matchers
 
 /**
  * What Delta 4.4.1 does with an `OPTIMIZE` of a table that is written as the engine writes its
- * tables: what its commit says and where it is made, which writes of the engine it fails and
- * which fail it, and the compaction that Delta runs after a write where a table or a session
- * turns it on. The facts that a compaction beside ingestion is decided on (discovery §17, P11;
- * §20).
+ * tables: what its commit says and counts, and where it is made, what is left of one whose jobs
+ * are stopped, which writes of the engine it fails and which fail it, and the compaction that
+ * Delta runs after a write where a table or a session turns it on, and which of the two is
+ * obeyed. The facts that a compaction beside ingestion is decided on (discovery §17, P11; §20),
+ * and built on (P11.8, ADR-0031). What a store that refuses its commit makes of it is pinned
+ * with that store (`PostgresLogStoreDeltaSpec`).
  *
  * These are characterisation tests, as those of `DeltaMergeContractSpec` are: they test Delta,
  * and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -114,6 +119,38 @@ final class DeltaOptimizeContractSpec
     snapshot(compacted).version shouldBe 5L
   }
 
+  test("the commit of an OPTIMIZE counts the files and the bytes that it took away and added") {
+    val path = fragmented("counted")
+    RecordingLogStore.clearJournal()
+
+    compact(spark, path, Some(Orders))
+
+    val commit = lastCommit(path)
+    // Each file that it takes away says its size, as each that it adds does.
+    commit.removed.map(_.size.isDefined) shouldBe Seq(true, true, true)
+    val (removed, added) = (commit.removed.flatMap(_.size).sum, commit.added.map(_.size).sum)
+    removed should be > 0L
+    added should be > 0L
+    val counts = Seq(
+      "numRemovedFiles" -> 3L,
+      "numRemovedBytes" -> removed,
+      "numAddedFiles" -> 1L,
+      "numAddedBytes" -> added
+    )
+    counts.map { case (name, _) => commit.metric(name) } shouldBe counts.map(c => Some(c._2))
+
+    // As the store is given them: in the first line of the commit, each a name and its digits
+    // in quotes, once, as the counts of a write are (`DeltaCommitMetricsContractSpec`).
+    val first = commitsWritten(path).last.lines.head
+    actionOf(first) shouldBe "commitInfo"
+    counts.foreach { case (name, count) =>
+      withClue(s"$name, in $first: ") {
+        first.sliding(name.length + 2).count(_ == s""""$name"""") shouldBe 1
+        first should include(s""""$name":"$count"""")
+      }
+    }
+  }
+
   test("an OPTIMIZE says what its session says of its commits, and takes no transaction of it") {
     val path = fragmented("session")
     val session = spark.newSession()
@@ -152,6 +189,52 @@ final class DeltaOptimizeContractSpec
     commitsWritten(path).map(_.thread) shouldBe Seq(ThreadRef.current())
   }
 
+  test("an OPTIMIZE whose jobs are stopped by a tag of its thread fails, and commits nothing") {
+    // A partition that takes a compaction seconds to write again, stopped as the engine stops
+    // the jobs of a run (`RunJobs`): by a tag of the thread, with no task interrupted.
+    val path = heavy("stopped")
+    val before = snapshot(path).version
+    val files = filesOf(path, Orders)
+    val rows = spark.read.format("delta").load(path).count()
+    val context = spark.sparkContext
+    val tag = "lakehouse-optimize-that-is-stopped"
+    val reason = "its run lost its lease"
+
+    // Once the task that writes the partition again has made its file: the job of the
+    // compaction is running then, and has seconds of rows left to write.
+    val stopper = new Thread(() =>
+      try {
+        val deadline = System.nanoTime() + StopWithinNanos
+        while (unnamedFilesOf(path, files).isEmpty && System.nanoTime() < deadline) Thread.sleep(5)
+        context.cancelJobsWithTag(tag, reason)
+      } catch { case _: InterruptedException => () }
+    )
+    stopper.setDaemon(true)
+    context.addJobTag(tag)
+    context.setInterruptOnCancel(false)
+    stopper.start()
+    val outcome =
+      try Try(compact(spark.newSession(), path, Some(Orders)))
+      finally {
+        context.removeJobTag(tag)
+        context.setLocalProperty(InterruptOnCancel, null)
+        stopper.interrupt()
+      }
+
+    // It fails on the thread that ran it, with the job that was stopped as its cause, which
+    // says why it was.
+    val causes = Iterator.iterate(failureOf(outcome))(_.getCause).takeWhile(_ != null).toSeq
+    causes.flatMap(conditionOf) shouldBe Seq("SPARK_JOB_CANCELLED")
+    causes.last.getMessage should include(reason)
+    // Nothing is committed, and the table is as it was.
+    snapshot(path).version shouldBe before
+    filesOf(path, Orders) shouldBe files
+    spark.read.format("delta").load(path).count() shouldBe rows
+    // The file that its task was writing stays, named by no commit: Delta deletes nothing of a
+    // task that is stopped, and what is left is a `VACUUM`'s to delete.
+    unnamedFilesOf(path, files) should have size 1
+  }
+
   test("an OPTIMIZE told one partition writes its files again, and those of no other") {
     val path = fragmented("one-partition")
     val returns = filesOf(path, Returns)
@@ -182,6 +265,47 @@ final class DeltaOptimizeContractSpec
     commit.removed should have size 1
     commit.added.map(file => Option(file.deletionVector)) shouldBe Seq(None)
     rowsOf(path) shouldBe Seq((Orders, 2, "b"))
+  }
+
+  test("an OPTIMIZE of a table with a column widened and one added gives each row as it was") {
+    // As a table of the engine comes to be (ADR-0025): a file of before a type was widened, one
+    // of the wider type, and one of after a column was added.
+    count += 1
+    val path = tablePath(s"widened-$count")
+    def write(rows: String, first: Boolean = false): Unit = {
+      val write = spark.sql(rows).coalesce(1).write.format("delta")
+      (if (first) write.partitionBy(Source) else write.mode("append").option("mergeSchema", "true"))
+        .save(path)
+    }
+    write(s"SELECT '$Orders' AS $Source, 1 AS id, CAST(7 AS INT) AS n", first = true)
+    spark.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('$TypeWidening' = 'true')").collect()
+    write(s"SELECT '$Orders' AS $Source, 2 AS id, $BeyondAnInt AS n")
+    write(s"SELECT '$Orders' AS $Source, 3 AS id, CAST(9 AS BIGINT) AS n, 'late' AS note")
+    def read(): Seq[(Int, Long, Option[String])] =
+      spark.read
+        .format("delta")
+        .load(path)
+        .select("id", "n", "note")
+        .collect()
+        .toSeq
+        .map(row => (row.getInt(0), row.getLong(1), Option(row.getString(2))))
+        .sorted
+    val schema = snapshot(path).schema
+    read() shouldBe Seq((1, 7L, None), (2, BeyondAnInt, None), (3, 9L, Some("late")))
+
+    compact(spark, path, None)
+
+    val commit = lastCommit(path)
+    commit.operation shouldBe Some("OPTIMIZE")
+    (commit.removed.size, commit.added.size) shouldBe ((3, 1))
+    (commit.changesMetadata, commit.changesProtocol) shouldBe ((false, false))
+    snapshot(path).schema shouldBe schema
+    read() shouldBe Seq((1, 7L, None), (2, BeyondAnInt, None), (3, 9L, Some("late")))
+    // The file that it writes is of the table as it is now: every row with the wider type, and
+    // with the column that was added.
+    val written = spark.read.parquet(s"$path/${commit.added.head.path}").schema
+    written("n").dataType shouldBe LongType
+    written.fieldNames should contain("note")
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -335,6 +459,29 @@ final class DeltaOptimizeContractSpec
     filesOf(path, Orders) should have size 6
   }
 
+  test("a session that says whether Delta compacts after a write is obeyed, whatever the table") {
+    // Off in the session, and on in the table: nothing is compacted, write after write.
+    val on = made("session-off", Seq((Orders, 1, "a")))
+    spark.sql(s"ALTER TABLE delta.`$on` SET TBLPROPERTIES ('$AutoCompactProperty' = 'true')")
+    val off = spark.newSession()
+    off.conf.set(AutoCompact, "false")
+    def appended(session: SparkSession, path: String, id: Int): (Option[String], Int) = {
+      append(session, path, Seq((Orders, id, "x")))
+      (lastCommit(path).operation, filesOf(path, Orders).size)
+    }
+    appended(off, on, 2) shouldBe ((Some("WRITE"), 2))
+    appended(off, on, 3) shouldBe ((Some("WRITE"), 3))
+    // The table is one that a session that says nothing compacts, at its next write.
+    appended(spark.newSession(), on, 4) shouldBe ((Some("OPTIMIZE"), 1))
+
+    // And the other way: on in the session, and off in the table, it is compacted.
+    val tableOff = made("session-on", Seq((Orders, 1, "a")))
+    spark.sql(s"ALTER TABLE delta.`$tableOff` SET TBLPROPERTIES ('$AutoCompactProperty' = 'false')")
+    val sessionOn = spark.newSession()
+    sessionOn.conf.set(AutoCompact, "true")
+    appended(sessionOn, tableOff, 2) shouldBe ((Some("OPTIMIZE"), 1))
+  }
+
   test("turned on, Delta compacts a partition that it has not compacted in its JVM, at any count") {
     // What Delta knows of a partition to compact it after a write is kept in the JVM, and for it
     // alone (`AutoCompactPartitionStats`, one for the JVM): whether it has compacted the
@@ -447,6 +594,46 @@ final class DeltaOptimizeContractSpec
       Seq((Returns, 1, "r")),
       Seq((Returns, 2, "s"))
     )
+
+  /**
+   * A table whose partition of orders takes a compaction seconds to write again: four files of
+   * a quarter of a million rows each, at version 3.
+   */
+  private def heavy(name: String): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    (0L until HeavyFiles).foreach { file =>
+      val rows = spark
+        .range(file * HeavyRows, (file + 1) * HeavyRows)
+        .select(
+          lit(Orders).as(Source),
+          col("id").cast("int").as("id"),
+          concat(lit("a value of the row "), col("id")).as("v")
+        )
+      val write = rows.coalesce(1).write.format("delta").partitionBy(Source)
+      (if (file == 0) write else write.mode("append")).save(path)
+    }
+    path
+  }
+
+  /**
+   * The data files in the directory of the partition of orders of a table that are not among
+   * `named`, as the files of a table are named in its log.
+   */
+  private def unnamedFilesOf(path: String, named: Seq[String]): Seq[String] = {
+    val listed = Files.list(Paths.get(URI.create(path)).resolve(s"$Source=$Orders"))
+    try
+      listed
+        .iterator()
+        .asScala
+        .map(_.getFileName.toString)
+        .filter(name => name.endsWith(".parquet") && !name.startsWith("."))
+        .map(name => s"$Source=$Orders/$name")
+        .filterNot(named.contains)
+        .toSeq
+        .sorted
+    finally listed.close()
+  }
 
   /** An `OPTIMIZE` of a table, in a session: of the partition of a source, or of every one. */
   private def compact(session: SparkSession, path: String, of: Option[String]): Unit = {
@@ -578,6 +765,22 @@ object DeltaOptimizeContractSpec {
 
   /** How many small files of a partition a write leaves before it is compacted after it. */
   private val AutoCompactMinFiles = "spark.databricks.delta.autoCompact.minNumFiles"
+
+  /** The property of a table that lets a column take a wider type (ADR-0025). */
+  private val TypeWidening = "delta.enableTypeWidening"
+
+  /** A value that an `INT` does not hold, and a `BIGINT` does. */
+  private val BeyondAnInt = 3000000000L
+
+  /** The property of a thread that says whether the tasks of its jobs are interrupted. */
+  private val InterruptOnCancel = "spark.job.interruptOnCancel"
+
+  /** The files of a table that is slow to compact, and the rows of each. */
+  private val HeavyFiles = 4L
+  private val HeavyRows = 250000L
+
+  /** For how long a test waits for a compaction to start writing, before it stops it anyway. */
+  private val StopWithinNanos = 120L * 1000 * 1000 * 1000
 
   private val ChangeData = "delta.enableChangeDataFeed"
 

@@ -126,7 +126,8 @@ jobs:
       # run and the VACUUM of the LogStore, and the contracts of OPTIMIZE and of the staging. The
       # seventh has as well the copies that a run keeps of what it reads, lost with an executor
       # and let go once the attempt at a batch is over (P11.7), which the eighth, at 878 seconds,
-      # would have had.
+      # would have had. The first takes Delta on the LogStore, which the eighth had, at 1,084
+      # seconds on a runner, and which the facts of P11.8 add a compaction to.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -134,6 +135,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.LostAnswerSpec
         lakehouse.ingestion.it.ingestion.FanInSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreEndToEndSpec
+        lakehouse.ingestion.it.logstore.PostgresLogStoreDeltaSpec
         lakehouse.ingestion.it.ingestion.SchemaPolicySpec
         lakehouse.ingestion.it.cli.BackfillCommandSpec
         lakehouse.ingestion.it.ingestion.RetriesSpec
