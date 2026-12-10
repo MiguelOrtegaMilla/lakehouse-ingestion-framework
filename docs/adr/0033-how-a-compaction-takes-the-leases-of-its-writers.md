@@ -43,7 +43,7 @@ An attempt with no lease of a writer, and a compaction of Bronze, are held to th
 
 ### 4. No run of the engine compacts a table after it writes to it
 
-The session of a run has `spark.databricks.delta.autoCompact.enabled` off, as ADR-0031 §3 has it, and so a table that asks to be compacted after a write (`delta.autoOptimize.autoCompact`) is not, by any run (*decided on the fact, 2026-12-10*). A run that writes to such a table says so, once for each table: that the table asks for it, that the engine does not do it, and that the command `compact` is what puts the files of a table together. A session that is not the engine's compacts the table as the table says. Built in P11.8 b (`TableThatAsksToBeCompactedSpec`).
+The session of a run has `spark.databricks.delta.autoCompact.enabled` off, as ADR-0031 §3 has it, and so a table that asks to be compacted after a write (`delta.autoOptimize.autoCompact`) is not, by any run (*decided on the fact, 2026-12-10*). A run that writes to such a table says so, once for each table: that the table asks for it, that the engine does not do it, and that the command `compact` is what puts the files of a table together. It says it in its log, as a warning of the run, and on the error output of its command, as a line of `warning:`, once for an invocation however many runs it makes: it is of how the table is configured and asks whoever started the run to do something, as the warning of a lake under `/tmp` does (*decided 2026-12-10*). A session that is not the engine's compacts the table as the table says. Built in P11.8 b (`TableThatAsksToBeCompactedSpec`).
 
 ## Alternatives
 

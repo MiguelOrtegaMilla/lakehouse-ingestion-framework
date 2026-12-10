@@ -62,7 +62,8 @@ object RunCommand {
       hooks: FaultHooks = FaultHooks.Off,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
   ): Int = {
-    def service(ready: SourceCommand.Ready): IngestionService = serviceOf(ready, secrets, hooks)
+    def service(ready: SourceCommand.Ready): IngestionService =
+      serviceOf(ready, secrets, hooks, err)
     val limits = Chain.Limits(maxBatches, stop)
     layer match {
       case Layer.Bronze =>
@@ -115,11 +116,17 @@ object RunCommand {
     }
   }
 
-  /** The service that runs the source of a command, with the connectors of the application. */
+  /**
+   * The service that runs the source of a command, with the connectors of the application.
+   *
+   * @param err the error output of the command, for what a run warns whoever started it of in
+   *   a table that it writes to: once for the invocation (`SaidOnce`)
+   */
   private[cli] def serviceOf(
       ready: SourceCommand.Ready,
       secrets: SecretResolver,
-      hooks: FaultHooks
+      hooks: FaultHooks,
+      err: PrintStream
   ): IngestionService = new IngestionService(
     ready.database,
     connectors(ready.profile, secrets),
@@ -127,7 +134,8 @@ object RunCommand {
     ready.profile.lake.uri,
     LeaseTiming(ready.profile.leases.ttl),
     ready.profile.retries,
-    hooks = hooks
+    hooks = hooks,
+    warnings = new SaidOnce(err)
   )
 
   /**

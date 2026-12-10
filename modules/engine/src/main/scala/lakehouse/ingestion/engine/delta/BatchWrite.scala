@@ -126,13 +126,16 @@ import org.slf4j.LoggerFactory
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
  * @param held what the commit of the rows of the write is held to (ADR-0032), and what a test
  *   does to the rows that it is given
+ * @param warnings where a write says, beside the log of its run, what whoever started the run
+ *   is to look at in its table: a table that asks to be compacted after each write (ADR-0033 §4)
  */
 final class BatchWrite(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => (),
-    held: BatchWrite.Held = BatchWrite.Held.Nothing
+    held: BatchWrite.Held = BatchWrite.Held.Nothing,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
   import BatchWrite._
 
@@ -324,19 +327,23 @@ final class BatchWrite(
 
   /**
    * Says that a table that the run writes to asks Delta to compact it after each write, and
-   * that the run does not (ADR-0031 §3): once for each table of the run, whatever it writes to
-   * it and however often it tries.
+   * that the run does not (ADR-0033 §4): once for each table of the run, whatever it writes to
+   * it and however often it tries, in the log of the run and to whoever started it
+   * (`TableWarnings`), who is the one to take the property away or to run the command.
    */
   private def notCompacted(table: TableLocation, batch: Batch): Unit =
-    if (toldOf.add(table.uri))
+    if (toldOf.add(table.uri)) {
+      val asks = s"the table at ${table.uri} asks to be compacted after each write to it " +
+        s"(${TableShape.AutoCompactProperty}), and the engine does not"
+      val instead = "Delta would compact the table at almost every run, in the time of its " +
+        "batch. What puts the files of a table together is the command compact, for a source " +
+        "that writes it and its layer (compact --source <id> --layer <layer>)"
       log.warn(
-        s"the table at ${table.uri} asks to be compacted after each write to it " +
-          s"(${TableShape.AutoCompactProperty}), and the engine does not: the run ${batch.run} " +
-          s"writes ${batch.id} to it and compacts nothing, as every run does. Delta would " +
-          "compact the table at almost every run, in the time of its batch. What puts the " +
-          "files of a table together is the command compact, for a source that writes it and " +
-          "its layer (compact --source <id> --layer <layer>)"
+        s"$asks: the run ${batch.run} writes ${batch.id} to it and compacts nothing, as " +
+          s"every run does. $instead"
       )
+      warnings.say(s"$asks: no run compacts a table after it writes to it. $instead")
+    }
 
   @tailrec
   private def attempts(

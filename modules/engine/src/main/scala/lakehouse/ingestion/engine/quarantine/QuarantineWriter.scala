@@ -6,7 +6,7 @@ import java.time.Instant
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, Quarantine, RunId}
 import lakehouse.ingestion.engine.connector.ReadResult
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableWarnings}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.functions.{col, lit}
@@ -51,15 +51,17 @@ final case class QuarantineBatch(run: RunId, source: SourceId, id: BatchId, quar
  * @param lake where every table written to must be
  * @param tables what is asked of a table about its batches, before the write and after it
  * @param context the context of the run that every batch given here is written by
+ * @param warnings where a write says what whoever started its run is to look at in its table
  */
 final class QuarantineWriter(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
-    held: BatchWrite.Held = BatchWrite.Held.Nothing
+    held: BatchWrite.Held = BatchWrite.Held.Nothing,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
 
-  private val writes = new BatchWrite(lake, tables, context, held = held)
+  private val writes = new BatchWrite(lake, tables, context, held = held, warnings = warnings)
 
   /**
    * @param unparsed the records that a read set apart (`ReadResult.unparsed`): the file of

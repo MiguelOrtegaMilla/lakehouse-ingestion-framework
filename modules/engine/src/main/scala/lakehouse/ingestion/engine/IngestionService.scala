@@ -40,7 +40,13 @@ import lakehouse.ingestion.engine.control.{
   ProcessedFiles,
   SourceStates
 }
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, SchemaChange}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  DeltaTableTransactions,
+  Lake,
+  SchemaChange,
+  TableWarnings
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
@@ -228,6 +234,9 @@ import org.slf4j.LoggerFactory
  * @param clock what "now" is for a plan, and when the rows of a batch were read
  * @param hooks what a run does at each fault point: nothing, outside tests
  * @param draw how the wait before a retry is drawn, from 0 to the bound given
+ * @param warnings where a write of a run says what whoever started the run is to look at in a
+ *   table that it writes to, beside the log: the error output of a command, and nowhere for a
+ *   service that no command made
  */
 final class IngestionService(
     database: ControlDatabase,
@@ -238,7 +247,8 @@ final class IngestionService(
     retries: Profile.Retries,
     clock: Clock = Clock.systemUTC(),
     hooks: FaultHooks = FaultHooks.Off,
-    draw: Long => Long = RunRetries.Uniform
+    draw: Long => Long = RunRetries.Uniform,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
   import IngestionService._
 
@@ -1497,7 +1507,7 @@ final class IngestionService(
             val held = BatchWrite.Held(
               Some(CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, unparsed))
             )
-            new QuarantineWriter(confinement, tables, commits, held)
+            new QuarantineWriter(confinement, tables, commits, held, warnings)
               .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
           }
         }
@@ -1604,7 +1614,8 @@ final class IngestionService(
         commits,
         () => { afterShape(); hooks.afterShape(batch) },
         counted,
-        rows => hooks.given(batch, rows)
+        rows => hooks.given(batch, rows),
+        warnings
       )
 
     /**
