@@ -8,7 +8,7 @@
 
 ## Context
 
-What a run read, wrote and set apart is recorded with it (`ingestion_run`, discovery §15), and where two of those counts are made apart they are compared: today after the commit of the table that they compare, before the commit of the state, and a difference is a warning (`IngestionService.written`). A warning is no guard, and a failure there would be none either: the batch is in its table by then, visible to whoever reads it and to Silver, and the next run finds it there and rolls it forward, which checks nothing, records nothing read and ends in 0. The alarm would sound once and stop by itself (decided against by the user on 2026-12-08, with this question).
+What a run read, wrote and set apart is recorded with it (`ingestion_run`, discovery §15), and where two of those counts are made apart they are compared: today after the commit of the table that they compare, before the commit of the state, and a difference is a warning (`IngestionService.written`). A warning is no guard, and a failure there would be none either: the batch is in its table by then, visible to whoever reads it and to Silver, and the next run finds it there and rolls it forward, which checks nothing, records nothing read and ends in 0. The alarm would sound once and stop by itself (decided against on 2026-12-08, with this question).
 
 What a batch reads and writes, by class, where two counts are made apart (the rest are identities, which hold by how they are made):
 
