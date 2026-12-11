@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.silver
 
 import io.circe.Json
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{EngineColumns, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
@@ -324,6 +325,182 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
     planOf(source, 2) shouldBe a[Range]
     SilverPlan.bronzeRowsOf(batch(source, 2).plan) shouldBe Right(Some(2L))
     ranged.counts.rowsRead shouldBe Some(2L)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Files of Bronze that a compaction took away, and that are not on disk (P11.8 g)
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The table of Bronze of a source compacted, and then cleaned up with no retention, whatever
+   * it keeps the files of a version for: what a session that turns the check of Delta off does,
+   * and no session of the engine (ADR-0031 §4). The files that the appends added are of the
+   * table no more, and are not on disk.
+   */
+  private def compactedAndCleanedUp(of: lakehouse.ingestion.core.config.Source): Unit = {
+    DeltaTable.forPath(spark, bronze(of).uri).optimize().executeCompaction(): Unit
+    val careless = spark.newSession()
+    careless.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    // A VACUUM lists a table in ten thousand tasks unless its session says otherwise.
+    careless.conf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "2")
+    DeltaTable.forPath(careless, bronze(of).uri).vacuum(0.0): Unit
+  }
+
+  private def givenUp(outcome: Outcome): Outcome.GivenUp = outcome match {
+    case givenUp: Outcome.GivenUp => givenUp
+    case other => fail(s"the batch was not given up: $other")
+  }
+
+  test(
+    "a sequence behind Bronze whose files a compaction took away and a VACUUM deleted is rebuilt"
+  ) {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    toBronze(source, "b.csv", "id,amount\n2,20\n", later(60))
+    toBronze(source, "c.csv", "id,amount\n3,30\n", later(120))
+    compactedAndCleanedUp(source)
+    val head = versionAt(bronze(source))
+
+    // The files of its range are not on disk, and their rows are in the table: it reads the
+    // table whole, and its plan says why.
+    ingested(toSilver(source))
+    planOf(source, 2) shouldBe Rebuild(head, Some(first), None, Some(Unreadable.FilesGone))
+    keysOf(source).map(_._1) shouldBe Seq("1", "2", "3")
+    cursorOf(source).map(_.bronzeVersion) shouldBe Some(head)
+
+    // And it goes on by ranges, from the compaction on.
+    val fourth = toBronze(source, "d.csv", "id,amount\n4,40\n", later(180))
+    ingested(toSilver(source))
+    planOf(source, 3) shouldBe Range(head, fourth, None)
+    keysOf(source).map(_._1) shouldBe Seq("1", "2", "3", "4")
+  }
+
+  /**
+   * A batch of Silver that a run planned and did not read, whose files of Bronze a compaction
+   * then took away and a `VACUUM` deleted: it is given up before it is read, with the file in
+   * what it says, and the next plan is a rebuild of the table as it is.
+   *
+   * @param range whether the batch is a range, after the first batch of the source; else the
+   *   first, a rebuild
+   */
+  private def filesGone(range: Boolean): Unit = {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    val before = if (range) {
+      ingested(toSilver(source))
+      toBronze(source, "b.csv", "id,amount\n2,20\n", later(60))
+      Seq((1L, "COMMITTED"))
+    } else Nil
+    val seq = before.size + 1L
+    dies(source, FaultPoint.AfterPlan)
+    val planned = planOf(source, seq)
+    toBronze(source, "c.csv", "id,amount\n3,30\n", later(120))
+    compactedAndCleanedUp(source)
+    val head = versionAt(bronze(source))
+
+    val reason = givenUp(toSilver(source)).reason
+    reason should include(
+      (if (range) "can no longer be read so: "
+       else s"whole, up to its version ${planned.to}, and it can no longer be read so: ") +
+        Unreadable.FilesGone.text
+    )
+    reason should include(s"of the table took away")
+    statuses(source) shouldBe before :+ ((seq, "ABANDONED"))
+    // The control plane has why, and what was gone: the batch that was given up says it.
+    val abandoned = batch(source, seq).abandoned.value
+    abandoned.reason shouldBe reason
+    abandoned.detail.value.noSpaces should include(".snappy.parquet, which the version")
+
+    // The next plan reads the table whole, from the cursor of the source where it has one.
+    ingested(toSilver(source))
+    planOf(source, seq + 1) shouldBe
+      (if (range) Rebuild(head, Some(first), None, Some(Unreadable.FilesGone))
+       else Rebuild(head, None, None, None))
+    cursorOf(source).map(_.bronzeVersion) shouldBe Some(head)
+    keysOf(source).map(_._1) shouldBe (if (range) Seq("1", "2", "3") else Seq("1", "3")): Unit
+  }
+
+  test("a range planned before its files of Bronze were taken away and deleted is given up") {
+    filesGone(range = true)
+  }
+
+  test("and so is a rebuild planned at a version whose files then were") {
+    filesGone(range = false)
+  }
+
+  test("files of Bronze that are deleted between the plan of a batch and its read give it up") {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    toBronze(source, "b.csv", "id,amount\n2,20\n", later(60))
+
+    // The plan finds the files of its range on disk, and is a range: the compaction and the
+    // VACUUM come once it is written down, before its read, which asks the disk again.
+    val reason = givenUp(
+      toSilver(source, hooks = hookAt(FaultPoint.AfterPlan)(_ => compactedAndCleanedUp(source)))
+    ).reason
+    planOf(source, 2) shouldBe a[Range]
+    reason should include(Unreadable.FilesGone.text)
+    statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "ABANDONED"))
+
+    val head = versionAt(bronze(source))
+    ingested(toSilver(source))
+    planOf(source, 3) shouldBe Rebuild(head, Some(first), None, Some(Unreadable.FilesGone))
+    keysOf(source).map(_._1) shouldBe Seq("1", "2")
+  }
+
+  test(
+    "a table of Bronze that lost a file that it has fails its batch for good, which stays " +
+      "planned; with the file taken out of the table, Silver is rebuilt of what Bronze has"
+  ) {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    val second = toBronze(source, "b.csv", "id,amount\n2,20\n", later(60))
+    toBronze(source, "c.csv", "id,amount\n3,30\n", later(120))
+    // The file of a batch of Bronze, which the table has, is deleted from the disk by hand.
+    val directory = java.nio.file.Paths.get(java.net.URI.create(bronze(source).uri))
+    val lost = DeltaLog
+      .forTable(spark, bronze(source).uri)
+      .getChanges(second)
+      .next()
+      ._2
+      .collect { case added: AddFile => added.path }
+      .head
+    java.nio.file.Files.delete(directory.resolve(lost))
+    DeltaLog.clearCache()
+
+    // As often as it is run: nothing reads the table past the file, and a rebuild would not.
+    (1 to 2).foreach { run =>
+      withClue(s"run $run: ") {
+        val forGood = failed(toSilver(source))
+        forGood.failure shouldBe FailureClass.Permanent
+        forGood.message should include(
+          s"${directory.resolve(lost)} is of the table as it is, and is not on disk"
+        )
+        forGood.message should include("the batch stays planned")
+        forGood.message should include("Restore the file at that path, from a copy, and run again")
+        forGood.message should include("spark.sql.files.ignoreMissingFiles=true")
+        statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+      }
+    }
+    keysOf(source).map(_._1) shouldBe Seq("1")
+
+    // With no copy of the file, whoever keeps the table takes it out of it as the failure
+    // says, which Delta does so (DeltaVacuumContractSpec): the rows of the file are lost.
+    val lenient = spark.newSession()
+    lenient.conf.set("spark.sql.files.ignoreMissingFiles", "true")
+    DeltaTable.forPath(lenient, bronze(source).uri).optimize().executeCompaction(): Unit
+    val head = versionAt(bronze(source))
+
+    // The file is of the table no more: the batch is given up, and the next reads the table
+    // whole, as it is.
+    givenUp(toSilver(source)).reason should include(Unreadable.FilesGone.text)
+    statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "ABANDONED"))
+    ingested(toSilver(source))
+    planOf(source, 3) shouldBe Rebuild(head, Some(first), None, Some(Unreadable.FilesGone))
+    keysOf(source).map(_._1) shouldBe Seq("1", "3")
   }
 }
 
