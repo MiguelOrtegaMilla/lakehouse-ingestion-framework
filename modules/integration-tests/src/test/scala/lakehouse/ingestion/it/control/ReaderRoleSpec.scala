@@ -20,6 +20,9 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
   private val Reader = "ingest_reader"
   private val InsufficientPrivilege = "42501"
 
+  /** What PostgreSQL says of a write through a view that no write goes through. */
+  private val NotWritable = "55000"
+
   private def as[A](role: String)(body: Connection => A): A =
     Using.resource(pg.connect(role, ControlPlaneSchema.Database))(body)
 
@@ -44,8 +47,10 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
     views shouldBe Seq(
       "batches",
       "commits",
+      "compactions",
       "files",
       "freshness",
+      "paused_sources",
       "runs",
       "runs_in_flight",
       "table_versions"
@@ -71,11 +76,11 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
   }
 
   test("the reader changes nothing, through a view or beside it, and makes nothing") {
-    // Views of one table, which PostgreSQL lets be written through by whoever may: a view of
-    // more than one is written through by nobody.
+    // A view of one table, which PostgreSQL lets be written through by whoever may: a view of
+    // more than one, as that of the runs since P11.8, is written through by nobody (below).
     val denied = Seq(
-      "INSERT INTO observability.runs (run_id) VALUES (gen_random_uuid())",
-      "UPDATE observability.runs SET status = 'FAILED'",
+      "INSERT INTO observability.batches (source_id) VALUES ('test.source')",
+      "UPDATE observability.batches SET status = 'ABANDONED'",
       "DELETE FROM observability.batches",
       "CREATE VIEW observability.mine AS SELECT 1 AS one",
       "CREATE TABLE observability.mine (i int)",
@@ -87,6 +92,18 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
     as(Reader) { c =>
       denied.foreach { statement =>
         withClue(s"$statement: ")(sqlState(update(c, statement)) shouldBe InsufficientPrivilege)
+      }
+    }
+    // Nobody, whatever they may do with its tables: the role that owns them is refused too.
+    Seq(Reader, Migrator).foreach { role =>
+      as(role) { c =>
+        Seq(
+          "INSERT INTO observability.runs (run_id) VALUES (gen_random_uuid())",
+          "UPDATE observability.runs SET status = 'FAILED'",
+          "DELETE FROM observability.runs"
+        ).foreach { statement =>
+          withClue(s"$statement, as $role: ")(sqlState(update(c, statement)) shouldBe NotWritable)
+        }
       }
     }
   }

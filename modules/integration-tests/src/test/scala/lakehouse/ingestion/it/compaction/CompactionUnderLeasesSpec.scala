@@ -45,25 +45,9 @@ final class CompactionUnderLeasesSpec
 
   import CompactionUnderLeasesSpec._
 
-  private def silverKey(of: Source): LeaseKey = LeaseKey.of(of.id, Layer.Silver)
-
   /** The lease of the runs of a source into Silver, as the control plane has it. */
   private def silverLease(of: Source): Leases.Lease =
     database.run(Leases.find(_, silverKey(of))).value
-
-  /** A run of a source into Silver that holds its lease: one in the middle of its batch. */
-  private def inFlight(of: Source): LeasedRun =
-    LeasedRun
-      .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
-      .value
-
-  private def eventually(what: String, within: FiniteDuration = 60.seconds)(
-      condition: => Boolean
-  ): Unit = {
-    val deadline = System.nanoTime() + within.toNanos
-    while (!condition && System.nanoTime() < deadline) Thread.sleep(25)
-    withClue(s"$what: ")(condition shouldBe true): Unit
-  }
 
   /** A compaction of the Silver of a source that takes the leases of its writers at once. */
   private def underLeases(
