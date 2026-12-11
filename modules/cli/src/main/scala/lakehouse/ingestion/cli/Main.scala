@@ -318,7 +318,9 @@ object Main {
        |              has it whole; or a batch whose counts do not agree, which stays planned;
        |            128 + n run, reconcile-deletes or backfill was stopped by the signal n before
        |              its first run: nothing was run. One stopped after a run ends in the code
-       |              of its last""".stripMargin
+       |              of its last. Or compact was, before it started or while it waited for
+       |              the leases of the sources that write what it compacts: nothing was
+       |              compacted, and it holds none of them""".stripMargin
 
   def main(args: Array[String]): Unit =
     sys.exit(run(args.toSeq, System.out, System.err, sys.env.get, Stop.onSignals(System.err)))

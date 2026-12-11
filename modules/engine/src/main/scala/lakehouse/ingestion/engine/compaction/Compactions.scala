@@ -94,6 +94,10 @@ import org.slf4j.LoggerFactory
  *  - ''It is made once.'' Whatever it fails with ends the run with the class of that failure,
  *    and is not tried again within the budget of the run: the pause of a source is one wait and
  *    one compaction, and no more.
+ *  - ''Asked to stop while it waits for the leases, it stops'': it has compacted nothing yet,
+ *    and its marks keep its sources out. It gives up what it took, takes its marks away, and
+ *    says that it was stopped. Once it holds them all it goes on to its commit, which the time
+ *    that it has bounds, as a batch in course is finished.
  *
  * The files that a compaction took away stay where they are until a `VACUUM` deletes them
  * (ADR-0031 §5).
@@ -132,6 +136,8 @@ final class Compactions(
    *   of that table whole takes for its last attempt
    * @param leaseHold for how long this compaction may hold the leases of its writers, where
    *   whoever asked for it said so; else what the profile says (`compaction.lease_hold`)
+   * @param stopAsked whether whoever started the compaction has asked it to stop: looked at
+   *   while it waits for the leases of its writers, and nowhere else (ADR-0033 §2)
    * @throws IllegalArgumentException for the table of Silver of a source that has none: whoever
    *   asks has seen to it
    */
@@ -141,7 +147,8 @@ final class Compactions(
       layer: Layer,
       quarantine: Boolean = false,
       others: Seq[SourceId] = Nil,
-      leaseHold: Option[FiniteDuration] = None
+      leaseHold: Option[FiniteDuration] = None,
+      stopAsked: () => Boolean = () => false
   ): Outcome = {
     val id = RunId.generate()
     val name =
@@ -168,7 +175,7 @@ final class Compactions(
           compacts = Some(CompactedTable(name, lease))
         )
         LogContext.ofRun(start, spark.sparkContext) {
-          held(start, config, table, others, leaseHold.getOrElse(settings.leaseHold))
+          held(start, config, table, others, leaseHold.getOrElse(settings.leaseHold), stopAsked)
         }
     }
   }
@@ -200,7 +207,8 @@ final class Compactions(
       config: ConfigVersion,
       table: TableLocation,
       others: Seq[SourceId],
-      leaseHold: FiniteDuration
+      leaseHold: FiniteDuration,
+      stopAsked: () => Boolean
   ): Outcome = {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
     opened(start, config, retried) match {
@@ -211,7 +219,7 @@ final class Compactions(
         leased.onLost { loss =>
           jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
         }
-        val attempt = new Attempt(leased, retried, table, jobs, others, leaseHold)
+        val attempt = new Attempt(leased, retried, table, jobs, others, leaseHold, stopAsked)
         try
           // Not once its last attempt has failed: that one is made once (ADR-0033 §2).
           jobs.during(retried(leased.lost.isEmpty && !leased.ending && !attempt.spent) {
@@ -282,6 +290,7 @@ final class Compactions(
    * @param jobs the jobs of the run, which the bound of its last attempt stops
    * @param others the other sources of its table of Silver
    * @param leaseHold for how long its last attempt may hold the leases of its writers
+   * @param stopAsked whether whoever started the run has asked it to stop
    */
   final private class Attempt(
       leased: LeasedRun,
@@ -289,7 +298,8 @@ final class Compactions(
       table: TableLocation,
       jobs: RunJobs,
       others: Seq[SourceId],
-      leaseHold: FiniteDuration
+      leaseHold: FiniteDuration,
+      stopAsked: () => Boolean
   ) {
     private val start = leased.start
     private val name = nameOf(start)
@@ -349,7 +359,8 @@ final class Compactions(
               compacted(turn) match {
                 // Ended by the run itself, and not tried again as a conflict of any run is: it
                 // has had the attempts that a compaction has.
-                case Some(why) => fail(leased, FailureClass.Conflict, why, this)
+                case Some(Unmade.Lost(why)) => fail(leased, FailureClass.Conflict, why, this)
+                case Some(Unmade.Asked(why)) => stoppedAsAsked(leased, why, this)
                 case None => done(tables.compactionBy(table, start.id, from))
               }
           }
@@ -383,10 +394,10 @@ final class Compactions(
      * leases.
      *
      * @return why nothing was compacted, for a compaction of Silver whose last attempt did not
-     *   come to hold the leases of its writers, or did not fit in the time that it has under
-     *   them; none, for one that was made
+     *   come to hold the leases of its writers, did not fit in the time that it has under
+     *   them, or was asked to stop while it waited for them; none, for one that was made
      */
-    private def compacted(turn: WriterEpoch): Option[String] =
+    private def compacted(turn: WriterEpoch): Option[Unmade] =
       if (!meetsItsWriters) {
         attempted(turn, None)
         None
@@ -420,11 +431,12 @@ final class Compactions(
      * the bound that the compaction has under them (ADR-0033 §1 to §3). The leases are given up
      * as soon as it ends, however it ends.
      *
-     * @return why nothing was compacted, where the leases were not all held in time, or the
-     *   compaction did not fit under them; none, once it was made
+     * @return why nothing was compacted, where the leases were not all held in time, the
+     *   compaction did not fit under them, or it was asked to stop while it waited; none, once
+     *   it was made
      * @throws java.lang.Exception whatever else it fails with: the run is not tried again
      */
-    private def underLeases(turn: WriterEpoch): Option[String] = {
+    private def underLeases(turn: WriterEpoch): Option[Unmade] = {
       // What it compacts decides whose leases it takes: its own source's, for a partition.
       val partition = ofTheSource
       whole = Some(!partition)
@@ -476,9 +488,9 @@ final class Compactions(
           case Right(()) =>
             made = true
             None
-          case Left(why) =>
+          case Left(unmade) =>
             failed = true
-            Some(why)
+            Some(unmade)
         }
       } catch {
         case failure: Throwable =>
@@ -491,13 +503,28 @@ final class Compactions(
      * Marks the leases, and takes each as it comes free, announcing its epoch: until it holds
      * them all, or `compaction.lease_wait` has passed since the first mark was asked for.
      *
+     * Whoever started the run may ask it to stop meanwhile, and it does: it has compacted
+     * nothing, and what it waits with keeps its sources out (ADR-0033 §2). It is asked before
+     * each look at the leases, the first among them, and no more once they are all held.
+     *
      * @return the leases, held; or why they are not
      */
-    private def awaited(asked: WriterLeases): Either[String, Seq[WriterLeases.Held]] = {
+    private def awaited(asked: WriterLeases): Either[Unmade, Seq[WriterLeases.Held]] = {
       val since = System.nanoTime()
       var last = Seq.empty[WriterLeases.Waiting]
-      var answer = Option.empty[Either[String, Seq[WriterLeases.Held]]]
-      while (answer.isEmpty) {
+      var answer = Option.empty[Either[Unmade, Seq[WriterLeases.Held]]]
+      while (answer.isEmpty) if (stopAsked()) {
+        answer = Some(
+          Left(
+            Unmade.Asked(
+              s"the run ${start.id} was asked to stop while it waited for the leases of the " +
+                s"sources that write $name (${asked.keys.mkString(", ")}), and stopped: it " +
+                "gave up the leases that it held, and took its marks away. Nothing was " +
+                "compacted: a compaction that is asked for again tries again"
+            )
+          )
+        )
+      } else {
         leased.verify()
         val progress = asked.ask()
         progress.taken.foreach { one =>
@@ -519,7 +546,7 @@ final class Compactions(
         else {
           val waited = (System.nanoTime() - since).nanos
           if (waited >= settings.leaseWait)
-            answer = Some(Left(notHeld(asked, progress.waiting)))
+            answer = Some(Left(Unmade.Lost(notHeld(asked, progress.waiting))))
           else {
             if (progress.waiting != last)
               log.info(
@@ -559,7 +586,7 @@ final class Compactions(
      * @return why nothing was compacted, for one that was stopped; nothing, for one that was
      *   made, in time or with its commit under way as the time ran out
      */
-    private def within(asked: WriterLeases)(compact: => Unit): Either[String, Unit] = {
+    private def within(asked: WriterLeases)(compact: => Unit): Either[Unmade, Unit] = {
       val reason = s"the run ${start.id} did not commit its compaction of $name within " +
         s"${Durations.render(leaseHold)} of holding the leases of the sources that write it"
       @volatile var toldAt = Option.empty[Long]
@@ -589,7 +616,7 @@ final class Compactions(
             s"$reason: its jobs were stopped, and it failed ${took.toMillis} ms after",
             stoppedWith
           )
-          Left(
+          Left(Unmade.Lost {
             s"the run ${start.id} did not compact $name, at ${table.uri}: what it compacts did " +
               "not fit in the time that a compaction has under the leases of the sources " +
               s"that write it (${asked.keys.mkString(", ")}): ${Durations.render(leaseHold)} " +
@@ -600,7 +627,7 @@ final class Compactions(
               "(targets.silver.partition_by) is compacted a partition at a time, and where " +
               "it is a partition that does not fit, the command takes a longer time for that " +
               "compaction (--lease-hold)"
-          )
+          })
       } finally {
         timer.shutdown()
         // What a part of the compaction started after its jobs were last stopped.
@@ -709,6 +736,32 @@ final class Compactions(
           untold
         )
         Outcome.Failed(start.id, failure, message)
+    }
+  }
+
+  /**
+   * Ends a run that whoever started it asked to stop while it waited for the leases of its
+   * writers, and says so. It did not do what it was asked for, and so it is recorded as one that
+   * failed for a reason that passes: asked for again, it tries again.
+   */
+  private def stoppedAsAsked(leased: LeasedRun, message: String, attempt: Attempt): Outcome = {
+    val start = leased.start
+    val told =
+      try Right(leased.finish(ending(FailureClass.Transient, message, attempt)))
+      catch { case NonFatal(untold) => Left(untold) }
+    told match {
+      case Right(false) => lostTo(start, start.leaseKey, LeaseLoss.TakenOver.reason)
+      case Right(true) =>
+        log.warn(message)
+        Outcome.Stopped(start.id, message)
+      case Left(untold) =>
+        log.warn(
+          s"the control plane gave no answer, and may not have been told that the run " +
+            s"${start.id} stopped. If it was not told, the lease of the run expires, and the " +
+            "compaction that takes it over ends this one",
+          untold
+        )
+        Outcome.Stopped(start.id, message)
     }
   }
 
@@ -839,5 +892,24 @@ object Compactions {
 
     /** It compacted nothing, for the reason given, of the class that says what running again does. */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome
+
+    /**
+     * Whoever started it asked it to stop while it waited for the leases of its writers, and
+     * it did (ADR-0033 §2): it gave them up, with its marks, and compacted nothing. Its run is
+     * recorded as one that failed for a reason that passes.
+     */
+    final case class Stopped(run: RunId, message: String) extends Outcome
+  }
+
+  /** Why the last attempt of a compaction was not made, with nothing of it failed. */
+  sealed private trait Unmade
+
+  private object Unmade {
+
+    /** It lost to its writers, or to the time that it has under their leases: a conflict. */
+    final case class Lost(why: String) extends Unmade
+
+    /** Whoever started it asked it to stop while it waited for the leases. */
+    final case class Asked(why: String) extends Unmade
   }
 }

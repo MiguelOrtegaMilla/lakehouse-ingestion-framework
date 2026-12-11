@@ -1,5 +1,7 @@
 package lakehouse.ingestion.it.compaction
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
@@ -333,6 +335,131 @@ final class CompactionUnderLeasesSpec
     toSilver(ours) shouldBe a[Outcome.RolledForward]
     statuses(ours) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"), (3L, "COMMITTED"))
     amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Asked to stop (ADR-0033 §2)
+  // ---------------------------------------------------------------------------------------------
+
+  private def stopped(outcome: Compactions.Outcome): Compactions.Outcome.Stopped = outcome match {
+    case stopped: Compactions.Outcome.Stopped => stopped
+    case other => fail(s"the compaction did not stop as it was asked: $other")
+  }
+
+  test(
+    "a compaction that is asked to stop while it waits for the leases of its writers gives " +
+      "up what it has of them, and compacts nothing"
+  ) {
+    // Two sources of one table that is compacted whole: one is free, and the other has a run
+    // in flight, which the compaction waits for.
+    val theirs = orders(keys = "id, region", partitionBy = "[region]")
+    val shared = Some(theirs.targets.silver.value.table.value)
+    val ours = orders(keys = "id, region", partitionBy = "[region]", silverTable = shared)
+    toBronze(theirs, "t1.csv", "id,region,amount\n7,north,70\n")
+    ingested(toSilver(theirs, others = Seq(ours.id)))
+    toBronze(ours, "a1.csv", "id,region,amount\n1,north,10\n")
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+    val table = silver(ours)
+    val oursBefore = silverLease(ours).epoch
+    val running = inFlight(theirs)
+    val asked = new AtomicBoolean(false)
+    val compaction = meanwhile { session =>
+      compactionsOn(session, attempts = 0).compact(
+        ours,
+        versionOf(ours),
+        Layer.Silver,
+        others = Seq(theirs.id),
+        stopAsked = () => asked.get
+      )
+    }
+    eventually("it holds one lease, and waits for the other") {
+      silverLease(ours).holder.nonEmpty && silverLease(theirs).awaited.nonEmpty
+    }
+    val waiting = silverLease(theirs).awaited.value.run
+    silverLease(ours).holder.value.run shouldBe waiting
+    compaction.isCompleted shouldBe false
+
+    // Whoever started it asks it to stop, as a signal to its process does.
+    asked.set(true)
+
+    val ended = stopped(Await.result(compaction, 1.minute))
+    ended.run shouldBe waiting
+    ended.message should include(
+      s"was asked to stop while it waited for the leases of the sources that write " +
+        s"${ours.targets.silver.value.table}"
+    )
+    ended.message should include("Nothing was compacted")
+    // The lease that it had taken is given up, and its mark on the other is taken away: the
+    // sources are kept out no longer, and the run in flight was never touched.
+    silverLease(ours) shouldBe Leases.Lease(silverKey(ours), oursBefore + 1, None)
+    val still = silverLease(theirs)
+    (still.holder.value.run, still.awaited) shouldBe ((running.start.id, None))
+    running.verify()
+    holderOf(table) shouldBe None
+    compactionsIn(table) shouldBe empty
+    // Its run is one that did not do what it was asked for, for a reason that passes.
+    val record = runOf(ended.run)
+    record.status shouldBe RunStatus.Failed
+    record.failure.value.failure shouldBe FailureClass.Transient
+    record.failure.value.message shouldBe ended.message
+    record.compaction shouldBe Some(Compaction(whole = true, underLeases = true, None))
+    running.finish(RunEnd.Succeeded()) shouldBe true
+    toBronze(ours, "a2.csv", "id,region,amount\n2,south,20\n", later)
+    ingested(toSilver(ours, others = Seq(theirs.id))): Unit
+  }
+
+  test("a compaction that is asked to stop before it asks for the leases marks none of them") {
+    val ours = twoFilesInSilver()
+    toBronze(ours, "a3.csv", "id,amount\n1,11\n", laterStill)
+    val asked = new AtomicBoolean(false)
+
+    // At the one attempt that it has with no lease, a run of the source fails it, and the
+    // signal comes: it goes on to its last attempt asked to stop already.
+    val (outcome, others) = underItsCommits(silver(ours)) { _ =>
+      val merged = silverElsewhere(ours)
+      asked.set(true)
+      merged
+    }(
+      compactionsOn(attempts = 1)
+        .compact(ours, versionOf(ours), Layer.Silver, stopAsked = () => asked.get)
+    )
+
+    ingested(others.loneElement.get)
+    val ended = stopped(outcome)
+    // The lease of the source was taken by its three runs, and by nobody else: no mark was
+    // ever set on it.
+    silverLease(ours) shouldBe Leases.Lease(silverKey(ours), 3L, None)
+    val record = runOf(ended.run)
+    (record.status, record.counts.writeConflicts) shouldBe ((RunStatus.Failed, Some(1)))
+    compactionsIn(silver(ours)) shouldBe empty
+    amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
+  }
+
+  test("a compaction that is asked to stop once it holds the leases goes on to its commit") {
+    val ours = twoFilesInSilver()
+    val asked = new AtomicBoolean(false)
+    // It holds the lease of its source, and a job of its attempt under it is running, held.
+    val held = HeldTasks.hold(UnderLeases)
+    val compaction =
+      try {
+        val running = meanwhile { session =>
+          compactionsOn(session, attempts = 0)
+            .compact(ours, versionOf(ours), Layer.Silver, stopAsked = () => asked.get)
+        }
+        held.awaitHeld(1.minute) shouldBe true
+        silverLease(ours).holder should not be empty
+
+        // The signal comes while it compacts: it is let finish, as a batch in course is, and
+        // the time that it has under the leases is what bounds it.
+        asked.set(true)
+        running
+      } finally held.letGo()
+
+    val done = compacted(Await.result(compaction, 2.minutes))
+    done.compaction.value.underLeases shouldBe true
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+    filesOf(silver(ours), Some(ours)) shouldBe 1
+    silverLease(ours).holder shouldBe None
   }
 
   // ---------------------------------------------------------------------------------------------
