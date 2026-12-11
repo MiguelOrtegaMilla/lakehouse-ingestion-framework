@@ -50,8 +50,8 @@ ALTER TABLE control.ingestion_run
 --    put together, or it failed.
 --
 -- It is said in two places, and is one document in both: by the run, with its end (compacted,
--- below), and of a compaction that ended halfway, by the one that looked for its commit in the
--- log of the table (control.abandoned_compaction).
+-- below), and of a compaction that ended with no commit said, by the one that looked for its
+-- commit in the log of the table (control.compaction_found).
 CREATE FUNCTION control.is_what_a_compaction_did(document jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     SELECT jsonb_typeof(document) = 'object'
@@ -94,10 +94,10 @@ ALTER TABLE control.ingestion_run
 
 -- The version that the table of a compaction had when the run first looked at it, written once,
 -- under its lease, before it compacts anything: every commit that the run makes is after it,
--- whichever of its attempts makes it. It is where the commit of a run that ended halfway is
--- looked for from (control.abandoned_compaction), since a run that died says nothing of what it
--- did. None, for a run that did not get as far as its table, or whose table is not there yet:
--- it committed nothing.
+-- whichever of its attempts makes it. It is where the commit of a run that ended with none said
+-- is looked for from (control.compaction_found), since a run that died says nothing of what it
+-- did, and one that failed says no commit. None, for a run that did not get as far as its
+-- table, or whose table is not there yet: it committed nothing.
 ALTER TABLE control.ingestion_run
     ADD COLUMN compaction_from_version bigint CHECK (compaction_from_version >= 0),
     ADD CONSTRAINT looked_at_its_table_as_a_compaction_that_ran CHECK (
@@ -112,23 +112,25 @@ ALTER TABLE control.ingestion_run
                  OR compacted #> '{commit,version}' > to_jsonb(compaction_from_version)))
     );
 
--- A compaction that ended halfway, and what it had committed (P11.8 f). A run that dies says
--- nothing, and the run that takes its lease over marks it ABANDONED: what ended stays as it ended
--- (V1), so its row says nothing of what it compacted, while its commit may be in the table, saying
--- its run. So a compaction of the table that comes after, under the lease of the table and with
--- its epoch announced, after which no commit of an earlier one can come, looks in the log of the
--- table for the commit of each that was abandoned having looked at the table, from the version
--- that it looked from, and writes here what it finds, once:
+-- What was found of a compaction that ended with no commit said (P11.8 f). A run that dies says
+-- nothing, and the run that takes its lease over marks it ABANDONED; one that fails says how it
+-- tried and no commit, while its OPTIMIZE may have committed before what failed it. What ended
+-- stays as it ended (V1), so neither row says what the run compacted, while its commit may be in
+-- the table, saying its run. So a compaction of the table that comes after, under the lease of
+-- the table and with its epoch announced, after which no commit of an earlier one can come, looks
+-- in the log of the table for the commit of each that was abandoned, or failed, having looked at
+-- the table, from the version that it looked from, and writes here what it finds, once:
 --
---  - run_id: the compaction that ended halfway;
+--  - run_id: the compaction that ended with no commit said;
 --  - found_by_run: the compaction that looked for its commit;
 --  - compacted: what the commit says, as the run itself would have said it with its end: whether
 --    of the table whole, whether under the leases of its writers, and the commit. None: it had
 --    committed nothing.
 --
--- Until a compaction of the table runs again, a compaction that was abandoned has no row here,
--- as a batch that a run left planned waits for the next run of its sequence.
-CREATE TABLE control.abandoned_compaction (
+-- Until a compaction of the table runs again, such a compaction has no row here, as a batch that
+-- a run left planned waits for the next run of its sequence: what a compaction did is what its
+-- row says, or, where its row says no commit, what its row here says.
+CREATE TABLE control.compaction_found (
     run_id       uuid        PRIMARY KEY REFERENCES control.ingestion_run,
     found_by_run uuid        NOT NULL REFERENCES control.ingestion_run,
     found_at     timestamptz NOT NULL DEFAULT now(),
@@ -139,10 +141,12 @@ CREATE TABLE control.abandoned_compaction (
     CHECK (found_by_run <> run_id)
 );
 
--- The compactions of a table that ended halfway having looked at it: what the next one asks for.
-CREATE INDEX ingestion_run_compactions_that_ended_halfway
+-- The compactions of a table that ended with no commit said, having looked at it: what the next
+-- one asks for.
+CREATE INDEX ingestion_run_compactions_with_no_commit_said
     ON control.ingestion_run (compaction_lease_key)
-    WHERE status = 'ABANDONED' AND compaction_from_version IS NOT NULL;
+    WHERE status IN ('ABANDONED', 'FAILED') AND compaction_from_version IS NOT NULL
+          AND (compacted -> 'commit') IS NULL;
 
 -- A lease that a compaction waits for (ADR-0033 §1). The last attempt of a compaction takes the
 -- leases of the sequences that write what it compacts, and a chain of runs gives its lease up
@@ -177,6 +181,6 @@ UPDATE control.schema_version SET version = 13;
 -- already (V1), the mark among it.
 GRANT UPDATE (compacted, compaction_from_version) ON control.ingestion_run TO ingest_control;
 
--- It adds what it found of a compaction that ended halfway, and reads it. It neither changes nor
--- deletes one: what was found in the log of a table is written once.
-GRANT SELECT, INSERT ON control.abandoned_compaction TO ingest_control;
+-- It adds what it found of a compaction that ended with no commit said, and reads it. It neither
+-- changes nor deletes one: what was found in the log of a table is written once.
+GRANT SELECT, INSERT ON control.compaction_found TO ingest_control;

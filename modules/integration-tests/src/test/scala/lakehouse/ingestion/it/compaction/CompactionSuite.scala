@@ -257,24 +257,24 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
   }
 
   /**
-   * What the control plane says that a compaction that ended halfway had committed
-   * (`control.abandoned_compaction`): the run that looked for its commit, and what it found, or
+   * What the control plane says that a compaction that ended with no commit said had committed
+   * (`control.compaction_found`): the run that looked for its commit, and what it found, or
    * that it found none; nothing, while nobody has looked.
    */
-  protected def saidOf(dead: RunId): Option[SaidOfTheDead] = database
+  protected def foundOf(run: RunId): Option[Found] = database
     .run { c =>
       query(
         c,
         "SELECT found_by_run::text, (compacted IS NOT NULL)::text, compacted ->> 'whole', " +
           "compacted ->> 'under_leases', compacted #>> '{commit,version}', " +
           "compacted #>> '{commit,files_removed}', compacted #>> '{commit,files_added}' " +
-          "FROM control.abandoned_compaction WHERE run_id = ?",
-        dead.uuid
+          "FROM control.compaction_found WHERE run_id = ?",
+        run.uuid
       )
     }
     .headOption
     .map { row =>
-      SaidOfTheDead(
+      Found(
         by = row.head,
         committed = Option.when(row(1) == "true") {
           Compaction(
@@ -302,10 +302,10 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
 }
 
 /**
- * What was found of a compaction that ended halfway.
+ * What was found of a compaction that ended with no commit said: one that died, or that failed.
  *
  * @param by the run that looked for its commit
  * @param committed how it compacted, with the version, the files taken away and the files added
  *   of its commit; none, if it had committed nothing
  */
-final case class SaidOfTheDead(by: String, committed: Option[(Compaction, (Long, Long, Long))])
+final case class Found(by: String, committed: Option[(Compaction, (Long, Long, Long))])

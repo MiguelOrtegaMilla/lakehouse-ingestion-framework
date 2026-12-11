@@ -132,6 +132,7 @@ final class MigrateCommandSpec
 
     tables("control") shouldBe Seq(
       "backfill",
+      "compaction_found",
       "config_snapshot",
       "flyway_schema_history",
       "ingestion_batch",

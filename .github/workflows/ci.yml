@@ -149,7 +149,7 @@ jobs:
         lakehouse.ingestion.it.cli.BackfillCommandSpec
         lakehouse.ingestion.it.ingestion.RetriesSpec
         lakehouse.ingestion.it.compaction.CompactionSpec
-        lakehouse.ingestion.it.compaction.AbandonedCompactionSpec
+        lakehouse.ingestion.it.compaction.CompactionFoundSpec
         lakehouse.ingestion.it.delta.DeltaTableTransactionsSpec
         lakehouse.ingestion.it.ingestion.UnreadableFilesSpec
         lakehouse.ingestion.it.ingestion.BackfillSpec

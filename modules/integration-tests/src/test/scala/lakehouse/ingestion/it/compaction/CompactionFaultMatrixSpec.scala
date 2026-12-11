@@ -25,7 +25,7 @@ import org.scalatest.matchers.should.Matchers
  * commit, for each kind of compaction, with a fault there, and what comes after it. It is to a
  * compaction what `FaultMatrixSpec` and `SilverFaultMatrixSpec` are to a batch; a compaction has
  * no batch to finish, and what the next compaction of its table finishes is what the control
- * plane says of the one that ended halfway (`AbandonedCompactionSpec`).
+ * plane says of the one that ended halfway (`CompactionFoundSpec`).
  *
  * '''The kinds''' are what a compaction holds while it compacts (ADR-0031 §2, ADR-0033): a
  * table of Bronze, whole, under the lease of the table alone; the partition of a source in a
@@ -165,13 +165,13 @@ final class CompactionFaultMatrixSpec extends AnyFunSuite with Matchers with Com
     left match {
       case Left.NotLooked =>
         record.compactionFrom shouldBe None
-        saidOf(dead) shouldBe None
+        foundOf(dead) shouldBe None
       case Left.Nothing =>
         record.compactionFrom shouldBe Some(cell.before)
-        saidOf(dead).value shouldBe SaidOfTheDead(next.run.toString, None)
+        foundOf(dead).value shouldBe Found(next.run.toString, None)
       case Left.Committed =>
         record.compactionFrom shouldBe Some(cell.before)
-        saidOf(dead).value shouldBe SaidOfTheDead(next.run.toString, Some(cell.all))
+        foundOf(dead).value shouldBe Found(next.run.toString, Some(cell.all))
     }
     // The next puts together what there is: what the one that died left, one file or every
     // file that there was, and the file of the batch that came after it.
@@ -237,7 +237,7 @@ final class CompactionFaultMatrixSpec extends AnyFunSuite with Matchers with Com
       // together: one commit of a compaction is in the table.
       val next = compacted(taker.value)
       next.compaction.value shouldBe kind.how
-      saidOf(lost.run).value shouldBe SaidOfTheDead(next.run.toString, Some(cell.all))
+      foundOf(lost.run).value shouldBe Found(next.run.toString, Some(cell.all))
       compactionsIn(cell.table).map(_._1) shouldBe Seq(cell.before + 1)
       // And the one that lost them says so, as its row does, written by the other.
       lost.failure shouldBe FailureClass.Transient
@@ -276,7 +276,7 @@ final class CompactionFaultMatrixSpec extends AnyFunSuite with Matchers with Com
     record.compaction shouldBe done.compaction
     record.compactionFrom shouldBe Some(cell.before)
     record.counts.retries shouldBe Some(1)
-    saidOf(done.run) shouldBe None
+    foundOf(done.run) shouldBe None
     settled(cell, Seq("1", "2", "3"))
   }
 
@@ -320,7 +320,7 @@ final class CompactionFaultMatrixSpec extends AnyFunSuite with Matchers with Com
       // that lost its lease committed nothing, if it had looked at the table by then.
       val next = compacted(cell.compact())
       next.compaction.value.commit.value.filesRemoved shouldBe cell.files.toLong
-      saidOf(first).flatMap(_.committed) shouldBe None
+      foundOf(first).flatMap(_.committed) shouldBe None
       settled(cell, Seq("1", "2", "3"))
     } finally hold.letGo()
   }

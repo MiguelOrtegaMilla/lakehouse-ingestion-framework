@@ -1443,8 +1443,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
   }
 
   test(
-    "what a compaction that ended halfway had committed is written once, by the one that " +
-      "looked for it, and its own row stays as it ended"
+    "what a compaction that ended with no commit said had committed is written once, by the " +
+      "one that looked for it, and its own row stays as it ended"
   ) {
     val source = newSource()
     val sequence = s"$source/silver"
@@ -1453,7 +1453,7 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       """"files_removed": 40, "bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""
     def found(c: Connection, dead: RunId, by: RunId, compacted: String): Int = update(
       c,
-      "INSERT INTO control.abandoned_compaction (run_id, found_by_run, compacted) " +
+      "INSERT INTO control.compaction_found (run_id, found_by_run, compacted) " +
         "VALUES (?, ?, ?::jsonb)",
       dead.uuid,
       by.uuid,
@@ -1485,12 +1485,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       query(
         c,
         "SELECT found_by_run::text, found_at <= now(), compacted #>> '{commit,version}', " +
-          "compacted ->> 'under_leases' FROM control.abandoned_compaction WHERE run_id = ?",
+          "compacted ->> 'under_leases' FROM control.compaction_found WHERE run_id = ?",
         committed.uuid
       ) shouldBe Seq(Seq(next.toString, "t", "12", "true"))
       query(
         c,
-        "SELECT coalesce(compacted::text, 'none') FROM control.abandoned_compaction " +
+        "SELECT coalesce(compacted::text, 'none') FROM control.compaction_found " +
           "WHERE run_id = ?",
         empty.uuid
       ) shouldBe Seq(Seq("none"))
@@ -1508,11 +1508,11 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       notFound.foreach { case (what, document) =>
         withClue(s"$what: ") {
           violated(found(c, another, next, document)) shouldBe
-            "abandoned_compaction_compacted_check"
+            "compaction_found_compacted_check"
         }
       }
       withClue("said by itself: ") {
-        violated(found(c, another, another, commit)) shouldBe "abandoned_compaction_check"
+        violated(found(c, another, another, commit)) shouldBe "compaction_found_check"
       }
       withClue("said by a run that is none: ") {
         sqlState(found(c, another, RunId.generate(), commit)) shouldBe ForeignKeyViolation
@@ -1910,10 +1910,10 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // Nor do the table that a compaction is for, and the lease that it ran under (V13).
       "UPDATE control.ingestion_run SET compaction_table = 'silver/other'",
       "UPDATE control.ingestion_run SET compaction_lease_key = 'compaction:file:/other'",
-      // What a compaction that ended halfway was found to have committed is written once.
-      "UPDATE control.abandoned_compaction SET compacted = NULL",
-      "UPDATE control.abandoned_compaction SET found_by_run = gen_random_uuid()",
-      "DELETE FROM control.abandoned_compaction",
+      // What a compaction that said no commit was found to have committed is written once.
+      "UPDATE control.compaction_found SET compacted = NULL",
+      "UPDATE control.compaction_found SET found_by_run = gen_random_uuid()",
+      "DELETE FROM control.compaction_found",
       // A batch is committed or abandoned. Its plan is the one that was written down.
       "UPDATE control.ingestion_batch SET plan = '{}'::jsonb",
       "UPDATE control.ingestion_batch SET batch_seq = 9",
