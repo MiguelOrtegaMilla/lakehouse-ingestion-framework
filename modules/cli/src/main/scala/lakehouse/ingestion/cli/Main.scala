@@ -493,7 +493,8 @@ object Main {
             out,
             err,
             stop,
-            waits
+            waits,
+            hooks
           )
         case Left(problem) => usage(problem, err)
       }

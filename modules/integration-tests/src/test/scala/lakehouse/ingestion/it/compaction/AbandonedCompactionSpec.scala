@@ -2,9 +2,7 @@ package lakehouse.ingestion.it.compaction
 
 import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.TakenAtItsWord
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -30,20 +28,6 @@ final class AbandonedCompactionSpec extends AnyFunSuite with Matchers with Compa
     toBronze(orders, "f3.csv", "id,name\n3,c\n", laterStill)
     filesOf(bronze(orders)) shouldBe 3
     orders
-  }
-
-  /**
-   * A compaction of `table` that takes its lease and dies before it looks at the table: its run
-   * stays running, and its lease runs out.
-   */
-  private def diesBeforeItLooks(of: Source, layer: Layer, table: TableLocation): RunId = {
-    val start = starting(of, layer).copy(
-      kind = RunKind.Compact,
-      compacts = Some(CompactedTable(SourceLayer.table(of, layer).value, leaseOf(table)))
-    )
-    LeasedRun.open(database, start, versionOf(of), timing, TakenAtItsWord).value.close()
-    runsOut(leaseOf(table))
-    start.id
   }
 
   /** Of how many compactions of a table that ended halfway the control plane says something. */

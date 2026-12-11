@@ -1,6 +1,6 @@
 package lakehouse.ingestion.engine
 
-import lakehouse.ingestion.core.control.PlannedBatch
+import lakehouse.ingestion.core.control.{PlannedBatch, RunStart}
 import org.apache.spark.sql.DataFrame
 
 /**
@@ -87,6 +87,49 @@ object FaultPoint {
     )
 }
 
+/**
+ * A point of a compaction (ADR-0031, ADR-0033) where a test makes it stop or fail, as
+ * `FaultPoint` is of the protocol of a batch: a compaction plans no batch, and its points are
+ * of its own run. Each comes after a step that leaves something behind for the next compaction
+ * of the table to find, or for the runs of the sources that write it. The commit of a
+ * compaction has the points of the LogStore inside it, as that of any writer
+ * (`lakehouse.ingestion.logstore.FaultPoint`).
+ *
+ * @param name what a test, and the launcher of the tests, name it by
+ */
+sealed abstract class CompactionPoint(val name: String) {
+  override def toString: String = name
+}
+
+object CompactionPoint {
+
+  /**
+   * The run holds the lease of the compaction of its table, and has announced its epoch: no
+   * compaction that held the lease before commits from here on. It has asked the table nothing,
+   * and has not said from which version it looks at it. A run gets here each time that it is
+   * tried again.
+   */
+  case object WithItsLease extends CompactionPoint("WithItsLease")
+
+  /**
+   * The last attempt of a compaction of Silver holds the lease of every sequence that writes what
+   * it compacts, besides its own, with the epoch of each announced, and has compacted nothing
+   * under them (ADR-0033 §1). A compaction that takes the lease of no writer does not get here.
+   */
+  case object WithTheLeasesOfItsWriters extends CompactionPoint("WithTheLeasesOfItsWriters")
+
+  /**
+   * The `OPTIMIZE` of an attempt has ended: its commit is in the table, where there was
+   * something to put together, and the control plane does not know. Under the leases of its
+   * writers, the run still holds them. An attempt that found nothing to put together gets here
+   * too, with no commit.
+   */
+  case object AfterItsCommit extends CompactionPoint("AfterItsCommit")
+
+  /** Those of a compaction, in the order that it reaches them: the second, under leases alone. */
+  val All: Seq[CompactionPoint] = Seq(WithItsLease, WithTheLeasesOfItsWriters, AfterItsCommit)
+}
+
 /** What a run does when it reaches a fault point. Outside tests: nothing. */
 trait FaultHooks {
 
@@ -109,6 +152,13 @@ trait FaultHooks {
    * each of its attempts. Outside tests: the rows as they are.
    */
   def given(batch: PlannedBatch, rows: DataFrame): DataFrame = rows
+
+  /**
+   * What a compaction does when it reaches a point of its own: it has no batch.
+   *
+   * @param run the compaction that is there
+   */
+  def compacting(point: CompactionPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

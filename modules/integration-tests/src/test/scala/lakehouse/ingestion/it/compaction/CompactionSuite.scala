@@ -10,14 +10,14 @@ import scala.util.Try
 
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.Leases
+import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.Lake
 import lakehouse.ingestion.engine.silver.SilverSequence
 import lakehouse.ingestion.it.silver.SilverRunsSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{HeldTasks, TimeLimitedCells}
+import lakehouse.ingestion.it.support.{HeldTasks, TakenAtItsWord, TimeLimitedCells}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -64,16 +64,27 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
       session: SparkSession = spark,
       attempts: Int = Profile.Compaction.Default.attemptsWithoutLease,
       wait: FiniteDuration = Profile.Compaction.Default.leaseWait,
-      hold: FiniteDuration = Profile.Compaction.Default.leaseHold
+      hold: FiniteDuration = Profile.Compaction.Default.leaseHold,
+      hooks: FaultHooks = FaultHooks.Off,
+      leases: LeaseTiming = timing
   ): Compactions =
     new Compactions(
       database,
       session,
       lakeRoot,
-      timing,
+      leases,
       retries,
-      Profile.Compaction(attemptsWithoutLease = attempts, leaseWait = wait, leaseHold = hold)
+      Profile.Compaction(attemptsWithoutLease = attempts, leaseWait = wait, leaseHold = hold),
+      hooks
     )
+
+  /** Hooks that do `action` when a compaction reaches `at`, and nothing anywhere else. */
+  protected def compactingAt(where: CompactionPoint)(action: RunStart => Unit): FaultHooks =
+    new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def compacting(point: CompactionPoint, run: RunStart): Unit =
+        if (point == where) action(run)
+    }
 
   protected def compact(
       of: Source,
@@ -210,6 +221,21 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
         "WHERE lease_key = ?",
       key.value
     ) shouldBe 1: Unit
+  }
+
+  /**
+   * A compaction of `table`, the table of `of` in `layer`, that takes its lease and dies before
+   * it looks at the table: its run stays running, and its lease runs out. It takes over the
+   * lease of a compaction that let it run out, and ends that one as abandoned.
+   */
+  protected def diesBeforeItLooks(of: Source, layer: Layer, table: TableLocation): RunId = {
+    val start = starting(of, layer).copy(
+      kind = RunKind.Compact,
+      compacts = Some(CompactedTable(SourceLayer.table(of, layer).value, leaseOf(table)))
+    )
+    LeasedRun.open(database, start, versionOf(of), timing, TakenAtItsWord).value.close()
+    runsOut(leaseOf(table))
+    start.id
   }
 
   /**

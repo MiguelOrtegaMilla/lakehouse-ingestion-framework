@@ -8,6 +8,7 @@ import scala.concurrent.duration.FiniteDuration
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{Configuration, SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
+import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.compaction.Compactions.Outcome
 
@@ -42,6 +43,8 @@ private[cli] object CompactCommand {
    *   compacting goes on to its end, which a second signal cuts short
    * @param waits the waits of the LogStore that the session is given: none, but where the
    *   launcher of the tests holds the process inside a commit to kill it there
+   * @param hooks what the compaction does at its fault points: nothing, but in the launcher of
+   *   the tests
    */
   def run(
       profilePath: Path,
@@ -54,7 +57,8 @@ private[cli] object CompactCommand {
       out: PrintStream,
       err: PrintStream,
       stop: Stop = Stop.Never,
-      waits: RunSession.LogStoreWaits = RunSession.NoWaits
+      waits: RunSession.LogStoreWaits = RunSession.NoWaits,
+      hooks: FaultHooks = FaultHooks.Off
   ): Int =
     SourceCommand.prepared[Unit](
       profilePath,
@@ -91,7 +95,8 @@ private[cli] object CompactCommand {
             ready.profile.lake.uri,
             LeaseTiming(ready.profile.leases.ttl),
             ready.profile.retries,
-            ready.profile.compaction
+            ready.profile.compaction,
+            hooks
           )
           val outcome = compactions.compact(
             ready.source,
