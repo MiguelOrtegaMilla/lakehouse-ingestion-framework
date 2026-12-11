@@ -120,6 +120,54 @@ final class RunRetriesSpec extends AnyFunSuite with Matchers {
     run.made should be >= 2
   }
 
+  /** A clock that moves when the run waits by it, and when an attempt says how long it took. */
+  final private class Moved extends RunRetries.Time {
+    private var now = 0L
+    def passed: FiniteDuration = now.nanos
+    def pass(time: FiniteDuration): Unit = now += time.toNanos
+    override def nanos(): Long = now
+    override def sleep(millis: Long): Unit = now += millis * 1000000L
+  }
+
+  // The profile of a deployment that rides a long failure out with short waits, as it may.
+  private val ridden =
+    Profile.Retries(budget = 10.minutes, firstBackoff = 1.second, maxBackoff = 5.seconds)
+
+  test("a failure of four minutes is ridden out with waits of five seconds at most") {
+    val clock = new Moved
+    val run = new RunRetries(ridden, "the run of the test", draw = identity, time = clock)
+    val away = RunFailedException.transient("the database went away")
+    // The database is away for four minutes, and an attempt takes a second to find it so.
+    run(may = true) {
+      if (clock.passed < 4.minutes) { clock.pass(1.second); throw away }
+      else "done"
+    } shouldBe "done"
+
+    // More times than the 35 at which the doubling of a second is past what a duration holds.
+    run.made shouldBe 42
+    run.into(RunCounts.Nothing) shouldBe RunCounts(retries = Some(42))
+    clock.passed should be < 4.minutes + 5.seconds
+  }
+
+  test("one that outlasts a budget of ten minutes ends as a failure that may pass, not a mistake") {
+    val clock = new Moved
+    val run = new RunRetries(ridden, "the run of the test", draw = identity, time = clock)
+    val away = RunFailedException.transient("the database went away")
+    val spent = the[RunFailedException] thrownBy run(may = true) {
+      clock.pass(1.second)
+      throw away
+    }
+
+    // What a command ends in 3 with, and tries again at its next invocation: not what nothing
+    // classified, which is 70.
+    spent.failure shouldBe FailureClass.Transient
+    spent.getCause shouldBe theSameInstanceAs(away)
+    spent.getMessage should endWith("and its budget of retries (retries.budget, 10m) is spent")
+    run.made shouldBe 102
+    // From its first failure, its budget and the attempt that was in course when it ran out.
+    clock.passed shouldBe 1.second + 10.minutes + 1.second
+  }
+
   test("a budget of nothing lets the first failure through as it is") {
     val none = Profile.Retries(Duration.Zero, 100.millis, 100.millis)
     val failure = RunFailedException.transient("the database went away")

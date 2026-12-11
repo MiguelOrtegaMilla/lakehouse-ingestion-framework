@@ -46,11 +46,20 @@ object Backoff {
     }
   }
 
-  /** `first_backoff` doubled `attempt - 1` times, and no more than `max_backoff`. */
+  /**
+   * `first_backoff` doubled `attempt - 1` times, and no more than `max_backoff`.
+   *
+   * Whether the doubling is past `max_backoff` is asked of `max_backoff` halved as many times,
+   * and the doubling is made only where it is not: made first and cut afterwards, it is past
+   * what a duration holds, some 292 years, long before any wait is that long. From a second it
+   * is so at the attempt 35, which a run with short waits reaches within its budget.
+   */
   private def ceiling(retries: Profile.Retries, attempt: Int): FiniteDuration = {
     val doublings = attempt - 1
-    // Past this many, the doubling is beyond any max_backoff that a profile may have.
-    if (doublings >= 40) retries.maxBackoff
-    else (retries.firstBackoff * (1L << doublings)).min(retries.maxBackoff)
+    val first = retries.firstBackoff.toNanos
+    val most = retries.maxBackoff.toNanos
+    // A Long halved 63 times is nothing: no wait of a nanosecond or more is doubled so often.
+    if (doublings >= 63 || first > (most >> doublings)) retries.maxBackoff
+    else (first << doublings).nanos
   }
 }
