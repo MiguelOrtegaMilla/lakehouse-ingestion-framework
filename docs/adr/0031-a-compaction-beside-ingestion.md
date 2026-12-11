@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Accepted (P11.2, 2026-12-08, on the review of the user): to be built in P11.8 |
+| **Status** | Accepted (P11.2, 2026-12-08, on the review of the user); built in P11.8 (2026-12-11), as ADR-0033 amends it: §3 and §4 in b, §1 in d, §2 in d and e, and §5, no `VACUUM` of Bronze nor of Silver, holds to the end of P11 |
 | **Amends** | [ADR-0010](0010-concurrent-write-conflict-handling.md): an `OPTIMIZE` is a writer of the tables of the engine, with the conflicts that P11.1 pinned. [ADR-0021](0021-operator-actions-and-backfills.md): a compaction is a run of its own sequence, as a backfill is, under a lease of its own. Each keeps its text and points here. |
 | **Amended by** | [ADR-0033](0033-how-a-compaction-takes-the-leases-of-its-writers.md) (P11.8, 2026-12-10): §1, the command compacts the quarantine of a source too, by a flag, as a table of Bronze is compacted; §2, how the last attempt comes to hold the leases of its writers, with a mark on each, a bound on its wait and one on how long it holds them, and its commit held to their epochs too; and §3, a table that asks to be compacted after a write is compacted by no run. The text below is as it was accepted. |
 | **Related** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0006](0006-source-leases-with-epoch-fencing.md), [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0028](0028-the-silver-of-a-source.md), [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md), discovery §17 (P11), §20 |
