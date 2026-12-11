@@ -12,7 +12,6 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.CommitMetadata
-import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{HeldTasks, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.scalatest.LoneElement
@@ -57,16 +56,6 @@ final class CompactionUnderLeasesSpec
     LeasedRun
       .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
       .value
-
-  /** The lease of a sequence runs out, as that of a run that was frozen past it. */
-  private def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
-    update(
-      c,
-      "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
-        "WHERE lease_key = ?",
-      key.value
-    ) shouldBe 1: Unit
-  }
 
   private def eventually(what: String, within: FiniteDuration = 60.seconds)(
       condition: => Boolean
@@ -126,7 +115,13 @@ final class CompactionUnderLeasesSpec
     record.counts.writeConflicts shouldBe Some(1)
     compactionsIn(silver(ours)) shouldBe Seq(
       commit.version -> Some(
-        CommitMetadata.compaction(done.run, ours.id, TxnAppId.of(ours.id, Layer.Silver))
+        CommitMetadata.compaction(
+          done.run,
+          ours.id,
+          TxnAppId.of(ours.id, Layer.Silver),
+          whole = false,
+          underLeases = true
+        )
       )
     )
     // The lease of the source was taken once by the run that merged and once by the

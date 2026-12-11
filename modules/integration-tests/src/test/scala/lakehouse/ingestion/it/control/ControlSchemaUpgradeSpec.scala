@@ -217,10 +217,13 @@ final class ControlSchemaUpgradeSpec
       query(
         c,
         "SELECT count(*)::text FROM control.ingestion_run WHERE compaction_table IS NOT NULL " +
-          "OR compaction_lease_key IS NOT NULL OR compacted IS NOT NULL"
+          "OR compaction_lease_key IS NOT NULL OR compacted IS NOT NULL " +
+          "OR compaction_from_version IS NOT NULL"
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.start.compacts shouldBe None
       Runs.find(c, plannedBy).value.compaction shouldBe None
+      Runs.find(c, plannedBy).value.compactionFrom shouldBe None
+      query(c, "SELECT count(*)::text FROM control.abandoned_compaction") shouldBe Seq(Seq("0"))
       query(
         c,
         "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +

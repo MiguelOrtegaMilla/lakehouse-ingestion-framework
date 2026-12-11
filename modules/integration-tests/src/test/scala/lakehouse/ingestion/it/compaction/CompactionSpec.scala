@@ -62,7 +62,13 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     // Its commit says its run and that it is a compaction, and is of no batch.
     compactionsIn(table) shouldBe Seq(
       (before + 1) -> Some(
-        CommitMetadata.compaction(done.run, ours.id, TxnAppId.of(ours.id, Layer.Silver))
+        CommitMetadata.compaction(
+          done.run,
+          ours.id,
+          TxnAppId.of(ours.id, Layer.Silver),
+          whole = false,
+          underLeases = false
+        )
       )
     )
 
@@ -414,7 +420,13 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     runOf(failed.run).status shouldBe RunStatus.Abandoned
     compactionsIn(table) shouldBe Seq(
       theirs.compaction.value.commit.value.version -> Some(
-        CommitMetadata.compaction(theirs.run, orders.id, TxnAppId.of(orders.id, Layer.Bronze))
+        CommitMetadata.compaction(
+          theirs.run,
+          orders.id,
+          TxnAppId.of(orders.id, Layer.Bronze),
+          whole = true,
+          underLeases = false
+        )
       )
     )
     filesOf(table) shouldBe 1
