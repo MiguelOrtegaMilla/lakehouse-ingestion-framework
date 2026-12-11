@@ -213,6 +213,23 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
   protected def holderOf(table: TableLocation): Option[RunId] =
     database.run(Leases.find(_, leaseOf(table))).flatMap(_.holder).map(_.run)
 
+  /** The lease of the runs of a source into Silver. */
+  protected def silverKey(of: Source): LeaseKey = LeaseKey.of(of.id, Layer.Silver)
+
+  /** A run of a source into Silver that holds its lease: one in the middle of its batch. */
+  protected def inFlight(of: Source): LeasedRun =
+    LeasedRun
+      .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
+      .value
+
+  protected def eventually(what: String, within: FiniteDuration = 60.seconds)(
+      condition: => Boolean
+  ): Unit = {
+    val deadline = System.nanoTime() + within.toNanos
+    while (!condition && System.nanoTime() < deadline) Thread.sleep(25)
+    withClue(s"$what: ")(condition shouldBe true): Unit
+  }
+
   /** The lease of a key runs out, as that of a run that was frozen past it, or that died. */
   protected def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
     update(

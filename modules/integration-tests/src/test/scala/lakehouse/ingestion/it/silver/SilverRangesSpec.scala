@@ -8,6 +8,7 @@ import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.silver.{SilverCursor, SilverPlan}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
+import lakehouse.ingestion.it.control.ReadsTheViews
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.scalatest.funsuite.AnyFunSuite
@@ -20,7 +21,11 @@ import org.scalatest.matchers.should.Matchers
  * its changes into the rows that a rebuild left: what it writes and records, what the run after
  * one that died does, and what becomes of a range that can no longer be read.
  */
-final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+final class SilverRangesSpec
+    extends AnyFunSuite
+    with Matchers
+    with SilverRunsSuite
+    with ReadsTheViews {
 
   import SilverRangesSpec._
 
@@ -414,6 +419,24 @@ final class SilverRangesSpec extends AnyFunSuite with Matchers with SilverRunsSu
 
     // The next plan reads the table whole, from the cursor of the source where it has one.
     ingested(toSilver(source))
+    // Both are seen together, the batch that was given up with why, and the one that came
+    // after with what it reads: a rebuild says why too, where it had a batch to go on from.
+    read(
+      "SELECT batch_seq::text, status, plan_kind, coalesce(rebuild_why, '-'), " +
+        "coalesce(abandon_reason, '-'), coalesce(abandon_detail::text, '-') " +
+        "FROM observability.batches WHERE txn_app_id = ? AND batch_seq >= ? ORDER BY batch_seq",
+      s"${source.id}/silver",
+      Long.box(seq)
+    ).map(row => row.take(5) :+ row(5).contains(".snappy.parquet").toString) shouldBe Seq(
+      Seq(s"$seq", "ABANDONED", if (range) "range" else "rebuild", "-", reason, "true"),
+      Seq(s"${seq + 1}", "COMMITTED", "rebuild", if (range) "files_gone" else "-", "-", "false")
+    )
+    // Of Bronze, whose plans are of its connector, neither is said.
+    read(
+      "SELECT DISTINCT plan_kind, rebuild_why FROM observability.batches " +
+        "WHERE source_id = ? AND layer = 'bronze'",
+      source.id.value
+    ) shouldBe Seq(Seq(null, null))
     planOf(source, seq + 1) shouldBe
       (if (range) Rebuild(head, Some(first), None, Some(Unreadable.FilesGone))
        else Rebuild(head, None, None, None))

@@ -48,7 +48,16 @@ final class ObservabilityMigrationSpec
 
   /** The views of the control plane alone, by their names. */
   private val EveryViewButCommits =
-    Seq("batches", "files", "freshness", "runs", "runs_in_flight", "table_versions")
+    Seq(
+      "batches",
+      "compactions",
+      "files",
+      "freshness",
+      "paused_sources",
+      "runs",
+      "runs_in_flight",
+      "table_versions"
+    )
 
   private def views: Seq[String] = as(Migrator) { c =>
     query(
