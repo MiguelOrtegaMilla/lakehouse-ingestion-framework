@@ -37,7 +37,11 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * the one in force under its key, and is refused otherwise
  * (`EpochNotInForceException`). It is how a run that lost its turn at some work, and does not
  * know it yet, is kept from committing anything more. A context that names no epoch, and a
- * commit outside any context, are held to none.
+ * commit outside any context, are held to none. A context may hold its commits to the epochs
+ * of other keys as well (ADR-0033 §3): work of others that its run holds while it commits, as a
+ * compaction holds the leases of the sources that write what it compacts. A commit then takes
+ * its version only while every one of them is in force, and its entry says the epoch of its own
+ * run all the same.
  *
  * '''Nor is the base''' (ADR-0026). A write that shapes what it commits against a version of a
  * table enters the context with the table and that version, `basedOn(table, version)`, on the
@@ -65,8 +69,13 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * One context may be entered on several threads at once, and any number of times.
  *
  * @param epoch the epoch that the commits of the run are made under, if it has one
+ * @param alsoHeldTo the epochs of other keys that its commits are held to as well
  */
-final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoch]) {
+final class CommitContext private (
+    val runId: UUID,
+    val epoch: Option[WriterEpoch],
+    val alsoHeldTo: Seq[WriterEpoch] = Nil
+) {
 
   private val lostInLog = new LongAdder
   private val lostAtInsert = new LongAdder
@@ -131,7 +140,9 @@ final class CommitContext private (val runId: UUID, val epoch: Option[WriterEpoc
   private[logstore] def versionLost(atInsert: Boolean): Unit =
     if (atInsert) lostAtInsert.increment() else lostInLog.increment()
 
-  override def toString: String = s"CommitContext($runId${epoch.fold("")(e => s", $e")})"
+  override def toString: String =
+    s"CommitContext($runId${epoch.fold("")(e => s", $e")}" +
+      (if (alsoHeldTo.isEmpty) "" else alsoHeldTo.mkString(", held to ", ", ", "")) + ")"
 }
 
 object CommitContext {
@@ -240,6 +251,24 @@ object CommitContext {
       Objects.requireNonNull(runId, "a commit context needs its run"),
       Some(Objects.requireNonNull(epoch, "a commit context under an epoch needs the epoch"))
     )
+
+  /**
+   * A context for a run that commits under an epoch, and holds its commits to the epochs of
+   * other keys as well (ADR-0033 §3): each is refused once any of them is not the one in force
+   * under its key. The run announces every one of them before it writes.
+   *
+   * @param alsoHeldTo an epoch of each other key, and none of the key of `epoch`
+   */
+  def forRun(runId: UUID, epoch: WriterEpoch, alsoHeldTo: Seq[WriterEpoch]): CommitContext = {
+    Objects.requireNonNull(alsoHeldTo, "the other epochs of a commit context")
+    val keys = epoch.key +: alsoHeldTo.map(_.key)
+    require(keys.distinct.size == keys.size, s"a context is held to one epoch of a key: $keys")
+    new CommitContext(
+      Objects.requireNonNull(runId, "a commit context needs its run"),
+      Some(Objects.requireNonNull(epoch, "a commit context under an epoch needs the epoch")),
+      alsoHeldTo.toList
+    )
+  }
 
   /** The context the calling thread is in, if any. */
   private[logstore] def current: Option[CommitContext] = Option(onThisThread.get()).map(_.context)

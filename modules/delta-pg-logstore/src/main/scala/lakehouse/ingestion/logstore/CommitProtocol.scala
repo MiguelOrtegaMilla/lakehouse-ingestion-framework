@@ -81,8 +81,9 @@ final private[logstore] class CommitProtocol(
    * @throws WriteRefusedException the registry does not allow the write
    * @throws RegistrationChangedException an operator changed the table's registration after
    *   this writer had looked at it
-   * @throws EpochNotInForceException the context names an epoch, and it is not the one in force
-   *   under its key: the writer has lost its turn (ADR-0019). Nothing was committed
+   * @throws EpochNotInForceException the context names an epoch, its own or one of another key
+   *   that it holds its commits to, and it is not the one in force under its key: the writer
+   *   has lost its turn (ADR-0019, ADR-0033 §3). Nothing was committed
    * @throws TableChangedSinceBaseException a commit after `base` may have changed the table:
    *   what is committed is to be shaped again. Nothing was committed
    * @throws CommitMissingException the commit before this one is recorded as published, and
@@ -122,7 +123,8 @@ final private[logstore] class CommitProtocol(
       registration.generation,
       context.flatMap(_.epoch),
       base,
-      marking.changesMetadata
+      marking.changesMetadata,
+      context.fold(Seq.empty[WriterEpoch])(_.alsoHeldTo)
     )
     hooks.at(FaultPoint.BeforeInsert, log.table)
 
@@ -179,6 +181,11 @@ final private[logstore] class CommitProtocol(
             s"a claim that names no epoch was refused for one: $claim"
           )
         }
+        throw new EpochNotInForceException(log.table, version, epoch, inForce)
+
+      // As the one before, for an epoch of another key that the context holds its commits to.
+      case TakeResult.OtherEpochNotInForce(epoch, inForce) =>
+        discard(log, temp)
         throw new EpochNotInForceException(log.table, version, epoch, inForce)
 
       // An answer too. The next version would be refused for the same commit, so it is not

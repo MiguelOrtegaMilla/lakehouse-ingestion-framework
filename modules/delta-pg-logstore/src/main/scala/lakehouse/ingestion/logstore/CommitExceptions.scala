@@ -60,7 +60,10 @@ final class RegistrationChangedException(val table: TableUri)
  * often it is made: the writer has lost its turn, and is to stop. What it was writing is the
  * work of whoever holds the turn now.
  *
- * @param epoch the epoch that the commit named
+ * The epoch is the writer's own, or one of another key that it held its commit to as well
+ * (ADR-0033 §3): work of others that it held for the commit, and has lost.
+ *
+ * @param epoch the epoch that the commit named, and is not in force
  * @param inForce the epoch in force under its key; none, if none was ever announced
  */
 final class EpochNotInForceException(

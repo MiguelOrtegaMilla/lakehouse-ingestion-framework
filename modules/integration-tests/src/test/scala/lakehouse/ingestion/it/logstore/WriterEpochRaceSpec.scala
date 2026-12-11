@@ -123,6 +123,64 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
       TakeResult.Taken
   }
 
+  test("a claim held to the epoch of another key waits for its announcement, and is refused") {
+    val (table, own, source) = (registered(), newKey(), newKey())
+    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    // A compaction under the lease of its table, which holds the lease of a source for its
+    // commit (ADR-0033 §3).
+    val compaction = claim(store, table, 0L)
+      .copy(epoch = Some(WriterEpoch(own, 1L)), alsoHeldTo = Seq(WriterEpoch(source, 1L)))
+
+    // A run of the source that took its lease announces its epoch, and the claim meets it in
+    // flight: the epoch of the source that it names may yet be the one in force.
+    val taking = Using.resource(inFlightAnnouncement(WriterEpoch(source, 2L))) { next =>
+      val taking = Future(store.take(compaction))
+      eventually(waitingForLock() == 1)
+      taking.isCompleted shouldBe false
+      store.entry(table, 0L) shouldBe None
+
+      next.commit()
+      taking
+    }
+
+    Await.result(taking, Patience) shouldBe
+      TakeResult.OtherEpochNotInForce(WriterEpoch(source, 1L), Some(2L))
+    store.entry(table, 0L) shouldBe None
+  }
+
+  test("an announcement of a key that a claim in flight is held to waits for it, and finds it") {
+    val (table, own, source) = (registered(), newKey(), newKey())
+    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    val compaction = claim(store, table, 0L)
+      .copy(epoch = Some(WriterEpoch(own, 1L)), alsoHeldTo = Seq(WriterEpoch(source, 1L)))
+
+    // The claim has read both epochs, in force, and its INSERT waits for another writer's.
+    val (taking, announcing) = Using.resource(inFlightClaim(table, 0L, ".tmp/in-flight")) { other =>
+      val taking = Future(store.take(compaction))
+      eventually(waitingForLock() == 1)
+
+      // The run of the source that took its lease announces, and reads the registry the moment
+      // it is answered.
+      val announcing = Future {
+        val inForce = store.announce(WriterEpoch(source, 2L))
+        (inForce, store.latestEntry(table).map(_.tempPath))
+      }
+      eventually(waitingForLock() == 2)
+      announcing.isCompleted shouldBe false
+
+      other.rollback()
+      (taking, announcing)
+    }
+
+    Await.result(taking, Patience) shouldBe TakeResult.Taken
+    // The commit of the compaction was recorded before the run of the source was answered.
+    Await.result(announcing, Patience) shouldBe ((2L, Some(compaction.tempPath)))
+    // Its entry says the epoch of its own run, and none of the others.
+    epochOfEntry(table, 0L) shouldBe Some((own, 1L))
+  }
+
   test("a claim that waited for an announcement that is called off takes its version") {
     val (table, key) = (registered(), newKey())
     store.announce(WriterEpoch(key, 1L)) shouldBe 1L

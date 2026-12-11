@@ -9,6 +9,7 @@ import lakehouse.ingestion.logstore.coordination.TakeResult.{
   ChangedSinceBase,
   EpochNotInForce,
   NotRegistered,
+  OtherEpochNotInForce,
   RegistrationChanged,
   Taken,
   TakenBy
@@ -362,6 +363,138 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
       // the ones that the next writer found: none got in behind its back.
       val answers = results.collect { case Left(result) => result }.toSet
       answers.subsetOf(Set[TakeResult](Taken, EpochNotInForce(Some(2L)))) shouldBe true
+      taken shouldBe seenByTheNext
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // A claim that is held to the epochs of other keys as well (ADR-0033 §3)
+  // -------------------------------------------------------------------------------------------
+
+  /** A claim under an epoch of a key of its own, held to the first epoch of each of `others`. */
+  private def heldTo(table: TableUri, version: Long, own: WriterEpoch, others: String*): Claim =
+    claim(table, version).copy(epoch = Some(own), alsoHeldTo = others.map(WriterEpoch(_, 1L)))
+
+  test(
+    "a claim that is held to the epochs of other keys takes its version while each is in force"
+  ) {
+    val table = registered()
+    val own = WriterEpoch(newKey(), 5L)
+    val (one, other) = (newKey(), newKey())
+    Seq(own, WriterEpoch(one, 1L), WriterEpoch(other, 1L)).foreach { epoch =>
+      store.announce(epoch) shouldBe epoch.epoch
+    }
+
+    // A compaction under the lease of its table, with the leases of the two sources that write
+    // it in its hands.
+    store.take(heldTo(table, 0L, own, one, other)) shouldBe Taken
+    store.take(heldTo(table, 1L, own, other, one)) shouldBe Taken
+
+    // A run of one of the sources takes its lease, and says so: the compaction lost it.
+    store.announce(WriterEpoch(other, 2L)) shouldBe 2L
+    val late = heldTo(table, 2L, own, one, other)
+    store.take(late) shouldBe OtherEpochNotInForce(WriterEpoch(other, 1L), Some(2L))
+    // However often it asks, and at whatever version: an epoch only grows.
+    store.take(late) shouldBe OtherEpochNotInForce(WriterEpoch(other, 1L), Some(2L))
+    store.take(heldTo(table, 3L, own, one, other)) shouldBe
+      OtherEpochNotInForce(WriterEpoch(other, 1L), Some(2L))
+    store.entry(table, 2L) shouldBe None
+    // Its own epoch is in force all the same, and a claim that is held to that alone, or to
+    // the source that it still has, takes the version.
+    store.take(heldTo(table, 2L, own, one)) shouldBe Taken
+    store.take(claim(table, 3L).copy(epoch = Some(own))) shouldBe Taken
+  }
+
+  test("a claim that is held to an epoch that nobody announced takes nothing") {
+    val table = registered()
+    val own = WriterEpoch(newKey(), 1L)
+    val unannounced = newKey()
+    store.announce(own) shouldBe 1L
+
+    store.take(heldTo(table, 0L, own, unannounced)) shouldBe
+      OtherEpochNotInForce(WriterEpoch(unannounced, 1L), None)
+    store.entry(table, 0L) shouldBe None
+  }
+
+  test(
+    "of the epochs of a claim that are not in force, the first in the order of the keys is told"
+  ) {
+    val table = registered()
+    val keys = Seq(newKey(), newKey(), newKey()).sorted
+    val (first, second, third) = (keys(0), keys(1), keys(2))
+    keys.foreach(key => store.announce(WriterEpoch(key, 2L)) shouldBe 2L)
+    def lost(key: String) = WriterEpoch(key, 1L)
+
+    // Its own among them, which is told as its own, wherever the claim names it.
+    store.take(heldTo(table, 0L, lost(second), first, third)) shouldBe
+      OtherEpochNotInForce(lost(first), Some(2L))
+    store.take(heldTo(table, 0L, lost(first), second, third)) shouldBe EpochNotInForce(Some(2L))
+    store.take(heldTo(table, 0L, lost(third), second)) shouldBe
+      OtherEpochNotInForce(lost(second), Some(2L))
+    store.entry(table, 0L) shouldBe None
+  }
+
+  test("a version that a claim took while every epoch was in force is its own afterwards") {
+    val table = registered()
+    val own = WriterEpoch(newKey(), 1L)
+    val other = newKey()
+    store.announce(own) shouldBe 1L
+    store.announce(WriterEpoch(other, 1L)) shouldBe 1L
+    val mine = heldTo(table, 0L, own, other)
+    store.take(mine) shouldBe Taken
+
+    store.announce(WriterEpoch(other, 2L)) shouldBe 2L
+
+    // The writer whose reply was lost asks again: the commit exists, and it is told so.
+    store.take(mine) shouldBe Taken
+  }
+
+  test("a claim is held to one epoch of a key, and to those of others only with its own") {
+    val table = registered()
+    val key = newKey()
+    an[IllegalArgumentException] should be thrownBy
+      claim(table, 0L).copy(alsoHeldTo = Seq(WriterEpoch(key, 1L)))
+    an[IllegalArgumentException] should be thrownBy
+      claim(table, 0L).copy(
+        epoch = Some(WriterEpoch(key, 1L)),
+        alsoHeldTo = Seq(WriterEpoch(key, 2L))
+      )
+    an[IllegalArgumentException] should be thrownBy heldTo(
+      table,
+      0L,
+      WriterEpoch(key, 1L),
+      "a",
+      "a"
+    )
+  }
+
+  test(
+    "once a later epoch of a key is announced, no claim held to the earlier one takes a version"
+  ) {
+    (1 to Rounds).foreach { _ =>
+      val table = registered()
+      val (own, other) = (newKey(), newKey())
+      store.announce(WriterEpoch(own, 1L)) shouldBe 1L
+      store.announce(WriterEpoch(other, 1L)) shouldBe 1L
+      val claims = (0 until Writers).map(v => heldTo(table, v.toLong, WriterEpoch(own, 1L), other))
+
+      // The claims and the announcement of the next epoch of the other key, all at once: the
+      // run of a source that takes its lease from under a compaction, which reads its table as
+      // soon as it is answered.
+      val calls = claims.map(Left(_)) :+ Right(WriterEpoch(other, 2L))
+      val results = Concurrently.atOnce(calls) {
+        case Left(one) => Left(store.take(one))
+        case Right(next) =>
+          store.announce(next) shouldBe 2L
+          Right(claims.filter(one => store.entry(table, one.version).nonEmpty).map(_.version))
+      }
+
+      val seenByTheNext = results.collectFirst { case Right(versions) => versions.toSet }.value
+      val taken = claims.zip(results).collect { case (one, Left(Taken)) => one.version }.toSet
+      val answers = results.collect { case Left(result) => result }.toSet
+      answers.subsetOf(
+        Set[TakeResult](Taken, OtherEpochNotInForce(WriterEpoch(other, 1L), Some(2L)))
+      ) shouldBe true
       taken shouldBe seenByTheNext
     }
   }
