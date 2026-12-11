@@ -171,6 +171,50 @@ final class LeasedRun private (
     }
 
   /**
+   * Records the version that the table of this compaction has, the first time that the run looks
+   * at it: every commit of the run is after it, and a compaction that comes after one that ended
+   * halfway looks for its commit from there (`AbandonedCompactions`).
+   *
+   * @return the version that the run looks from: `version`, or the one that it had recorded
+   *   already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def lookingFrom(version: Long): Long = holding { connection =>
+    Runs.lookedFrom(connection, start.id, version).getOrElse {
+      throw new IllegalStateException(
+        s"the run ${start.id} holds the lease of ${start.leaseKey}, and is no compaction that " +
+          "is running"
+      )
+    }
+  }
+
+  /**
+   * The compactions of the table of this one that ended halfway having looked at it, and whose
+   * commit nobody has looked for yet (`AbandonedCompactions.unsaid`).
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def unsaid(): Seq[AbandonedCompactions.Unsaid] =
+    holding(AbandonedCompactions.unsaid(_, start.leaseKey))
+
+  /**
+   * Writes what this compaction found, in the log of its table, of one that ended halfway: what
+   * its commit says, or that it made none. Its to say once its epoch is announced, after which
+   * no commit of that run can come.
+   *
+   * @return false if it was said already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def found(dead: RunId, compacted: Option[Compaction]): Boolean =
+    holding(AbandonedCompactions.found(_, dead, start.id, compacted))
+
+  /**
    * The files of `directory` with these names that batches of the source have taken: what a
    * file source plans its next batch without (`FilePlanner`).
    */

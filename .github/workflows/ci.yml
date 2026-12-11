@@ -165,6 +165,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
+        lakehouse.ingestion.it.compaction.AbandonedCompactionSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec

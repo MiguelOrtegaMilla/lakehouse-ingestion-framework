@@ -1303,8 +1303,9 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     val sequence = s"$source/bronze"
     val commit = """"commit": {"version": 12, "files_removed": 40, "bytes_removed": 4096, """ +
       """"files_added": 1, "bytes_added": 4000}"""
+    // Each looked at its table first, at version 3, as a run does before it compacts anything.
     def ended(c: Connection, status: String, compacted: String): Int = {
-      val run = runOn(c, source, sequence, RunKind.Compact)()
+      val run = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "3")
       val failure = if (status == "FAILED") ", error_class = 'conflict'" else ""
       update(
         c,
@@ -1358,6 +1359,180 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
           violated(ended(c, "SUCCEEDED", document)) shouldBe "ingestion_run_compacted_check"
         }
       }
+    }
+  }
+
+  test(
+    "a compaction writes down the version that it first looked at its table from, and its " +
+      "commit is after it"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    def commitAt(version: Int): String =
+      s"""{"whole": true, "under_leases": false, "commit": {"version": $version, """ +
+        """"files_removed": 2, "bytes_removed": 80, "files_added": 1, "bytes_added": 70}}"""
+    def endedWith(c: Connection, run: RunId, compacted: String): Int = update(
+      c,
+      s"UPDATE control.ingestion_run SET $Ended, compacted = ?::jsonb WHERE run_id = ?",
+      compacted,
+      run.uuid
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      // P11.8 f: written by the run while it runs, before it compacts anything, so that the
+      // commit of one that then dies is looked for from there.
+      val run = runOn(c, source, sequence, RunKind.Compact)()
+      update(
+        c,
+        "UPDATE control.ingestion_run SET compaction_from_version = 7 WHERE run_id = ?",
+        run.uuid
+      ) shouldBe 1
+      // A table has a version from its first commit, which is 0.
+      runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "0")
+
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "a regular run that looks at a table to compact it",
+          RunKind.Regular,
+          Seq("compaction_from_version" -> "7"),
+          "looked_at_its_table_as_a_compaction_that_ran"
+        ),
+        (
+          "a compaction that was skipped, and looked at its table",
+          RunKind.Compact,
+          Seq(
+            "status" -> text(RunStatus.SkippedLocked),
+            "lease_epoch" -> "NULL",
+            "finished_at" -> "now()",
+            "compaction_from_version" -> "7"
+          ),
+          "looked_at_its_table_as_a_compaction_that_ran"
+        ),
+        (
+          "a version below the first",
+          RunKind.Compact,
+          Seq("compaction_from_version" -> "-1"),
+          "ingestion_run_compaction_from_version_check"
+        )
+      )
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, sequence, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+
+      // Its commit is after the version that it looked from: the next, at the least.
+      endedWith(c, run, commitAt(8)) shouldBe 1
+      Seq("at that version" -> 7, "before it" -> 6).foreach { case (what, version) =>
+        withClue(s"a commit $what: ") {
+          val looked = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "7")
+          violated(endedWith(c, looked, commitAt(version))) shouldBe
+            "commit_of_a_compaction_after_what_it_looked_from"
+        }
+      }
+      // And a run that says its commit looked at its table.
+      withClue("a commit of a run that did not look at its table: ") {
+        val blind = runOn(c, source, sequence, RunKind.Compact)()
+        violated(endedWith(c, blind, commitAt(8))) shouldBe
+          "commit_of_a_compaction_after_what_it_looked_from"
+      }
+      // One that found nothing to put together looked too, and says no commit.
+      val nothing = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "7")
+      endedWith(c, nothing, """{"whole": true, "under_leases": false}""") shouldBe 1
+    }
+  }
+
+  test(
+    "what a compaction that ended halfway had committed is written once, by the one that " +
+      "looked for it, and its own row stays as it ended"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/silver"
+    val silver = "layer" -> text(Layer.Silver)
+    val commit = """{"whole": false, "under_leases": true, "commit": {"version": 12, """ +
+      """"files_removed": 40, "bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""
+    def found(c: Connection, dead: RunId, by: RunId, compacted: String): Int = update(
+      c,
+      "INSERT INTO control.abandoned_compaction (run_id, found_by_run, compacted) " +
+        "VALUES (?, ?, ?::jsonb)",
+      dead.uuid,
+      by.uuid,
+      compacted
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      // Two compactions of a table that died having looked at it, and the one that came after.
+      def died(): RunId = {
+        val dead = runOn(c, source, sequence, RunKind.Compact)(
+          silver,
+          "compaction_from_version" -> "7"
+        )
+        update(
+          c,
+          "UPDATE control.ingestion_run SET status = 'ABANDONED', finished_at = now() " +
+            "WHERE run_id = ?",
+          dead.uuid
+        ) shouldBe 1
+        dead
+      }
+      val (committed, empty, another) = (died(), died(), died())
+      val next = runOn(c, source, sequence, RunKind.Compact)(silver)
+
+      // P11.8 f: what the log of its table says of each, in a row of its own: its commit, as
+      // the run would have said it with its end, or that it made none.
+      found(c, committed, next, commit) shouldBe 1
+      found(c, empty, next, null) shouldBe 1
+      query(
+        c,
+        "SELECT found_by_run::text, found_at <= now(), compacted #>> '{commit,version}', " +
+          "compacted ->> 'under_leases' FROM control.abandoned_compaction WHERE run_id = ?",
+        committed.uuid
+      ) shouldBe Seq(Seq(next.toString, "t", "12", "true"))
+      query(
+        c,
+        "SELECT coalesce(compacted::text, 'none') FROM control.abandoned_compaction " +
+          "WHERE run_id = ?",
+        empty.uuid
+      ) shouldBe Seq(Seq("none"))
+
+      // Once: a compaction that died has one row, whoever looks again.
+      sqlState(found(c, committed, next, commit)) shouldBe UniqueViolation
+      sqlState(found(c, empty, next, commit)) shouldBe UniqueViolation
+      // What it says is a commit, whole; and it is said by another run, which is one.
+      val notFound = Seq(
+        "how it tried, and no commit" -> """{"whole": false, "under_leases": true}""",
+        "a commit and nothing else" -> """{"commit": {"version": 12}}""",
+        "a commit with a count missing" -> commit.replace(""", "bytes_added": 4000""", ""),
+        "a list" -> "[12]"
+      )
+      notFound.foreach { case (what, document) =>
+        withClue(s"$what: ") {
+          violated(found(c, another, next, document)) shouldBe
+            "abandoned_compaction_compacted_check"
+        }
+      }
+      withClue("said by itself: ") {
+        violated(found(c, another, another, commit)) shouldBe "abandoned_compaction_check"
+      }
+      withClue("said by a run that is none: ") {
+        sqlState(found(c, another, RunId.generate(), commit)) shouldBe ForeignKeyViolation
+      }
+      withClue("of a run that is none: ") {
+        sqlState(found(c, RunId.generate(), next, commit)) shouldBe ForeignKeyViolation
+      }
+
+      // The row of the run that died says nothing of it, and stays as it ended (V1): it is
+      // why what was found has a row of its own.
+      val refused = intercept[SQLException](
+        update(
+          c,
+          "UPDATE control.ingestion_run SET compacted = ?::jsonb WHERE run_id = ?",
+          commit,
+          committed.uuid
+        )
+      )
+      refused.getSQLState shouldBe CheckViolation
+      refused.getMessage should include("and what ended does not change")
     }
   }
 
@@ -1735,6 +1910,10 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // Nor do the table that a compaction is for, and the lease that it ran under (V13).
       "UPDATE control.ingestion_run SET compaction_table = 'silver/other'",
       "UPDATE control.ingestion_run SET compaction_lease_key = 'compaction:file:/other'",
+      // What a compaction that ended halfway was found to have committed is written once.
+      "UPDATE control.abandoned_compaction SET compacted = NULL",
+      "UPDATE control.abandoned_compaction SET found_by_run = gen_random_uuid()",
+      "DELETE FROM control.abandoned_compaction",
       // A batch is committed or abandoned. Its plan is the one that was written down.
       "UPDATE control.ingestion_batch SET plan = '{}'::jsonb",
       "UPDATE control.ingestion_batch SET batch_seq = 9",

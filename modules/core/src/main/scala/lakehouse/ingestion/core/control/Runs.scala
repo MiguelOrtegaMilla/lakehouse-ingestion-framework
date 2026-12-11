@@ -282,6 +282,9 @@ final case class RunFailure(failure: FailureClass, message: String)
  * @param batch the batch it planned or recovered, once it has one
  * @param startedAt by the clock of the database, as every time of the control plane
  * @param compaction what a compaction did, once it ended having got as far as its table
+ * @param compactionFrom the version that the table of a compaction had when the run first looked
+ *   at it: every commit of the run is after it. None, for a compaction that did not get as far as
+ *   its table, or whose table is not there yet, and for every other run
  */
 final case class RunRecord(
     start: RunStart,
@@ -294,5 +297,6 @@ final case class RunRecord(
     counts: RunCounts,
     failure: Option[RunFailure],
     nothingPlanned: Option[JsonObject] = None,
-    compaction: Option[Compaction] = None
+    compaction: Option[Compaction] = None,
+    compactionFrom: Option[Long] = None
 )

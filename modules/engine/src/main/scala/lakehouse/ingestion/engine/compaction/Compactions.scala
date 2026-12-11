@@ -65,12 +65,21 @@ import org.slf4j.LoggerFactory
  *    (ADR-0022 §5).
  *
  * '''What it did is what its commit says''': the version that it made, and the files and bytes
- * that it took away and added (`DeltaTableTransactions.compactionBy`). The commit says its run
- * and that it is a compaction (`CommitMetadata.compaction`), and names no batch and no
- * transaction: nothing that asks a table for a batch takes it for one. An `OPTIMIZE` that finds
- * nothing to put together commits nothing, and the run ends well all the same. A run that
- * compacted and failed before its end finds its commit when it is tried again, and compacts
- * nothing more.
+ * that it took away and added (`DeltaTableTransactions.compactionBy`). The commit says its run,
+ * that it is a compaction, and how it compacted (`CommitMetadata.compaction`), and names no
+ * batch and no transaction: nothing that asks a table for a batch takes it for one. An
+ * `OPTIMIZE` that finds nothing to put together commits nothing, and the run ends well all the
+ * same. A run that compacted and failed before its end finds its commit when it is tried again,
+ * and compacts nothing more.
+ *
+ * '''A compaction that ended halfway is said by the next''' (`AbandonedCompactions`). A run that
+ * dies after its commit says nothing of it, and is marked `ABANDONED` by whoever takes a lease
+ * of its over, while its table is compacted. So a run writes down the version that its table
+ * has when it first looks at it, before it compacts anything; and, before that, with its epoch
+ * announced, after which no commit of a compaction before it can come, it looks in the log of
+ * the table for the commit of each compaction of the table that was abandoned having looked at
+ * it, from the version that that one looked from, and writes what it finds: what its commit
+ * says, or that it made none.
  *
  * '''The last attempt of a compaction of Silver is under the leases of its writers'''
  * (ADR-0033 §1 to §3): those of the runs into Silver of the sources that write what it compacts,
@@ -306,9 +315,11 @@ final class Compactions(
     // No lease of a writer is asked for where no writer fails a compaction (ADR-0031 §2).
     private val meetsItsWriters = start.layer == Layer.Silver && name != quarantineOf(start)
 
-    // The version that the table had when the run first looked at it: every commit of the run
-    // is after it, whichever of its attempts made it.
+    // The version that the table had when the run first looked at it, as the control plane has
+    // it: every commit of the run is after it, whichever of its attempts made it.
     private var before = Option.empty[Long]
+    // Whether the run has looked for the commits of the compactions that ended halfway before it.
+    private var saidOfTheOthers = false
     // Whether the last attempt was at the table whole: none, until one was made.
     private var whole = Option.empty[Boolean]
     // The attempts that a commit of what was compacted failed, and that were made again at once.
@@ -346,9 +357,15 @@ final class Compactions(
               "written to it, and there is nothing to compact"
           }
         case Some(shape) =>
+          // Before it compacts anything: what the log says of them now is all that it will say.
+          if (!saidOfTheOthers) {
+            sayOfTheOthers()
+            saidOfTheOthers = true
+          }
           val from = before.getOrElse {
-            before = Some(shape.version)
-            shape.version
+            val first = leased.lookingFrom(shape.version)
+            before = Some(first)
+            first
           }
           // What an attempt of this run committed before it failed is not made again; nor is
           // the attempt under the leases, which ended with nothing to put together.
@@ -367,14 +384,43 @@ final class Compactions(
       }
     }
 
-    /** Ends the run well, with what it did: its commit, where it made one. */
-    private def done(made: Option[Compaction.Commit]): Outcome = {
-      val did = Compaction(whole.getOrElse(true), underLeases = writers.nonEmpty, made)
+    /**
+     * Looks in the log of the table for the commit of each compaction of it that ended halfway
+     * having looked at it, and writes what it finds: what the commit says, or that there is
+     * none (`AbandonedCompactions`). The epoch of this run is announced: no commit of any of
+     * them comes after.
+     */
+    private def sayOfTheOthers(): Unit =
+      leased.unsaid().foreach { dead =>
+        val found = tables.compactionBy(table, dead.run, dead.from)
+        if (leased.found(dead.run, found)) {
+          val did = found.flatMap(_.commit) match {
+            case Some(commit) =>
+              s"had compacted it at version ${commit.version}: ${files(commit.filesRemoved)} " +
+                s"(${commit.bytesRemoved} bytes) written again as ${files(commit.filesAdded)} " +
+                s"(${commit.bytesAdded} bytes)"
+            case None =>
+              "had committed nothing: the log of the table has no commit of it after version " +
+                s"${dead.from}, where it looked at the table from"
+          }
+          log.info(
+            s"the run ${dead.run}, a compaction of $name that ended halfway and is marked " +
+              s"ABANDONED, $did. The run ${start.id} looked for it in the log of the table, at " +
+              s"${table.uri}, and it is recorded"
+          )
+        }
+      }
+
+    /** Ends the run well, with what it did: as its commit says it, where it made one. */
+    private def done(committed: Option[Compaction]): Outcome = {
+      val did = committed.getOrElse(
+        Compaction(whole.getOrElse(true), underLeases = writers.nonEmpty, commit = None)
+      )
       def end = RunEnd.Succeeded(counts, compaction = Some(did))
       ended(end) {
         val what =
           if (did.whole) s"the table $name" else s"the partition of ${start.source} in $name"
-        made match {
+        did.commit match {
           case Some(commit) =>
             s"the run ${start.id} compacted $what, at ${table.uri}: " +
               s"${files(commit.filesRemoved)} (${commit.bytesRemoved} bytes) written again " +
@@ -670,7 +716,13 @@ final class Compactions(
       val own = spark.newSession()
       own.conf.set(
         Profile.EngineSpark.CommitUserMetadata,
-        CommitMetadata.compaction(start.id, start.source, start.txnAppId)
+        CommitMetadata.compaction(
+          start.id,
+          start.source,
+          start.txnAppId,
+          whole = !ofTheSource,
+          underLeases = heldTo.nonEmpty
+        )
       )
       CommitContext.forRun(start.id.uuid, turn, heldTo.getOrElse(Nil)).attribute {
         val all = DeltaTable.forPath(own, table.uri).optimize()

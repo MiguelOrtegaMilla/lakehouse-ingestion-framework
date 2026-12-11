@@ -6,7 +6,14 @@ import scala.util.Try
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, RunId, TableChange, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
+  Compaction,
+  RunId,
+  TableChange,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.control.StoredJson
 
 /**
@@ -95,20 +102,52 @@ object CommitMetadata {
    * runs the compaction is seen, and that it is a compaction. It says no batch, as it is of
    * none: whatever asks the log for what was changed for a batch, by what a commit says
    * (`tableChangeOf`), never takes it for one of those.
+   *
+   * And it says how it compacted, as its run says it with its end: so that all that a run says
+   * of what it compacted is in the log of its table, with what the commit counts, for whoever
+   * looks for the commit of a run that ended halfway (`DeltaTableTransactions.compactionBy`).
+   *
+   * @param whole whether it is of the table whole, and not of the partition of its source
+   * @param underLeases whether it is made under the leases of the sources that write what it
+   *   compacts (ADR-0033)
    */
-  def compaction(run: RunId, source: SourceId, sequence: TxnAppId): String =
-    said(run, source, sequence, None, Seq(changed(TableChange.Compaction)))
+  def compaction(
+      run: RunId,
+      source: SourceId,
+      sequence: TxnAppId,
+      whole: Boolean,
+      underLeases: Boolean
+  ): String =
+    said(
+      run,
+      source,
+      sequence,
+      None,
+      Seq(
+        changed(TableChange.Compaction),
+        "whole" -> Json.fromBoolean(whole),
+        "under_leases" -> Json.fromBoolean(underLeases)
+      )
+    )
 
   /**
-   * Whether a commit says that it is a compaction of `run`, as the engine writes it. It is asked
-   * of the commits that a run made under its own lease, to find its own among them.
+   * How a commit says that it compacted, if it says that it is a compaction of `run`, as the
+   * engine writes it: of the table whole or not, and under the leases of its writers or not. It
+   * is asked of the commits that a run made under its own lease, to find its own among them.
+   * What the commit took away and added is the commit's own to count, and is not here.
    *
    * @param text the `userMetadata` of a commit
+   * @return none, for a commit that does not say all of it
    */
-  def isCompactionOf(text: String, run: RunId): Boolean =
-    StoredJson.parse(text, Said).toOption.map(_.hcursor).exists { said =>
-      said.get[String]("run_id").toOption.contains(run.toString) &&
-      said.get[String]("table_change").toOption.contains(TableChange.Compaction.name)
+  def compactionOf(text: String, run: RunId): Option[Compaction] =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).flatMap { said =>
+      for {
+        by <- said.get[String]("run_id").toOption if by == run.toString
+        change <- said.get[String]("table_change").toOption
+        if change == TableChange.Compaction.name
+        whole <- said.get[Boolean]("whole").toOption
+        underLeases <- said.get[Boolean]("under_leases").toOption
+      } yield Compaction(whole, underLeases, commit = None)
     }
 
   /** What a commit of the engine says, whatever it is: these names, in this order. */

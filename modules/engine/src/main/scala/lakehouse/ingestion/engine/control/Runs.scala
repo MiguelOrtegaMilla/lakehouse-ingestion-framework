@@ -43,7 +43,8 @@ object Runs {
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
       |requested_by, reason, rows_superseded, rows_late, rejected_by_type,
-      |nothing_planned, compaction_table, compaction_lease_key, compacted""".stripMargin
+      |nothing_planned, compaction_table, compaction_lease_key, compacted,
+      |compaction_from_version""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
@@ -179,6 +180,33 @@ object Runs {
       statement.executeUpdate() == 1
     }
 
+  /**
+   * Records the version that the table of a compaction had when the run first looked at it,
+   * once, while the run is running: every commit that the run makes is after it, and it is where
+   * the commit of a run that ended halfway is looked for from (`AbandonedCompactions`). A run
+   * that is told a version again, as one that is tried again after an answer that was lost, keeps
+   * the one that it had.
+   *
+   * @return the version that the run looks from: `version`, or the one that it had already; none
+   *   if the run is not a compaction that is `RUNNING`, and nothing was changed
+   */
+  @throws[SQLException]
+  def lookedFrom(connection: Connection, run: RunId, version: Long): Option[Long] =
+    Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.ingestion_run
+          |   SET compaction_from_version = coalesce(compaction_from_version, ?)
+          | WHERE run_id = ? AND run_kind = 'compact' AND status = 'RUNNING'
+          |RETURNING compaction_from_version""".stripMargin
+      )
+    ) { statement =>
+      statement.setLong(1, version)
+      statement.setObject(2, run.uuid)
+      Using.resource(statement.executeQuery()) { rows =>
+        Option.when(rows.next())(rows.getLong("compaction_from_version"))
+      }
+    }
+
   @throws[SQLException]
   def find(connection: Connection, run: RunId): Option[RunRecord] =
     Using.resource(
@@ -260,12 +288,13 @@ object Runs {
         "nothing_planned",
         text => StoredJson.parse(text).flatMap(_.asObject.toRight("is no object"))
       ),
-      compaction = optional("compacted", compactedOf)
+      compaction = optional("compacted", compactedOf),
+      compactionFrom = long("compaction_from_version")
     )
   }
 
   /** What a compaction did, as a document: its commit is there where it made one. */
-  private def compacted(compaction: Compaction): Json =
+  private[control] def compacted(compaction: Compaction): Json =
     Json.fromFields(
       Seq(
         "whole" -> Json.fromBoolean(compaction.whole),

@@ -16,8 +16,9 @@ import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.delta.Lake
 import lakehouse.ingestion.engine.silver.SilverSequence
 import lakehouse.ingestion.it.silver.SilverRunsSuite
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{HeldTasks, TimeLimitedCells}
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
@@ -201,6 +202,64 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
   protected def holderOf(table: TableLocation): Option[RunId] =
     database.run(Leases.find(_, leaseOf(table))).flatMap(_.holder).map(_.run)
 
+  /** The lease of a key runs out, as that of a run that was frozen past it, or that died. */
+  protected def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
+    update(
+      c,
+      "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+        "WHERE lease_key = ?",
+      key.value
+    ) shouldBe 1: Unit
+  }
+
+  /**
+   * A compaction that dies at a point of its commit to `table`, as a process that is killed
+   * there: nothing after it runs, its run stays running, and its lease of the table runs out.
+   *
+   * @return the run that died
+   */
+  protected def diesAtItsCommit(point: LogPoint, table: TableLocation)(
+      compaction: => Compactions.Outcome
+  ): RunId = {
+    HookedLogStore.crashAt(point)(inTheLogOf(table.uri))
+    try intercept[SimulatedCrash](compaction).point shouldBe point
+    finally HookedLogStore.disarm()
+    val dead = holderOf(table).value
+    runOf(dead).status shouldBe RunStatus.Running
+    runsOut(leaseOf(table))
+    dead
+  }
+
+  /**
+   * What the control plane says that a compaction that ended halfway had committed
+   * (`control.abandoned_compaction`): the run that looked for its commit, and what it found, or
+   * that it found none; nothing, while nobody has looked.
+   */
+  protected def saidOf(dead: RunId): Option[SaidOfTheDead] = database
+    .run { c =>
+      query(
+        c,
+        "SELECT found_by_run::text, (compacted IS NOT NULL)::text, compacted ->> 'whole', " +
+          "compacted ->> 'under_leases', compacted #>> '{commit,version}', " +
+          "compacted #>> '{commit,files_removed}', compacted #>> '{commit,files_added}' " +
+          "FROM control.abandoned_compaction WHERE run_id = ?",
+        dead.uuid
+      )
+    }
+    .headOption
+    .map { row =>
+      SaidOfTheDead(
+        by = row.head,
+        committed = Option.when(row(1) == "true") {
+          Compaction(
+            whole = row(2).toBoolean,
+            underLeases = row(3).toBoolean,
+            commit = None
+          ) -> ((row(4).toLong, row(5).toLong, row(6).toLong))
+        }
+      )
+    }
+
   /** A source of files with a table of Silver, and its first two batches there: two files. */
   protected def twoFilesInSilver(silverTable: Option[String] = None): Source = {
     val ours = orders(silverTable = silverTable)
@@ -215,3 +274,12 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
   protected def amountsOf(of: Source): Seq[(String, String)] =
     silverRows(of).map(row => row._1 -> row._2)
 }
+
+/**
+ * What was found of a compaction that ended halfway.
+ *
+ * @param by the run that looked for its commit
+ * @param committed how it compacted, with the version, the files taken away and the files added
+ *   of its commit; none, if it had committed nothing
+ */
+final case class SaidOfTheDead(by: String, committed: Option[(Compaction, (Long, Long, Long))])
