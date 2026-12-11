@@ -6,8 +6,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration._
 
 import lakehouse.ingestion.cli.{Main, RunSession, Stop}
-import lakehouse.ingestion.core.control.PlannedBatch
-import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
+import lakehouse.ingestion.core.control.{PlannedBatch, RunStart}
+import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint}
 import lakehouse.ingestion.logstore.coordination.TableUri
 import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
 
@@ -18,7 +18,8 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *
  *  - `HeldMain --hold <point> -- <command line>`, at a point of the engine: the first time a run
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
- *    waits there for ever.
+ *    waits there for ever. A point of a batch, or one of a compaction (`CompactionPoint`), which
+ *    has no batch: the process then says the run.
  *  - `HeldMain --wait-in <point> --of <table> -- <command line>`, at a point of the LogStore,
  *    inside a commit of the table at that path: a writer waits there for `WaitInside`, and the
  *    LogStore says so the first time (`waitingIn`). The commits of the command to every other
@@ -39,6 +40,9 @@ object HeldMain {
 
   /** What the process says, and then the batch, once it is held: a test waits for it. */
   def heldAt(point: FaultPoint): String = s"held at $point of"
+
+  /** What the process says, and then the run, once a compaction is held at a point of its own. */
+  def heldAt(point: CompactionPoint): String = s"held at $point of the compaction"
 
   /** How long a writer waits at its point of the LogStore: far longer than a test takes. */
   val WaitInside: FiniteDuration = 10.minutes
@@ -75,11 +79,14 @@ object HeldMain {
         )
       )
     case "--hold" :: name :: "--" :: command =>
-      val point = EnginePoints
+      val hooks = EnginePoints
         .find(_.name == name)
+        .map(holding)
+        .orElse(CompactionPoint.All.find(_.name == name).map(holdingACompaction))
         .getOrElse(
           throw new IllegalArgumentException(
-            s"no fault point is named $name: ${EnginePoints.mkString(", ")} are"
+            s"no fault point is named $name: ${EnginePoints.mkString(", ")} are, and of a " +
+              s"compaction ${CompactionPoint.All.mkString(", ")}"
           )
         )
       sys.exit(
@@ -89,7 +96,7 @@ object HeldMain {
           System.err,
           sys.env.get,
           Stop.onSignals(System.err),
-          hooks = holding(point)
+          hooks = hooks
         )
       )
     case "--hold-after-shape" :: "--" :: command =>
@@ -119,6 +126,21 @@ object HeldMain {
         System.out.println(s"${heldAt(point)} ${batch.id}")
         System.out.flush()
         // Counted down by nobody: the run stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold a compaction the first time it reaches `point`, and do nothing else. */
+  private def holdingACompaction(point: CompactionPoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def compacting(reached: CompactionPoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the compaction stays here until the process is killed.
         new CountDownLatch(1).await()
       }
   }

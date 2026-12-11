@@ -29,7 +29,15 @@ import lakehouse.ingestion.engine.control.{
 }
 import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, LogContext, RunJobs, RunRetries}
+import lakehouse.ingestion.engine.{
+  CompactionPoint,
+  EpochAnnouncement,
+  Failures,
+  FaultHooks,
+  LogContext,
+  RunJobs,
+  RunRetries
+}
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
@@ -117,6 +125,8 @@ import org.slf4j.LoggerFactory
  *   far apart (ADR-0022 §5): those of the profile
  * @param settings how many attempts it has with no lease of the writers of its table, for how
  *   long it waits for their leases, and for how long it holds them
+ * @param hooks what a compaction does at its fault points (`CompactionPoint`): nothing, but in
+ *   tests
  */
 final class Compactions(
     database: ControlDatabase,
@@ -124,7 +134,8 @@ final class Compactions(
     lake: RootUri,
     timing: LeaseTiming,
     retries: Profile.Retries,
-    settings: Profile.Compaction
+    settings: Profile.Compaction,
+    hooks: FaultHooks = FaultHooks.Off
 ) {
   import Compactions._
 
@@ -235,7 +246,9 @@ final class Compactions(
             val turn = WriterEpoch(start.leaseKey.value, leased.epoch.value)
             EpochAnnouncement.announce(hadoop, start, turn) match {
               case Left(refused) => fail(leased, FailureClass.Permanent, refused, attempt)
-              case Right(()) => attempt.run(turn)
+              case Right(()) =>
+                hooks.compacting(CompactionPoint.WithItsLease, start)
+                attempt.run(turn)
             }
           })
         catch {
@@ -499,6 +512,7 @@ final class Compactions(
       try {
         val outcome = awaited(asked).flatMap { held =>
           val epochs = held.map(one => WriterEpoch(one.key.value, one.epoch.value))
+          hooks.compacting(CompactionPoint.WithTheLeasesOfItsWriters, start)
           within(asked) {
             // A table that changed how it is partitioned while its leases were waited for is
             // written by sources whose leases were not asked for.
@@ -731,6 +745,7 @@ final class Compactions(
           else all
         asked.executeCompaction(): Unit
       }
+      hooks.compacting(CompactionPoint.AfterItsCommit, start)
     }
 
     /** Ends the run well, and says `done`; or says that its lease was another's by then. */
