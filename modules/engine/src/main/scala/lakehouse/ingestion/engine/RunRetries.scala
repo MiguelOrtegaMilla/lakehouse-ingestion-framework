@@ -35,11 +35,14 @@ import org.slf4j.LoggerFactory
  *
  * @param what the run, as its log says it
  * @param draw a number drawn evenly from 0 to the one given, both included
+ * @param time what the run counts its budget and waits by: the clock of its machine, unless a
+ *   test gives one that it moves itself
  */
 final private[engine] class RunRetries(
     retries: Profile.Retries,
     what: String,
-    draw: Long => Long = RunRetries.Uniform
+    draw: Long => Long = RunRetries.Uniform,
+    time: RunRetries.Time = RunRetries.Time.OfTheMachine
 ) extends Settling {
   import RunRetries._
 
@@ -107,9 +110,9 @@ final private[engine] class RunRetries(
   def pause(wait: FiniteDuration, may: => Boolean): FiniteDuration = {
     val left = retries.budget - sinceFirst()
     val cut = if (left <= Duration.Zero) Duration.Zero else wait.min(left)
-    val started = System.nanoTime()
+    val started = time.nanos()
     waited(cut, may)
-    (System.nanoTime() - started).nanos
+    (time.nanos() - started).nanos
   }
 
   /**
@@ -230,9 +233,20 @@ final private[engine] class RunRetries(
 
   /** How long since the run's first failure, which is now if it had none. */
   private def sinceFirst(): FiniteDuration = {
-    val now = System.nanoTime()
+    val now = time.nanos()
     if (firstFailure.isEmpty) firstFailure = Some(now)
     (now - firstFailure.get).nanos
+  }
+
+  /** Waits `wait`, or less if the run may no longer go on: whether it may, after it. */
+  private def waited(wait: FiniteDuration, may: => Boolean): Boolean = {
+    val until = time.nanos() + wait.toNanos
+    var left = wait.toNanos
+    while (left > 0 && may) {
+      time.sleep(math.max(1L, math.min(left, Look.toNanos) / 1000000L))
+      left = until - time.nanos()
+    }
+    may
   }
 
   /** What a failure that outlasted the budget is said with: what was tried, and for how long. */
@@ -275,15 +289,20 @@ private[engine] object RunRetries {
 
   val Uniform: Long => Long = bound => ThreadLocalRandom.current().nextLong(bound + 1)
 
-  /** Waits `wait`, or less if the run may no longer go on: whether it may, after it. */
-  private def waited(wait: FiniteDuration, may: => Boolean): Boolean = {
-    val until = System.nanoTime() + wait.toNanos
-    var left = wait.toNanos
-    while (left > 0 && may) {
-      Thread.sleep(math.max(1L, math.min(left, Look.toNanos) / 1000000L))
-      left = until - System.nanoTime()
+  /** A clock, and a wait by it. */
+  trait Time {
+
+    /** A moment, in nanoseconds from one that is the same each time it is asked. */
+    def nanos(): Long
+
+    def sleep(millis: Long): Unit
+  }
+
+  object Time {
+    val OfTheMachine: Time = new Time {
+      override def nanos(): Long = System.nanoTime()
+      override def sleep(millis: Long): Unit = Thread.sleep(millis)
     }
-    may
   }
 
 }
