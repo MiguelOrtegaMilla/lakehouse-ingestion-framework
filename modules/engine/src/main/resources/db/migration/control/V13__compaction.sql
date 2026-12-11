@@ -163,13 +163,34 @@ CREATE INDEX ingestion_run_compactions_with_no_commit_said
 -- The run that waits is a run that exists when its transaction ends, as the holder of a lease
 -- is (V1). A mark says nothing of who holds the lease, which the run that holds it goes on
 -- renewing, and gives up as it would.
+--
+-- And since when (P11.8 h): marked_at, the moment at which the mark was set. The mark goes when
+-- the compaction takes the lease, and what it keeps from the runs of the sequence it goes on
+-- keeping: so marked_at stays until the compaction gives the lease up, or its mark, or another
+-- run takes the lease. It is since when the source has been paused, for whoever looks at it,
+-- and nothing is decided by it.
 ALTER TABLE control.source_lease
     ADD COLUMN waiting_run_id uuid REFERENCES control.ingestion_run DEFERRABLE INITIALLY DEFERRED,
     ADD COLUMN waiting_epoch  bigint CHECK (waiting_epoch >= 1),
     ADD COLUMN waiting_until  timestamptz,
+    ADD COLUMN marked_at      timestamptz,
     ADD CONSTRAINT waited_for_whole_or_not_at_all CHECK (
         (waiting_run_id IS NULL) = (waiting_epoch IS NULL)
         AND (waiting_run_id IS NULL) = (waiting_until IS NULL)
+        AND (waiting_run_id IS NULL OR marked_at IS NOT NULL)
+    ),
+    ADD CONSTRAINT marked_while_it_is_waited_for_or_held CHECK (
+        marked_at IS NULL OR waiting_run_id IS NOT NULL OR holder_run_id IS NOT NULL
+    );
+
+-- The run that a run was skipped for, written with a run that is (P11.8 h): the run that held
+-- the lease that it asked for, or the compaction that waited for it. A pause is over in
+-- minutes, and the lease then says nothing of it: whoever asks in the morning why a run of the
+-- night was skipped reads it here. A run that was skipped before this migration does not say it.
+ALTER TABLE control.ingestion_run
+    ADD COLUMN skipped_for_run uuid REFERENCES control.ingestion_run,
+    ADD CONSTRAINT skipped_for_another_run CHECK (
+        skipped_for_run IS NULL OR (status = 'SKIPPED_LOCKED' AND skipped_for_run <> run_id)
     );
 
 UPDATE control.schema_version SET version = 13;
@@ -177,8 +198,9 @@ UPDATE control.schema_version SET version = 13;
 -- The engine writes a run of the kind as it writes every other, with its table and its lease in
 -- the INSERT that it has (V1), and has no UPDATE of either: what a run is does not change. It
 -- writes the version that the run looked at its table from while it runs, and what the compaction
--- did with the end of the run, as it writes its counts. And it has the whole row of a lease
--- already (V1), the mark among it.
+-- did with the end of the run, as it writes its counts. It writes the run that another was
+-- skipped for with the INSERT of that other, and has no UPDATE of it. And it has the whole row
+-- of a lease already (V1), the mark among it.
 GRANT UPDATE (compacted, compaction_from_version) ON control.ingestion_run TO ingest_control;
 
 -- It adds what it found of a compaction that ended with no commit said, and reads it. It neither

@@ -44,7 +44,11 @@ final class ConfigSnapshotsSpec extends AnyFunSuite with Matchers with ControlPl
       case Some(how) =>
         database.run(Runs.open(_, start, epoch(1)))
         database.run(Runs.end(_, start.id, how)) shouldBe true
-      case None => database.run(Runs.skip(_, start))
+      case None =>
+        // Skipped for another run, whichever it is: here, one of a source of its own.
+        val holder = starting(this.source(newSourceId().value))
+        database.run(Runs.open(_, holder, epoch(1)))
+        database.run(Runs.skip(_, start, holder.id))
     }
     start
   }

@@ -285,6 +285,9 @@ final case class RunFailure(failure: FailureClass, message: String)
  * @param compactionFrom the version that the table of a compaction had when the run first looked
  *   at it: every commit of the run is after it. None, for a compaction that did not get as far as
  *   its table, or whose table is not there yet, and for every other run
+ * @param skippedFor the run that a run was skipped for: the one that held the lease that it asked
+ *   for, or the compaction that waited for it. None, for a run that was not skipped, and for one
+ *   that was before the control plane kept it
  */
 final case class RunRecord(
     start: RunStart,
@@ -298,5 +301,6 @@ final case class RunRecord(
     failure: Option[RunFailure],
     nothingPlanned: Option[JsonObject] = None,
     compaction: Option[Compaction] = None,
-    compactionFrom: Option[Long] = None
+    compactionFrom: Option[Long] = None,
+    skippedFor: Option[RunId] = None
 )

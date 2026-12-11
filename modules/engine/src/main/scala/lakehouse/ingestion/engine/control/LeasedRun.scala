@@ -631,10 +631,10 @@ object LeasedRun {
           Runs.open(connection, start, acquired.epoch)
           Right(acquired)
         case Leases.Acquisition.Busy(holder) =>
-          Runs.skip(connection, start)
+          Runs.skip(connection, start, holder.run)
           Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
         case Leases.Acquisition.Awaited(by, instance) =>
-          Runs.skip(connection, start)
+          Runs.skip(connection, start, by.run)
           Left(Skipped(start, by.run, instance, by.until, awaited = true))
       }
     }

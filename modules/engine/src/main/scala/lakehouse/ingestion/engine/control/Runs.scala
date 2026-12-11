@@ -44,14 +44,14 @@ object Runs {
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
       |requested_by, reason, rows_superseded, rows_late, rejected_by_type,
       |nothing_planned, compaction_table, compaction_lease_key, compacted,
-      |compaction_from_version""".stripMargin
+      |compaction_from_version, skipped_for_run""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
       |  (run_id, source_id, layer, run_kind, txn_app_id, status, instance_id, app_version,
       |   config_hash, lease_epoch, finished_at, requested_by, reason, compaction_table,
-      |   compaction_lease_key)
-      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?)""".stripMargin
+      |   compaction_lease_key, skipped_for_run)
+      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?)""".stripMargin
 
   /**
    * Opens a run that took its lease: `RUNNING`, under the epoch it was given.
@@ -60,22 +60,26 @@ object Runs {
    */
   @throws[SQLException]
   def open(connection: Connection, start: RunStart, epoch: Epoch): Unit =
-    insert(connection, start, RunStatus.Running, Some(epoch))
+    insert(connection, start, RunStatus.Running, Some(epoch), None)
 
   /**
    * Records a run that found the lease of its source taken: `SKIPPED_LOCKED`. It read nothing
    * and wrote nothing, and is in the audit trail all the same: that a trigger found the source
-   * busy is something an operator asks about.
+   * busy is something an operator asks about, and so is which run it found.
+   *
+   * @param busyFor the run that holds the lease, or the compaction that waits for it
+   *   (ADR-0033 §1): a run that exists
    */
   @throws[SQLException]
-  def skip(connection: Connection, start: RunStart): Unit =
-    insert(connection, start, RunStatus.SkippedLocked, None)
+  def skip(connection: Connection, start: RunStart, busyFor: RunId): Unit =
+    insert(connection, start, RunStatus.SkippedLocked, None, Some(busyFor))
 
   private def insert(
       connection: Connection,
       start: RunStart,
       status: RunStatus,
-      epoch: Option[Epoch]
+      epoch: Option[Epoch],
+      busyFor: Option[RunId]
   ): Unit =
     Using.resource(connection.prepareStatement(Insert)) { statement =>
       statement.setObject(1, start.id.uuid)
@@ -96,6 +100,7 @@ object Runs {
       // (ADR-0031 §1): said when it starts, whether it gets the lease or is skipped.
       statement.setString(14, start.compacts.map(_.name.value).orNull)
       statement.setString(15, start.compacts.map(_.lease.value).orNull)
+      statement.setObject(16, busyFor.map(_.uuid).orNull)
       statement.executeUpdate(): Unit
     }
 
@@ -237,15 +242,19 @@ object Runs {
     }
     def instant(column: String) =
       Option(row.getObject(column, classOf[OffsetDateTime])).map(_.toInstant)
+    def run(column: String): Option[RunId] =
+      Option(row.getObject(column, classOf[UUID])).map { uuid =>
+        RunId
+          .of(uuid)
+          .fold(
+            reason => throw new IllegalStateException(s"control.ingestion_run.$column $reason"),
+            identity
+          )
+      }
 
     RunRecord(
       start = RunStart(
-        id = RunId
-          .of(row.getObject("run_id", classOf[UUID]))
-          .fold(
-            reason => throw new IllegalStateException(s"control.ingestion_run.run_id $reason"),
-            identity
-          ),
+        id = run("run_id").get,
         source = known("source_id", SourceId.parse),
         layer = known("layer", Layer.parse),
         kind = known("run_kind", RunKind.parse),
@@ -289,7 +298,8 @@ object Runs {
         text => StoredJson.parse(text).flatMap(_.asObject.toRight("is no object"))
       ),
       compaction = optional("compacted", compactedOf),
-      compactionFrom = long("compaction_from_version")
+      compactionFrom = long("compaction_from_version"),
+      skippedFor = run("skipped_for_run")
     )
   }
 
