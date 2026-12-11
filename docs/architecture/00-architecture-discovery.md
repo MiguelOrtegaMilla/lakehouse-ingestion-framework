@@ -570,7 +570,7 @@ Views over the two schemas above, in the database of the control plane, read by 
 | `commits` | Each commit that the LogStore coordinated, with the run that made it. **Only where the coordination is in the database of the control plane**: a deployment may put it in one of its own (ADR-0004), and then the view is not made, and whoever reads joins `delta_coordination.commit_entry` and `batches` by `run_id`. Made once, as the migration is applied |
 | `runs` | Each run with what it counted (§15), how long it took and how it ended |
 | `freshness` | For each source in each layer that it was run into: the last batch committed and how long ago, its last run of those that an orchestrator runs, and for Silver the version of Bronze that it has the changes up to and how many versions of its table of Bronze the batches of any source made after it |
-| `runs_in_flight` | Each run that holds the lease of its sequence in force, with the last moment that it moved (the plan of its batch, or its start) and the time since |
+| `runs_in_flight` | Each run that holds its lease in force, that of its sequence or, of a compaction, that of its table, with the last moment that it moved (the plan of its batch, or its start) and the time since; and, of a compaction, the table. One row for a run, whatever other leases a compaction holds (P11.8) |
 
 The views give ages and no threshold: what is late, or stuck, is the reader's to say.
 
