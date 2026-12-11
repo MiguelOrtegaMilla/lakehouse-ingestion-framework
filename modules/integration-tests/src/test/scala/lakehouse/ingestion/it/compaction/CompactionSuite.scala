@@ -16,7 +16,7 @@ import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.delta.Lake
 import lakehouse.ingestion.engine.silver.SilverSequence
 import lakehouse.ingestion.it.silver.SilverRunsSuite
-import lakehouse.ingestion.it.support.TimeLimitedCells
+import lakehouse.ingestion.it.support.{HeldTasks, TimeLimitedCells}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -44,6 +44,8 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
     super.sparkConf
       .updated("spark.delta.logStore.file.impl", classOf[HookedLogStore].getName)
       .updated("spark.databricks.delta.commitLock.enabled", "false")
+      // A point of wait in the tasks of a job, for the tests that hold a compaction in one.
+      .updated(HeldTasks.Setting._1, HeldTasks.Setting._2)
 
   // A run tries again for a minute: far longer than a conflict that is met once takes.
   override protected def retries: Profile.Retries =

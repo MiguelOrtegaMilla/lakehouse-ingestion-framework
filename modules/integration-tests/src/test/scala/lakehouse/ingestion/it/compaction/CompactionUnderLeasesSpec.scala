@@ -11,9 +11,8 @@ import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.TakenAtItsWord
+import lakehouse.ingestion.it.support.{HeldTasks, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
-import org.apache.spark.sql.functions.{col, concat, lit}
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -410,52 +409,43 @@ final class CompactionUnderLeasesSpec
   // The time that it has under the leases
   // ---------------------------------------------------------------------------------------------
 
-  /**
-   * A table where the Silver of a source is, of files that take a compaction seconds to write
-   * again: `files` of a quarter of a million rows in each of `partitions`. It is written here,
-   * and by no run: what is looked at is how long its compaction is let take.
-   *
-   * @param by the column that it is partitioned by
-   */
-  private def heavy(of: Source, by: String, partitions: Seq[String], files: Int): TableLocation = {
-    val table = silver(of)
-    for (file <- 0 until files; (partition, n) <- partitions.zipWithIndex) {
-      val from = (file.toLong * partitions.size + n) * HeavyRows
-      val rows = spark
-        .range(from, from + HeavyRows)
-        .select(
-          lit(partition).as(by),
-          col("id").cast("string").as("id"),
-          concat(lit("a value of the row "), col("id")).as("amount")
-        )
-      rows.coalesce(1).write.format("delta").partitionBy(by).mode("append").save(table.uri)
-    }
-    table
-  }
-
   /** How long the jobs of a compaction took to stop, as it says. */
   private def stoppedIn(message: String): FiniteDuration =
     TookToStop.findFirstMatchIn(message).map(_.group(1).toLong.millis).value
 
+  /** A source with a table of Silver of its own, not partitioned at all, of two files. */
+  private def twoFilesInATableOfItsOwn(): Source = {
+    val ours = orders(partitionBy = "[]")
+    toBronze(ours, "a1.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(ours))
+    toBronze(ours, "a2.csv", "id,amount\n3,30\n", later)
+    ingested(toSilver(ours))
+    filesOf(silver(ours)) shouldBe 2
+    ours
+  }
+
   Seq(
     "the partition of its source" -> false,
-    "a table whole, of three partitions" -> true
+    "a table whole" -> true
   ).foreach { case (what, whole) =>
     test(
-      s"a compaction of $what that does not fit in the time that it has under the leases has " +
-        "its jobs stopped, commits nothing, and gives the leases up"
+      s"a compaction of $what that has not committed within the time that it has under the " +
+        "leases has its jobs stopped, commits nothing, and gives the leases up"
     ) {
-      val ours = orders(partitionBy = if (whole) "[region]" else "[_source_id]")
-      val table =
-        if (whole) heavy(ours, "region", Seq("north", "south", "east"), files = 3)
-        else heavy(ours, EngineColumns.SourceId, Seq(ours.id.value), files = 4)
-      val (files, version) = (filesOf(table), versionAt(table))
+      val ours = if (whole) twoFilesInATableOfItsOwn() else twoFilesInSilver()
+      val table = silver(ours)
+      val (files, version, epoch) = (filesOf(table), versionAt(table), silverLease(ours).epoch)
 
-      // A second under the leases, for what takes three and more to write again on a machine
-      // of two cores, said as `compact --lease-hold` says it for one compaction: the time
-      // runs out with the job that writes in course, or about to start.
-      val failed = notCompacted(underLeases(ours, hold = Some(1.second)))
+      // Every task of a job of its attempt under the leases waits where it starts: the
+      // compaction has a job running, with nothing of it written, for as long as it is held
+      // there, however little it has to write. It has a second, as `compact --lease-hold` says
+      // it for one compaction.
+      val held = HeldTasks.hold(UnderLeases)
+      val failed =
+        try notCompacted(underLeases(ours, hold = Some(1.second)))
+        finally held.letGo()
 
+      held.held shouldBe true
       failed.failure shouldBe FailureClass.Conflict
       failed.message should include(
         "did not fit in the time that a compaction has under the leases of the sources that " +
@@ -463,19 +453,18 @@ final class CompactionUnderLeasesSpec
       )
       failed.message should include("nothing was committed")
       failed.message should include("targets.silver.partition_by")
-      // How long its jobs took to stop once they were told to: what the pause of a source is
-      // longer by than the two bounds (ADR-0033 §2). Said, for whoever reads the output of the
-      // suite, and held to no more than a machine that is busy may take.
-      val took = stoppedIn(failed.message)
-      info(s"the jobs of a compaction of $what stopped ${took.toMillis} ms after they were told to")
-      took should be < 30.seconds
+      // Whoever ran it was told at once that its jobs were stopped: the task that waited was
+      // not, and no thread was interrupted. What tasks at work take to stop is measured apart
+      // (`CompactionStopMeasureSpec`, ADR-0033 §2).
+      stoppedIn(failed.message) should be < 30.seconds
       val record = runOf(failed.run)
       record.status shouldBe RunStatus.Failed
       record.failure.value.failure shouldBe FailureClass.Conflict
       record.compaction shouldBe Some(Compaction(whole = whole, underLeases = true, None))
       // Nothing of it is in the table, and nothing is held or waited for.
       (filesOf(table), versionAt(table)) shouldBe ((files, version))
-      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), 1L, None)
+      compactionsIn(table) shouldBe empty
+      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), epoch + 1, None)
       holderOf(table) shouldBe None
       // No job of it goes on once it has ended.
       eventually("its jobs have stopped") {
@@ -483,14 +472,12 @@ final class CompactionUnderLeasesSpec
       }
 
       // With the time that it needs, said for that compaction, it is compacted.
-      val started = System.nanoTime()
       val done = compacted(underLeases(ours, hold = Some(10.minutes)))
-      info(s"and its compaction took ${(System.nanoTime() - started).nanos.toMillis} ms whole")
       done.compaction.value shouldBe
         Compaction(whole = whole, underLeases = true, done.compaction.value.commit)
       done.compaction.value.commit.value.filesRemoved shouldBe files.toLong
-      filesOf(table) shouldBe (if (whole) 3 else 1)
-      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), 2L, None)
+      filesOf(table) shouldBe 1
+      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), epoch + 2, None)
     }
   }
 
@@ -518,8 +505,8 @@ final class CompactionUnderLeasesSpec
 
 object CompactionUnderLeasesSpec {
 
-  /** The rows of each file of a table that takes a compaction seconds to write again. */
-  private val HeavyRows = 250000L
+  /** What the jobs of the attempt of a compaction under the leases have in their tag (`RunJobs`). */
+  private val UnderLeases = "under-leases"
 
   private val TookToStop = """Its jobs were stopped, which took (\d+) ms""".r
 }
