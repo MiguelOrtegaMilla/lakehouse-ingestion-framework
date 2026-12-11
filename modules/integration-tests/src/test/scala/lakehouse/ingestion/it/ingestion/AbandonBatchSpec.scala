@@ -345,7 +345,7 @@ final class AbandonBatchSpec extends AnyFunSuite with Matchers with JdbcIngestio
     val skipped = abandon(orders, 1)
 
     skipped match {
-      case OperatorActions.Outcome.Skipped(_, held, _) => held shouldBe holder.start.id
+      case OperatorActions.Outcome.Skipped(_, held, _, false) => held shouldBe holder.start.id
       case other => fail(s"the action was not skipped: $other")
     }
     val recorded = runOf(skipped.run)

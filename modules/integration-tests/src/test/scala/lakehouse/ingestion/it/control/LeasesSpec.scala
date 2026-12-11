@@ -10,7 +10,8 @@ import lakehouse.ingestion.engine.control.{
   LeasedRun,
   LeaseLostException,
   Leases,
-  Runs
+  Runs,
+  WriterLeases
 }
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.TakenAtItsWord
@@ -435,5 +436,310 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     Using.resource(anotherInstance())(other =>
       open(orders, on = other).value.finish(RunEnd.Succeeded())
     )
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A lease that a compaction waits for (ADR-0033 §1)
+  // ---------------------------------------------------------------------------------------------
+
+  /** A compaction of a table of its own, asked for by `of`, which holds the lease of that table. */
+  private def compacting(of: Source, timing: LeaseTiming = Long): LeasedRun = {
+    val table = CompactedTable(
+      RelativePath.parse(s"silver/${of.id.value.replace('.', '/')}").value,
+      LeaseKey.compaction(s"file:/srv/lake/silver/${of.id.value.replace('.', '/')}").value
+    )
+    LeasedRun
+      .open(
+        database,
+        starting(of, Layer.Silver).copy(kind = RunKind.Compact, compacts = Some(table)),
+        versionOf(of),
+        timing,
+        TakenAtItsWord
+      )
+      .value
+  }
+
+  private def silverOf(of: Source): LeaseKey = LeaseKey.of(of.id, Layer.Silver)
+
+  /** Sources in the order of the keys of their leases, as a compaction asks for them. */
+  private def inKeyOrder(count: Int): Seq[Source] =
+    Seq.fill(count)(newSource()).sortBy(silverOf(_).value)
+
+  /** Asks until `done` says so of what was answered: what waits here waits for the database. */
+  private def askedUntil(leases: WriterLeases, within: FiniteDuration = 20.seconds)(
+      done: WriterLeases.Progress => Boolean
+  ): WriterLeases.Progress = {
+    val deadline = System.nanoTime() + within.toNanos
+    var progress = leases.ask()
+    while (!done(progress) && System.nanoTime() < deadline) {
+      Thread.sleep(50)
+      progress = leases.ask()
+    }
+    done(progress) shouldBe true
+    progress
+  }
+
+  test(
+    "a lease that a compaction waits for is busy for every other run, and the compaction's " +
+      "the moment it is free"
+  ) {
+    val orders = newSource()
+    val key = silverOf(orders)
+    // A run of the source into Silver, in the middle of its batch, and a compaction of its table.
+    val ingesting = open(orders, Layer.Silver).value
+    val compaction = compacting(orders)
+    val writers = compaction.writers(Seq(key))
+
+    // It marks the lease, which it cannot take, and the run that holds it is not touched.
+    writers.ask() shouldBe WriterLeases.Progress(
+      taken = Nil,
+      held = Nil,
+      waiting = Seq(WriterLeases.Waiting.ForItsHolder(key, ingesting.start.id))
+    )
+    val marked = lease(orders, Layer.Silver)
+    marked.holder.value.run shouldBe ingesting.start.id
+    val mark = marked.awaited.value
+    (mark.run, mark.epoch) shouldBe ((compaction.start.id, compaction.epoch))
+    mark.until should be > databaseNow().plusSeconds(60)
+    ingesting.verify()
+    ingesting.lost shouldBe None
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+
+    // The next run of the chain of the source finds the lease free, and waited for: it is
+    // skipped, as under a lease that is held, and says who waits.
+    val skipped = open(orders, Layer.Silver).left.value
+    (skipped.holder, skipped.awaited) shouldBe ((compaction.start.id, true))
+    skipped.instance shouldBe compaction.start.instance
+    skipped.until shouldBe mark.until
+    run(skipped.start.id).status shouldBe RunStatus.SkippedLocked
+    lease(orders, Layer.Silver).epoch shouldBe 1L
+
+    // The compaction takes it at its next asking: the mark goes with the taking.
+    val progress = writers.ask()
+    progress.taken shouldBe Seq(WriterLeases.Held(key, epoch(2), tookOver = None))
+    (progress.held, progress.waiting) shouldBe ((progress.taken, Nil))
+    val taken = lease(orders, Layer.Silver)
+    (taken.epoch, taken.awaited) shouldBe ((2L, None))
+    taken.holder.value.run shouldBe compaction.start.id
+    // Held, and no longer waited for: a run of the source is skipped for its holder.
+    val held = open(orders, Layer.Silver).left.value
+    (held.holder, held.awaited) shouldBe ((compaction.start.id, false))
+    // The lease of the source into Bronze was never asked for.
+    open(orders, Layer.Bronze).value.finish(RunEnd.Succeeded()) shouldBe true
+
+    // Given up right after its commit, before its run ends: the source goes on at once.
+    writers.giveUp()
+    lease(orders, Layer.Silver) shouldBe Leases.Lease(key, 2L, None)
+    val next = open(orders, Layer.Silver).value
+    next.epoch shouldBe epoch(3)
+    next.tookOver shouldBe None
+    next.finish(RunEnd.Succeeded()) shouldBe true
+    compaction.lost shouldBe None
+    compaction.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test(
+    "the marks of a compaction are set in the order of the keys, and none past a lease that " +
+      "another compaction waits for"
+  ) {
+    val Seq(first, second, third) = inKeyOrder(3): @unchecked
+    // Another compaction waits for the second, which a run of that source holds.
+    val ingesting = open(second, Layer.Silver).value
+    val other = compacting(second)
+    val theirs = other.writers(Seq(silverOf(second)))
+    theirs.ask().waiting shouldBe
+      Seq(WriterLeases.Waiting.ForItsHolder(silverOf(second), ingesting.start.id))
+    val kept = lease(second, Layer.Silver).awaited.value
+
+    // The compaction of a table that the three write marks the first, takes it, since it is
+    // free, and waits for the mark on the second to go before it marks the third.
+    val compaction = compacting(first)
+    val writers = compaction.writers(Seq(third, first, second).map(silverOf))
+    writers.keys shouldBe Seq(first, second, third).map(silverOf)
+    val blocked = writers.ask()
+    blocked.taken.map(_.key) shouldBe Seq(silverOf(first))
+    blocked.waiting shouldBe Seq(
+      WriterLeases.Waiting.ForAMark(silverOf(second), kept),
+      WriterLeases.Waiting.NotMarked(silverOf(third))
+    )
+    lease(second, Layer.Silver).awaited.value shouldBe kept
+    database.run(Leases.find(_, silverOf(third))).flatMap(_.awaited) shouldBe None
+    // A run of the third source is not kept out yet.
+    open(third, Layer.Silver).value.finish(RunEnd.Succeeded()) shouldBe true
+
+    // The other gives up, and takes its mark away: the second is marked, and waited for while
+    // its run goes on, and the third is marked and taken at once.
+    theirs.giveUp()
+    val marked = writers.ask()
+    marked.taken.map(_.key) shouldBe Seq(silverOf(third))
+    marked.waiting shouldBe
+      Seq(WriterLeases.Waiting.ForItsHolder(silverOf(second), ingesting.start.id))
+    lease(second, Layer.Silver).awaited.value.run shouldBe compaction.start.id
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+    val all = writers.ask()
+    (all.taken.map(_.key), all.waiting) shouldBe ((Seq(silverOf(second)), Nil))
+    all.held.map(_.key).toSet shouldBe Seq(first, second, third).map(silverOf).toSet
+
+    // Given up together, each on condition of its own epoch.
+    writers.giveUp()
+    Seq(first, second, third).foreach { source =>
+      val free = lease(source, Layer.Silver)
+      (free.holder, free.awaited) shouldBe ((None, None))
+    }
+    other.finish(RunEnd.Succeeded()) shouldBe true
+    compaction.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("only the run that set a mark renews it and takes it away, under its epoch") {
+    val orders = newSource()
+    val key = silverOf(orders)
+    val compaction = compacting(orders)
+    val another = compacting(newSource())
+    val (id, at) = (compaction.start.id, compaction.epoch)
+    database.transaction(Leases.mark(_, key, id, at, Long.ttl)) shouldBe None
+    val mark = lease(orders, Layer.Silver).awaited.value
+
+    // Another compaction finds it in force, and changes nothing.
+    database.transaction(
+      Leases.mark(_, key, another.start.id, another.epoch, Long.ttl)
+    ) shouldBe Some(mark)
+    database.run(Leases.renewMark(_, key, another.start.id, another.epoch, Long.ttl)) shouldBe false
+    database.run(Leases.unmark(_, key, another.start.id, another.epoch)) shouldBe false
+    database.run(Leases.unmark(_, key, id, epoch(at.value + 1))) shouldBe false
+    lease(orders, Layer.Silver).awaited.value shouldBe mark
+
+    // Its own run sets it again, renews it and takes it away.
+    database.transaction(Leases.mark(_, key, id, at, Long.ttl)) shouldBe None
+    database.run(Leases.renewMark(_, key, id, at, Long.ttl)) shouldBe true
+    lease(orders, Layer.Silver).awaited.value.until should be >= mark.until
+    database.run(Leases.unmark(_, key, id, at)) shouldBe true
+    lease(orders, Layer.Silver) shouldBe Leases.Lease(key, 0L, None)
+    database.run(Leases.renewMark(_, key, id, at, Long.ttl)) shouldBe false
+    // And a run that does not exist waits for nothing, as it holds nothing.
+    val nobody = the[java.sql.SQLException] thrownBy database.transaction(
+      Leases.mark(_, key, RunId.generate(), epoch(1), Long.ttl)
+    )
+    nobody.getSQLState shouldBe "23503"
+    Seq(compaction, another).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
+  }
+
+  test(
+    "the leases and the marks of a compaction are renewed with its own, and run out by " +
+      "themselves once it dies"
+  ) {
+    val Seq(busy, free) = inKeyOrder(2): @unchecked
+    val ingesting = open(busy, Layer.Silver).value
+    val compaction = compacting(busy, timing = Short)
+    val writers = compaction.writers(Seq(busy, free).map(silverOf))
+    val asked = writers.ask()
+    asked.taken.map(_.key) shouldBe Seq(silverOf(free))
+    asked.waiting.map(_.key) shouldBe Seq(silverOf(busy))
+    val (markAt, leaseAt) = (
+      lease(busy, Layer.Silver).awaited.value.until,
+      lease(free, Layer.Silver).holder.value.expiresAt
+    )
+
+    // Two and a half times the time to live of its leases: the heartbeat of its own renews
+    // the mark that it waits with and the lease that it took.
+    Thread.sleep(5000)
+    compaction.lost shouldBe None
+    writers.lost shouldBe None
+    lease(busy, Layer.Silver).awaited.value.until should be > markAt.plusSeconds(3)
+    lease(free, Layer.Silver).holder.value.expiresAt should be > leaseAt.plusSeconds(3)
+    lease(free, Layer.Silver).holder.value.expiresAt should be > databaseNow()
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+    open(busy, Layer.Silver).left.value.awaited shouldBe true
+
+    // It dies: nothing is renewed, and nothing is given up.
+    compaction.close()
+    // The mark runs out, and the lease is the source's to take again; the lease that the
+    // compaction held runs out too, and the run that takes it ends the compaction as abandoned.
+    val deadline = System.nanoTime() + 20.seconds.toNanos
+    var next = open(busy, Layer.Silver)
+    while (next.isLeft && System.nanoTime() < deadline) {
+      Thread.sleep(100)
+      next = open(busy, Layer.Silver)
+    }
+    next.value.tookOver shouldBe None
+    lease(busy, Layer.Silver).awaited shouldBe None
+    awaitExpiry(silverOf(free))
+    val over = open(free, Layer.Silver).value
+    over.tookOver shouldBe Some(compaction.start.id)
+    run(compaction.start.id).status shouldBe RunStatus.Abandoned
+    Seq(next.value, over).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
+  }
+
+  test(
+    "a compaction that waits for a lease whose run died takes it when it expires, and ends " +
+      "that run as abandoned"
+  ) {
+    val orders = newSource()
+    val dead = open(orders, Layer.Silver, timing = Short).value
+    dead.close()
+    val compaction = compacting(orders)
+    val writers = compaction.writers(Seq(silverOf(orders)))
+    writers.ask().waiting shouldBe
+      Seq(WriterLeases.Waiting.ForItsHolder(silverOf(orders), dead.start.id))
+    // A run of the source that asks meanwhile does not take it over: it is the compaction's.
+    awaitExpiry(silverOf(orders))
+    val skipped = open(orders, Layer.Silver).left.value
+    (skipped.holder, skipped.awaited) shouldBe ((compaction.start.id, true))
+    run(dead.start.id).status shouldBe RunStatus.Running
+
+    val taken = askedUntil(writers)(_.waiting.isEmpty)
+    taken.held shouldBe
+      Seq(WriterLeases.Held(silverOf(orders), epoch(2), tookOver = Some(dead.start.id)))
+    run(dead.start.id).status shouldBe RunStatus.Abandoned
+
+    writers.giveUp()
+    compaction.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a compaction that loses the lease of a writer has lost its lease, and says which") {
+    val Seq(kept, taken) = inKeyOrder(2): @unchecked
+    val compaction = compacting(kept, timing = Short)
+    val writers = compaction.writers(Seq(kept, taken).map(silverOf))
+    writers.ask().waiting shouldBe Nil
+    // One of them is taken from under it, as a compaction that was frozen past it finds it.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' WHERE lease_key = ?",
+        silverOf(taken).value
+      ) shouldBe 1
+    }
+    val next = open(taken, Layer.Silver).value
+    next.tookOver shouldBe Some(compaction.start.id)
+    run(compaction.start.id).status shouldBe RunStatus.Abandoned
+
+    // Within one renewal of its own lease, which renews them all.
+    val deadline = System.nanoTime() + 5.seconds.toNanos
+    while (compaction.lost.isEmpty && System.nanoTime() < deadline) Thread.sleep(20)
+    compaction.lost shouldBe Some(LeaseLoss.TakenOver)
+    writers.lost shouldBe Some(silverOf(taken))
+    a[LeaseLostException] should be thrownBy compaction.verify()
+
+    // What it still holds it gives up: the other writer, and its table, though its run is
+    // ended already.
+    writers.giveUp()
+    lease(kept, Layer.Silver).holder shouldBe None
+    lease(taken, Layer.Silver).holder.value.run shouldBe next.start.id
+    compaction.finish(RunEnd.Failed(FailureClass.Transient, "it lost a lease")) shouldBe false
+    database.run(Leases.find(_, compaction.start.leaseKey)).value.holder shouldBe None
+    next.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a compaction asks for the leases of its writers once, and they are of sequences") {
+    val orders = newSource()
+    val compaction = compacting(orders)
+    compaction.writers(Seq(silverOf(orders))): Unit
+    an[IllegalStateException] should be thrownBy compaction.writers(Seq(silverOf(orders)))
+    val another = compacting(newSource())
+    an[IllegalArgumentException] should be thrownBy another.writers(Nil)
+    an[IllegalArgumentException] should be thrownBy
+      another.writers(Seq(compaction.start.leaseKey))
+    an[IllegalArgumentException] should be thrownBy
+      another.writers(Seq(silverOf(orders), silverOf(orders)))
+    Seq(compaction, another).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
   }
 }

@@ -3,8 +3,10 @@ package lakehouse.ingestion.cli
 import java.io.PrintStream
 import java.nio.file.Path
 
+import scala.concurrent.duration.FiniteDuration
+
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.{SecretResolver, SourceId}
+import lakehouse.ingestion.core.config.{Configuration, SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.compaction.Compactions.Outcome
@@ -21,12 +23,19 @@ import lakehouse.ingestion.engine.compaction.Compactions.Outcome
  * What comes first is what every command of a source asks (`SourceCommand`). A compaction in
  * Silver is refused for a source with no table of Silver before anything is opened, with no run
  * recorded (4), as `run --layer silver` is.
+ *
+ * The sources that write the table of Silver of the source are those that the configuration
+ * gives it to, as for a rebuild of it (`Configuration.writingTheSilverOf`): the last attempt of
+ * a compaction of that table whole takes the lease of each (ADR-0033 §1).
  */
 private[cli] object CompactCommand {
 
   /**
    * @param quarantine whether the quarantine of the source in `layer` is compacted, and not
    *   its table
+   * @param leaseHold for how long this compaction may hold the leases of the sources that
+   *   write what it compacts, where the command line says so (ADR-0033 §2): what the profile
+   *   says, where it does not
    * @param stop whether the process was asked to stop: a compaction that has not started is
    *   not, and one that has goes on to its end, which a second signal cuts short
    * @param waits the waits of the LogStore that the session is given: none, but where the
@@ -38,6 +47,7 @@ private[cli] object CompactCommand {
       id: SourceId,
       layer: Layer,
       quarantine: Boolean,
+      leaseHold: Option[FiniteDuration],
       secrets: SecretResolver,
       out: PrintStream,
       err: PrintStream,
@@ -81,7 +91,14 @@ private[cli] object CompactCommand {
             ready.profile.retries,
             ready.profile.compaction
           )
-          val outcome = compactions.compact(ready.source, ready.config, layer, quarantine)
+          val outcome = compactions.compact(
+            ready.source,
+            ready.config,
+            layer,
+            quarantine,
+            Configuration.writingTheSilverOf(ready.source, ready.sources),
+            leaseHold
+          )
           outcome match {
             case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
             case Outcome.Skipped(run, table, holder, until) =>

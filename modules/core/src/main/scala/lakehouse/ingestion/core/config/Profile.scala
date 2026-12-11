@@ -198,6 +198,13 @@ object Profile {
 
     /** No more attempts than this: each of them writes again what it compacts. */
     val MaxAttemptsWithoutLease = 100
+
+    /**
+     * The shortest and the longest that a compaction waits for the leases of its writers, and
+     * holds them: of the profile, and of what a command says for one compaction.
+     */
+    val ShortestBound: FiniteDuration = 1.second
+    val LongestBound: FiniteDuration = 1.day
   }
 
   final case class Leases(ttl: FiniteDuration)
@@ -279,10 +286,10 @@ object Profile {
             _.integer(0, Compaction.MaxAttemptsWithoutLease)
           ),
           compaction.orElse("lease_wait", Compaction.Default.leaseWait)(
-            _.duration(1.second, 1.day)
+            _.duration(Compaction.ShortestBound, Compaction.LongestBound)
           ),
           compaction.orElse("lease_hold", Compaction.Default.leaseHold)(
-            _.duration(1.second, 1.day)
+            _.duration(Compaction.ShortestBound, Compaction.LongestBound)
           )
         ).mapN(Compaction.apply)
       })

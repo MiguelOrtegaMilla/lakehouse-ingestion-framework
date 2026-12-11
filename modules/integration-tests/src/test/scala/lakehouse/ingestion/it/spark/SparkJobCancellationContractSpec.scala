@@ -219,6 +219,35 @@ final class SparkJobCancellationContractSpec
     done(otherPace) shouldBe 400L
   }
 
+  test(
+    "the jobs of a part of a run are stopped by themselves, and none that the run starts after"
+  ) {
+    val (run, pace) = (newRun(), newPace())
+    val stopped = Future(run.during {
+      val failed = intercept[SparkException](run.part("a-step")(slowQuery(pace)))
+      // The run goes on, on the same thread, with the tag of the run and not that of the part:
+      // a request to stop the part that Spark hears only now stops nothing of it.
+      run.stopPart("a-step", "stopped by the test, again, after the part")
+      (failed, spark.range(1000).repartition(2).count())
+    })
+    atWork(pace)
+
+    run.stopPart("a-step", "stopped by the test")
+
+    val (failed, after) = Await.result(stopped, 20.seconds)
+    failed.getMessage should include("stopped by the test")
+    after shouldBe 1000L
+    // Both were jobs of the run, and so is stopped with it what is of a part.
+    val ends = endsOf(run)
+    ends.count(_.contains(false)) shouldBe 1
+    ends.last shouldBe Some(true)
+    val (whole, wholePace) = (newRun(), newPace())
+    val withTheRun = Future(whole.during(whole.part("a-step")(slowQuery(wholePace))))
+    atWork(wholePace)
+    whole.stop("stopped by the test, the run whole")
+    a[SparkException] should be thrownBy Await.result(withTheRun, 20.seconds)
+  }
+
   test("a job that a run starts after its jobs were stopped runs: stopping is of what is running") {
     val run = newRun()
     run.stop("stopped by the test, with nothing running")

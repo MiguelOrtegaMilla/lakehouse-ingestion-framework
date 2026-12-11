@@ -21,6 +21,12 @@ import org.apache.spark.sql.SparkSession
  * otherwise), so the thread of the run says that its jobs are not to be, which Spark SQL then
  * leaves as it is.
  *
+ * '''A part of a run has a tag more''' (`part`), for the jobs of a step that is stopped by
+ * itself with the run going on: those of a compaction that ran out of the time that it has
+ * (ADR-0033 §2). Spark hears a request to stop the jobs of a tag some time after it is made, and
+ * stops what has the tag then: by the tag of the run, a job that the run started after the step
+ * would be stopped with it.
+ *
  * What is assumed of Spark here is pinned by a test of its own, against the version that the
  * build has (`SparkJobCancellationContractSpec`).
  */
@@ -55,6 +61,28 @@ final class RunJobs(spark: SparkSession, run: RunId) {
    * @param reason what the job that is stopped fails with, for whoever reads its error
    */
   def stop(reason: String): Unit = context.cancelJobsWithTag(tag, reason)
+
+  /**
+   * Runs `body`, inside `during`, with every job that it starts marked as of the part `name`
+   * of the run too: they are stopped with the run, and by themselves (`stopPart`).
+   */
+  def part[T](name: String)(body: => T): T = {
+    context.addJobTag(tagOf(name))
+    try body
+    finally context.removeJobTag(tagOf(name))
+  }
+
+  /**
+   * Stops the jobs of the part `name` of the run that are running, from any thread, and no
+   * other job of the run: one that the run starts once the part has ended is not stopped,
+   * whenever Spark hears this.
+   *
+   * @param reason what the job that is stopped fails with, for whoever reads its error
+   */
+  def stopPart(name: String, reason: String): Unit =
+    context.cancelJobsWithTag(tagOf(name), reason)
+
+  private def tagOf(part: String): String = s"$tag-$part"
 }
 
 object RunJobs {

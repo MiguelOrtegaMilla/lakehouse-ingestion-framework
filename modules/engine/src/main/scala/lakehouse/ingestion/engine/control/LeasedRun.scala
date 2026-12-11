@@ -2,6 +2,7 @@ package lakehouse.ingestion.engine.control
 
 import java.sql.{Connection, SQLException}
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -26,6 +27,8 @@ import org.slf4j.LoggerFactory
  *   marked `ABANDONED`, and what it left halfway is this run's to recover
  * @param settling how a transaction that ends the run is settled when it gives no answer
  *   (ADR-0022 §6): `commit`, `abandon`, `reset`, and `finish` of a run that succeeds
+ * @param renewedWith what the heartbeat renews with the lease, in one transaction, once the run
+ *   says so (`writers`)
  */
 final class LeasedRun private (
     database: ControlDatabase,
@@ -33,7 +36,9 @@ final class LeasedRun private (
     val epoch: Epoch,
     val tookOver: Option[RunId],
     heartbeat: LeaseHeartbeat,
-    settling: Settling
+    settling: Settling,
+    timing: LeaseTiming,
+    renewedWith: AtomicReference[Option[Connection => Boolean]]
 ) extends AutoCloseable
     with FileRegistry {
 
@@ -46,6 +51,23 @@ final class LeasedRun private (
 
   /** What to do the moment the lease is lost: stop what the run is in the middle of. */
   def onLost(callback: LeaseLoss => Unit): Unit = heartbeat.onLost(callback)
+
+  /**
+   * The leases of the sequences that write what this run compacts, for it to mark and to take
+   * (ADR-0033 §1). From here on they are renewed with the lease of the run, by its heartbeat
+   * and in one transaction: a run that loses one of them has lost its lease (`lost`, `verify`,
+   * `onLost`), and which one it was is theirs to say.
+   *
+   * @param keys the keys of those leases, in any order
+   * @throws java.lang.IllegalStateException if the run has asked for them before: it takes the
+   *   leases of its writers once
+   */
+  def writers(keys: Seq[LeaseKey]): WriterLeases = {
+    val leases = new WriterLeases(database, start, epoch, timing, keys.sortBy(_.value))
+    if (!renewedWith.compareAndSet(None, Some(leases.renew(_))))
+      throw new IllegalStateException(s"the run ${start.id} has the leases of its writers already")
+    leases
+  }
 
   @volatile private var endingStarted = false
 
@@ -508,10 +530,19 @@ object LeasedRun {
    * The lease was taken, and the run was recorded as `SKIPPED_LOCKED`: nothing was read or
    * written, and it is not a failure (exit code 2).
    *
-   * @param holder the run that holds the lease
-   * @param until when its lease expires, unless it is renewed
+   * @param holder the run that holds the lease; or, for a lease that nobody holds, the
+   *   compaction that waits for it (ADR-0033 §1)
+   * @param until when its lease expires, or its mark runs out, unless it is renewed
+   * @param awaited whether `holder` is a compaction that waits for the lease, and does not
+   *   hold it
    */
-  final case class Skipped(start: RunStart, holder: RunId, instance: InstanceId, until: Instant)
+  final case class Skipped(
+      start: RunStart,
+      holder: RunId,
+      instance: InstanceId,
+      until: Instant,
+      awaited: Boolean = false
+  )
 
   /**
    * Starts a run: stores its configuration, takes the lease of its source and writes the run,
@@ -557,12 +588,20 @@ object LeasedRun {
         case Leases.Acquisition.Busy(holder) =>
           Runs.skip(connection, start)
           Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
+        case Leases.Acquisition.Awaited(by, instance) =>
+          Runs.skip(connection, start)
+          Left(Skipped(start, by.run, instance, by.until, awaited = true))
       }
     }
 
     taken.left.foreach { skipped =>
       logger.info(
-        s"the lease of ${start.leaseKey} is held by the run ${skipped.holder} (${skipped.instance}) " +
+        (if (skipped.awaited)
+           s"the lease of ${start.leaseKey} is waited for by a compaction, the run " +
+             s"${skipped.holder} (${skipped.instance}), "
+         else
+           s"the lease of ${start.leaseKey} is held by the run ${skipped.holder} " +
+             s"(${skipped.instance}) ") +
           s"until ${skipped.until}, unless it is renewed: the run ${start.id} is skipped"
       )
     }
@@ -573,13 +612,32 @@ object LeasedRun {
             s"; it expired for the run $previous, which ended halfway and is marked ABANDONED"
           )
       )
+      def renew(connection: Connection): Boolean =
+        Leases.renew(connection, start.leaseKey, start.id, acquired.epoch, timing.ttl)
+      // Nothing more than the lease, for every run but a compaction at its last attempt.
+      val renewedWith = new AtomicReference(Option.empty[Connection => Boolean])
       val heartbeat = new LeaseHeartbeat(
         start.leaseKey.value,
         timing,
         askedAt,
-        () => database.run(Leases.renew(_, start.leaseKey, start.id, acquired.epoch, timing.ttl))
+        () =>
+          renewedWith.get() match {
+            case None => database.run(renew)
+            // All of them or none seen renewed: what the run counts its lease good by is one.
+            case Some(more) =>
+              database.transaction(connection => renew(connection) && more(connection))
+          }
       )
-      new LeasedRun(database, start, acquired.epoch, acquired.tookOver, heartbeat, settling)
+      new LeasedRun(
+        database,
+        start,
+        acquired.epoch,
+        acquired.tookOver,
+        heartbeat,
+        settling,
+        timing,
+        renewedWith
+      )
     }
   }
 }

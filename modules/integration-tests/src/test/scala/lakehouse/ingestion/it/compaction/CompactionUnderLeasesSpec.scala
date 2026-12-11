@@ -1,0 +1,525 @@
+package lakehouse.ingestion.it.compaction
+
+import scala.concurrent.Await
+import scala.concurrent.duration._
+
+import lakehouse.ingestion.core.config._
+import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.compaction.Compactions
+import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
+import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
+import lakehouse.ingestion.it.support.TakenAtItsWord
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import org.apache.spark.sql.functions.{col, concat, lit}
+import org.scalatest.LoneElement
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * The last attempt of a compaction of Silver, under the leases of the sources that write what it
+ * compacts, for real (discovery §17, P11.8 e; ADR-0033 §1 to §3).
+ *
+ *  - It marks the lease of every one, at once, and takes each as it comes free: a run in flight
+ *    is not touched, the next of its chain is skipped, and so a chain of runs does not keep a
+ *    compaction from its lease.
+ *  - It waits `compaction.lease_wait` for them, and has `compaction.lease_hold` to commit under
+ *    them, or what whoever asked gave that compaction: past either, it gives up what it has, and
+ *    ends as a conflict.
+ *  - Its commit is held to the epoch of each lease that it holds: one that lost the lease of a
+ *    source commits nothing. And a run of a source that lost its lease to a compaction commits
+ *    nothing either.
+ *
+ * A run of a source that is in flight is one that holds its lease in the control plane, with
+ * its heartbeat, as `LeasedRun` gives it to the engine; the runs that write are those of the
+ * engine. The other writer at a commit is that of `CompactionSuite`. How the leases and the
+ * marks behave in the control plane alone is in `LeasesSpec`.
+ */
+final class CompactionUnderLeasesSpec
+    extends AnyFunSuite
+    with Matchers
+    with LoneElement
+    with CompactionSuite {
+
+  import CompactionUnderLeasesSpec._
+
+  private def silverKey(of: Source): LeaseKey = LeaseKey.of(of.id, Layer.Silver)
+
+  /** The lease of the runs of a source into Silver, as the control plane has it. */
+  private def silverLease(of: Source): Leases.Lease =
+    database.run(Leases.find(_, silverKey(of))).value
+
+  /** A run of a source into Silver that holds its lease: one in the middle of its batch. */
+  private def inFlight(of: Source): LeasedRun =
+    LeasedRun
+      .open(database, starting(of, Layer.Silver), versionOf(of), timing, TakenAtItsWord)
+      .value
+
+  /** The lease of a sequence runs out, as that of a run that was frozen past it. */
+  private def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
+    update(
+      c,
+      "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+        "WHERE lease_key = ?",
+      key.value
+    ) shouldBe 1: Unit
+  }
+
+  private def eventually(what: String, within: FiniteDuration = 60.seconds)(
+      condition: => Boolean
+  ): Unit = {
+    val deadline = System.nanoTime() + within.toNanos
+    while (!condition && System.nanoTime() < deadline) Thread.sleep(25)
+    withClue(s"$what: ")(condition shouldBe true): Unit
+  }
+
+  /** A compaction of the Silver of a source that takes the leases of its writers at once. */
+  private def underLeases(
+      of: Source,
+      others: Seq[SourceId] = Nil,
+      wait: FiniteDuration = Profile.Compaction.Default.leaseWait,
+      hold: Option[FiniteDuration] = None
+  ): Compactions.Outcome =
+    compactionsOn(attempts = 0, wait = wait)
+      .compact(of, versionOf(of), Layer.Silver, others = others, leaseHold = hold)
+
+  // ---------------------------------------------------------------------------------------------
+  // The leases of its writers
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a compaction that loses its attempts with no lease takes the lease of its source for " +
+      "one more, and compacts under it"
+  ) {
+    val ours = twoFilesInSilver()
+    toBronze(ours, "a3.csv", "id,amount\n1,11\n", laterStill)
+    val before = silverLease(ours).epoch
+
+    // At the one attempt that it has with no lease, a run of the source changes a key that
+    // Silver has. At its commit under the lease, another run of the source asks for it.
+    val (outcome, others) = underItsCommits(silver(ours), times = 2) { _ =>
+      silverElsewhere(ours)
+    }(compactionsOn(attempts = 1).compact(ours, versionOf(ours), Layer.Silver))
+
+    val merged = ingested(others.head.get)
+    val done = compacted(outcome)
+    val commit = done.compaction.value.commit.value
+    done.compaction.value shouldBe Compaction(whole = false, underLeases = true, Some(commit))
+    commit.version shouldBe
+      merged.outputs.find(_.table == ours.targets.silver.value.table).value.version.value + 1
+    (commit.filesRemoved, commit.filesAdded) shouldBe ((2L, 1L))
+    // The run of the source that asked while the compaction held its lease was skipped, as
+    // under the lease of any run, and nothing was read.
+    others(1).get match {
+      case Outcome.Skipped(run, holder, _, awaited) =>
+        (holder, awaited) shouldBe ((done.run, false))
+        runOf(run).status shouldBe RunStatus.SkippedLocked
+      case other => fail(s"the run of the source was not skipped: $other")
+    }
+    // Its run says that it compacted under the leases, and the attempt that it lost.
+    val record = runOf(done.run)
+    record.status shouldBe RunStatus.Succeeded
+    record.compaction shouldBe done.compaction
+    record.counts.writeConflicts shouldBe Some(1)
+    compactionsIn(silver(ours)) shouldBe Seq(
+      commit.version -> Some(
+        CommitMetadata.compaction(done.run, ours.id, TxnAppId.of(ours.id, Layer.Silver))
+      )
+    )
+    // The lease of the source was taken once by the run that merged and once by the
+    // compaction, which gave it up, with its own: nothing is held, and nothing is waited for.
+    silverLease(ours) shouldBe Leases.Lease(silverKey(ours), before + 2, None)
+    holderOf(silver(ours)) shouldBe None
+    filesOf(silver(ours), Some(ours)) shouldBe 1
+    amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
+
+    // And the source goes on, under the next epoch of its lease.
+    toBronze(ours, "a4.csv", "id,amount\n4,40\n", laterStill.plusSeconds(60))
+    ingested(toSilver(ours))
+    silverLease(ours).epoch shouldBe before + 3
+    amountsOf(ours).map(_._1) shouldBe Seq("1", "2", "3", "4")
+  }
+
+  test(
+    "the leases of every source of a table that is compacted whole are marked at once, and " +
+      "each is taken as it comes free"
+  ) {
+    // Two sources of one table of Silver, partitioned by a column of their key: not by the
+    // source, so its compaction is of the table whole (ADR-0031 §1).
+    val theirs = orders(keys = "id, region", partitionBy = "[region]")
+    val shared = Some(theirs.targets.silver.value.table.value)
+    val ours = orders(keys = "id, region", partitionBy = "[region]", silverTable = shared)
+    toBronze(theirs, "t1.csv", "id,region,amount\n7,north,70\n")
+    ingested(toSilver(theirs, others = Seq(ours.id)))
+    toBronze(ours, "a1.csv", "id,region,amount\n1,north,10\n")
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+    val table = silver(ours)
+    filesOf(table) shouldBe 2
+    val Seq(first, second) = Seq(ours, theirs).sortBy(silverKey(_).value): @unchecked
+    val epochs = Seq(first, second).map(silverLease(_).epoch)
+
+    // Each source has a run in flight, and the compaction asks for the leases of both.
+    val (running, last) = (inFlight(first), inFlight(second))
+    val compaction = meanwhile { session =>
+      compactionsOn(session, attempts = 0)
+        .compact(ours, versionOf(ours), Layer.Silver, others = Seq(theirs.id))
+    }
+
+    // Both are marked while both are held: neither is waited for before the other is asked.
+    eventually("both leases are marked") {
+      Seq(first, second).forall(silverLease(_).awaited.nonEmpty)
+    }
+    val waiting = Seq(first, second).map(silverLease(_).awaited.value.run).distinct.loneElement
+    runOf(waiting).start.kind shouldBe RunKind.Compact
+    silverLease(first).holder.value.run shouldBe running.start.id
+    silverLease(second).holder.value.run shouldBe last.start.id
+    // The runs in flight are not touched: each renews its lease, and ends as it would.
+    Seq(running, last).foreach { run =>
+      run.verify()
+      run.lost shouldBe None
+    }
+
+    // The second in the order of the keys ends first, and its lease is taken at once, while
+    // the first is still waited for: in whatever order they come free.
+    last.finish(RunEnd.Succeeded()) shouldBe true
+    eventually("the lease that came free is the compaction's") {
+      silverLease(second).holder.map(_.run).contains(waiting)
+    }
+    silverLease(second).awaited shouldBe None
+    silverLease(first).awaited.value.run shouldBe waiting
+    compaction.isCompleted shouldBe false
+    compactionsIn(table) shouldBe empty
+    // A run of that source is skipped meanwhile: its lease is held, by the compaction.
+    toSilver(second, others = Seq(first.id)) match {
+      case Outcome.Skipped(_, holder, _, awaited) => (holder, awaited) shouldBe ((waiting, false))
+      case other => fail(s"the run of the source was not skipped: $other")
+    }
+
+    // The other ends, and the compaction holds every lease: it compacts the table whole.
+    running.finish(RunEnd.Succeeded()) shouldBe true
+    val done = compacted(Await.result(compaction, 2.minutes))
+    done.run shouldBe waiting
+    val commit = done.compaction.value.commit.value
+    done.compaction.value shouldBe Compaction(whole = true, underLeases = true, Some(commit))
+    (commit.filesRemoved, commit.filesAdded) shouldBe ((2L, 1L))
+    filesOf(table) shouldBe 1
+    // Each lease was taken once by its run in flight and once by the compaction, and is free.
+    Seq(first, second).zip(epochs).foreach { case (source, epoch) =>
+      silverLease(source) shouldBe Leases.Lease(silverKey(source), epoch + 2, None)
+    }
+    holderOf(table) shouldBe None
+    // Both sources go on.
+    toBronze(ours, "a2.csv", "id,region,amount\n2,north,20\n", later)
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+    toBronze(theirs, "t2.csv", "id,region,amount\n8,south,80\n", later)
+    ingested(toSilver(theirs, others = Seq(ours.id)))
+    silverRows(ours).map(_._1) shouldBe Seq("1", "2")
+    silverRows(theirs).map(_._1) shouldBe Seq("7", "8")
+  }
+
+  test(
+    "the next run of a chain finds the lease of its source waited for: a chain of runs does " +
+      "not keep a compaction from it"
+  ) {
+    val ours = twoFilesInSilver()
+    // A run of an invocation of `run` that chains them, in the middle of its batch.
+    val running = inFlight(ours)
+    val compaction = meanwhile { session =>
+      compactionsOn(session, attempts = 0).compact(ours, versionOf(ours), Layer.Silver)
+    }
+    eventually("the lease is marked")(silverLease(ours).awaited.nonEmpty)
+    val waiting = silverLease(ours).awaited.value.run
+
+    // The run ends, and the next of its chain asks for the lease at once, within a millisecond
+    // of its being given up, as a chain does for as long as its source has more.
+    running.finish(RunEnd.Succeeded()) shouldBe true
+    val next =
+      LeasedRun.open(
+        database,
+        starting(ours, Layer.Silver),
+        versionOf(ours),
+        timing,
+        TakenAtItsWord
+      )
+
+    // It is skipped, and the chain ends there, as at a lease that is held: the lease is the
+    // compaction's to take, or its own already. Without the mark the chain would have taken it
+    // again, run after run, and the compaction would have had to ask in the gap between two.
+    val skipped = next.left.value
+    skipped.holder shouldBe waiting
+    runOf(skipped.start.id).status shouldBe RunStatus.SkippedLocked
+    val done = compacted(Await.result(compaction, 2.minutes))
+    done.run shouldBe waiting
+    done.compaction.value.underLeases shouldBe true
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+    silverLease(ours).holder shouldBe None
+    silverLease(ours).awaited shouldBe None
+    // And the source goes on: its next run takes its lease, and finds nothing new.
+    toSilver(ours) shouldBe a[Outcome.NothingNew]
+  }
+
+  test(
+    "a compaction that does not hold every lease within compaction.lease_wait gives up what " +
+      "it has, and ends as a conflict"
+  ) {
+    // Two sources of one table that is compacted whole: one is free, and the other has a run
+    // that does not end.
+    val theirs = orders(keys = "id, region", partitionBy = "[region]")
+    val shared = Some(theirs.targets.silver.value.table.value)
+    val ours = orders(keys = "id, region", partitionBy = "[region]", silverTable = shared)
+    toBronze(theirs, "t1.csv", "id,region,amount\n7,north,70\n")
+    ingested(toSilver(theirs, others = Seq(ours.id)))
+    toBronze(ours, "a1.csv", "id,region,amount\n1,north,10\n")
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+    val table = silver(ours)
+    val oursBefore = silverLease(ours).epoch
+    val running = inFlight(theirs)
+
+    val failed = notCompacted(underLeases(ours, others = Seq(theirs.id), wait = 2.seconds))
+
+    failed.failure shouldBe FailureClass.Conflict
+    failed.message should include("did not come to hold the leases of the sources that write it")
+    failed.message should include("within compaction.lease_wait, 2s")
+    // The run that it waited for is named.
+    failed.message should include(
+      s"the lease of ${silverKey(theirs)}, which the run ${running.start.id} holds"
+    )
+    failed.message should include("Nothing was compacted in this attempt")
+    val record = runOf(failed.run)
+    record.status shouldBe RunStatus.Failed
+    record.failure.value.failure shouldBe FailureClass.Conflict
+    record.compaction shouldBe Some(Compaction(whole = true, underLeases = true, None))
+    // The lease that it had taken is given up, and its mark on the other is taken away: the
+    // run in flight was never touched, and no source is kept out.
+    silverLease(ours) shouldBe Leases.Lease(silverKey(ours), oursBefore + 1, None)
+    val still = silverLease(theirs)
+    (still.holder.value.run, still.awaited) shouldBe ((running.start.id, None))
+    running.verify()
+    holderOf(table) shouldBe None
+    compactionsIn(table) shouldBe empty
+    filesOf(table) shouldBe 2
+    toBronze(ours, "a2.csv", "id,region,amount\n2,south,20\n", later)
+    ingested(toSilver(ours, others = Seq(theirs.id)))
+
+    // Asked for again once that run has ended, it holds both, and compacts.
+    running.finish(RunEnd.Succeeded()) shouldBe true
+    val done = compacted(underLeases(ours, others = Seq(theirs.id)))
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+  }
+
+  test(
+    "a compaction takes the lease of a run that died once it has run out, and the batch " +
+      "that it left is finished by the next run"
+  ) {
+    val ours = twoFilesInSilver()
+    toBronze(ours, "a3.csv", "id,amount\n1,11\n", laterStill)
+    // The run dies with its merge committed and its batch planned, and its lease runs out.
+    dies(ours, FaultPoint.AfterSilverCommit)
+    val dead = holderOfSilver(ours).value
+    statuses(ours).last shouldBe ((3L, "PLANNED"))
+
+    val done = compacted(underLeases(ours))
+
+    // The compaction took the lease over, as a run of the source would have, and the run that
+    // let it run out is ended as abandoned.
+    runOf(dead).status shouldBe RunStatus.Abandoned
+    done.compaction.value.underLeases shouldBe true
+    done.compaction.value.commit.value.filesAdded shouldBe 1L
+    filesOf(silver(ours), Some(ours)) shouldBe 1
+    // It finished no batch: that is of the next run of the source, which finds the rows of the
+    // batch in the table, the compaction after them, and commits it with nothing read.
+    statuses(ours).last shouldBe ((3L, "PLANNED"))
+    toSilver(ours) shouldBe a[Outcome.RolledForward]
+    statuses(ours) shouldBe Seq((1L, "COMMITTED"), (2L, "COMMITTED"), (3L, "COMMITTED"))
+    amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Epochs: who lost a lease commits nothing
+  // ---------------------------------------------------------------------------------------------
+
+  test("a run of a source that lost its lease to a compaction commits nothing") {
+    val ours = twoFilesInSilver()
+    toBronze(ours, "a3.csv", "id,amount\n1,11\n", laterStill)
+    val before = commitsOf(silver(ours)).size
+
+    // The run is stalled at the commit of its merge, past its lease: a compaction takes the
+    // lease, announces its epoch, compacts under it and gives it up.
+    val (outcome, others) = underItsCommits(silver(ours)) { _ =>
+      runsOut(silverKey(ours))
+      elsewhere { session =>
+        compactionsOn(session, attempts = 0).compact(ours, versionOf(ours), Layer.Silver)
+      }
+    }(toSilver(ours))
+
+    val done = compacted(others.loneElement.get)
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+    // The merge of the run that woke up is refused for its epoch, and is in no commit.
+    val zombie = failed(outcome)
+    zombie.failure shouldBe FailureClass.Transient
+    zombie.message should include(s"lost the lease of ${silverKey(ours)}")
+    runOf(zombie.run).status shouldBe RunStatus.Abandoned
+    commitsOf(silver(ours)).drop(before).map(_._2) shouldBe Seq("OPTIMIZE")
+    statuses(ours).last shouldBe ((3L, "PLANNED"))
+    amountsOf(ours) shouldBe Seq("1" -> "10", "2" -> "20", "3" -> "30")
+
+    // The next run of the source writes the batch, once.
+    ingested(toSilver(ours))
+    amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
+  }
+
+  test(
+    "a compaction that lost the lease of a source commits nothing: its commit is held to the " +
+      "epoch of that lease too"
+  ) {
+    val ours = twoFilesInSilver()
+    val table = silver(ours)
+
+    // The lease of the source runs out from under the compaction as it is about to commit, and
+    // a run of the source takes it, announces its epoch, and finds nothing new: it writes
+    // nothing, so nothing of Delta fails the compaction. Its own lease, of its table, is
+    // still its own, and its epoch in force.
+    val (outcome, others) = underItsCommits(table) { _ =>
+      runsOut(silverKey(ours))
+      silverElsewhere(ours)
+    }(underLeases(ours))
+
+    others.loneElement.get shouldBe a[Outcome.NothingNew]
+    val failed = notCompacted(outcome)
+    failed.failure shouldBe FailureClass.Transient
+    failed.message should include(s"lost the lease of ${silverKey(ours)}")
+    failed.message should include(s"the writer commits under epoch")
+    failed.message should include("Nothing of it was committed")
+    failed.message should include("the run of the source that holds the lease goes on")
+    // The run of the source that took the lease ended the compaction, as abandoned; and the
+    // compaction gave up the lease of its table, which it still held.
+    runOf(failed.run).status shouldBe RunStatus.Abandoned
+    holderOf(table) shouldBe None
+    compactionsIn(table) shouldBe empty
+    filesOf(table, Some(ours)) shouldBe 2
+    silverLease(ours).holder shouldBe None
+    silverLease(ours).awaited shouldBe None
+
+    // Asked for again, it compacts.
+    compacted(underLeases(ours)).compaction.value.commit.value.filesRemoved shouldBe 2L
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The time that it has under the leases
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * A table where the Silver of a source is, of files that take a compaction seconds to write
+   * again: `files` of a quarter of a million rows in each of `partitions`. It is written here,
+   * and by no run: what is looked at is how long its compaction is let take.
+   *
+   * @param by the column that it is partitioned by
+   */
+  private def heavy(of: Source, by: String, partitions: Seq[String], files: Int): TableLocation = {
+    val table = silver(of)
+    for (file <- 0 until files; (partition, n) <- partitions.zipWithIndex) {
+      val from = (file.toLong * partitions.size + n) * HeavyRows
+      val rows = spark
+        .range(from, from + HeavyRows)
+        .select(
+          lit(partition).as(by),
+          col("id").cast("string").as("id"),
+          concat(lit("a value of the row "), col("id")).as("amount")
+        )
+      rows.coalesce(1).write.format("delta").partitionBy(by).mode("append").save(table.uri)
+    }
+    table
+  }
+
+  /** How long the jobs of a compaction took to stop, as it says. */
+  private def stoppedIn(message: String): FiniteDuration =
+    TookToStop.findFirstMatchIn(message).map(_.group(1).toLong.millis).value
+
+  Seq(
+    "the partition of its source" -> false,
+    "a table whole, of three partitions" -> true
+  ).foreach { case (what, whole) =>
+    test(
+      s"a compaction of $what that does not fit in the time that it has under the leases has " +
+        "its jobs stopped, commits nothing, and gives the leases up"
+    ) {
+      val ours = orders(partitionBy = if (whole) "[region]" else "[_source_id]")
+      val table =
+        if (whole) heavy(ours, "region", Seq("north", "south", "east"), files = 3)
+        else heavy(ours, EngineColumns.SourceId, Seq(ours.id.value), files = 4)
+      val (files, version) = (filesOf(table), versionAt(table))
+
+      // A second under the leases, for what takes three and more to write again on a machine
+      // of two cores, said as `compact --lease-hold` says it for one compaction: the time
+      // runs out with the job that writes in course, or about to start.
+      val failed = notCompacted(underLeases(ours, hold = Some(1.second)))
+
+      failed.failure shouldBe FailureClass.Conflict
+      failed.message should include(
+        "did not fit in the time that a compaction has under the leases of the sources that " +
+          s"write it (${silverKey(ours)}): 1s (compaction.lease_hold, or --lease-hold)"
+      )
+      failed.message should include("nothing was committed")
+      failed.message should include("targets.silver.partition_by")
+      // How long its jobs took to stop once they were told to: what the pause of a source is
+      // longer by than the two bounds (ADR-0033 §2). Said, for whoever reads the output of the
+      // suite, and held to no more than a machine that is busy may take.
+      val took = stoppedIn(failed.message)
+      info(s"the jobs of a compaction of $what stopped ${took.toMillis} ms after they were told to")
+      took should be < 30.seconds
+      val record = runOf(failed.run)
+      record.status shouldBe RunStatus.Failed
+      record.failure.value.failure shouldBe FailureClass.Conflict
+      record.compaction shouldBe Some(Compaction(whole = whole, underLeases = true, None))
+      // Nothing of it is in the table, and nothing is held or waited for.
+      (filesOf(table), versionAt(table)) shouldBe ((files, version))
+      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), 1L, None)
+      holderOf(table) shouldBe None
+      // No job of it goes on once it has ended.
+      eventually("its jobs have stopped") {
+        spark.sparkContext.statusTracker.getActiveJobIds().isEmpty
+      }
+
+      // With the time that it needs, said for that compaction, it is compacted.
+      val started = System.nanoTime()
+      val done = compacted(underLeases(ours, hold = Some(10.minutes)))
+      info(s"and its compaction took ${(System.nanoTime() - started).nanos.toMillis} ms whole")
+      done.compaction.value shouldBe
+        Compaction(whole = whole, underLeases = true, done.compaction.value.commit)
+      done.compaction.value.commit.value.filesRemoved shouldBe files.toLong
+      filesOf(table) shouldBe (if (whole) 3 else 1)
+      silverLease(ours) shouldBe Leases.Lease(silverKey(ours), 2L, None)
+    }
+  }
+
+  test("a commit that is being made when the time under the leases runs out is made, and stands") {
+    val ours = twoFilesInSilver()
+
+    // The compaction is held at its commit, with its jobs done, until the time that it has is
+    // past: ten seconds, which the jobs of a compaction of two small files take a small part of.
+    val started = System.nanoTime()
+    HookedLogStore.runAt(LogPoint.BeforeInsert, 1)(inTheLogOf(silver(ours).uri)) { _ =>
+      val left = 12.seconds - (System.nanoTime() - started).nanos
+      if (left > Duration.Zero) Thread.sleep(left.toMillis)
+    }
+    val outcome =
+      try underLeases(ours, hold = Some(10.seconds))
+      finally HookedLogStore.disarm()
+
+    val done = compacted(outcome)
+    done.compaction.value.underLeases shouldBe true
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+    filesOf(silver(ours), Some(ours)) shouldBe 1
+    silverLease(ours).holder shouldBe None
+  }
+}
+
+object CompactionUnderLeasesSpec {
+
+  /** The rows of each file of a table that takes a compaction seconds to write again. */
+  private val HeavyRows = 250000L
+
+  private val TookToStop = """Its jobs were stopped, which took (\d+) ms""".r
+}

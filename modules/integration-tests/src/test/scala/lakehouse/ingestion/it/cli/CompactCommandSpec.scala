@@ -77,9 +77,13 @@ final class CompactCommandSpec
     }
 
   /** A command of a source of the deployment, and what it said that is no warning of a profile. */
-  private def ran(command: String, of: Source, more: String*): Ran = {
+  private def ran(command: String, of: Source, more: String*): Ran =
+    ranWith(files.validProfile, command, of, more: _*)
+
+  /** As `ran`, under a profile that a case writes for itself. */
+  private def ranWith(profile: Path, command: String, of: Source, more: String*): Ran = {
     val ended = lakehouse.ingestion.it.support.ControlPlaneSchema
-      .command(Map.empty)(Seq(command) ++ arguments(of).tail ++ more: _*)
+      .command(Map.empty)(Seq(command) ++ arguments(of, profile).tail ++ more: _*)
     ended.copy(err = ended.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
   }
 
@@ -260,6 +264,132 @@ final class CompactCommandSpec
     // Once it is given up, the table is compacted: what the run in between wrote, and the rest.
     held(None) shouldBe 1
     ok(ran("compact", of)).lines.head should include("2 files")
+  }
+
+  test(
+    "while a compaction waits for the lease of the Silver of a source, every command that " +
+      "takes that lease is skipped: 2, with nothing changed"
+  ) {
+    val of = intoBothLayers()
+    (1 to 2).foreach { n =>
+      drop(of, s"f$n.csv", s"id,name\n$n,a\n")
+      ok(ran("run", of))
+      ok(ran("run", of, "--layer", "silver"))
+    }
+    ok(ran("compact", of, "--layer", "silver"))
+    val compaction = asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text FROM control.ingestion_run WHERE source_id = ? AND run_kind = 'compact'",
+        of.id.value
+      ).head.head
+    }
+    // The mark of a compaction that waits for the lease, as its last attempt sets it
+    // (ADR-0033 §1), on a lease that nobody holds.
+    def awaited(by: Option[String]): Int = asSuperuser { c =>
+      update(
+        c,
+        by.fold(
+          "UPDATE control.source_lease SET waiting_run_id = NULL, waiting_epoch = NULL, " +
+            "waiting_until = NULL WHERE lease_key = ?"
+        )(run =>
+          s"UPDATE control.source_lease SET waiting_run_id = '$run', waiting_epoch = 1, " +
+            "waiting_until = now() + interval '2 minutes' WHERE lease_key = ?"
+        ),
+        s"${of.id.value}/silver"
+      )
+    }
+    def silverRuns: Seq[Seq[String]] = asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_kind, status FROM control.ingestion_run WHERE source_id = ? " +
+          "AND layer = 'silver' AND run_kind <> 'compact' ORDER BY started_at, run_id",
+        of.id.value
+      )
+    }
+    val before = silverRuns
+    val silver = operationsOf(tableOf(of, "silver"))
+    drop(of, "f3.csv", "id,name\n3,a\n")
+    ok(ran("run", of))
+    awaited(Some(compaction)) shouldBe 1
+
+    val waits = s"a compaction, the run $compaction, waits for the lease of"
+    // The run of the source into Silver, which has a batch of Bronze to read, and the
+    // reconciliation of its deletes: both are skipped, as under a lease that is held.
+    Seq(ran("run", of, "--layer", "silver"), ran("reconcile-deletes", of)).foreach { skipped =>
+      withClue(skipped.err)(skipped.exit shouldBe Main.Exit.SkippedLocked)
+      skipped.err shouldBe empty
+      skipped.lines.head should fullyMatch regex
+        s"The run \\S+ of ${of.id.value} was skipped: $waits the source, until \\S+ at the " +
+        "latest\\. Nothing was read or written\\."
+    }
+    // And the actions of an operator on that sequence (ADR-0021): recorded, with nothing changed.
+    Seq(
+      ran("reset-state", of, "--layer", "silver", "--reason", "the source changed"),
+      ran("abandon-batch", of, "--layer", "silver", "--batch", "3", "--reason", "it is stuck")
+    ).foreach { skipped =>
+      withClue(skipped.err)(skipped.exit shouldBe Main.Exit.SkippedLocked)
+      skipped.err shouldBe empty
+      skipped.lines.head should fullyMatch regex
+        s"The run \\S+ of ${of.id.value} was skipped: $waits the source in Silver until \\S+, " +
+        "unless it is renewed\\. Nothing was changed; ask again once it has ended\\."
+    }
+    silverRuns.drop(before.size) shouldBe Seq(
+      Seq("regular", "SKIPPED_LOCKED"),
+      Seq("reconcile", "SKIPPED_LOCKED"),
+      Seq("reset", "SKIPPED_LOCKED"),
+      Seq("abandon", "SKIPPED_LOCKED")
+    )
+    operationsOf(tableOf(of, "silver")) shouldBe silver
+    // The runs of the source into Bronze are not kept out: no lease of theirs is ever marked.
+    drop(of, "f4.csv", "id,name\n4,a\n")
+    ok(ran("run", of))
+
+    // Once the mark is taken away, the source goes on into Silver with what it has.
+    awaited(None) shouldBe 1
+    ok(ran("run", of, "--layer", "silver")).out should include("2 rows read, 2 written")
+  }
+
+  test(
+    "compact --layer silver takes the lease of its source for its last attempt, for as long " +
+      "as --lease-hold says, and gives it up"
+  ) {
+    val of = intoBothLayers()
+    (1 to 2).foreach { n =>
+      drop(of, s"f$n.csv", s"id,name\n$n,a\n")
+      ok(ran("run", of))
+      ok(ran("run", of, "--layer", "silver"))
+    }
+    // A deployment whose compactions have no attempt with no lease: each takes the leases of
+    // its writers at once.
+    val profile = files.profileFile(compaction = Some("{ attempts_without_lease: 0 }"))
+
+    val compacted = ok(ranWith(profile, "compact", of, "--layer", "silver", "--lease-hold", "30m"))
+
+    compacted.lines.head should include(
+      s"compacted the table silver/${of.id.value.replace('.', '/')}"
+    )
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT status, compacted ->> 'under_leases', compacted -> 'commit' ->> 'files_removed' " +
+          "FROM control.ingestion_run WHERE source_id = ? AND run_kind = 'compact'",
+        of.id.value
+      )
+    } shouldBe Seq(Seq("SUCCEEDED", "true", "2"))
+    // The lease of the source into Silver was taken by its two runs and by the compaction,
+    // and is free: nothing holds it, and nothing waits for it.
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT epoch::text, holder_run_id IS NULL, waiting_run_id IS NULL " +
+          "FROM control.source_lease WHERE lease_key = ?",
+        s"${of.id.value}/silver"
+      )
+    } shouldBe Seq(Seq("3", "t", "t"))
+    drop(of, "f3.csv", "id,name\n3,a\n")
+    ok(ran("run", of))
+    ok(ran("run", of, "--layer", "silver")).out should include("1 rows read, 1 written")
   }
 }
 

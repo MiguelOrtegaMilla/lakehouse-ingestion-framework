@@ -23,21 +23,39 @@ import org.apache.hadoop.conf.Configuration
  * that this gives. Taken over, the run was ended already, and it has lost its lease (3); not
  * taken over, the run is recorded as failed, its lease is given up, and it reports a failure that
  * running again does not mend (4).
+ *
+ * A compaction announces the epoch of its own lease, of its table, and, at its last attempt, that
+ * of each lease of a writer that it takes (ADR-0033 §1): under the key of that lease, as the run
+ * of the source that takes it would, so that a run that lost it to the compaction commits nothing
+ * after.
  */
 private[engine] object EpochAnnouncement {
 
   /**
+   * @param turn the epoch of a lease that the run holds, under the key of that lease: its own,
+   *   or that of a writer of the table that it compacts
+   * @param ofAWriter whether the lease is of a writer of the table that the run compacts, and
+   *   not its own
    * @return why the run cannot go on, if a later epoch is in force: what it is to fail for good
    *   with, unless the control plane says that it was ended already
    * @throws RunFailedException a transient failure, if the coordination store could not be told
    */
-  def announce(hadoop: Configuration, start: RunStart, turn: WriterEpoch): Either[String, Unit] = {
+  def announce(
+      hadoop: Configuration,
+      start: RunStart,
+      turn: WriterEpoch,
+      ofAWriter: Boolean = false
+  ): Either[String, Unit] = {
+    require(
+      ofAWriter || turn.key == start.leaseKey.value,
+      s"the run ${start.id} announces the epoch of its lease, ${start.leaseKey}, not $turn"
+    )
     val inForce =
       try WriterEpochs.announce(hadoop, turn)
       catch {
         case e: IOException =>
           throw RunFailedException.transient(
-            s"the epoch of the lease of ${start.leaseKey} could not be announced to the " +
+            s"the epoch of the lease of ${turn.key} could not be announced to the " +
               s"coordination store, and nothing was read or written: ${e.getMessage}",
             e
           )
@@ -45,17 +63,19 @@ private[engine] object EpochAnnouncement {
     Either.cond(
       inForce == turn.epoch,
       (),
-      s"the coordination store has the epoch $inForce in force for ${start.leaseKey}, and " +
+      s"the coordination store has the epoch $inForce in force for ${turn.key}, and " +
         s"this run holds its lease under ${turn.epoch}, which no run of this control plane " +
         "gave up to a later one: the store remembers the epochs of another control plane, " +
-        s"as it does when this one was made anew over it. Every ${refusedOf(start)} is " +
-        "refused until an operator forgets them with the maintenance role (ADR-0019): " +
+        s"as it does when this one was made anew over it. Every ${refusedOf(start, ofAWriter)} " +
+        "is refused until an operator forgets them with the maintenance role (ADR-0019): " +
         "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = " +
-        s"'${start.leaseKey}'. Nothing was read or written"
+        s"'${turn.key}'. Nothing was read or written"
     )
   }
 
-  /** What takes the lease of a run, again and again: the runs that are refused with it. */
-  private def refusedOf(start: RunStart): String =
-    if (start.compacts.isEmpty) "run of the source" else "compaction of the table"
+  /** What takes a lease, again and again: the runs that are refused with it. */
+  private def refusedOf(start: RunStart, ofAWriter: Boolean): String =
+    if (ofAWriter) "run of that sequence, and every compaction that takes its lease,"
+    else if (start.compacts.isEmpty) "run of the source"
+    else "compaction of the table"
 }

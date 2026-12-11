@@ -131,7 +131,9 @@ jobs:
       # the table that asks to be compacted after a write, which no run does (P11.8). The
       # compaction of a table beside the runs that write it is in the first, and its command in
       # the sixth (P11.8 d): some 170 and 145 seconds on a machine of two cores, which the
-      # eighth has no room for, and which one part would not take with what it has.
+      # eighth has no room for, and which one part would not take with what it has. Its last
+      # attempt, under the leases of its writers, is in the fifth (P11.8 e): some 175 seconds
+      # there.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -183,6 +185,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.silver.SilverRebuildSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
+        lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec

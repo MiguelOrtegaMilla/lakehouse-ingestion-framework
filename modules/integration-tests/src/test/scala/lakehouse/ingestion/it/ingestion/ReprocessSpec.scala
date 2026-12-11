@@ -278,7 +278,7 @@ final class ReprocessSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
       finally holder.finish(RunEnd.Succeeded()): Unit
 
     skipped match {
-      case Outcome.Skipped(run, by, _) =>
+      case Outcome.Skipped(run, by, _, false) =>
         by shouldBe holder.start.id
         runOf(run).status shouldBe RunStatus.SkippedLocked
         runOf(run).start.kind shouldBe RunKind.Reprocess

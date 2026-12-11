@@ -311,7 +311,7 @@ final class SilverOperatorActionsSpec extends AnyFunSuite with Matchers with Sil
       try Seq(reset(source), abandon(source, 2))
       finally ofSilver.finish(RunEnd.Succeeded()): Unit
     outcomes.foreach {
-      case OperatorActions.Outcome.Skipped(run, by, _) =>
+      case OperatorActions.Outcome.Skipped(run, by, _, false) =>
         by shouldBe ofSilver.start.id
         (runOf(run).start.layer, runOf(run).status) shouldBe
           ((Layer.Silver, RunStatus.SkippedLocked))

@@ -19,6 +19,15 @@ import lakehouse.ingestion.core.control.{Epoch, InstanceId, LeaseKey, RunId}
  * Each taking counts one more epoch, and what a holder does to its lease it does on condition
  * of its epoch. A holder whose lease was taken by another changes nothing, and is told so.
  *
+ * '''A lease may be waited for''' (ADR-0033 §1). The last attempt of a compaction takes the
+ * leases of the sequences that write what it compacts, and a chain of runs gives its lease up for
+ * milliseconds at a time: so the compaction marks each lease that it waits for (`mark`), and
+ * while the mark is in force the lease is busy for every run but the one that set it. A mark is
+ * set for the time to live of a lease and renewed with the leases of its compaction; one that is
+ * not runs out, and is then anybody's to replace. The run that holds a marked lease is not
+ * touched: it renews it and gives it up as it would. No run waits for a lease but a compaction,
+ * and no lease is marked but that of a sequence into Silver.
+ *
  * Every method runs on the connection it is given, so that the caller decides what is one
  * transaction: a lease is taken together with the run that takes it (`LeasedRun`).
  */
@@ -28,13 +37,30 @@ object Leases {
   final case class Holder(run: RunId, instance: InstanceId, acquiredAt: Instant, expiresAt: Instant)
 
   /**
+   * A compaction that waits for a lease.
+   *
+   * @param run the run that waits
+   * @param epoch the epoch of the lease of that run, which is that of the table that it
+   *   compacts: what the run renews its mark and takes it away on condition of
+   * @param until when the mark runs out, unless it is renewed
+   */
+  final case class Mark(run: RunId, epoch: Epoch, until: Instant)
+
+  /**
    * A lease as the database has it.
    *
    * @param epoch how many times it has been taken; 0 for one that never was
    * @param holder none, for one that was released or never taken. A holder is still there after
    *   its lease expired, until another takes it
+   * @param awaited the mark of a compaction that waits for it, if it has one. A mark is still
+   *   there after it ran out, until another is set or the lease is taken
    */
-  final case class Lease(key: LeaseKey, epoch: Long, holder: Option[Holder])
+  final case class Lease(
+      key: LeaseKey,
+      epoch: Long,
+      holder: Option[Holder],
+      awaited: Option[Mark] = None
+  )
 
   sealed trait Acquisition
 
@@ -51,10 +77,21 @@ object Leases {
 
     /** Another run holds the lease, and it has not expired. Nothing was changed. */
     final case class Busy(holder: Holder) extends Acquisition
+
+    /**
+     * Nobody holds the lease, or who held it let it expire, and a compaction waits for it: it
+     * is that compaction's to take, and busy for every other run (ADR-0033 §1). Nothing was
+     * changed.
+     *
+     * @param instance the instance of the run that waits
+     */
+    final case class Awaited(by: Mark, instance: InstanceId) extends Acquisition
   }
 
   /**
-   * Takes the lease of `key` for `run`, if it is free or has expired.
+   * Takes the lease of `key` for `run`, if it is free or has expired, and no other run waits
+   * for it with a mark that is in force. A mark of `run` itself, or one that ran out, goes with
+   * the taking: a lease is waited for or held, and not both.
    *
    * The row of the lease is locked from the moment it is looked at to the end of the
    * transaction, so of the runs that ask at the same moment one is answered `Acquired`, and
@@ -85,28 +122,32 @@ object Leases {
       statement.executeUpdate(): Unit
     }
 
-    val (free, holder) = Using.resource(
+    val (free, awaited, found) = Using.resource(
       connection.prepareStatement(
-        s"""SELECT $Columns, (holder_run_id IS NULL OR expires_at < now()) AS free
+        s"""SELECT $Columns, (holder_run_id IS NULL OR expires_at < now()) AS free,
+           |       ($InForce AND waiting_run_id <> ?) AS awaited
            |  FROM control.source_lease WHERE lease_key = ? FOR UPDATE""".stripMargin
       )
     ) { statement =>
-      statement.setString(1, key.value)
+      statement.setObject(1, run.uuid)
+      statement.setString(2, key.value)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next())
           throw new IllegalStateException(s"the lease $key is gone from under its lock")
-        (row.getBoolean("free"), lease(row).holder)
+        (row.getBoolean("free"), row.getBoolean("awaited"), lease(row))
       }
     }
 
-    holder match {
-      case Some(other) if !free => Acquisition.Busy(other)
-      case previous =>
+    (found.holder, found.awaited) match {
+      case (Some(other), _) if !free => Acquisition.Busy(other)
+      case (_, Some(mark)) if awaited => Acquisition.Awaited(mark, instanceOf(connection, mark.run))
+      case (previous, _) =>
         Using.resource(
           connection.prepareStatement(
             """UPDATE control.source_lease
               |   SET holder_run_id = ?, instance_id = ?, epoch = epoch + 1,
-              |       acquired_at = now(), expires_at = now() + (? * interval '1 millisecond')
+              |       acquired_at = now(), expires_at = now() + (? * interval '1 millisecond'),
+              |       waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL
               | WHERE lease_key = ?
               |RETURNING epoch, expires_at""".stripMargin
           )
@@ -202,6 +243,121 @@ object Leases {
       statement.executeUpdate() == 1
     }
 
+  /**
+   * Says that `run` waits for the lease of `key` (ADR-0033 §1), for the time to live of a lease
+   * from now: from here on the lease is busy for every other run, and `run` takes it once who
+   * holds it gives it up or lets it expire (`acquire`). Unless another run waits for it with a
+   * mark that is in force: then nothing is changed, and that mark is to be waited for.
+   *
+   * To be called in a transaction that the run exists at the end of, as the holder of a lease
+   * does.
+   *
+   * @param epoch the epoch of the lease of `run`: that of the table that it compacts
+   * @return the mark of another run that is in force, with nothing changed; none, once the
+   *   mark of `run` is set
+   */
+  @throws[SQLException]
+  def mark(
+      connection: Connection,
+      key: LeaseKey,
+      run: RunId,
+      epoch: Epoch,
+      ttl: FiniteDuration
+  ): Option[Mark] = {
+    // A sequence that no run has asked for the lease of yet has no row, and is waited for all
+    // the same: its first run may ask while the compaction is at its table.
+    Using.resource(
+      connection.prepareStatement(
+        "INSERT INTO control.source_lease (lease_key) VALUES (?) ON CONFLICT (lease_key) DO NOTHING"
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      statement.executeUpdate(): Unit
+    }
+    val other = Using.resource(
+      connection.prepareStatement(
+        s"""SELECT $Columns, ($InForce AND waiting_run_id <> ?) AS awaited
+           |  FROM control.source_lease WHERE lease_key = ? FOR UPDATE""".stripMargin
+      )
+    ) { statement =>
+      statement.setObject(1, run.uuid)
+      statement.setString(2, key.value)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next())
+          throw new IllegalStateException(s"the lease $key is gone from under its lock")
+        lease(row).awaited.filter(_ => row.getBoolean("awaited"))
+      }
+    }
+    if (other.isEmpty)
+      Using.resource(
+        connection.prepareStatement(
+          """UPDATE control.source_lease
+            |   SET waiting_run_id = ?, waiting_epoch = ?,
+            |       waiting_until = now() + (? * interval '1 millisecond')
+            | WHERE lease_key = ?""".stripMargin
+        )
+      ) { statement =>
+        statement.setObject(1, run.uuid)
+        statement.setLong(2, epoch.value)
+        statement.setLong(3, ttl.toMillis)
+        statement.setString(4, key.value)
+        statement.executeUpdate(): Unit
+      }
+    other
+  }
+
+  /**
+   * Holds the mark of `run` on the lease of `key` for the time to live of a lease again, counted
+   * from now, if it is in force.
+   *
+   * @return false if it is not: it ran out, and whether or not another run set its own since,
+   *   `run` is no longer the one that the lease is kept for
+   */
+  @throws[SQLException]
+  def renewMark(
+      connection: Connection,
+      key: LeaseKey,
+      run: RunId,
+      epoch: Epoch,
+      ttl: FiniteDuration
+  ): Boolean =
+    Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.source_lease
+          |   SET waiting_until = now() + (? * interval '1 millisecond')
+          | WHERE lease_key = ? AND waiting_run_id = ? AND waiting_epoch = ?
+          |   AND waiting_until >= now()""".stripMargin
+      )
+    ) { statement =>
+      statement.setLong(1, ttl.toMillis)
+      statement.setString(2, key.value)
+      statement.setObject(3, run.uuid)
+      statement.setLong(4, epoch.value)
+      statement.executeUpdate() == 1
+    }
+
+  /**
+   * Takes the mark of `run` away from the lease of `key`, if it is still there under `epoch`:
+   * the next run of the sequence has the lease at once, and does not wait for the mark to run
+   * out. Only the run that set a mark takes it away.
+   *
+   * @return false if it was not this run's to take away, and nothing was changed
+   */
+  @throws[SQLException]
+  def unmark(connection: Connection, key: LeaseKey, run: RunId, epoch: Epoch): Boolean =
+    Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.source_lease
+          |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL
+          | WHERE lease_key = ? AND waiting_run_id = ? AND waiting_epoch = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      statement.setObject(2, run.uuid)
+      statement.setLong(3, epoch.value)
+      statement.executeUpdate() == 1
+    }
+
   /** The lease of `key`, if it was ever asked for. */
   @throws[SQLException]
   def find(connection: Connection, key: LeaseKey): Option[Lease] =
@@ -212,7 +368,29 @@ object Leases {
       Using.resource(statement.executeQuery())(row => Option.when(row.next())(lease(row)))
     }
 
-  private val Columns = "lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at"
+  private val Columns = "lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at, " +
+    "waiting_run_id, waiting_epoch, waiting_until"
+
+  /** Whether a row has a mark that has not run out, by the clock of the database. */
+  private val InForce = "(waiting_run_id IS NOT NULL AND waiting_until >= now())"
+
+  /** The instance of a run that waits for a lease: a run that exists, as the table sees to. */
+  private def instanceOf(connection: Connection, run: RunId): InstanceId =
+    Using.resource(
+      connection.prepareStatement("SELECT instance_id FROM control.ingestion_run WHERE run_id = ?")
+    ) { statement =>
+      statement.setObject(1, run.uuid)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next()) throw new IllegalStateException(s"the run $run, which waits, has no row")
+        InstanceId
+          .parse(row.getString("instance_id"))
+          .fold(
+            reason =>
+              throw new IllegalStateException(s"control.ingestion_run.instance_id of $run $reason"),
+            identity
+          )
+      }
+    }
 
   private def lease(row: java.sql.ResultSet): Lease = {
     val key = LeaseKey
@@ -232,7 +410,15 @@ object Leases {
         expiresAt = instant("expires_at")
       )
     }
-    Lease(key, row.getLong("epoch"), holder)
+    // Waited for whole or not at all, too.
+    val awaited = Option(row.getObject("waiting_run_id", classOf[UUID])).map { run =>
+      Mark(
+        run = known(key, "waiting_run_id", RunId.of(run)),
+        epoch = known(key, "waiting_epoch", Epoch.of(row.getLong("waiting_epoch"))),
+        until = instant("waiting_until")
+      )
+    }
+    Lease(key, row.getLong("epoch"), holder, awaited)
   }
 
   private def known[A](key: LeaseKey, column: String, value: Either[String, A]): A =
