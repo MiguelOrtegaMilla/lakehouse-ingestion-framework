@@ -20,9 +20,8 @@ landing:
 
 databases:
   # One PostgreSQL holds both schemas here, and each has a role of its own (ADR-0003, ADR-0013).
-  # A password is never written in this file, only where it is:
-  #   export INGEST_CONTROL_PASSWORD="$(cat docker/secrets/ingest_control_password)"
-  #   export INGEST_COORDINATION_PASSWORD="$(cat docker/secrets/ingest_coordination_password)"
+  # A password is never written in this file, only where it is, which `source scripts/dev-env.sh`
+  # exports into a shell: INGEST_CONTROL_PASSWORD and INGEST_COORDINATION_PASSWORD here.
   control:
     url: "jdbc:postgresql://localhost:5432/ingestion_control"
     user: ingest_control
@@ -51,8 +50,8 @@ leases:
   ttl: 2m
 
 # What the masks of Silver need. `hmac` hashes with a key, one for every source, so that a value
-# has one token wherever it is. It is never written in this file, only where it is:
-#   export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"
+# has one token wherever it is. It is never written in this file, only where it is, which
+# `source scripts/dev-env.sh` exports into a shell as INGEST_HMAC_KEY.
 # Keep it: with another key every value has another token, and what was masked before no longer
 # joins with what is masked after.
 masks:
