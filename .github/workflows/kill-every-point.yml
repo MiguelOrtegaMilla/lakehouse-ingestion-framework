@@ -4,15 +4,21 @@
 # --layer silver` and `reconcile-deletes`, killed the same way (P10.11): every cell of
 # KilledSilverRunSpec, in a job of its own beside the other; and those of the staging of Silver
 # (P10.12), by their tag, in a third: killed inside the commit that stages the rows of a batch,
-# inside the one that empties the staging, and abandon-batch killed inside its sweep.
+# inside the one that empties the staging, and abandon-batch killed inside its sweep. And the
+# command that compacts a table, `compact`, killed the same way (P11.8 f): every cell of
+# KilledCompactionSpec, in a fourth: at each point of a compaction, with the lease of its table,
+# with those of the sources that write what it compacts, and once it has committed; and inside
+# its commit.
 #
 # On demand. ci.yml runs a few of the cells on every build, a point before the data and one after
 # it, a run of a table killed with the cursor of its source open, and a commit to Bronze that is
-# durable and not published; and of Silver, a range that is merged and not committed, a
+# durable and not published; of Silver, a range that is merged and not committed, a
 # reconciliation that has written nothing, a merge that is durable and not published, and a
-# range whose rows are staged by a commit that is seen. The others are reported there as
-# ignored. Before merging a change to how a run is recovered, run this workflow by hand on the
-# branch of the change.
+# range whose rows are staged by a commit that is seen; and of a compaction, one killed once it
+# has committed under the leases of its writers, and one whose commit is durable and not
+# published. The others are reported there as ignored. Before merging a change to how a run is
+# recovered, or to what is said of a compaction that ended halfway, run this workflow by hand on
+# the branch of the change.
 #
 # Every third-party action is pinned by commit SHA, as in ci.yml (scripts/check-pins.sh).
 name: Kill at every point
@@ -109,6 +115,35 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-reports-staging
+          path: modules/*/target/test-reports/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  kill-every-point-compaction:
+    name: compact killed with -9 at every point
+    runs-on: ubuntu-24.04
+    # Thirteen cells of two processes each, a minute at most each on a runner, beside the runs
+    # of the suite that make each ready.
+    timeout-minutes: 45
+    env:
+      LAKEHOUSE_IT_KILL_EVERY_POINT: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The JDK, sbt, and the cache that the tests of ci.yml save.
+      - uses: ./.github/actions/setup-build
+      - name: Resolve the build
+        run: scripts/retry-on-429.sh sbt -batch update
+      # PostgreSQL is started by Testcontainers: Docker is on the runner.
+      - run: >-
+          sbt -batch "integration-tests/testOnly
+          lakehouse.ingestion.it.compaction.KilledCompactionSpec"
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-compaction
           path: modules/*/target/test-reports/
           retention-days: 7
           if-no-files-found: ignore
