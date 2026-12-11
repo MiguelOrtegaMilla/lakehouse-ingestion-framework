@@ -24,8 +24,15 @@ Least-privilege roles: [ADR-0013](../adr/0013-application-security-baseline.md) 
 
 The tables of the schemas, and the privileges on them, come from migrations: `engine` ships those of `control` and `observability`, and `delta-pg-logstore` those of `delta_coordination` (`src/main/resources/db/migration/` in each). The command `migrate` applies them, as the role that owns the schemas, `observability` last, as its views are over the two others. Its password is in no profile: the command is told where it is.
 
+**A command reads its passwords from the environment of its shell**, by the references of its configuration, and never from a file of it. Once in each terminal, after `scripts/dev-secrets.sh` has made them:
+
 ```bash
-export INGEST_MIGRATOR_PASSWORD="$(cat docker/secrets/ingest_migrator_password)"
+source scripts/dev-env.sh   # INGEST_MIGRATOR_PASSWORD, INGEST_CONTROL_PASSWORD, … and INGEST_HMAC_KEY, into this shell
+```
+
+It exports the password of each role of the application and of the demo database, and the key of the masks of Silver, all of them or none, and says which, with no value. Not the password of the superuser, which no command uses, nor `PGPASSWORD`. Run as a command (`scripts/dev-env.sh`, or `bash scripts/dev-env.sh`), it would export into a shell that ends with it: it says so, ends in 64, and exports nothing. It is for bash: the commands of this guide are of bash, on Linux or WSL2, and PowerShell does not run them.
+
+```bash
 sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATOR_PASSWORD"
 ```
 
@@ -78,8 +85,7 @@ Either way, running it again at its version changes nothing. Stop it, and start 
 The schema `observability` has views over the control plane, for whoever looks at a deployment, read as `ingest_reader`, which reads them and nothing else of the database (from P11.5; [discovery §13.5](../architecture/00-architecture-discovery.md#135-lineage-and-observability--schema-observability-views-p115)). Nothing of the application reads them. A dashboard reads them as that role too.
 
 ```bash
-export PGPASSWORD="$(cat docker/secrets/ingest_reader_password)"
-psql -h 127.0.0.1 -U ingest_reader -d ingestion_control
+PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d ingestion_control
 ```
 
 - **Which batch made a version of a table**, and with which run: `table_versions` (`rows`, or the change of the table that the batch made first), and `commits`, every commit of a table with the run that made it, where the coordination is in this database. A deployment whose coordination is in a database of its own has no `commits`: join `delta_coordination.commit_entry`, there, with `batches` by `run_id`.
@@ -107,8 +113,7 @@ psql -h 127.0.0.1 -U ingest_reader -d ingestion_control
 
 ```bash
 mkdir -p ~/lakehouse-data/lake ~/lakehouse-data/landing/sales/returns   # once: the engine makes no root
-export INGEST_CONTROL_PASSWORD="$(cat docker/secrets/ingest_control_password)"
-export INGEST_COORDINATION_PASSWORD="$(cat docker/secrets/ingest_coordination_password)"
+source scripts/dev-env.sh                                               # once in each terminal
 printf 'id,amount\n1,10\n2,20\n' > ~/lakehouse-data/landing/sales/returns/returns-1.csv
 sleep 61                                                                # a file is taken once it is a minute old (connector.min_file_age)
 sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
@@ -140,7 +145,7 @@ Run it again and it finds nothing new. A source with more than one batch takes (
 
 A run that runs out of memory as it reads the footers of a file of Parquet does not end at all: Spark waits for the read without a bound, and the lease of the run is renewed all the while. Only a timeout from outside ends it, as a process that died ([discovery §20](../architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions)).
 
-**Under sbt the code is sbt's.** A command run as `sbt "cli/run …"` that ends in anything but 0 has sbt write two lines of its own to the standard output, `[error] nonzero exit code returned from runner: 4` and the same with the task, and sbt itself ends in 1, whatever the code: the code of the command is the one in that line. The codes of this guide, and the contract of §14.1, are those of the command run without sbt, as a deployment runs it.
+**Under sbt the code is sbt's.** A command run as `sbt "cli/run …"` that ends in anything but 0 has sbt write two lines of its own to the standard output, `[error] nonzero exit code returned from runner: 4` and the same with the task, and sbt itself ends in 1, whatever the code: the code of the command is the one in that line. So it is until the application is a package that runs with no sbt (E1). The codes of this guide, and the contract of §14.1, are those of the command run without sbt, as a deployment runs it.
 
 The whole contract is in [discovery §14.1](../architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator). `RunCommandSpec` runs the command as an orchestrator does, a process of its own among them; `JdbcRunCommandSpec`, with a table of a database, cut for real by a proxy.
 
@@ -177,7 +182,7 @@ The history of the table says the same of each commit (`DESCRIBE HISTORY`: a `SE
 `run --layer silver` makes the table of Silver of a source of what its table of Bronze has ([ADR-0028](../adr/0028-the-silver-of-a-source.md)): one row for each key, the last by the order of its source and then by the version of Bronze that brought it, with the names of Silver, the types that the source declares (`columns.<name>.silver.type`) and its masks. It is run for a source that has `targets.silver`, after its runs into Bronze. `run` with no layer is the run into Bronze that it was, and no command runs both.
 
 ```bash
-export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # for a source with a column under hmac (masks.hmac_key)
+# INGEST_HMAC_KEY, for a source with a column under hmac (masks.hmac_key): source scripts/dev-env.sh
 sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
 ```
 
@@ -218,7 +223,7 @@ The rows read are those of Bronze, and the rows written one for each key.
 A load by a watermark does not see the rows that its source deletes. For a source that says `deletes: { strategy: key_reconciliation }` (an incremental load, with `targets.silver`), `reconcile-deletes` reads the keys that the source has, and nothing else, and holds the rows that its table of Silver has of the source to them ([ADR-0028](../adr/0028-the-silver-of-a-source.md) §8). Whoever schedules the source starts it as it starts `run`, at the pace that the deletes of the source need: a delete is seen by the next reconciliation.
 
 ```bash
-export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # for a source with a column under hmac
+# INGEST_HMAC_KEY, for a source with a column under hmac: source scripts/dev-env.sh
 sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
 ```
 
@@ -497,7 +502,6 @@ error: the LogStore refused a table of the run, and running again does not mend 
 Stop the writers of the table, look at its log, and once it is right:
 
 ```bash
-export INGEST_MAINTENANCE_PASSWORD="$(cat docker/secrets/ingest_maintenance_password)"
 sbt "cli/run maintain-table readopt --profile conf/app/local.yaml --password env:INGEST_MAINTENANCE_PASSWORD --table file:/…/bronze/sales/returns --reason 'the foreign commit was the backfill of the team, and is right'"
 ```
 
@@ -523,12 +527,7 @@ It runs as `ingest_maintenance`, whose password, as the migrator's, is in no pro
 The example source [`sales.orders`](../../conf/sources/sales.orders.yaml) reads `public.orders` of the database `sales` by `updated_at`, four weeks of changes a batch. The table is the source system's, and the engine makes none: a demo makes it and changes it as the source's applications would, as `sales_owner`. It is test code (`it.demo.SalesOrders`, with the generator of the tests), and is in no artifact of the application.
 
 ```bash
-export SALES_OWNER_PASSWORD="$(cat docker/secrets/sales_owner_password)"
 sbt "integration-tests/Test/runMain lakehouse.ingestion.it.demo.SalesOrders --create"   # once: orders since 2026-01-01, up to two minutes ago
-
-export INGEST_CONTROL_PASSWORD="$(cat docker/secrets/ingest_control_password)"
-export INGEST_COORDINATION_PASSWORD="$(cat docker/secrets/ingest_coordination_password)"
-export SALES_RO_PASSWORD="$(cat docker/secrets/sales_ro_password)"
 sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
 ```
 

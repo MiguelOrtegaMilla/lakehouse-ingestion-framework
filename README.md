@@ -97,7 +97,7 @@ The last column is the start of the hash of the configuration that each source w
 
 ## Run the demo
 
-About ten minutes, most of them the first download. It needs Docker, JDK 17 and `sbt` ([environment](docs/setup/dev-environment.md)).
+About ten minutes, most of them the first download. It needs Linux, or WSL2 on Windows: the commands are those of bash, which PowerShell does not run. And Docker, JDK 17 and `sbt` ([environment](docs/setup/dev-environment.md)).
 
 ```bash
 scripts/dev-secrets.sh                                     # a random password for each role, and the key of the masks, in docker/secrets/ (git-ignored)
@@ -105,17 +105,19 @@ docker compose -f docker/docker-compose.yml up -d --wait   # PostgreSQL: the con
 sed "s|/home/CHANGE_ME|$HOME|" conf/app/local.example.yaml > conf/app/local.yaml
 mkdir -p ~/lakehouse-data/lake ~/lakehouse-data/landing/sales/returns
 
-for role in ingest_migrator ingest_control ingest_coordination sales_owner sales_ro; do
-  export "$(echo $role | tr a-z A-Z)_PASSWORD=$(cat docker/secrets/${role}_password)"
-done
-export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # the key of the masks of Silver (masks.hmac_key)
+source scripts/dev-env.sh                                  # the passwords, and the key of the masks of Silver, into this shell
 sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATOR_PASSWORD"
 ```
 
 ```text
-control: version 10, 10 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 13, 13 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 4, 4 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
+
+**A command reads its passwords from the environment of its shell**, by the references of its configuration (`env:INGEST_CONTROL_PASSWORD`), and never from a file of the configuration. `source scripts/dev-env.sh` exports them into the shell that it is sourced from, and into no other: a new terminal sources it again. Run as a command, it says so and exports nothing.
+
+**Under sbt, the exit code of a command is not what sbt ends in.** A command run as `sbt "cli/run …"` that ends in anything but 0 has sbt print `[error] nonzero exit code returned from runner: N`, where N is the code of the command, and sbt itself ends in 1, whatever N was. The codes ([below](#how-it-is-tested), and [what each means](docs/operations/running-a-source.md#running-a-source)) are those of the command as a deployment runs it, with no sbt, which comes with the package of E1.
 
 **A table, loaded incrementally.** The source [`sales.orders`](conf/sources/sales.orders.yaml) reads `public.orders` by its column `updated_at`, four weeks a batch. A demo makes the table, as the source system would, and `run` loads it:
 
