@@ -27,10 +27,13 @@ class SuiteTimesTest(unittest.TestCase):
         os.makedirs(self.one)
         os.makedirs(self.two)
 
-    def run_main(self, *directories, summary=None, budget=None):
+    def run_main(self, *directories, summary=None, budget=None, started_at=None, now=None):
         env = {"GITHUB_STEP_SUMMARY": summary} if summary else {}
+        if started_at is not None:
+            env["SUITES_STARTED_AT"] = started_at
         out = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+        clock = mock.patch.object(suite_times.time, "time", return_value=now) if now else mock.MagicMock()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out), clock:
             code = suite_times.main(list(directories), budget)
         return code, out.getvalue()
 
@@ -121,6 +124,56 @@ class SuiteTimesTest(unittest.TestCase):
             _, out = self.run_main(self.one, budget=budget)
             self.assertNotIn("::warning", out)
             self.assertEqual(len(out.splitlines()), 4)
+
+    def test_the_budget_is_of_the_step_where_it_says_when_it_started(self):
+        report(self.one, "a.FastSpec", 1.5)
+        report(self.one, "b.SlowSpec", 120.25)
+        # Its suites took 121.8 s, and the step that ran them 300 s, with what it costs besides:
+        # under a budget of 200 s the suites alone would pass unseen.
+        code, out = self.run_main(self.one, budget=200.0, started_at="1765450000", now=1765450300.0)
+        self.assertEqual(code, 0)
+        printed = out.splitlines()
+        self.assertTrue(
+            printed[3].startswith(
+                "::notice title=Time of each suite::2 suites, 121.8 s, 300.0 s the step that ran them%0A"
+            )
+        )
+        self.assertEqual(
+            printed[4],
+            "::warning title=Suites over their budget::the step that ran 2 suites took 300.0 s, "
+            "121.8 s of them the suites, more than the 200.0 s that it has: share the suites "
+            "between the parts again, by the time of each",
+        )
+        self.assertEqual(len(printed), 5)
+        # A step within its budget is no warning, though its suites and the rest are near it.
+        _, within = self.run_main(self.one, budget=300.0, started_at="1765450000", now=1765450300.0)
+        self.assertNotIn("::warning", within)
+
+    def test_a_step_within_its_budget_is_no_warning_whatever_its_suites_took(self):
+        # The budget is of the step, and not of both: suites that a report says took longer than
+        # the step did, as those of several modules run at once would, are no warning by it.
+        report(self.one, "a.FastSpec", 150.0)
+        report(self.one, "b.SlowSpec", 150.0)
+        _, out = self.run_main(self.one, budget=200.0, started_at="1765450000", now=1765450180.0)
+        self.assertNotIn("::warning", out)
+
+    def test_the_summary_of_the_job_says_the_time_of_the_step(self):
+        report(self.one, "a.FastSpec", 1.5, tests=3)
+        summary = os.path.join(self.work.name, "summary.md")
+        self.run_main(self.one, summary=summary, started_at="1765450000", now=1765450090.5)
+        with open(summary, encoding="utf-8") as written:
+            text = written.read()
+        self.assertIn("| 1 suites | | 1.5 |\n| the step that ran them | | 90.5 |", text)
+
+    def test_a_start_that_is_no_time_leaves_the_budget_to_the_suites(self):
+        report(self.one, "a.FastSpec", 1.5)
+        report(self.one, "b.SlowSpec", 120.25)
+        # Nothing, no number, none over zero, and one that is after now: the step is not timed.
+        for started_at in ("", "soon", "0", "-5", "nan", "1765450999"):
+            _, out = self.run_main(self.one, budget=121.7, started_at=started_at, now=1765450300.0)
+            printed = out.splitlines()
+            self.assertTrue(printed[3].startswith("::notice title=Time of each suite::2 suites, 121.8 s%0A"), started_at)
+            self.assertTrue(printed[4].startswith("::warning title=Suites over their budget::2 suites took 121.8 s"), started_at)
 
     def test_a_budget_and_no_report_is_no_warning(self):
         code, out = self.run_main(self.one, budget=1.0)

@@ -231,6 +231,8 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
+          # When the step started: what its budget is measured from (scripts/suite_times.py).
+          echo "SUITES_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
           case "$PART" in
             1) suites="$PART_1" ;;
             2) suites="$PART_2" ;;
@@ -243,8 +245,13 @@ jobs:
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
-      # The budget of a part: 20 minutes of suites. The heaviest takes about 16 on a slower
-      # runner, and a job is cut at about 26, with what it takes to set up and to compile.
+      # The budget of a part: 20 minutes of the step above, which is its suites and what running
+      # them costs besides, sbt, the compilation of the tests, and what each suite starts and
+      # stops: a minute and a half for a part of a few suites, and some four for the eighth. It
+      # is measured from the start of that step to here, and not by the suites alone, whose
+      # 1,159 seconds in the eighth were a step of 1,398 with no warning (P11.8 f). The heaviest
+      # part takes about 18 on a slower runner, and a job is cut at 30, with what it takes to
+      # set up.
       - name: Time of each suite
         if: always()
         run: python3 -I scripts/suite_times.py --budget 1200 modules/*/target/test-reports
