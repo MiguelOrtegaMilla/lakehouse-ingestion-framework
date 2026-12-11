@@ -841,6 +841,39 @@ final class MainSpec
   }
 
   test(
+    "compact: each way a compaction ends has its code, and one that a signal stopped the signal's"
+  ) {
+    import lakehouse.ingestion.engine.compaction.Compactions.{Outcome => Compacted}
+    val run = RunId.generate()
+    val table = RelativePath.parse("silver/sales/orders").value
+
+    CompactCommand.exitOf(Compacted.Done(run, None, "nothing to compact")) shouldBe 0
+    CompactCommand.exitOf(Compacted.Skipped(run, table, RunId.generate(), Instant.EPOCH)) shouldBe 2
+    Seq(
+      FailureClass.Transient -> 3,
+      FailureClass.Conflict -> 3,
+      FailureClass.Permanent -> 4,
+      FailureClass.Internal -> 70
+    ).foreach { case (failure, code) =>
+      CompactCommand.exitOf(Compacted.Failed(run, failure, "it failed")) shouldBe code
+    }
+    // Asked to stop while it waited for the leases of its writers (ADR-0033 §2): the code of
+    // the signal, as for one that came before it started.
+    val stopped = Compacted.Stopped(run, "it was asked to stop")
+    CompactCommand.exitOf(stopped, Some(15)) shouldBe 143
+    CompactCommand.exitOf(stopped, Some(2)) shouldBe 130
+    // A signal changes the code of no other end.
+    CompactCommand.exitOf(Compacted.Done(run, None, "nothing to compact"), Some(15)) shouldBe 0
+    CompactCommand.exitOf(Compacted.Failed(run, FailureClass.Conflict, "x"), Some(15)) shouldBe 3
+    // And with no signal to say, which no command gives, it is a run to make again.
+    CompactCommand.exitOf(stopped) shouldBe 3
+    usage should include(
+      "Or compact was, before it started or while it waited for the leases of the sources that " +
+        "write what it compacts: nothing was compacted, and it holds none of them"
+    )
+  }
+
+  test(
     "compact: a source with no table of Silver has no Silver to compact: 4, before any database"
   ) {
     // The databases of the profile are nowhere: a command that connected would end in 3.

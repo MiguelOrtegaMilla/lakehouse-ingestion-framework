@@ -1,12 +1,16 @@
 package lakehouse.ingestion.it.cli
 
+import java.io.{ByteArrayOutputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.util.concurrent.atomic.AtomicReference
 
+import scala.concurrent.duration._
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import lakehouse.ingestion.cli.Main
+import lakehouse.ingestion.cli.{Main, Stop}
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -390,6 +394,103 @@ final class CompactCommandSpec
     drop(of, "f3.csv", "id,name\n3,a\n")
     ok(ran("run", of))
     ok(ran("run", of, "--layer", "silver")).out should include("1 rows read, 1 written")
+  }
+
+  test(
+    "compact that a signal comes to while it waits for the lease of its source ends in 128 + " +
+      "the signal, with its mark taken away and nothing compacted"
+  ) {
+    val of = intoBothLayers()
+    (1 to 2).foreach { n =>
+      drop(of, s"f$n.csv", s"id,name\n$n,a\n")
+      ok(ran("run", of))
+      ok(ran("run", of, "--layer", "silver"))
+    }
+    val profile = files.profileFile(compaction = Some("{ attempts_without_lease: 0 }"))
+    val key = s"${of.id.value}/silver"
+    // A run of the source into Silver holds its lease, in the middle of its batch: the row of
+    // the lease, taken again by its last run.
+    val holder = asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text FROM control.ingestion_run WHERE source_id = ? AND layer = 'silver' " +
+          "ORDER BY started_at DESC, run_id DESC LIMIT 1",
+        of.id.value
+      ).head.head
+    }
+    asSuperuser { c =>
+      update(
+        c,
+        s"UPDATE control.source_lease SET holder_run_id = '$holder', instance_id = 'host:1:0', " +
+          "epoch = epoch + 1, acquired_at = now(), expires_at = now() + interval '5 minutes' " +
+          "WHERE lease_key = ?",
+        key
+      ) shouldBe 1
+    }
+    def lease: Seq[String] = asSuperuser { c =>
+      query(
+        c,
+        "SELECT holder_run_id::text, (waiting_run_id IS NOT NULL)::text " +
+          "FROM control.source_lease WHERE lease_key = ?",
+        key
+      ).head
+    }
+    val silver = operationsOf(tableOf(of, "silver"))
+
+    // The command, with a signal that the test sends once the compaction waits.
+    val signal = new AtomicReference(Option.empty[Int])
+    val stop = new Stop { override def requested: Option[Int] = signal.get }
+    val (out, err) = (new ByteArrayOutputStream, new ByteArrayOutputStream)
+    val running = Future {
+      Main.run(
+        Seq("compact") ++ arguments(of, profile).tail ++ Seq("--layer", "silver"),
+        new PrintStream(out, true, "UTF-8"),
+        new PrintStream(err, true, "UTF-8"),
+        Map.empty[String, String].get,
+        stop
+      )
+    }(ExecutionContext.global)
+    val deadline = System.nanoTime() + 2.minutes.toNanos
+    while (lease != Seq(holder, "true") && System.nanoTime() < deadline) Thread.sleep(50)
+    lease shouldBe Seq(holder, "true")
+    running.isCompleted shouldBe false
+
+    signal.set(Some(15))
+
+    // 143, as a SIGTERM that came before it started: it had compacted nothing, and now holds
+    // nothing of its source.
+    Await.result(running, 1.minute) shouldBe 128 + 15
+    val said = err.toString("UTF-8").linesIterator.filterNot(_.startsWith("warning: ")).toSeq
+    said.head should fullyMatch regex
+      "error: SIGTERM came while the compaction waited: the run \\S+ was asked to stop while " +
+      s"it waited for the leases of the sources that write silver/\\S+ \\(${of.id.value}/silver\\), " +
+      "and stopped: it gave up the leases that it held, and took its marks away\\. Nothing was " +
+      "compacted: a compaction that is asked for again tries again\\."
+    out.toString("UTF-8") shouldBe empty
+    // The run in flight still holds its lease, and nothing waits for it any more.
+    lease shouldBe Seq(holder, "false")
+    operationsOf(tableOf(of, "silver")) shouldBe silver
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT status, error_class, compacted ->> 'under_leases' FROM control.ingestion_run " +
+          "WHERE source_id = ? AND run_kind = 'compact'",
+        of.id.value
+      )
+    } shouldBe Seq(Seq("FAILED", "transient", "true"))
+
+    // Once that run has given its lease up, the same command compacts.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET holder_run_id = NULL, instance_id = NULL, " +
+          "acquired_at = NULL, expires_at = NULL WHERE lease_key = ?",
+        key
+      ) shouldBe 1
+    }
+    ok(ranWith(profile, "compact", of, "--layer", "silver")).lines.head should include(
+      "written again as 1 file"
+    )
   }
 }
 

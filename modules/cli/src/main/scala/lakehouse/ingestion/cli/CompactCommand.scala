@@ -37,7 +37,9 @@ private[cli] object CompactCommand {
    *   write what it compacts, where the command line says so (ADR-0033 §2): what the profile
    *   says, where it does not
    * @param stop whether the process was asked to stop: a compaction that has not started is
-   *   not, and one that has goes on to its end, which a second signal cuts short
+   *   not, and one that waits for the leases of its writers stops waiting, gives up what it
+   *   has of them, and compacts nothing; either ends in 128 + the signal. One that is
+   *   compacting goes on to its end, which a second signal cuts short
    * @param waits the waits of the LogStore that the session is given: none, but where the
    *   launcher of the tests holds the process inside a commit to kill it there
    */
@@ -97,7 +99,8 @@ private[cli] object CompactCommand {
             layer,
             quarantine,
             Configuration.writingTheSilverOf(ready.source, ready.sources),
-            leaseHold
+            leaseHold,
+            () => stop.requested.nonEmpty
           )
           outcome match {
             case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
@@ -110,15 +113,27 @@ private[cli] object CompactCommand {
               )
             case Outcome.Failed(_, _, message) =>
               err.println(s"error: ${Text.printable(message)}")
+            case Outcome.Stopped(_, message) =>
+              err.println(
+                s"error: ${stop.requested.fold("a signal")(Stop.name)} came while the " +
+                  s"compaction waited: ${Text.printable(message)}."
+              )
           }
-          exitOf(outcome)
+          exitOf(outcome, stop.requested)
       }
     }
 
-  /** The code of a compaction, by how it ended (discovery §14.1). */
-  def exitOf(outcome: Outcome): Int = outcome match {
+  /**
+   * The code of a compaction, by how it ended (discovery §14.1).
+   *
+   * @param signal the signal that asked the process to stop, if one did: what a compaction
+   *   that stopped for it ends in, as one that it came before does
+   */
+  def exitOf(outcome: Outcome, signal: Option[Int] = None): Int = outcome match {
     case _: Outcome.Done => Main.Exit.Ok
     case _: Outcome.Skipped => Main.Exit.SkippedLocked
+    // It stops for a signal alone; with none to say, it is a run to make again.
+    case _: Outcome.Stopped => signal.fold(Main.Exit.Transient)(128 + _)
     case Outcome.Failed(_, failure, _) =>
       failure match {
         case FailureClass.Transient | FailureClass.Conflict => Main.Exit.Transient
