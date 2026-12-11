@@ -36,10 +36,11 @@ import lakehouse.ingestion.logstore.CommitContext
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.lit
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
-import org.scalatest.{EitherValues, OptionValues}
+import org.scalatest.{EitherValues, LoneElement, OptionValues}
 
 /**
  * The ranges of versions of Bronze that a sequence of Silver reads as change data (ADR-0028 §2),
@@ -53,6 +54,7 @@ final class BronzeRangesSpec
     with Matchers
     with OptionValues
     with EitherValues
+    with LoneElement
     with IngestionSuite {
 
   import BronzeRangesSpec._
@@ -446,6 +448,186 @@ final class BronzeRangesSpec
     failure.getMessage should include(bronze(source).uri)
     // Nothing else is said of: what Spark does not say is let through as it is.
     reader(source).failure(new IllegalStateException("something else")) shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Files of Bronze that a compaction took away, and that a VACUUM deleted (P11.8 g)
+  // ---------------------------------------------------------------------------------------------
+
+  /** A compaction of the table of Bronze of a source: the version that it makes. */
+  private def compacted(of: Source): Long = {
+    DeltaTable.forPath(spark, bronze(of).uri).optimize().executeCompaction(): Unit
+    head(of)
+  }
+
+  /**
+   * A `VACUUM` of the table of Bronze of a source with no retention, whatever the table keeps
+   * the files of a version for: what a session that turns the check of Delta off runs, and no
+   * session of the engine. Every file that the table no longer has is deleted, and the log of
+   * the table has two commits more, which say so.
+   */
+  private def vacuumedWithNoRetention(of: Source): Unit = {
+    val careless = spark.newSession()
+    careless.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    // A VACUUM lists a table in ten thousand tasks unless its session says otherwise.
+    careless.conf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "2")
+    DeltaTable.forPath(careless, bronze(of).uri).vacuum(0.0): Unit
+  }
+
+  /** The files that the commit of a version of the table of a source added, as its log names them. */
+  private def addedAt(of: Source, version: Long): Seq[String] =
+    DeltaLog.forTable(spark, bronze(of).uri).getChanges(version).next()._2.collect {
+      case add: AddFile => add.path
+    }
+
+  private def tableDirectoryOf(of: Source) = Paths.get(java.net.URI.create(bronze(of).uri))
+
+  test(
+    "a range whose files a compaction took away is read while they are on disk, and rebuilt " +
+      "once a VACUUM deleted them"
+  ) {
+    val source = orders()
+    val versions = (1 to 3).map(n => toBronze(source, n.toLong, rows(n.toString -> s"${n}0")))
+    val compaction = compacted(source)
+    // With its files on disk, a range with a compaction in it is read as change data, of the
+    // files that its appends added, which the compaction took away (P11.1).
+    planned(source, cursor = versions.head) shouldBe Range(versions.head, compaction, None)
+    deltaReads(source, versions.head, compaction) shouldBe true
+
+    vacuumedWithNoRetention(source)
+    deltaReads(source, versions.head, compaction) shouldBe false
+    // The plan is a rebuild that says why, and warns of it as it is made, with the file.
+    val (plan, logged) =
+      CapturedLogs.of(classOf[BronzeAsSource])(planned(source, cursor = versions.head))
+    plan shouldBe
+      Rebuild(head(source), Some(versions.head), None, Some(Unreadable.FilesGone))
+    val warned = warnings(logged)
+    warned should have size 1
+    warned.head should include(s"reads the table of Bronze of ${source.id}")
+    warned.head should include(Unreadable.FilesGone.text)
+    warned.head should include(addedAt(source, versions(1)).head)
+    warned.head should include(s"which the version $compaction of the table took away")
+    // Its read has each row once, of the table as it is, and says why once more.
+    val (changes, read) = CapturedLogs.of(classOf[BronzeAsSource])(changesOf(kept(source, plan)))
+    changes.map(_._1) shouldBe Seq("1", "2", "3")
+    warnings(read).loneElement should include(Unreadable.FilesGone.text)
+
+    // A range from the compaction on reads no file that a commit took away: it is read.
+    val fourth = toBronze(source, 4, rows("4" -> "40"))
+    planned(source, cursor = compaction) shouldBe Range(compaction, fourth, None)
+    deltaReads(source, compaction, fourth) shouldBe true
+    changesOf(kept(source, planned(source, cursor = compaction))) shouldBe Seq(("4", "40", fourth))
+  }
+
+  test(
+    "a range planned before its files were taken away and deleted is not read: its batch is " +
+      "given up, and says the file"
+  ) {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    val second = toBronze(source, 2, rows("2" -> "20"))
+    val third = toBronze(source, 3, rows("3" -> "30"))
+    val plan = planned(source, cursor = first)
+    plan shouldBe Range(first, third, None)
+
+    // The compaction comes after the range that was planned, and the VACUUM after it: what the
+    // commits after the range took away is asked too.
+    val compaction = compacted(source)
+    changesOf(kept(source, plan)).map(_._1) shouldBe Seq("2", "3")
+    vacuumedWithNoRetention(source)
+
+    val changed =
+      intercept[SourceChangedException](reader(source).read(plan.json, ReadContext(spark)))
+    changed.changed.map(_.item) shouldBe
+      Seq(s"the versions ${first + 1} to $third of ${bronze(source).uri}")
+    changed.changed.head.change should startWith(Unreadable.FilesGone.text)
+    changed.changed.head.change should include(
+      s"${tableDirectoryOf(source).resolve(addedAt(source, second).head)}, which the version " +
+        s"$compaction of the table took away"
+    )
+    // The next plan from the same cursor reads the table whole, and says why.
+    planned(source, cursor = first) shouldBe
+      Rebuild(head(source), Some(first), None, Some(Unreadable.FilesGone))
+  }
+
+  test("a rebuild planned at a version whose files were then taken away and deleted is given up") {
+    val source = orders()
+    toBronze(source, 1, rows("1" -> "10"))
+    val second = toBronze(source, 2, rows("2" -> "20"))
+    val plan = SilverPlan.of(reader(source).plan(PlanContext(Now, None, NothingTaken)).value).value
+    plan shouldBe Rebuild(second, None, None, None)
+
+    // Taken away, and on disk: the table at that version is read.
+    val compaction = compacted(source)
+    changesOf(kept(source, plan)).map(_._1) shouldBe Seq("1", "2")
+    vacuumedWithNoRetention(source)
+
+    val changed =
+      intercept[SourceChangedException](reader(source).read(plan.json, ReadContext(spark)))
+    changed.changed.map(_.item) shouldBe Seq(s"the version $second of ${bronze(source).uri}")
+    changed.changed.head.change should startWith(Unreadable.FilesGone.text)
+    changed.changed.head.change should include(s"which the version $compaction of the table")
+    // The next plan reads the table whole as it is, which has every file that it names.
+    val next = SilverPlan.of(reader(source).plan(PlanContext(Now, None, NothingTaken)).value).value
+    next shouldBe Rebuild(head(source), None, None, None)
+    changesOf(kept(source, next)).map(_._1) shouldBe Seq("1", "2")
+  }
+
+  test(
+    "a read that fails at a file that is not on disk is a conflict where the table has the " +
+      "file no more, and a failure for good where it has it"
+  ) {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    val second = toBronze(source, 2, rows("2" -> "20"))
+    val compaction = compacted(source)
+    val plan = planned(source, cursor = first)
+    // The files are there as the read is made, and deleted before its rows are asked for: what
+    // a VACUUM that comes between the two does.
+    val reading = reader(source)
+    val read = reading.read(plan.json, ReadContext(spark)) match {
+      case kept: ReadResult.Kept => kept
+      case another => fail(s"a read of Bronze is kept, and this is $another")
+    }
+    vacuumedWithNoRetention(source)
+    val vacuumed = intercept[Exception](read.rows.collect())
+    BronzeRanges.missing(vacuumed).value should endWith(addedAt(source, second).head)
+
+    // A conflict, which the run tries again: the read of the attempt after it gives the batch up.
+    val conflict = reading.failure(vacuumed).value
+    conflict.failure shouldBe FailureClass.Conflict
+    conflict.getMessage should include(addedAt(source, second).head)
+    conflict.getMessage should include("The batch is read again, and given up")
+    intercept[SourceChangedException](
+      reading.read(plan.json, ReadContext(spark))
+    ).changed.head.change should startWith(Unreadable.FilesGone.text)
+    // Told once: a read that fails at that file again is none that this knows the class of.
+    reading.failure(vacuumed) shouldBe None
+
+    // A file that the table has, as it is, deleted by hand: nothing reads the table past it.
+    val third = toBronze(source, 3, rows("3" -> "30"))
+    val lost = addedAt(source, third).head
+    Files.delete(tableDirectoryOf(source).resolve(lost))
+    DeltaLog.clearCache()
+    val broken = intercept[Exception](ranges.changesOf(bronze(source), compaction, third).collect())
+    val forGood = reader(source).failure(broken).value
+    forGood.failure shouldBe FailureClass.Permanent
+    forGood.getMessage should include(s"${tableDirectoryOf(source).resolve(lost)}")
+    forGood.getMessage should include("the batch stays planned")
+    // With what whoever keeps the table can do, as DeltaVacuumContractSpec has it.
+    forGood.getMessage should include("Restore the file at that path, from a copy, and run again")
+    forGood.getMessage should include("spark.sql.files.ignoreMissingFiles=true")
+    forGood.getMessage should include("an OPTIMIZE of the table takes it out")
+    // And again, as often as it is read: it does not pass.
+    reader(source).failure(broken).value.failure shouldBe FailureClass.Permanent
+    // The plan asks the disk for no file that the table has: its range is planned as any other.
+    planned(source, cursor = compaction) shouldBe Range(compaction, third, None)
+
+    // A file of another table is nothing that the read of this one says anything of.
+    val other = orders()
+    toBronze(other, 1, rows("9" -> "90"))
+    reader(other).failure(broken) shouldBe None
+    reader(other).failure(vacuumed) shouldBe None
   }
 
   // ---------------------------------------------------------------------------------------------
