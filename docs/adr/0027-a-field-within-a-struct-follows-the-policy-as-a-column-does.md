@@ -43,12 +43,12 @@ P9.11e pinned what Delta 4.4.1 and Spark 4.1 do, with no code of the engine (`De
 
 | Option | Verdict |
 |---|---|
-| Write the limit down (the review's proposal) | A field added to a struct of Parquet would stop its source under every policy. Rejected by the user at the review. |
+| Write the limit down (the review's proposal) | A field added to a struct of Parquet would stop its source under every policy. Rejected at the review. |
 | Leave the fields to Delta, by `mergeSchema` | Delta adds a field and fills one that the rows lack, so `fail` would not hold and `missing` would not be said; and the rows of a batch of two shapes cannot be joined in the values of a map. Rejected. |
 | Give the rows the type of the table by a cast | Spark casts a struct by place: a struct with its fields in another order is written with each value in the other's field, without a word. Rejected. |
 | Rescue the whole value of the column | It keeps the fields that the table has twice, and saves nothing of finding whether there is anything to rescue. Rejected. |
 | No rescue within arrays and maps | The lines of an order are the case of Parquet that this is for. Rejected. |
-| Refuse every change of the key of a map | Delta widens a key with every key kept, and a widening makes no two keys one. Refusing it is a gap that `widen` does not need. Rejected (*a point of the user's*). |
+| Refuse every change of the key of a map | Delta widens a key with every key kept, and a widening makes no two keys one. Refusing it is a gap that `widen` does not need. Rejected (*raised in review*). |
 | Renames of fields, by path | Not needed for the policy: a field is matched case aside, and a field of a name that Delta refuses is rare. A candidate, not built. |
 | Changes within a column in the same lists as those of the first level | `rescued` and `missing` are lists of names: they would mix names and objects. Rejected for `within`, which leaves every list of one kind and the record of a commit with no nested change as it was. |
 
