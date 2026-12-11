@@ -1,27 +1,10 @@
 package lakehouse.ingestion.it.compaction
 
-import java.time.{Clock, Instant, ZoneOffset}
-import java.util.concurrent.atomic.AtomicInteger
-
-import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.duration._
-import scala.concurrent.{Await, Promise}
-import scala.util.Try
-
-import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.Leases
-import lakehouse.ingestion.engine.delta.{CommitMetadata, Lake}
-import lakehouse.ingestion.engine.silver.SilverSequence
-import lakehouse.ingestion.engine.{FaultPoint, IngestionService}
-import lakehouse.ingestion.it.silver.SilverRunsSuite
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.TimeLimitedCells
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
-import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -31,189 +14,14 @@ import org.scalatest.matchers.should.Matchers
  * ADR-0031, ADR-0033 §5): a run of its own under the lease of its table, whose commit says its
  * run and is held to its epoch, and which a write of what it compacts fails, and fails.
  *
- * '''The other writer commits at the commit of the one that is looked at''', at a hook of the
- * LogStore, the moment that commit is about to take its version: a run of a source, into Bronze
- * or into Silver, or another compaction. What Delta then says is Delta's own, with nothing of it
- * thrown by a test. It runs in this JVM as another process would, in a session and on a thread
- * of its own; the lock that Delta holds on the log of a table while it commits to it, which two
- * processes do not share, is off for the suite, as in `SilverConflictSpec`.
+ * The other writer commits at the commit of the one that is looked at, at a hook of the
+ * LogStore (`CompactionSuite`).
  *
  * Every test of a source that was run into Silver ends with the ledger of that sequence
  * (`SilverRunsSuite`): a compaction changes nothing of what the control plane and a table say of
  * each other.
  */
-final class CompactionSpec
-    extends AnyFunSuite
-    with Matchers
-    with LoneElement
-    with SilverRunsSuite
-    with TimeLimitedCells {
-
-  override protected def cellTimeLimit: FiniteDuration = 3.minutes
-
-  override protected def sparkConf: Map[String, String] =
-    super.sparkConf
-      .updated("spark.delta.logStore.file.impl", classOf[HookedLogStore].getName)
-      .updated("spark.databricks.delta.commitLock.enabled", "false")
-
-  // A run tries again for a minute: far longer than a conflict that is met once takes.
-  override protected def retries: Profile.Retries =
-    Profile.Retries(budget = 1.minute, firstBackoff = 200.millis, maxBackoff = 1.second)
-
-  private val later = anHourAgo.plusSeconds(60)
-  private val laterStill = anHourAgo.plusSeconds(120)
-
-  // ---------------------------------------------------------------------------------------------
-  // A compaction, and another writer at a commit
-  // ---------------------------------------------------------------------------------------------
-
-  /** The compactions of a process: those of the suite, unless a session of another is given. */
-  private def compactionsOn(
-      session: SparkSession = spark,
-      attempts: Int = Profile.Compaction.Default.attemptsWithoutLease
-  ): Compactions =
-    new Compactions(
-      database,
-      session,
-      lakeRoot,
-      timing,
-      retries,
-      Profile.Compaction.Default.copy(attemptsWithoutLease = attempts)
-    )
-
-  private def compact(of: Source, layer: Layer, quarantine: Boolean = false): Compactions.Outcome =
-    compactionsOn().compact(of, versionOf(of), layer, quarantine)
-
-  private def compacted(outcome: Compactions.Outcome): Compactions.Outcome.Done = outcome match {
-    case done: Compactions.Outcome.Done => done
-    case other => fail(s"nothing was compacted: $other")
-  }
-
-  private def notCompacted(outcome: Compactions.Outcome): Compactions.Outcome.Failed =
-    outcome match {
-      case failed: Compactions.Outcome.Failed => failed
-      case other => fail(s"the compaction did not fail: $other")
-    }
-
-  /** What another process does: in a session of its own, on a thread of its own. */
-  private def elsewhere[T](body: SparkSession => T): T = {
-    val done = Promise[T]()
-    val thread = new Thread(() => done.complete(Try(body(spark.newSession()))): Unit)
-    thread.setName("another writer")
-    thread.setDaemon(true)
-    thread.start()
-    Await.result(done.future, 2.minutes)
-  }
-
-  private def serviceOn(session: SparkSession, at: Instant = Now): IngestionService =
-    new IngestionService(
-      database,
-      connectors,
-      session,
-      lakeRoot,
-      timing,
-      retries,
-      Clock.fixed(at, ZoneOffset.UTC)
-    )
-
-  /** A run of a source into Silver, by another writer. */
-  private def silverElsewhere(of: Source, others: Seq[SourceId] = Nil): IngestionService.Outcome =
-    elsewhere { session =>
-      serviceOn(session).run(
-        SilverSequence.of(of, others, None, session, lakeRoot, database, stagesFrom),
-        versionOf(of),
-        None
-      )
-    }
-
-  /** A batch of Bronze of one file of a source, by another writer. */
-  private def bronzeElsewhere(
-      of: Source,
-      file: String,
-      text: String,
-      at: Instant
-  ): IngestionService.Outcome = {
-    drop(of, file, text, at)
-    elsewhere(session => serviceOn(session, at.plusSeconds(3600)).run(of, versionOf(of)))
-  }
-
-  private def compactElsewhere(of: Source, layer: Layer): Compactions.Outcome =
-    elsewhere(session => compactionsOn(session).compact(of, versionOf(of), layer))
-
-  /** Whether a file is of the log of the table at `uri`. */
-  private def inTheLogOf(uri: String)(file: Path): Boolean =
-    file.toUri.getPath.startsWith(new Path(uri).toUri.getPath + "/_delta_log/")
-
-  /**
-   * Runs `run` with another writer at its commits: at the moment each of the next `times`
-   * commits to `table` is about to take its version, `another` is done, and the commit goes on
-   * once it has ended. What it throws is kept, and not thrown into the commit that it is done
-   * under.
-   *
-   * @return what `run` gave, and what each of the others did
-   */
-  private def underItsCommits[T, A](table: TableLocation, times: Int = 1)(another: Int => A)(
-      run: => T
-  ): (T, Seq[Try[A]]) = {
-    val met = new AtomicInteger
-    val others = ArrayBuffer.empty[Try[A]]
-    HookedLogStore.runAt(LogPoint.BeforeInsert, times)(inTheLogOf(table.uri)) { _ =>
-      val n = met.incrementAndGet()
-      others.synchronized(others += Try(another(n))): Unit
-    }
-    val outcome =
-      try run
-      finally HookedLogStore.disarm()
-    (outcome, others.toSeq)
-  }
-
-  // ---------------------------------------------------------------------------------------------
-  // What a table and the control plane have
-  // ---------------------------------------------------------------------------------------------
-
-  /** How many files a table has: those of the partition of a source, where one is given. */
-  private def filesOf(table: TableLocation, of: Option[Source] = None): Int = {
-    val files = DeltaLog.forTable(spark, table.uri).update().allFiles.collect().toSeq
-    of.fold(files)(source =>
-      files.filter(_.partitionValues.get(EngineColumns.SourceId).contains(source.id.value))
-    ).size
-  }
-
-  /** The commits of a table, the first of its log first: the version, the operation, what it says. */
-  private def commitsOf(table: TableLocation): Seq[(Long, String, Option[String])] = {
-    val log = DeltaLog.forTable(spark, table.uri)
-    log.update(): Unit
-    log.history
-      .getHistory(None)
-      .map(commit => (commit.version.value, commit.operation, commit.userMetadata))
-      .sortBy(_._1)
-  }
-
-  private def compactionsIn(table: TableLocation): Seq[(Long, Option[String])] =
-    commitsOf(table).collect { case (version, "OPTIMIZE", said) => version -> said }
-
-  /** The lease of the compaction of a table, as a compaction names it. */
-  private def leaseOf(table: TableLocation): LeaseKey =
-    LeaseKey
-      .compaction(new Lake(lakeRoot, spark.sessionState.newHadoopConf()).keyOf(table))
-      .value
-
-  private def holderOf(table: TableLocation): Option[RunId] =
-    database.run(Leases.find(_, leaseOf(table))).flatMap(_.holder).map(_.run)
-
-  /** A source of files with a table of Silver, and its first two batches there: two files. */
-  private def twoFilesInSilver(silverTable: Option[String] = None): Source = {
-    val ours = orders(silverTable = silverTable)
-    toBronze(ours, "a1.csv", "id,amount\n1,10\n2,20\n")
-    ingested(toSilver(ours))
-    toBronze(ours, "a2.csv", "id,amount\n3,30\n", later)
-    ingested(toSilver(ours))
-    filesOf(silver(ours), Some(ours)) shouldBe 2
-    ours
-  }
-
-  private def amountsOf(of: Source): Seq[(String, String)] =
-    silverRows(of).map(row => row._1 -> row._2)
+final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement with CompactionSuite {
 
   // ---------------------------------------------------------------------------------------------
   // What a compaction does
@@ -505,8 +313,8 @@ final class CompactionSpec
   }
 
   test(
-    "a compaction of Silver that loses every attempt that it has with no lease ends as a " +
-      "conflict, with nothing compacted"
+    "a compaction of Silver that loses every attempt that it has with no lease has one more, " +
+      "under the lease of its source"
   ) {
     val ours = twoFilesInSilver()
 
@@ -525,20 +333,18 @@ final class CompactionSpec
 
     others.map(_.get).foreach(ingested)
     others should have size 2
-    val failed = notCompacted(outcome)
-    failed.failure shouldBe FailureClass.Conflict
-    failed.message should include("every attempt that it has with no lease of the sources")
-    failed.message should include("(compaction.attempts_without_lease: 2)")
-    failed.message should include("Nothing was compacted")
-    // Its run says how it tried, and the attempts that it lost; and it gave its lease up.
-    val record = runOf(failed.run)
-    record.status shouldBe RunStatus.Failed
-    record.failure.value.failure shouldBe FailureClass.Conflict
-    record.compaction shouldBe Some(Compaction(whole = false, underLeases = false, None))
+    // The third is under the lease of the source, which no run of it writes under meanwhile
+    // (ADR-0033 §1; `CompactionUnderLeasesSpec`): its run says so, and the two that it lost.
+    val done = compacted(outcome)
+    val commit = done.compaction.value.commit.value
+    done.compaction.value shouldBe Compaction(whole = false, underLeases = true, Some(commit))
+    val record = runOf(done.run)
+    record.status shouldBe RunStatus.Succeeded
     record.counts.writeConflicts shouldBe Some(2)
     holderOf(silver(ours)) shouldBe None
-    // No commit of it is in the table, and the runs of the source lost nothing by it.
-    compactionsIn(silver(ours)) shouldBe empty
+    holderOfSilver(ours) shouldBe None
+    // One commit of it is in the table, and the runs of the source lost nothing by it.
+    compactionsIn(silver(ours)).map(_._1) shouldBe Seq(commit.version)
     statuses(ours).map(_._2).distinct shouldBe Seq("COMMITTED")
     amountsOf(ours) shouldBe Seq("1" -> "102", "2" -> "20", "3" -> "30")
   }

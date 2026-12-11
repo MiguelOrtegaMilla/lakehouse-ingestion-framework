@@ -506,7 +506,7 @@ final class IngestionService(
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
         skipped =>
-          Outcome.Skipped(start.id, skipped.holder, skipped.until)
+          Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
       }
     catch {
       case failure @ Failures.Known(classed) =>
@@ -1899,8 +1899,16 @@ object IngestionService {
 
   object Outcome {
 
-    /** Another run holds the lease of the source: `SKIPPED_LOCKED`, and not a failure (2). */
-    final case class Skipped(run: RunId, holder: RunId, until: Instant) extends Outcome
+    /**
+     * Another run holds the lease of the source: `SKIPPED_LOCKED`, and not a failure (2). Or
+     * nobody does, and a compaction waits for it, which then is busy for every other run
+     * (ADR-0033 §1).
+     *
+     * @param holder the run that holds the lease, or the compaction that waits for it
+     * @param awaited whether `holder` waits for the lease, and does not hold it
+     */
+    final case class Skipped(run: RunId, holder: RunId, until: Instant, awaited: Boolean = false)
+        extends Outcome
 
     /** The source had nothing new. The run succeeded, with no batch (0). */
     final case class NothingNew(run: RunId) extends Outcome

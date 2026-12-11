@@ -1,0 +1,215 @@
+package lakehouse.ingestion.it.compaction
+
+import java.time.{Clock, Instant, ZoneOffset}
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.duration._
+import scala.concurrent.{Await, Future, Promise}
+import scala.util.Try
+
+import lakehouse.ingestion.core.config._
+import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.compaction.Compactions
+import lakehouse.ingestion.engine.control.Leases
+import lakehouse.ingestion.engine.delta.Lake
+import lakehouse.ingestion.engine.silver.SilverSequence
+import lakehouse.ingestion.it.silver.SilverRunsSuite
+import lakehouse.ingestion.it.support.TimeLimitedCells
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
+import org.scalatest.TestSuite
+import org.scalatest.matchers.should.Matchers
+
+/**
+ * What the suites of the compaction share (discovery §17, P11.8): a compaction of the engine in
+ * this JVM, and another writer at a commit of the one that is looked at.
+ *
+ * '''The other writer commits at the commit of the one that is looked at''', at a hook of the
+ * LogStore, the moment that commit is about to take its version: a run of a source, into Bronze
+ * or into Silver, or another compaction. What Delta then says is Delta's own, with nothing of it
+ * thrown by a test. It runs in this JVM as another process would, in a session and on a thread
+ * of its own; the lock that Delta holds on the log of a table while it commits to it, which two
+ * processes do not share, is off for the suite, as in `SilverConflictSpec`.
+ */
+trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
+  this: TestSuite with Matchers =>
+
+  override protected def cellTimeLimit: FiniteDuration = 3.minutes
+
+  override protected def sparkConf: Map[String, String] =
+    super.sparkConf
+      .updated("spark.delta.logStore.file.impl", classOf[HookedLogStore].getName)
+      .updated("spark.databricks.delta.commitLock.enabled", "false")
+
+  // A run tries again for a minute: far longer than a conflict that is met once takes.
+  override protected def retries: Profile.Retries =
+    Profile.Retries(budget = 1.minute, firstBackoff = 200.millis, maxBackoff = 1.second)
+
+  protected val later = anHourAgo.plusSeconds(60)
+  protected val laterStill = anHourAgo.plusSeconds(120)
+
+  // ---------------------------------------------------------------------------------------------
+  // A compaction, and another writer at a commit
+  // ---------------------------------------------------------------------------------------------
+
+  /** The compactions of a process: those of the suite, unless a session of another is given. */
+  protected def compactionsOn(
+      session: SparkSession = spark,
+      attempts: Int = Profile.Compaction.Default.attemptsWithoutLease,
+      wait: FiniteDuration = Profile.Compaction.Default.leaseWait,
+      hold: FiniteDuration = Profile.Compaction.Default.leaseHold
+  ): Compactions =
+    new Compactions(
+      database,
+      session,
+      lakeRoot,
+      timing,
+      retries,
+      Profile.Compaction(attemptsWithoutLease = attempts, leaseWait = wait, leaseHold = hold)
+    )
+
+  protected def compact(
+      of: Source,
+      layer: Layer,
+      quarantine: Boolean = false
+  ): Compactions.Outcome =
+    compactionsOn().compact(of, versionOf(of), layer, quarantine)
+
+  protected def compacted(outcome: Compactions.Outcome): Compactions.Outcome.Done = outcome match {
+    case done: Compactions.Outcome.Done => done
+    case other => fail(s"nothing was compacted: $other")
+  }
+
+  protected def notCompacted(outcome: Compactions.Outcome): Compactions.Outcome.Failed =
+    outcome match {
+      case failed: Compactions.Outcome.Failed => failed
+      case other => fail(s"the compaction did not fail: $other")
+    }
+
+  /** What another process does: in a session of its own, on a thread of its own. */
+  protected def elsewhere[T](body: SparkSession => T): T = Await.result(meanwhile(body), 2.minutes)
+
+  /** What another process does while the test goes on: asked for when it is to have ended. */
+  protected def meanwhile[T](body: SparkSession => T): Future[T] = {
+    val done = Promise[T]()
+    val thread = new Thread(() => done.complete(Try(body(spark.newSession()))): Unit)
+    thread.setName("another writer")
+    thread.setDaemon(true)
+    thread.start()
+    done.future
+  }
+
+  protected def serviceOn(session: SparkSession, at: Instant = Now): IngestionService =
+    new IngestionService(
+      database,
+      connectors,
+      session,
+      lakeRoot,
+      timing,
+      retries,
+      Clock.fixed(at, ZoneOffset.UTC)
+    )
+
+  /** A run of a source into Silver, by another writer. */
+  protected def silverElsewhere(of: Source, others: Seq[SourceId] = Nil): IngestionService.Outcome =
+    elsewhere { session =>
+      serviceOn(session).run(
+        SilverSequence.of(of, others, None, session, lakeRoot, database, stagesFrom),
+        versionOf(of),
+        None
+      )
+    }
+
+  /** A batch of Bronze of one file of a source, by another writer. */
+  protected def bronzeElsewhere(
+      of: Source,
+      file: String,
+      text: String,
+      at: Instant
+  ): IngestionService.Outcome = {
+    drop(of, file, text, at)
+    elsewhere(session => serviceOn(session, at.plusSeconds(3600)).run(of, versionOf(of)))
+  }
+
+  protected def compactElsewhere(of: Source, layer: Layer): Compactions.Outcome =
+    elsewhere(session => compactionsOn(session).compact(of, versionOf(of), layer))
+
+  /** Whether a file is of the log of the table at `uri`. */
+  protected def inTheLogOf(uri: String)(file: Path): Boolean =
+    file.toUri.getPath.startsWith(new Path(uri).toUri.getPath + "/_delta_log/")
+
+  /**
+   * Runs `run` with another writer at its commits: at the moment each of the next `times`
+   * commits to `table` is about to take its version, `another` is done, and the commit goes on
+   * once it has ended. What it throws is kept, and not thrown into the commit that it is done
+   * under.
+   *
+   * @return what `run` gave, and what each of the others did
+   */
+  protected def underItsCommits[T, A](table: TableLocation, times: Int = 1)(another: Int => A)(
+      run: => T
+  ): (T, Seq[Try[A]]) = {
+    val met = new AtomicInteger
+    val others = ArrayBuffer.empty[Try[A]]
+    HookedLogStore.runAt(LogPoint.BeforeInsert, times)(inTheLogOf(table.uri)) { _ =>
+      val n = met.incrementAndGet()
+      others.synchronized(others += Try(another(n))): Unit
+    }
+    val outcome =
+      try run
+      finally HookedLogStore.disarm()
+    (outcome, others.toSeq)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What a table and the control plane have
+  // ---------------------------------------------------------------------------------------------
+
+  /** How many files a table has: those of the partition of a source, where one is given. */
+  protected def filesOf(table: TableLocation, of: Option[Source] = None): Int = {
+    val files = DeltaLog.forTable(spark, table.uri).update().allFiles.collect().toSeq
+    of.fold(files)(source =>
+      files.filter(_.partitionValues.get(EngineColumns.SourceId).contains(source.id.value))
+    ).size
+  }
+
+  /** The commits of a table, the first of its log first: the version, the operation, what it says. */
+  protected def commitsOf(table: TableLocation): Seq[(Long, String, Option[String])] = {
+    val log = DeltaLog.forTable(spark, table.uri)
+    log.update(): Unit
+    log.history
+      .getHistory(None)
+      .map(commit => (commit.version.value, commit.operation, commit.userMetadata))
+      .sortBy(_._1)
+  }
+
+  protected def compactionsIn(table: TableLocation): Seq[(Long, Option[String])] =
+    commitsOf(table).collect { case (version, "OPTIMIZE", said) => version -> said }
+
+  /** The lease of the compaction of a table, as a compaction names it. */
+  protected def leaseOf(table: TableLocation): LeaseKey =
+    LeaseKey
+      .compaction(new Lake(lakeRoot, spark.sessionState.newHadoopConf()).keyOf(table))
+      .value
+
+  protected def holderOf(table: TableLocation): Option[RunId] =
+    database.run(Leases.find(_, leaseOf(table))).flatMap(_.holder).map(_.run)
+
+  /** A source of files with a table of Silver, and its first two batches there: two files. */
+  protected def twoFilesInSilver(silverTable: Option[String] = None): Source = {
+    val ours = orders(silverTable = silverTable)
+    toBronze(ours, "a1.csv", "id,amount\n1,10\n2,20\n")
+    ingested(toSilver(ours))
+    toBronze(ours, "a2.csv", "id,amount\n3,30\n", later)
+    ingested(toSilver(ours))
+    filesOf(silver(ours), Some(ours)) shouldBe 2
+    ours
+  }
+
+  protected def amountsOf(of: Source): Seq[(String, String)] =
+    silverRows(of).map(row => row._1 -> row._2)
+}

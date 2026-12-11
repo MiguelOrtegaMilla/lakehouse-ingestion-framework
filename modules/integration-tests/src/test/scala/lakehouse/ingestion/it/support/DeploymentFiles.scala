@@ -65,6 +65,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   as long as by default, unless it is given
    * @param silver what the profile says of the batches of Silver, as its section `silver` is
    *   written; nothing, unless it is given
+   * @param compaction what it says of a compaction, as its section `compaction` is written;
+   *   nothing, unless it is given
    */
   def profileFile(
       control: String = connection(Engine, pg.password(Engine)),
@@ -72,7 +74,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
       lake: Path = lake,
       retries: Option[String] = None,
       leases: Option[String] = None,
-      silver: Option[String] = None
+      silver: Option[String] = None,
+      compaction: Option[String] = None
   ): Path = {
     val file = Files.createTempFile(work, "profile-", ".yaml")
     Files.write(
@@ -88,6 +91,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
         )}
          |${leases.fold("")(ttl => s"leases: { ttl: $ttl }")}
          |${silver.fold("")(section => s"silver: $section")}
+         |${compaction.fold("")(section => s"compaction: $section")}
          |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
          |spark:
          |  master: "local[2]"

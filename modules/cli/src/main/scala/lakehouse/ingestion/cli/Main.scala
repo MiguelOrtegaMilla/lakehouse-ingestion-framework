@@ -131,7 +131,7 @@ object Main {
        |       lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory>
        |                               --source <id>
        |       lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>
-       |                               [--layer <layer>] [--quarantine]
+       |                               [--layer <layer>] [--quarantine | --lease-hold <duration>]
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id> | --layer <layer>]
@@ -181,8 +181,12 @@ object Main {
        |              lease of the compaction of the table: one of a table at a time, whichever
        |              of its sources asks, and the runs of its sources are not kept out. Where
        |              a write of a source meets it, a compaction of Silver is tried again, a
-       |              few times. The files that it took away stay until a VACUUM deletes them.
-       |              Started as run is, at the pace that the files of the table need.
+       |              few times, and then once more under the leases of the sources that write
+       |              what it compacts: it waits for them, compaction.lease_wait at most, and
+       |              has compaction.lease_hold to commit, or what --lease-hold says, while
+       |              their runs into Silver are skipped. The files that it took away stay
+       |              until a VACUUM deletes them. Started as run is, at the pace that the
+       |              files of the table need.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -235,6 +239,10 @@ object Main {
         .mkString(", ")};
        |              bronze unless said
        |  --quarantine  compact: the quarantine of the source in the layer, and not its table
+       |  --lease-hold  compact --layer silver: for how long this compaction may hold the leases
+       |              of the sources that write what it compacts, as a configuration writes
+       |              it: 45m. compaction.lease_hold of the profile unless said. For a
+       |              partition that does not fit in that
        |  --password  where the password of that role is, and never the password itself:
        |              env:NAME or file:/run/secrets/name
        |  --user      migrate: the role that owns the schemas, $Migrator unless said;
@@ -283,12 +291,14 @@ object Main {
        |              the table was maintained, or what was asked of a quarantine was shown,
        |              were it nothing, or the table was compacted, had nothing to put together,
        |              or is not there yet;
-       |            2 another run holds the lease of the source, or of the backfill, or another
-       |              compaction that of the table: nothing was done;
+       |            2 another run holds the lease of the source, or of the backfill, or a
+       |              compaction waits for it or holds it, or another compaction holds that of
+       |              the table: nothing was done;
        |            3 a database could not be reached, the run lost its lease, its batch was
        |              given up, a table could not be read, a table is being written while it
-       |              is maintained, or a compaction lost its attempts to the writers of its
-       |              table, and running again later may do;
+       |              is maintained, or a compaction did not come to hold the leases of the
+       |              writers of its table in time, or did not fit in the time that it has
+       |              under them, and running again later may do;
        |            4 the configuration is not valid, a database refused, the run failed for a
        |              reason that running again does not mend, the batch was not given up:
        |              none is planned, another is, or its table has it, or the backfill named
@@ -436,26 +446,47 @@ object Main {
         found <- parse(
           options,
           Set("--profile", "--sources", "--source"),
-          optional = Set("--layer"),
+          optional = Set("--layer", "--lease-hold"),
           flags = Set("--quarantine")
         )
         source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
         layer <- layerOf(found.get("--layer"))
-      } yield (
-        found("--profile"),
-        found("--sources"),
-        source,
-        layer,
-        found.contains("--quarantine")
-      )
+        quarantine = found.contains("--quarantine")
+        hold <- found.get("--lease-hold") match {
+          case None => Right(None)
+          // Only a compaction that takes the leases of its writers has a bound to raise
+          // (ADR-0033 §2): one of Bronze, and one of a quarantine, take none.
+          case Some(_) if layer != Layer.Silver || quarantine =>
+            Left(
+              "--lease-hold is of a compaction of a table of Silver (--layer silver), which " +
+                "may take the leases of the sources that write it: one of Bronze and one of " +
+                "a quarantine (--quarantine) take none, and have no such bound"
+            )
+          case Some(text) =>
+            Durations
+              .parse(text)
+              .filterOrElse(
+                hold =>
+                  hold >= Profile.Compaction.ShortestBound &&
+                    hold <= Profile.Compaction.LongestBound,
+                s"is not from ${Durations.render(Profile.Compaction.ShortestBound)} to " +
+                  s"${Durations.render(Profile.Compaction.LongestBound)}, as " +
+                  "compaction.lease_hold is"
+              )
+              .map(Some(_))
+              .left
+              .map(reason => s"--lease-hold '${shown(text)}' $reason")
+        }
+      } yield (found("--profile"), found("--sources"), source, layer, quarantine, hold)
       asked match {
-        case Right((profile, sources, source, layer, quarantine)) =>
+        case Right((profile, sources, source, layer, quarantine, hold)) =>
           CompactCommand.run(
             Paths.get(profile),
             Paths.get(sources),
             source,
             layer,
             quarantine,
+            hold,
             SecretResolver(environment),
             out,
             err,

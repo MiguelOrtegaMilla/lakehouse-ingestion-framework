@@ -790,9 +790,54 @@ final class MainSpec
     usage should include(
       "lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>"
     )
-    usage should include("[--layer <layer>] [--quarantine]")
+    usage should include("[--layer <layer>] [--quarantine | --lease-hold <duration>]")
     usage should include("--quarantine compact: the quarantine of the source in the layer")
-    usage should include("or another compaction that of the table: nothing was done")
+    usage should include(
+      "or a compaction waits for it or holds it, or another compaction holds that of the " +
+        "table: nothing was done"
+    )
+  }
+
+  test("compact: --lease-hold is of a compaction of Silver, and a time that a profile may say") {
+    def compact(more: String*): Ran =
+      run(
+        Seq("compact", "--profile", "p.yaml", "--sources", "conf/sources", "--source", "s.o") ++
+          more: _*
+      )
+    val noBound = "error: --lease-hold is of a compaction of a table of Silver (--layer silver), " +
+      "which may take the leases of the sources that write it: one of Bronze and one of a " +
+      "quarantine (--quarantine) take none, and have no such bound"
+
+    // A compaction that takes the lease of no writer has no bound to raise (ADR-0033 §2):
+    // Bronze, which is the layer unless another is said, and a quarantine of either.
+    compact("--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "bronze", "--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "silver", "--quarantine", "--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "silver", "--lease-hold", "soon").errors.head should startWith(
+      "error: --lease-hold 'soon' "
+    )
+    compact("--layer", "silver", "--lease-hold", "500ms").errors.head shouldBe
+      "error: --lease-hold '500ms' is not from 1s to 1d, as compaction.lease_hold is"
+    compact("--layer", "silver", "--lease-hold", "2d").errors.head shouldBe
+      "error: --lease-hold '2d' is not from 1s to 1d, as compaction.lease_hold is"
+    compact("--layer", "silver", "--lease-hold").errors.head shouldBe
+      "error: --lease-hold has no value after it"
+    Seq(
+      compact("--lease-hold", "30m"),
+      compact("--layer", "silver", "--quarantine", "--lease-hold", "30m"),
+      compact("--layer", "silver", "--lease-hold", "2d")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    // One that is a time that it may have is taken: the command goes on to its profile, which
+    // is not there.
+    val taken = compact("--layer", "silver", "--lease-hold", "45m")
+    taken.exit should not be Main.Exit.Usage
+    usage should include(
+      "--lease-hold compact --layer silver: for how long this compaction may hold the leases"
+    )
+    usage should include("or did not fit in the time that it has under them")
   }
 
   test(

@@ -581,7 +581,7 @@ final class OperatorActions(
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
         skipped =>
-          Outcome.Skipped(start.id, skipped.holder, skipped.until)
+          Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
       }
     catch {
       case failure @ Failures.Known(classed) =>
@@ -767,8 +767,15 @@ object OperatorActions {
     /** It did what it was asked, with what the operator is to know of what it did. */
     final case class Done(run: RunId, message: String, warnings: Seq[String] = Nil) extends Outcome
 
-    /** A run holds the lease of the sequence: nothing was done, and the action is recorded. */
-    final case class Skipped(run: RunId, holder: RunId, until: Instant) extends Outcome
+    /**
+     * A run holds the lease of the sequence, or a compaction waits for it (ADR-0033 §1):
+     * nothing was done, and the action is recorded.
+     *
+     * @param holder the run that holds the lease, or the compaction that waits for it
+     * @param awaited whether `holder` waits for the lease, and does not hold it
+     */
+    final case class Skipped(run: RunId, holder: RunId, until: Instant, awaited: Boolean = false)
+        extends Outcome
 
     /** It did nothing, for the reason given, of the class that says what running again does. */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

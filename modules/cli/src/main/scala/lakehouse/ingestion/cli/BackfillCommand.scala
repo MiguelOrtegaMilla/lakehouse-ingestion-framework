@@ -176,7 +176,9 @@ object BackfillCommand {
         )
       case Outcome.NothingNew(_) =>
         Seq(RunCommand.Stream.Out -> s"$complete $run read nothing, and ended well.")
-      case Outcome.Skipped(_, holder, until) =>
+      // No lease of a backfill is ever waited for: a compaction takes those of the runs into
+      // Silver, and no backfill writes there.
+      case Outcome.Skipped(_, holder, until, _) =>
         Seq(
           RunCommand.Stream.Out -> (s"$run was skipped: the run $holder holds the lease of " +
             s"$backfill, until $until at the latest. Nothing was read or written.")

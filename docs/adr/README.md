@@ -36,7 +36,7 @@ Each ADR records one decision: its context, the decision, the alternatives consi
 | [0030](0030-a-batch-is-finished-under-the-configuration-it-was-planned-under.md) | A batch is finished under the configuration that it was planned under | Accepted · built in P10.12 |
 | [0031](0031-a-compaction-beside-ingestion.md) | A compaction beside ingestion | Accepted · to be built in P11.8 · §1, §2 and §3 amended by ADR-0033 |
 | [0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) | A commit is held to the rows that its run counted, and the LogStore refuses one that counts others | Accepted · built in P11.3 |
-| [0033](0033-how-a-compaction-takes-the-leases-of-its-writers.md) | How a compaction takes the leases of its writers, and no compaction after a write | Accepted · §4 built in P11.8 b, the rest to be built in P11.8 |
+| [0033](0033-how-a-compaction-takes-the-leases-of-its-writers.md) | How a compaction takes the leases of its writers, and no compaction after a write | Accepted · built in P11.8: §4 in b, §5 in d, §1 to §3 in e |
 
 Superseded decisions:
 - *ADR-0002, version rows* (Spark 4.1.3, Delta 4.4.0, Scala and sbt to be pinned): replaced by ADR-0014 in P1.
