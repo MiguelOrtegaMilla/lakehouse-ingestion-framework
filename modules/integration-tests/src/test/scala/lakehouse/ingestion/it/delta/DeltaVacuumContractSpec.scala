@@ -15,8 +15,9 @@ import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, RemoveFile}
 import org.apache.spark.sql.delta.{DeltaAnalysisException, DeltaLog, Snapshot}
-import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.scalatest.BeforeAndAfterEach
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.scalatest.{BeforeAndAfterEach, LoneElement, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -25,7 +26,8 @@ import org.scalatest.matchers.should.Matchers
  * Bronze, and compacted: what it deletes, what it says in the log of the table, what a read of a
  * version or of a range of versions as change data then does, and what it does beside a write.
  * The facts that the read of Bronze by Silver after a compaction is decided on (discovery §17,
- * P11; §20).
+ * P11; §20). And what a read says of a file that is not on disk, by its path, with what Delta
+ * and Spark have for whoever has lost one for good (P11.8 g).
  *
  * These are characterisation tests, as those of `DeltaChangeDataContractSpec` are: they test
  * Delta, and no code of the engine is in them. What a `VACUUM` with no retention does to a table
@@ -39,7 +41,9 @@ final class DeltaVacuumContractSpec
     extends AnyFunSuite
     with Matchers
     with LocalSparkSuite
-    with BeforeAndAfterEach {
+    with BeforeAndAfterEach
+    with LoneElement
+    with OptionValues {
 
   import DeltaVacuumContractSpec._
 
@@ -172,6 +176,147 @@ final class DeltaVacuumContractSpec
     val read = changes(spark, path, 1L, 2L)
     val failure = intercept[Exception](read.collect())
     chainOf(failure) shouldBe MissingFile
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A file that is not on disk: what a read says, and what an operator has (P11.8 g)
+  // ---------------------------------------------------------------------------------------------
+
+  test("a read whose files are not on disk fails at a file that it names by its whole path") {
+    val path = compacted("named")
+    // What the compaction took away, with no change of the rows, are the files that the appends
+    // added, by the same names: a range reads them, and so does the table at a version of it.
+    val ofTheAppends = (0L to 2L).flatMap(addedIn(path, _))
+    commits(path)(3).removed.map(file => file.path -> file.dataChange).sorted shouldBe
+      ofTheAppends.map(_ -> false).sorted
+    val careless = spark.newSession()
+    careless.conf.set(RetentionChecked, "false")
+    DeltaTable.forPath(careless, path).vacuum(0.0): Unit
+
+    val reads = Seq[(String, () => Any)](
+      "the range as change data" -> (() => changes(spark, path, 1L, 2L).collect()),
+      "the table at a version of the range" -> (() => at(spark, path, 2L).collect()),
+      // As a write reads it, which runs the read as it writes.
+      "the range, written to another table" -> (() =>
+        changes(spark, path, 1L, 2L)
+          .select("id", "v")
+          .write
+          .format("delta")
+          .save(tablePath("named-elsewhere"))
+      )
+    )
+    reads.foreach { case (what, read) =>
+      withClue(s"$what: ") {
+        val failure = intercept[Exception](read())
+        chainOf(failure) should contain(MissingFile.head)
+        // The file, by where it is: the directory of the table and the path that its log says.
+        val named = Paths.get(URI.create(missingIn(failure).value))
+        ofTheAppends.map(directoryOf(path).resolve) should contain(named)
+        Files.exists(named) shouldBe false
+      }
+    }
+    // The table as it is has none of them, and reads.
+    spark.read.format("delta").load(path).collect() should have length 4
+  }
+
+  /** A table of three appends, a file each, with the file of the second deleted by hand. */
+  private def broken(name: String): (String, String) = {
+    val path = tablePath(name)
+    idsOf(spark, 1).write.format("delta").option(ChangeData, "true").save(path) // 0
+    append(spark, path, 2) // 1
+    append(spark, path, 3) // 2
+    val lost = addedIn(path, 1L).loneElement
+    Files.delete(directoryOf(path).resolve(lost))
+    DeltaLog.clearCache()
+    liveFiles(path) should contain(lost)
+    (path, lost)
+  }
+
+  private def idsIn(read: DataFrame): Seq[Int] = read.collect().toSeq.map(_.getInt(0)).sorted
+
+  test("a file of a table as it is that is not on disk fails a read of its rows, and no other") {
+    val (path, lost) = broken("broken")
+
+    val failure = intercept[Exception](spark.read.format("delta").load(path).collect())
+    chainOf(failure) shouldBe MissingFile
+    Paths.get(URI.create(missingIn(failure).value)) shouldBe directoryOf(path).resolve(lost)
+    chainOf(intercept[Exception](changes(spark, path, 1L, 1L).collect())) shouldBe MissingFile
+
+    // A read that asks for no row of the file does not fail: a count, which the log answers, and
+    // a filter that the statistics of the file leave it out of. A table may have lost a file
+    // for long before a read says so.
+    spark.read.format("delta").load(path).count() shouldBe 3L
+    idsIn(spark.read.format("delta").load(path).where("id = 3")) shouldBe Seq(3)
+  }
+
+  test("Delta has no statement that takes a file that is not on disk out of a table") {
+    val (path, lost) = broken("no-repair")
+
+    // FSCK REPAIR TABLE, which other distributions of Delta have, is no statement of this one;
+    // and the repair of a table of Spark is of the partitions of a catalog, and not of this.
+    Seq("", " DRY RUN").foreach { how =>
+      conditionOf(
+        intercept[ParseException](spark.sql(s"FSCK REPAIR TABLE delta.`$path`$how"))
+      ) shouldBe Some("PARSE_SYNTAX_ERROR")
+    }
+    Seq("MSCK REPAIR TABLE", "REPAIR TABLE").foreach { statement =>
+      conditionOf(
+        intercept[AnalysisException](spark.sql(s"$statement delta.`$path`"))
+      ) shouldBe Some("NOT_SUPPORTED_COMMAND_FOR_V2_TABLE")
+    }
+    liveFiles(path) should contain(lost)
+  }
+
+  test(
+    "a session that ignores the files that are missing reads a table without one, and its " +
+      "OPTIMIZE takes the file out of the table where it puts it together with others"
+  ) {
+    val (path, lost) = broken("ignored")
+    val lenient = spark.newSession()
+    lenient.conf.set(IgnoresMissingFiles, "true")
+
+    // Its reads skip the file: the rows of the others, and their change data.
+    idsIn(lenient.read.format("delta").load(path)) shouldBe Seq(1, 3)
+    changedIn(changes(lenient, path, 1L, 2L)) shouldBe Seq(3 -> 2L)
+    // A DELETE of the rows that the file had finds none of them, and leaves it in the table.
+    DeltaTable.forPath(lenient, path).delete("id = 2")
+    liveFiles(path) should contain(lost)
+
+    // An OPTIMIZE writes again the rows that it reads of the files that it puts together, and
+    // takes every one of those files away, the one that it did not find among them: with no
+    // change of the rows, as it says, though the rows of that file are in the table no more.
+    val before = commits(path).size
+    DeltaTable.forPath(lenient, path).optimize().executeCompaction(): Unit
+    val optimize = commits(path).last
+    commits(path) should have size (before + 1L)
+    optimize.operation shouldBe Some("OPTIMIZE")
+    optimize.removed.map(file => file.path -> file.dataChange) should contain(lost -> false)
+    liveFiles(path) should (have size 1 and not contain lost)
+    // And a session that ignores nothing reads the table from then on.
+    idsIn(spark.newSession().read.format("delta").load(path)) shouldBe Seq(1, 3)
+  }
+
+  test(
+    "a file that an OPTIMIZE has nothing to put together with stays in the table, until the " +
+      "table is written over with what is read of it"
+  ) {
+    val path = tablePath("lone")
+    idsOf(spark, 1).write.format("delta").save(path) // 0
+    val lost = addedIn(path, 0L).loneElement
+    Files.delete(directoryOf(path).resolve(lost))
+    DeltaLog.clearCache()
+    val lenient = spark.newSession()
+    lenient.conf.set(IgnoresMissingFiles, "true")
+
+    // One file: nothing to put together, no commit, and the file is of the table still.
+    DeltaTable.forPath(lenient, path).optimize().executeCompaction(): Unit
+    commits(path) should have size 1
+    liveFiles(path) shouldBe Seq(lost)
+
+    // The table written over with the rows that such a session reads of it has the file no more.
+    lenient.read.format("delta").load(path).write.format("delta").mode("overwrite").save(path)
+    liveFiles(path) should not contain lost
+    idsIn(spark.newSession().read.format("delta").load(path)) shouldBe empty
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -343,6 +488,20 @@ object DeltaVacuumContractSpec {
   /** What a read of change data whose files are not on disk fails with, from the outside in. */
   private val MissingFile =
     Seq("SparkException[FAILED_READ_FILE.FILE_NOT_EXIST]", "FileNotFoundException[-]")
+
+  /** The setting of a session of Spark under which a read skips a file that is not there. */
+  private val IgnoresMissingFiles = "spark.sql.files.ignoreMissingFiles"
+
+  /** The file that a read did not find, as its failure names it: the whole path, as a URI. */
+  private def missingIn(error: Throwable): Option[String] =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .take(8)
+      .collectFirst {
+        case spark: SparkThrowable if spark.getCondition == "FAILED_READ_FILE.FILE_NOT_EXIST" =>
+          spark.getMessageParameters.get("path")
+      }
 
   private def conditionOf(error: Throwable): Option[String] = error match {
     case spark: SparkThrowable => Option(spark.getCondition)
