@@ -39,7 +39,7 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```text
 control: version 13, 13 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 3, 3 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 4, 4 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A volume made before P11.5 has neither the schema `observability` nor the role `ingest_reader`**, which the bootstrap makes, and `migrate` refuses it (`the schema observability was not migrated`). Run `scripts/dev-secrets.sh` again, which makes the secret of the role, and either recreate the volume (`down -v`, then `up` and `migrate`), which deletes its data, or make both as the superuser, keeping the data:
@@ -82,7 +82,7 @@ Either way, running it again at its version changes nothing. Stop it, and start 
 
 ### Lineage and observability: the views
 
-The schema `observability` has views over the control plane, for whoever looks at a deployment, read as `ingest_reader`, which reads them and nothing else of the database (from P11.5; [discovery §13.5](../architecture/00-architecture-discovery.md#135-lineage-and-observability--schema-observability-views-p115)). Nothing of the application reads them. A dashboard reads them as that role too.
+The schema `observability` has views over the control plane, for whoever looks at a deployment, read as `ingest_reader`, which reads them and nothing else of the database (from P11.5; [discovery §13.5](../architecture/00-architecture-discovery.md#135-lineage-and-observability--schema-observability-views-p115-p118)). Nothing of the application reads them. A dashboard reads them as that role too.
 
 ```bash
 PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d ingestion_control
@@ -96,6 +96,13 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
    WHERE table_path = 'bronze/sales/returns' ORDER BY version;
   ```
 - **What a batch read and wrote**: `batches` (its plan, the versions of Bronze that a batch of Silver read, its outputs and table changes), and `files`, each file with the batch that took it, or that could not read it.
+- **Why a batch of Silver read Bronze whole** (from P11.8): `batches`, `plan_kind` (`rebuild`, `range` or `reconcile`) and `rebuild_why`, the reason of a rebuild that had a batch to go on from (`files_gone`, `log_cleaned`, `type_changed`, …; [below](#a-source-into-silver-run---layer-silver)). A rebuild with none is the first of its source, or the first after a reset: where the batch before it was given up, that one says why, in `abandon_reason` and `abandon_detail`.
+
+  ```sql
+  SELECT batch_seq, status, plan_kind, rebuild_why, abandon_reason
+    FROM observability.batches
+   WHERE txn_app_id = 'sales.orders/silver' ORDER BY batch_seq DESC LIMIT 5;
+  ```
 - **How fresh each source is**: `freshness`, by source and layer, the last batch committed and how long ago, the last run and how it ended, and for Silver how many versions of Bronze it is behind (made by batches: a compaction is not counted).
 
   ```sql
@@ -103,9 +110,27 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
     FROM observability.freshness ORDER BY since_last_commit DESC NULLS FIRST;
   ```
 - **A run that holds its lease and moves nothing**: `runs_in_flight`, each run that holds the lease of its sequence, with the time since it last moved, the plan of its batch or its start. A run whose time grows while its lease is renewed is stuck: what is long enough is yours to say. A run that met an error of the JVM reading the footer of a file of Parquet is one (discovery §20); stopping its process lets its lease run out, and the next run finishes its batch.
-- **Each run with what it counted**: `runs`, with how long it took.
+- **Each run with what it counted**: `runs`, with how long it took. A run that was skipped says which run it was skipped for, and its kind (`skipped_for_run`, `skipped_for_kind`, from P11.8): the run of the source that held the lease, or a compaction. A pause is over in minutes, and this is what is left of it.
 
-`LineageViewsSpec`, `ObservabilityViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
+  ```sql
+  SELECT started_at, layer, skipped_for_run, skipped_for_kind
+    FROM observability.runs
+   WHERE source_id = 'sales.orders' AND status = 'SKIPPED_LOCKED' ORDER BY started_at DESC;
+  ```
+- **What a compaction did** (from P11.8): `compactions`, each one with its table, whether of it whole and under the leases of its writers, and its commit: the version, the files and the bytes that it took away and added. `committed` is `yes`, `no` or `unknown`. A compaction that died or failed says no commit in its own row, and may have made one: the next compaction of its table looks for it in the log, and the view shows what it found, with who looked (`found_by_run`) and when. Until then it is `unknown`, and the table may be compacted. `runs` has the same, for a compaction, in `compaction_committed` and `compaction_version`.
+
+  ```sql
+  SELECT started_at, source_id, table_path, status, committed, version, files_removed, files_added
+    FROM observability.compactions ORDER BY started_at DESC LIMIT 10;
+  ```
+- **Why a source skips its runs now** (from P11.8): `paused_sources`, each source whose runs into a layer a compaction keeps out: `waiting`, with its mark on the lease of the source and the run of the source that it waits for (`waits_for_run`), or `holding`, with the lease; since when (`paused_since`, the moment of its mark, through both) and until when unless it is renewed (`paused_until`); and which compaction, of which table, and for which source it was asked. Only while the mark or the lease is in force: one that a compaction which died left behind keeps nobody out once it has run out ([below](#compacting-a-table-compact)).
+
+  ```sql
+  SELECT source_id, layer, phase, paused_for, compaction_run, compaction_table, waits_for_run
+    FROM observability.paused_sources ORDER BY paused_since;
+  ```
+
+`LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
 
 ## Running a source
 
@@ -196,7 +221,7 @@ The rows read are those of Bronze, and the rows written one for each key.
 - **A run into Bronze turns change data on for the table of a source with `targets.silver`**, which is how Silver reads it by the versions of its commits: when it makes the table, or in a commit of its own before the rows of its next batch, where the table is there and says nothing of it. Its line then ends with `Change data was turned on for the table, which the Silver of its source reads it by.` A source with no Silver turns nothing on. Where an operator set it off, it stays off. Nor is it turned on for a table that has, or whose batch brings, a column named `_change_type`, `_commit_version` or `_commit_timestamp`, case aside: Silver then reads the table whole. A batch that would bring one to a table that has change data on ends its run in 4, naming the column: rename it with `schema.renames`, or rescue it with `on_new_column: rescue`.
 - **The first batch makes the rows of the source, and each one after it merges what Bronze has since.** The first batch of a source reads all that Bronze has of it at a version, and puts its rows in place of those that the table of Silver had of that source, in one commit, which takes no row of another source of the table (a rebuild). A batch after it reads the versions of Bronze after its cursor, as change data, and merges their changes into the rows that the table has, in one commit: a change takes the place of the row of its key where it is after it, by the order of its source and then by the version of Bronze that brought it; a key that the table does not have is a row more; and a change that is not after its row changes nothing, so that what comes late leaves what is newer as it is.
 - **What the line of a run counts.** `read` is the rows of Bronze that the batch read, and `written` the rows that its commit says it added or changed, which may be fewer: a change that came late is read, and writes nothing, and the run says how many at INFO. A row that a `lookback` reads again is after its row in Silver, by the version of Bronze that brought it again, and is written again as it was: it is counted as written. A batch with nothing of its source in its versions, as in a table of Bronze that another source writes too, is a commit all the same, with nothing written: the cursor moves by it.
-- **A range that cannot be read is rebuilt.** Where change data was turned on after the cursor, a column of Bronze was widened within the range, the log of the table no longer keeps one of its commits (thirty days, unless the table says otherwise), or the first version that the range reads is older than the table keeps the files of a version for (`delta.deletedFileRetentionDuration`, seven days unless the table says otherwise: Delta reads no older version but the last, whether a `VACUUM` took its files or not), the batch reads Bronze whole from its cursor, as the first did, and the run says why. A batch that was planned as a range, and that can no longer be read when it is run, is given up with nothing written, as a batch of files that changed is ([ADR-0018](../adr/0018-a-run-gives-up-a-batch-whose-source-changed.md)), and the next run rebuilds. A table of Bronze whose change data an operator set off, or that has a column named `_change_type`, `_commit_version` or `_commit_timestamp`, is read whole at every batch, and every run into Silver of its source warns of it, saying which.
+- **A range that cannot be read is rebuilt.** Where change data was turned on after the cursor, a column of Bronze was widened within the range, the log of the table no longer keeps one of its commits (thirty days, unless the table says otherwise), a file that a commit of the range added is not on disk once a compaction took it away (`files_gone`, from P11.8: [a file of Bronze that is gone](#a-file-of-bronze-that-is-gone)), or the first version that the range reads is older than the table keeps the files of a version for (`delta.deletedFileRetentionDuration`, seven days unless the table says otherwise: Delta reads no older version but the last, whether a `VACUUM` took its files or not), the batch reads Bronze whole from its cursor, as the first did, and the run says why. A batch that was planned as a range, and that can no longer be read when it is run, is given up with nothing written, as a batch of files that changed is ([ADR-0018](../adr/0018-a-run-gives-up-a-batch-whose-source-changed.md)), and the next run rebuilds. A table of Bronze whose change data an operator set off, or that has a column named `_change_type`, `_commit_version` or `_commit_timestamp`, is read whole at every batch, and every run into Silver of its source warns of it, saying which.
 - **What a merge costs.** It reads and writes the rows of its source alone, and in a table that is partitioned by `_source_id` no write of another source is in its way. It writes again the files of the rows that its changes are of, those that it leaves as they were among them: a source with a `lookback` has the files of the rows that it reads again written again at every run ([discovery §20](../architecture/00-architecture-discovery.md#20-verification-items-facts-to-confirm-in-code-with-the-phase-that-closes-them), the first thing that E3 measures).
 - **One batch for each invocation, up to the last version of Bronze.** A batch takes all that Bronze has after the cursor, so an invocation makes one. One that first finishes a batch that a run before it left, as one that ended in 5, then plans its own, up to what Bronze has by then, and says how many runs it made.
 - **The key of the masks is read before anything else.** For a source with a column under `hmac`, the command reads the key where the profile says that it is (`masks.hmac_key`) before it opens a database or a session. A key that cannot be read, or one of fewer than 32 bytes, ends it in 4 by the name of its reference, with nothing opened and no run recorded. Neither the key nor its value is in a log, in a plan of Spark or in what the command says.
@@ -490,6 +515,60 @@ The invocation of the backfill march-again of sales.orders made 2 runs and commi
 - **A backfill is held to the configuration that it was created with**, as a source is to the one that it last ingested with. A reset of the state of the source does not change that: what is left of a backfill under another configuration is read as a backfill of its own, under another id.
 
 Its codes are those of `run`, with 2 for the lease of the backfill, which no regular run ever holds: 0 chunks were committed, or the backfill is complete; 3 a database did not answer or the lease was lost; 4 refused, with nothing created or planned (a source that is not loaded by a watermark, no chunk, a `to` that has not settled, another range or chunk under the id, a configuration that the backfill cannot follow); 64 the command line is not one, an id out of its grammar or a `from` that is not before `to` among them.
+
+### Compacting a table: `compact`
+
+A table that is written often gathers small files: a batch writes one or more, and a run of a few rows writes a file of a few rows. `compact` puts the files of the table of a source together (from P11.8; [ADR-0031](../adr/0031-a-compaction-beside-ingestion.md), [ADR-0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md)), beside the runs that write it, which go on. It changes no row: Delta writes the same rows again in fewer files, in a commit that says the run of the compaction. What deletes the files that it took away is a `VACUUM`, which the engine does not run yet (P12). When to run it is whoever schedules the sources': after a number of batches, or at night.
+
+```bash
+sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
+sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.returns --quarantine"
+```
+
+```text
+The run 01a2… compacted the table bronze/sales/returns, at file:/…/lake/bronze/sales/returns: 3 files (… bytes) written again as 1 file (… bytes), at version 3.
+```
+
+- **What it compacts.** The table of the source in its layer, `--layer bronze` unless said: the partition of the source where the table is partitioned by `_source_id`, and else the table whole. With `--quarantine`, the quarantine of the source in that layer, whole, which every batch that sets a record apart appends a small file to. It compacts a source that is disabled too. A table with nothing to put together, or that is not there yet, ends well with no commit.
+- **One compaction of a table at a time**, whichever of its sources asked: it runs under the lease of the compaction of the table, and a second is skipped, in 2. The runs of the sources hold other leases, and are not kept out by it.
+- **Bronze and a quarantine are only appended to**, and no write of the engine fails their compaction: it pauses no source.
+- **A table of Silver is merged into, and a `MERGE` and a compaction can fail each other.** The compaction is tried `compaction.attempts_without_lease` times with no lease (3), each made again at once where a run of a source takes a file away from it. If it loses every one, its last attempt takes the leases of the sources that write what it compacts: it marks each, and the runs of those sources are skipped, in 2, from the mark until it commits. So are `reconcile-deletes`, `reset-state --layer silver` and `abandon-batch --layer silver`, which say which compaction they wait for. A run in flight is not touched, and the compaction takes its lease once it ends. It waits `compaction.lease_wait` for them at most (5 minutes), and has `compaction.lease_hold` to commit under them (15 minutes), or what `--lease-hold` gives that one compaction; past either it gives everything up and ends in 3, saying what it waited for or what mends it, with nothing compacted. `paused_sources` shows the pause while it lasts, and `runs` what was skipped for it afterwards.
+- **What keeps that pause short is a table partitioned by its source**: its compaction is of one partition, and pauses one source for as long as that partition takes, and not every source of the table for as long as the table takes. A table of Silver of several sources, and a large one before any other, is better partitioned by `_source_id` ([reference](../configuration/reference.md#a-source), `targets.silver.partition_by`). A partition that does not fit under the bound is compacted once with a longer one, by `--lease-hold` for that compaction, and not by the profile, which would raise it for every table.
+- **A signal** (`SIGTERM`, `SIGINT`) before it starts ends it in 128 + n, with no run. One that comes while its last attempt waits for the leases has it take its marks away and give the leases up, with nothing compacted, and end in 128 + n too; one that comes during its attempts with no lease lets them end, which pause no source, and it then marks none, and ends so. Its run is recorded as failed, of the class `transient`, with a message that says that it was asked to stop while it waited for the leases: **that is a stop that was asked for, and no failure to alert on**. A signal once it holds every lease lets it go on to its commit, as a batch in course is finished.
+- **A compaction that dies** leaves its marks and its leases to run out, within the time to live of a lease, and says nothing of what it did. The next compaction of the table looks in its log for the commit of one that died, or failed, and records what it finds (`compactions`, above).
+- **No run compacts a table after it writes to it**, whatever the table asks (`delta.autoOptimize.autoCompact`): Delta would compact it at almost every run, in the time of its batch. A run that writes such a table says so once for an invocation, on its error output, and names the command:
+
+  ```text
+  warning: the table at file:/…/lake/bronze/sales/returns asks to be compacted after each write to it (delta.autoOptimize.autoCompact), and the engine does not: no run compacts a table after it writes to it. Delta would compact the table at almost every run, in the time of its batch. What puts the files of a table together is the command compact, for a source that writes it and its layer (compact --source <id> --layer <layer>)
+  ```
+
+| Code | Meaning |
+|---|---|
+| 0 | The table was compacted, had nothing to put together, or is not there yet |
+| 2 | Another compaction of the table holds its lease: nothing was done |
+| 3 | A database did not answer, a conflict outlasted the attempts, the leases of the writers were not all taken within `compaction.lease_wait`, the compaction under them did not commit within its bound, or a lease was lost: nothing was compacted by that attempt. Run it again later, or as its message says |
+| 4 | Something that running again does not mend; `--layer silver` for a source with no table of Silver |
+| 64 | The command line is not one; also `--lease-hold` with `--layer bronze` or `--quarantine`, or outside 1s to 1d |
+| 70 | A mistake of the application, which nothing classified. Alert |
+| 128 + n | The signal n came before it started, or while it waited for the leases: nothing was compacted |
+
+`CompactionSpec`, `CompactionUnderLeasesSpec`, `CompactionFoundSpec` and `CompactCommandSpec` test it; `CompactionFaultMatrixSpec` and `KilledCompactionSpec` kill it at each point.
+
+### A file of Bronze that is gone
+
+A batch of Silver reads, of Bronze, the files that the commits of its range added. A compaction of Bronze takes them away, written again, and they stay on disk until a `VACUUM` deletes them, which a `VACUUM` by the retention of the table does only once that retention is past, and Delta refuses then to read the range at all. **A `VACUUM` with less retention than the table's** deletes them sooner: no session of the engine runs one, and Delta refuses one unless its session turns the check off (`spark.databricks.delta.retentionDurationCheck.enabled`, which a profile may not set). Do not run one on a table of the lake.
+
+- **A file that the table no longer has**, taken away by a commit after the one that added it: its rows are in the table still, in the files that were written in its place. The next batch of Silver reads Bronze whole, and its plan says why, `files_gone`, with a warning that names the file and the version that took it away. A batch planned before is given up, with the file in what it says, and the next is the rebuild ([views](#lineage-and-observability-the-views), `rebuild_why`).
+- **A file that the table has, as it is, and that is not on disk**: the table has lost it, and a rebuild would read the same table. The batch fails for good, in 4, and stays planned, at every run, with what to do in its message. Delta OSS has no `FSCK REPAIR TABLE`, and no statement of it takes a file out of a table:
+  1. Restore the file at its path, from a copy, and run again.
+  2. With no copy, the rows of that file are lost to the table. In a session of Spark that ignores the files that are missing (`spark.sql.files.ignoreMissingFiles=true`), an `OPTIMIZE` of the table takes it out where it puts it together with other files. Where it has nothing to put it together with, write the table over with what that session reads of it.
+  3. The next run of the source into Silver gives the batch up (`files_gone`), and the one after it makes the rows of the source in Silver again of what Bronze has.
+  4. What the source still has of the lost rows is read again with `reprocess` or a `backfill`.
+
+  A file that the table lost is found only by a read that asks for its rows: a count, which the log answers, and a filter that its statistics leave it out of do not.
+
+`BronzeRangesSpec` and `SilverRangesSpec` test both, and `DeltaVacuumContractSpec` what Delta does with a file that is not on disk.
 
 ### When the LogStore refuses a table: `maintain-table`
 
