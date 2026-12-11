@@ -43,14 +43,24 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     record.startedAt should (be >= before and be <= databaseNow())
   }
 
-  test("a run that found the lease taken is recorded as skipped: ended, with no epoch") {
-    val start = starting(source(newSourceId().value), Layer.Silver)
+  test(
+    "a run that found the lease taken is recorded as skipped: ended, with no epoch, and for " +
+      "which run it was"
+  ) {
+    val orders = source(newSourceId().value)
+    val holder = starting(orders, Layer.Silver)
+    database.run(Runs.open(_, holder, epoch(1)))
+    val start = starting(orders, Layer.Silver)
 
-    database.run(Runs.skip(_, start))
+    database.run(Runs.skip(_, start, holder.id))
 
     val record = find(start.id).value
     record.status shouldBe RunStatus.SkippedLocked
     record.epoch shouldBe None
+    record.skippedFor shouldBe Some(holder.id)
+    // The run that it was skipped for goes on, and was skipped for none.
+    find(holder.id).value.status shouldBe RunStatus.Running
+    find(holder.id).value.skippedFor shouldBe None
     record.finishedAt shouldBe Some(record.startedAt)
     record.txnAppId.value shouldBe s"${start.source}/silver"
     // It never ran: it is ended by nobody.
@@ -347,7 +357,7 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
 
     // And one that found the lease of its table taken says which table it was for.
     val skipped = compacting("silver/sales/orders", Layer.Silver)
-    database.run(Runs.skip(_, skipped))
+    database.run(Runs.skip(_, skipped, lost.id))
     find(skipped.id).value.start shouldBe skipped
     find(skipped.id).value.status shouldBe RunStatus.SkippedLocked
   }
@@ -458,7 +468,11 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     intercept[SQLException](
       database.run(Runs.open(_, start, epoch(2)))
     ).getSQLState shouldBe "23505"
-    intercept[SQLException](database.run(Runs.skip(_, start))).getSQLState shouldBe "23505"
+    val holder = starting(source(newSourceId().value))
+    database.run(Runs.open(_, holder, epoch(1)))
+    intercept[SQLException](
+      database.run(Runs.skip(_, start, holder.id))
+    ).getSQLState shouldBe "23505"
     find(start.id).value.epoch shouldBe Some(epoch(1))
   }
 

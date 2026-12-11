@@ -26,7 +26,10 @@ import lakehouse.ingestion.core.control.{Epoch, InstanceId, LeaseKey, RunId}
  * set for the time to live of a lease and renewed with the leases of its compaction; one that is
  * not runs out, and is then anybody's to replace. The run that holds a marked lease is not
  * touched: it renews it and gives it up as it would. No run waits for a lease but a compaction,
- * and no lease is marked but that of a sequence into Silver.
+ * and no lease is marked but that of a sequence into Silver. Since when a lease has been marked
+ * is kept with it, and stays while the compaction that marked it holds it: it is for whoever
+ * looks at why a source is skipped, by the views of the control plane, and nothing here reads
+ * it.
  *
  * Every method runs on the connection it is given, so that the caller decides what is one
  * transaction: a lease is taken together with the run that takes it (`LeasedRun`).
@@ -147,7 +150,8 @@ object Leases {
             """UPDATE control.source_lease
               |   SET holder_run_id = ?, instance_id = ?, epoch = epoch + 1,
               |       acquired_at = now(), expires_at = now() + (? * interval '1 millisecond'),
-              |       waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL
+              |       waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
+              |       marked_at = CASE WHEN waiting_run_id = ? THEN marked_at END
               | WHERE lease_key = ?
               |RETURNING epoch, expires_at""".stripMargin
           )
@@ -155,7 +159,10 @@ object Leases {
           statement.setObject(1, run.uuid)
           statement.setString(2, instance.value)
           statement.setLong(3, ttl.toMillis)
-          statement.setString(4, key.value)
+          // Since when it has kept the lease from the runs of its sequence, if it is this run
+          // that waited for it: it goes on keeping it from them.
+          statement.setObject(4, run.uuid)
+          statement.setString(5, key.value)
           Using.resource(statement.executeQuery()) { row =>
             if (!row.next())
               throw new IllegalStateException(s"the lease $key is gone from under its lock")
@@ -233,7 +240,8 @@ object Leases {
     Using.resource(
       connection.prepareStatement(
         """UPDATE control.source_lease
-          |   SET holder_run_id = NULL, instance_id = NULL, acquired_at = NULL, expires_at = NULL
+          |   SET holder_run_id = NULL, instance_id = NULL, acquired_at = NULL, expires_at = NULL,
+          |       marked_at = CASE WHEN waiting_run_id IS NOT NULL THEN marked_at END
           | WHERE lease_key = ? AND holder_run_id = ? AND epoch = ?""".stripMargin
       )
     ) { statement =>
@@ -291,10 +299,11 @@ object Leases {
     if (other.isEmpty)
       Using.resource(
         connection.prepareStatement(
-          """UPDATE control.source_lease
-            |   SET waiting_run_id = ?, waiting_epoch = ?,
-            |       waiting_until = now() + (? * interval '1 millisecond')
-            | WHERE lease_key = ?""".stripMargin
+          s"""UPDATE control.source_lease
+             |   SET waiting_run_id = ?, waiting_epoch = ?,
+             |       waiting_until = now() + (? * interval '1 millisecond'),
+             |       marked_at = CASE WHEN $InForce THEN marked_at ELSE now() END
+             | WHERE lease_key = ?""".stripMargin
         )
       ) { statement =>
         statement.setObject(1, run.uuid)
@@ -348,7 +357,8 @@ object Leases {
     Using.resource(
       connection.prepareStatement(
         """UPDATE control.source_lease
-          |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL
+          |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
+          |       marked_at = NULL
           | WHERE lease_key = ? AND waiting_run_id = ? AND waiting_epoch = ?""".stripMargin
       )
     ) { statement =>

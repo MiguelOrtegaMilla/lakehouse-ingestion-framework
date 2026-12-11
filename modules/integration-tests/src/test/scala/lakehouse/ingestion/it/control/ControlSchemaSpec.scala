@@ -1756,6 +1756,51 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("a run that was skipped says the run that it was skipped for, and no other run says one") {
+    val source = newSource()
+    val sequence = s"$source/silver"
+    val skipped = Seq(
+      "layer" -> text(Layer.Silver),
+      "status" -> text(RunStatus.SkippedLocked),
+      "lease_epoch" -> "NULL",
+      "finished_at" -> "now()"
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      val silver = "layer" -> text(Layer.Silver)
+      val holder = runOn(c, source, sequence, RunKind.Compact)(silver)
+      // For a run of any kind, whichever its own is; and one of before V13 does not say it.
+      runOn(c, source, sequence, RunKind.Regular)(
+        skipped :+ ("skipped_for_run" -> text(holder)): _*
+      )
+      runOn(c, source, sequence, RunKind.Compact)(
+        skipped :+ ("skipped_for_run" -> text(holder)): _*
+      )
+      runOn(c, source, sequence, RunKind.Regular)(skipped: _*)
+
+      withClue("one that was not skipped: ") {
+        violated(
+          runOn(c, source, sequence, RunKind.Regular)(silver, "skipped_for_run" -> text(holder))
+        ) shouldBe "skipped_for_another_run"
+      }
+      withClue("one that was skipped for itself: ") {
+        val run = RunId.generate()
+        violated(
+          runOn(c, source, sequence, RunKind.Regular)(
+            skipped ++ Seq("run_id" -> text(run), "skipped_for_run" -> text(run)): _*
+          )
+        ) shouldBe "skipped_for_another_run"
+      }
+      withClue("for a run that is none: ") {
+        sqlState(
+          runOn(c, source, sequence, RunKind.Regular)(
+            skipped :+ ("skipped_for_run" -> text(RunId.generate())): _*
+          )
+        ) shouldBe ForeignKeyViolation
+      }
+    }
+  }
+
   test("a lease is held whole or not at all, by a run that exists when its transaction ends") {
     val key = s"${newSource()}/bronze"
     as(Engine) { c =>
@@ -1836,10 +1881,13 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
 
       val notMarks = Seq(
         "a run and nothing else" -> s"waiting_run_id = '$waiting'",
-        "a run and its epoch, with no end" -> s"waiting_run_id = '$waiting', waiting_epoch = 1",
+        "a run and its epoch, with no end" ->
+          s"waiting_run_id = '$waiting', waiting_epoch = 1, marked_at = now()",
+        "a run, its epoch and its end, and not since when" ->
+          s"waiting_run_id = '$waiting', waiting_epoch = 1, waiting_until = now()",
         "an end and no run" -> "waiting_until = now() + interval '2 minutes'",
-        "an epoch before the first" ->
-          s"waiting_run_id = '$waiting', waiting_epoch = 0, waiting_until = now()"
+        "an epoch before the first" -> (s"waiting_run_id = '$waiting', waiting_epoch = 0, " +
+          "waiting_until = now(), marked_at = now()")
       )
       notMarks.foreach { case (what, set) =>
         withClue(s"$what: ") {
@@ -1850,7 +1898,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       }
 
       // Set whole, it says nothing of who holds the lease, nor of its epoch.
-      val whole = "waiting_epoch = 7, waiting_until = now() + interval '2 minutes'"
+      val whole =
+        "waiting_epoch = 7, waiting_until = now() + interval '2 minutes', marked_at = now()"
       update(
         c,
         s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
@@ -1865,6 +1914,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       update(c, away(6), key, waiting.uuid) shouldBe 0
       update(c, away(7), key, waiting.uuid) shouldBe 1
       mark shouldBe Seq(Seq("nobody", "none", "f", holder.toString, "4"))
+      // Since when it was set stays with a lease that is held, as that of the compaction that
+      // waited for it is, and with none that is neither held nor waited for.
+      val free = "UPDATE control.source_lease SET holder_run_id = NULL, instance_id = NULL, " +
+        "acquired_at = NULL, expires_at = NULL"
+      violated(update(c, s"$free WHERE lease_key = ?", key)) shouldBe
+        "marked_while_it_is_waited_for_or_held"
 
       // The run that waits is written in the transaction that sets its mark, or before it.
       c.setAutoCommit(false)
@@ -1910,6 +1965,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // Nor do the table that a compaction is for, and the lease that it ran under (V13).
       "UPDATE control.ingestion_run SET compaction_table = 'silver/other'",
       "UPDATE control.ingestion_run SET compaction_lease_key = 'compaction:file:/other'",
+      // Nor does the run that one was skipped for.
+      "UPDATE control.ingestion_run SET skipped_for_run = gen_random_uuid()",
       // What a compaction that said no commit was found to have committed is written once.
       "UPDATE control.compaction_found SET compacted = NULL",
       "UPDATE control.compaction_found SET found_by_run = gen_random_uuid()",

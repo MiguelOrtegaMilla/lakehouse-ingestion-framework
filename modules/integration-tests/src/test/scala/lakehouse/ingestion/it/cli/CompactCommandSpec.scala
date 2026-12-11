@@ -295,10 +295,11 @@ final class CompactCommandSpec
         c,
         by.fold(
           "UPDATE control.source_lease SET waiting_run_id = NULL, waiting_epoch = NULL, " +
-            "waiting_until = NULL WHERE lease_key = ?"
+            "waiting_until = NULL, marked_at = NULL WHERE lease_key = ?"
         )(run =>
           s"UPDATE control.source_lease SET waiting_run_id = '$run', waiting_epoch = 1, " +
-            "waiting_until = now() + interval '2 minutes' WHERE lease_key = ?"
+            "waiting_until = now() + interval '2 minutes', marked_at = now() " +
+            "WHERE lease_key = ?"
         ),
         s"${of.id.value}/silver"
       )
