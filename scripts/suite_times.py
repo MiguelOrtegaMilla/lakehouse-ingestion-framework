@@ -17,6 +17,13 @@ group that grows is seen there before it takes the time that its job has, and no
 is cut. It is a warning and no failure, since the same suites take longer on some runners than
 on others.
 
+What a job is cut by is not the time of its suites alone: the step that runs them starts sbt,
+compiles the tests, and starts and stops what each suite needs, which is a minute and a half
+for a part of a few suites and some four for one of a hundred. So where the step says when it
+started (SUITES_STARTED_AT, in seconds since the epoch, which the workflow sets as the step
+starts), the budget is of the whole step, measured from then to now, and the notice and the
+summary say that time beside that of the suites. Without it the budget is of the suites alone.
+
 It reads every TEST-*.xml under the directories that it is given. A suite with no report did not
 run, and a directory with none is not an error: the job that called it may have failed before
 its tests.
@@ -28,6 +35,7 @@ import argparse
 import glob
 import os
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 TITLE = "Time of each suite"
@@ -36,6 +44,9 @@ OVER_BUDGET_TITLE = "Suites over their budget"
 # What GitHub keeps of the message of a notice, and room for what says how many were left out.
 NOTICE_LIMIT = 4096
 LEFT_OUT_ROOM = 64
+
+# Where the step that ran the suites says when it started, in seconds since the epoch.
+STARTED_AT = "SUITES_STARTED_AT"
 
 
 def suites(directories):
@@ -63,21 +74,25 @@ def lines(found):
     ]
 
 
-def table(found):
+def table(found, elapsed=None):
     """The summary of the job: a table of Markdown."""
     rows = [f"| {name} | {tests} | {seconds:.1f} |" for seconds, name, tests in found]
     total = sum(seconds for seconds, _, _ in found)
+    step = [] if elapsed is None else [f"| the step that ran them | | {elapsed:.1f} |"]
     return "\n".join(
         [f"### {TITLE}", "", "| Suite | Tests | Seconds |", "|---|---:|---:|"]
         + rows
-        + [f"| {len(found)} suites | | {total:.1f} |", ""]
+        + [f"| {len(found)} suites | | {total:.1f} |"]
+        + step
+        + [""]
     )
 
 
-def notice(found, limit=NOTICE_LIMIT):
+def notice(found, limit=NOTICE_LIMIT, elapsed=None):
     """The message of the notice: the total, and then as many suites as fit, the longest first."""
     total = sum(seconds for seconds, _, _ in found)
-    said = [f"{len(found)} suites, {total:.1f} s"]
+    step = "" if elapsed is None else f", {elapsed:.1f} s the step that ran them"
+    said = [f"{len(found)} suites, {total:.1f} s{step}"]
     for index, (seconds, name, _) in enumerate(found):
         line = f"{seconds:7.1f} s  {name.rsplit('.', 1)[-1]}"
         if len("\n".join(said + [line])) > limit - LEFT_OUT_ROOM:
@@ -88,15 +103,37 @@ def notice(found, limit=NOTICE_LIMIT):
     return "\n".join(said)
 
 
-def over_budget(found, budget):
-    """What says that the suites took more than their budget, or None if they did not."""
+def over_budget(found, budget, elapsed=None):
+    """What says that the suites took more than their budget, or None if they did not.
+
+    The budget is of the step that ran them, where it is known how long that took: the suites,
+    and what running them costs besides. Of the suites alone, where it is not.
+    """
     total = sum(seconds for seconds, _, _ in found)
-    if budget is None or total <= budget:
+    again = "share the suites between the parts again, by the time of each"
+    if budget is None:
+        return None
+    if elapsed is None:
+        if total <= budget:
+            return None
+        return f"{len(found)} suites took {total:.1f} s, more than the {budget:.1f} s that they have: {again}"
+    if elapsed <= budget:
         return None
     return (
-        f"{len(found)} suites took {total:.1f} s, more than the {budget:.1f} s that they have: "
-        "share the suites between the parts again, by the time of each"
+        f"the step that ran {len(found)} suites took {elapsed:.1f} s, {total:.1f} s of them the "
+        f"suites, more than the {budget:.1f} s that it has: {again}"
     )
+
+
+def elapsed_since(started_at, now):
+    """How long ago the step started, by what it said; None if it said nothing that is a time."""
+    try:
+        started = float(started_at)
+    except (TypeError, ValueError):
+        return None
+    if not 0.0 < started <= now:
+        return None
+    return now - started
 
 
 def escaped(text):
@@ -109,16 +146,17 @@ def main(directories, budget=None):
     if not found:
         print("no report of a suite under " + ", ".join(directories))
         return 0
+    elapsed = elapsed_since(os.environ.get(STARTED_AT), time.time())
     said = lines(found)
     print("\n".join(said))
-    print(f"::notice title={TITLE}::" + escaped(notice(found)))
-    over = over_budget(found, budget)
+    print(f"::notice title={TITLE}::" + escaped(notice(found, elapsed=elapsed)))
+    over = over_budget(found, budget, elapsed)
     if over:
         print(f"::warning title={OVER_BUDGET_TITLE}::" + escaped(over))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:
-            out.write(table(found) + "\n")
+            out.write(table(found, elapsed) + "\n")
     return 0
 
 
