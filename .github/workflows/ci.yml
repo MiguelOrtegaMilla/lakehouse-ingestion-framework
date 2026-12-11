@@ -135,7 +135,8 @@ jobs:
       # attempt, under the leases of its writers, is in the fifth (P11.8 e): some 175 seconds
       # there. What is said of a compaction that ended halfway is in the first, beside the
       # compaction (P11.8 f): some 35 seconds there; and the matrix of its faults in the third,
-      # with those of a run into Silver: some 270.
+      # with those of a run into Silver: some 270. Its command killed with -9 is listed in no
+      # part, and so is in the eighth: two cells in every build, some 135 seconds.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec

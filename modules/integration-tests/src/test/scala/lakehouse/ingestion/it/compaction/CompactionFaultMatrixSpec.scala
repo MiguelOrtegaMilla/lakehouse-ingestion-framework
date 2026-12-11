@@ -412,10 +412,12 @@ object CompactionFaultMatrixSpec {
       val points: Seq[CompactionPoint]
   )
 
-  object Kind {
+  // Not in `Kind`: a kind that is asked for before the others would start them all, itself
+  // among them, before it is made.
+  private val WithNoLeaseOfAWriter =
+    Seq(CompactionPoint.WithItsLease, CompactionPoint.AfterItsCommit)
 
-    private val WithNoLeaseOfAWriter =
-      Seq(CompactionPoint.WithItsLease, CompactionPoint.AfterItsCommit)
+  object Kind {
 
     case object Bronze
         extends Kind(
