@@ -133,10 +133,20 @@ jobs:
       # the sixth (P11.8 d): some 170 and 145 seconds on a machine of two cores, which the
       # eighth has no room for, and which one part would not take with what it has. Its last
       # attempt, under the leases of its writers, is in the fifth (P11.8 e): some 175 seconds
-      # there. What is said of a compaction that ended halfway is in the first, beside the
-      # compaction (P11.8 f): some 35 seconds there; and the matrix of its faults in the third,
-      # with those of a run into Silver: some 270. Its command killed with -9 is listed in no
-      # part, and so is in the eighth: two cells in every build, some 135 seconds.
+      # there.
+      #
+      # The suites of P11.8 f, and the parts shared again by the times of the runners of three
+      # builds of it (500f27d, 141da29, 1473fd6), each suite by the longest that it took in
+      # them. The eighth had come to 1,159 seconds of suites, and to 1,398 with what a part
+      # costs besides: for its hundred and more suites that is some four minutes, where a part
+      # of a few suites costs a minute and a half to two. So the eighth gives six of its suites
+      # to the first, the second, the third and the sixth, among them the command that compacts
+      # killed with -9, which nobody had listed; the matrix of the faults of a compaction goes
+      # from the third to the fourth; and the fifth and the seventh, which a slower runner had
+      # taken to 1,103 and 1,025 seconds, give two each to the second and the sixth. What was
+      # found of a compaction that said no commit is in the first, beside the compaction. By
+      # those times no part has more than some 1,000 seconds of suites, and the eighth some
+      # 860: each under 1,200 with what it costs besides.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -154,6 +164,8 @@ jobs:
         lakehouse.ingestion.it.ingestion.UnreadableFilesSpec
         lakehouse.ingestion.it.ingestion.BackfillSpec
         lakehouse.ingestion.it.ingestion.SqlInjectionSpec
+        lakehouse.ingestion.it.compaction.KilledCompactionSpec
+        lakehouse.ingestion.it.silver.SilverReadsOfBronzeSpec
       PART_2: >-
         lakehouse.ingestion.it.ingestion.FaultMatrixSpec
         lakehouse.ingestion.it.ingestion.BackfillBesideRunSpec
@@ -165,11 +177,15 @@ jobs:
         lakehouse.ingestion.it.logstore.DeltaLogStoreContractSpec
         lakehouse.ingestion.it.ingestion.QuarantineReaderSpec
         lakehouse.ingestion.it.control.LeaseFencingSpec
+        lakehouse.ingestion.it.cli.SourcePasswordSpec
+        lakehouse.ingestion.it.silver.SilverRebuildSpec
+        lakehouse.ingestion.it.silver.GeneratedSilverFilesSpec
+        lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
-        lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
+        lakehouse.ingestion.it.silver.BronzeRangesSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -177,18 +193,17 @@ jobs:
         lakehouse.ingestion.it.silver.SilverEquivalenceSpec
         lakehouse.ingestion.it.silver.FullLoadDeletesSpec
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
+        lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
       PART_5: >-
         lakehouse.ingestion.it.cli.RunCommandSpec
         lakehouse.ingestion.it.delta.DeltaMergeContractSpec
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandSpec
         lakehouse.ingestion.it.delta.DeltaSchemaContractSpec
-        lakehouse.ingestion.it.cli.SourcePasswordSpec
         lakehouse.ingestion.it.delta.DeltaReplaceWhereContractSpec
         lakehouse.ingestion.it.silver.SilverMergeSpec
         lakehouse.ingestion.it.bronze.BronzeWriterSpec
         lakehouse.ingestion.it.silver.SilverRangesSpec
-        lakehouse.ingestion.it.silver.SilverRebuildSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
       PART_6: >-
@@ -197,13 +212,14 @@ jobs:
         lakehouse.ingestion.it.silver.SilverLocalBatchSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
         lakehouse.ingestion.it.cli.CompactCommandSpec
+        lakehouse.ingestion.it.ingestion.KeptCopiesSpec
+        lakehouse.ingestion.it.ingestion.LostExecutorSpec
+        lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
-        lakehouse.ingestion.it.ingestion.LostExecutorSpec
-        lakehouse.ingestion.it.ingestion.KeptCopiesSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
