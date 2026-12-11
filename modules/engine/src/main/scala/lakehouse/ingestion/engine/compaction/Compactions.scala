@@ -80,14 +80,16 @@ import org.slf4j.LoggerFactory
  * same. A run that compacted and failed before its end finds its commit when it is tried again,
  * and compacts nothing more.
  *
- * '''A compaction that ended halfway is said by the next''' (`AbandonedCompactions`). A run that
- * dies after its commit says nothing of it, and is marked `ABANDONED` by whoever takes a lease
- * of its over, while its table is compacted. So a run writes down the version that its table
- * has when it first looks at it, before it compacts anything; and, before that, with its epoch
- * announced, after which no commit of a compaction before it can come, it looks in the log of
- * the table for the commit of each compaction of the table that was abandoned having looked at
- * it, from the version that that one looked from, and writes what it finds: what its commit
- * says, or that it made none.
+ * '''A compaction that ended with no commit said is said by the next''' (`CompactionsFound`).
+ * A run that dies after its commit says nothing of it, and is marked `ABANDONED` by whoever
+ * takes a lease of its over, while its table is compacted; and one that fails after its commit,
+ * as where it cannot read the log of its table once its `OPTIMIZE` has ended, or loses its
+ * lease between its commit and its end, says that it failed, and no commit. So a run writes
+ * down the version that its table has when it first looks at it, before it compacts anything;
+ * and, before that, with its epoch announced, after which no commit of a compaction before it
+ * can come, it looks in the log of the table for the commit of each compaction of the table
+ * that was abandoned, or failed, having looked at it, from the version that that one looked
+ * from, and writes what it finds: what its commit says, or that it made none.
  *
  * '''The last attempt of a compaction of Silver is under the leases of its writers'''
  * (ADR-0033 §1 to §3): those of the runs into Silver of the sources that write what it compacts,
@@ -331,7 +333,7 @@ final class Compactions(
     // The version that the table had when the run first looked at it, as the control plane has
     // it: every commit of the run is after it, whichever of its attempts made it.
     private var before = Option.empty[Long]
-    // Whether the run has looked for the commits of the compactions that ended halfway before it.
+    // Whether the run has looked for the commits of the compactions before it that said none.
     private var saidOfTheOthers = false
     // Whether the last attempt was at the table whole: none, until one was made.
     private var whole = Option.empty[Boolean]
@@ -398,15 +400,15 @@ final class Compactions(
     }
 
     /**
-     * Looks in the log of the table for the commit of each compaction of it that ended halfway
-     * having looked at it, and writes what it finds: what the commit says, or that there is
-     * none (`AbandonedCompactions`). The epoch of this run is announced: no commit of any of
-     * them comes after.
+     * Looks in the log of the table for the commit of each compaction of it that ended with no
+     * commit said, abandoned or failed, having looked at it, and writes what it finds: what the
+     * commit says, or that there is none (`CompactionsFound`). The epoch of this run is
+     * announced: no commit of any of them comes after.
      */
     private def sayOfTheOthers(): Unit =
-      leased.unsaid().foreach { dead =>
-        val found = tables.compactionBy(table, dead.run, dead.from)
-        if (leased.found(dead.run, found)) {
+      leased.unsaid().foreach { other =>
+        val found = tables.compactionBy(table, other.run, other.from)
+        if (leased.found(other.run, found)) {
           val did = found.flatMap(_.commit) match {
             case Some(commit) =>
               s"had compacted it at version ${commit.version}: ${files(commit.filesRemoved)} " +
@@ -414,12 +416,15 @@ final class Compactions(
                 s"(${commit.bytesAdded} bytes)"
             case None =>
               "had committed nothing: the log of the table has no commit of it after version " +
-                s"${dead.from}, where it looked at the table from"
+                s"${other.from}, where it looked at the table from"
           }
+          val ended =
+            if (other.ended == RunStatus.Failed) "failed, and said no commit"
+            else "ended halfway and is marked ABANDONED"
           log.info(
-            s"the run ${dead.run}, a compaction of $name that ended halfway and is marked " +
-              s"ABANDONED, $did. The run ${start.id} looked for it in the log of the table, at " +
-              s"${table.uri}, and it is recorded"
+            s"the run ${other.run}, a compaction of $name that $ended, $did. The run " +
+              s"${start.id} looked for it in the log of the table, at ${table.uri}, and it is " +
+              "recorded"
           )
         }
       }

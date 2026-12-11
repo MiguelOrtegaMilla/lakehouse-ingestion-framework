@@ -6,7 +6,7 @@ import io.circe.{Json, JsonObject}
 
 import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.{AbandonedCompactions, Application, Runs}
+import lakehouse.ingestion.engine.control.{Application, CompactionsFound, Runs}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -197,8 +197,8 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
   }
 
   test(
-    "what a compaction that ended halfway had committed is said once, by one that came " +
-      "after, of each that looked at its table and of no other"
+    "what a compaction that ended with no commit said had committed is said once, by one " +
+      "that came after, of each that looked at its table and of no other"
   ) {
     val table = s"silver/sales/${newSourceId()}"
     val lease = LeaseKey.compaction(s"file:/srv/lake/$table").value
@@ -208,7 +208,15 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
       from.foreach(version => database.run(Runs.lookedFrom(_, start.id, version)))
       start
     }
-    def unsaid = database.run(AbandonedCompactions.unsaid(_, lease))
+    def ended(start: RunStart, end: RunEnd): RunStart = {
+      database.run(Runs.end(_, start.id, end)) shouldBe true
+      start
+    }
+    def unsaid = database.run(CompactionsFound.unsaid(_, lease))
+    val tried = Compaction(whole = false, underLeases = true, commit = None)
+    def committedAt(version: Long) = tried.copy(commit =
+      Some(Compaction.Commit(version, filesRemoved = 40, 4096, filesAdded = 1, 4000))
+    )
 
     // Three that held the lease of the table one after another: one that died before it looked
     // at the table, and two that died after.
@@ -218,75 +226,89 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     // None is looked for while it runs: what the log says of it may not be all yet.
     unsaid shouldBe Nil
     Seq(blind, first, second).foreach(dead => database.run(Runs.abandon(_, dead.id)) shouldBe true)
-    // One that ended by itself said what it did, and one of another table is another's.
-    val ended = opened(under = 4, from = Some(9))
-    database.run(Runs.end(_, ended.id, RunEnd.Failed(FailureClass.Conflict, "it lost"))) shouldBe
-      true
+    // Two that failed: one that had looked at the table, and says how it tried and no commit,
+    // which its OPTIMIZE may have made all the same; and one that had not looked.
+    val failed = ended(
+      opened(under = 4, from = Some(9)),
+      RunEnd.Failed(FailureClass.Conflict, "it lost", compaction = Some(tried))
+    )
+    val failedBlind =
+      ended(opened(under = 5, from = None), RunEnd.Failed(FailureClass.Permanent, "no table"))
+    // Two that ended well said what they did, a commit or none; and one of another table is
+    // another's.
+    val nothing =
+      ended(opened(under = 6, from = Some(10)), RunEnd.Succeeded(compaction = Some(tried)))
+    val compacted = ended(
+      opened(under = 7, from = Some(10)),
+      RunEnd.Succeeded(compaction = Some(committedAt(11)))
+    )
     val elsewhere = compacting(s"silver/sales/${newSourceId()}", Layer.Silver)
     database.run(Runs.open(_, elsewhere, epoch(1)))
     database.run(Runs.lookedFrom(_, elsewhere.id, 3))
     database.run(Runs.abandon(_, elsewhere.id)) shouldBe true
 
-    // Those that looked at the table, the first to run first, each from where it looked.
+    // Those that looked at the table and said no commit, the first to run first, each with how
+    // it ended and from where it looked.
     unsaid shouldBe Seq(
-      AbandonedCompactions.Unsaid(first.id, 7),
-      AbandonedCompactions.Unsaid(second.id, 9)
+      CompactionsFound.Unsaid(first.id, RunStatus.Abandoned, 7),
+      CompactionsFound.Unsaid(second.id, RunStatus.Abandoned, 9),
+      CompactionsFound.Unsaid(failed.id, RunStatus.Failed, 9)
     )
 
-    val next = opened(under = 5, from = None)
-    val did = Compaction(
-      whole = false,
-      underLeases = true,
-      commit = Some(Compaction.Commit(8, filesRemoved = 40, 4096, filesAdded = 1, 4000))
-    )
-    database.run(AbandonedCompactions.found(_, first.id, next.id, Some(did))) shouldBe true
-    unsaid shouldBe Seq(AbandonedCompactions.Unsaid(second.id, 9))
+    val next = opened(under = 8, from = None)
+    database.run(CompactionsFound.found(_, first.id, next.id, Some(committedAt(8)))) shouldBe true
+    unsaid.map(_.run) shouldBe Seq(second.id, failed.id)
     // One that committed nothing is said too, and is looked for no more.
-    database.run(AbandonedCompactions.found(_, second.id, next.id, None)) shouldBe true
+    database.run(CompactionsFound.found(_, second.id, next.id, None)) shouldBe true
+    // And one that failed after its commit, as one that died after it.
+    database.run(CompactionsFound.found(_, failed.id, next.id, Some(committedAt(10)))) shouldBe
+      true
     unsaid shouldBe Nil
-    database.run { c =>
+    def foundOf(run: RunStart) = database.run { c =>
       query(
         c,
-        "SELECT run_id::text, found_by_run::text, coalesce(compacted::text, 'none') " +
-          "FROM control.abandoned_compaction WHERE run_id IN (?, ?) ORDER BY found_at, compacted",
-        first.id.uuid,
-        second.id.uuid
+        "SELECT found_by_run::text, coalesce(compacted::text, 'none') " +
+          "FROM control.compaction_found WHERE run_id = ?",
+        run.id.uuid
       )
-    } shouldBe Seq(
+    }
+    foundOf(first) shouldBe Seq(
       Seq(
-        first.id.toString,
         next.id.toString,
         """{"whole": false, "commit": {"version": 8, "bytes_added": 4000, "files_added": 1, """ +
           """"bytes_removed": 4096, "files_removed": 40}, "under_leases": true}"""
-      ),
-      Seq(second.id.toString, next.id.toString, "none")
+      )
     )
+    foundOf(second) shouldBe Seq(Seq(next.id.toString, "none"))
+    foundOf(failed).map(_.head) shouldBe Seq(next.id.toString)
 
     // Once: said again, by whoever, nothing is written.
-    database.run(AbandonedCompactions.found(_, first.id, next.id, None)) shouldBe false
-    database.run(AbandonedCompactions.found(_, second.id, next.id, Some(did))) shouldBe false
-    // And of a compaction that was abandoned alone: not of one that ended by itself, that
-    // runs, or that is no compaction.
+    database.run(CompactionsFound.found(_, first.id, next.id, None)) shouldBe false
+    database.run(CompactionsFound.found(_, second.id, next.id, Some(committedAt(10)))) shouldBe
+      false
+    // And of a compaction that looked at its table and said no commit alone: not of one that
+    // had not looked, that ended well, that runs, or that is no compaction.
     val regular = starting(source(newSourceId().value))
     database.run(Runs.open(_, regular, epoch(1)))
     database.run(Runs.abandon(_, regular.id)) shouldBe true
-    Seq(ended, next, regular).foreach { other =>
-      withClue(s"${other.kind}: ") {
-        database.run(AbandonedCompactions.found(_, other.id, next.id, Some(did))) shouldBe false
+    Seq(blind, failedBlind, nothing, compacted, next, regular).foreach { other =>
+      withClue(s"${other.id}: ") {
+        database.run(CompactionsFound.found(_, other.id, next.id, Some(committedAt(12)))) shouldBe
+          false
       }
     }
     // What is said to be its commit is one.
-    val third = opened(under = 6, from = Some(12))
+    val third = opened(under = 9, from = Some(12))
     database.run(Runs.abandon(_, third.id)) shouldBe true
     intercept[IllegalArgumentException] {
-      database.run(
-        AbandonedCompactions.found(_, third.id, next.id, Some(did.copy(commit = None)))
-      )
+      database.run(CompactionsFound.found(_, third.id, next.id, Some(tried)))
     }
-    unsaid shouldBe Seq(AbandonedCompactions.Unsaid(third.id, 12))
-    // The rows of those that died say nothing of it, as they ended.
+    unsaid shouldBe Seq(CompactionsFound.Unsaid(third.id, RunStatus.Abandoned, 12))
+    // The rows of the runs say nothing of it, as they ended.
     Seq(first, second).foreach(dead => find(dead.id).value.compaction shouldBe None)
     find(first.id).value.status shouldBe RunStatus.Abandoned
+    find(failed.id).value.compaction shouldBe Some(tried)
+    find(failed.id).value.status shouldBe RunStatus.Failed
   }
 
   test("a compaction that made no commit says how it tried, and one with no table says nothing") {

@@ -183,7 +183,7 @@ object Runs {
   /**
    * Records the version that the table of a compaction had when the run first looked at it,
    * once, while the run is running: every commit that the run makes is after it, and it is where
-   * the commit of a run that ended halfway is looked for from (`AbandonedCompactions`). A run
+   * the commit of a run that ended with none said is looked for from (`CompactionsFound`). A run
    * that is told a version again, as one that is tried again after an answer that was lost, keeps
    * the one that it had.
    *

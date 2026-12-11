@@ -217,7 +217,7 @@ final class KilledCompactionSpec extends AnyFunSuite with Matchers with Compacti
       // The run of the source took the lease that the compaction left over, and ended it as
       // abandoned: it looks for nothing, which is of the next compaction of the table.
       runOf(dead).status shouldBe RunStatus.Abandoned
-      saidOf(dead) shouldBe None
+      foundOf(dead) shouldBe None
     }
 
     val again = ok(cell.compact)
@@ -232,13 +232,13 @@ final class KilledCompactionSpec extends AnyFunSuite with Matchers with Compacti
     left match {
       case Left.NotLooked =>
         record.compactionFrom shouldBe None
-        saidOf(dead) shouldBe None
+        foundOf(dead) shouldBe None
       case Left.Nothing =>
         record.compactionFrom shouldBe Some(cell.before)
-        saidOf(dead).value shouldBe SaidOfTheDead(next.toString, None)
+        foundOf(dead).value shouldBe Found(next.toString, None)
       case Left.Committed =>
         record.compactionFrom shouldBe Some(cell.before)
-        saidOf(dead).value shouldBe SaidOfTheDead(next.toString, Some(cell.all))
+        foundOf(dead).value shouldBe Found(next.toString, Some(cell.all))
     }
     // The next put together what there was: what the one that was killed left, one file or
     // every file that there was, and the file of the batch that came after it.

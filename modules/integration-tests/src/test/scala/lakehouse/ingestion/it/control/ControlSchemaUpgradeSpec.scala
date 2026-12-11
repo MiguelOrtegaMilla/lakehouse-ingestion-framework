@@ -223,7 +223,7 @@ final class ControlSchemaUpgradeSpec
       Runs.find(c, plannedBy).value.start.compacts shouldBe None
       Runs.find(c, plannedBy).value.compaction shouldBe None
       Runs.find(c, plannedBy).value.compactionFrom shouldBe None
-      query(c, "SELECT count(*)::text FROM control.abandoned_compaction") shouldBe Seq(Seq("0"))
+      query(c, "SELECT count(*)::text FROM control.compaction_found") shouldBe Seq(Seq("0"))
       query(
         c,
         "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +
