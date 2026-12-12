@@ -52,34 +52,49 @@ ALTER TABLE control.ingestion_run
 -- It is said in two places, and is one document in both: by the run, with its end (compacted,
 -- below), and of a compaction that ended with no commit said, by the one that looked for its
 -- commit in the log of the table (control.compaction_found).
+-- A count, as a document says one: a number of JSON, whole, not below `at_least`, and one that a
+-- bigint holds, which is what reads it. Asked of the value itself, and of nothing inside it: a
+-- list of a number is no number.
+CREATE FUNCTION control.is_a_count(value jsonb, at_least bigint) RETURNS boolean
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN jsonb_typeof(value) = 'number'
+                THEN (value #>> '{}')::numeric >= at_least
+                     AND (value #>> '{}')::numeric = trunc((value #>> '{}')::numeric)
+                     AND (value #>> '{}')::numeric <= 9223372036854775807
+                ELSE false END
+$$;
+
+-- Each rule asks what a value is by its type, and looks inside it only once it is what it is to
+-- be. A path of JSON that filters would look inside a list in its place (the lax mode, which is
+-- how a path is read unless it says otherwise), and take a list of a commit for a commit, a
+-- list of a number for a number, and an empty list for either: found in review (P11.10 c).
 CREATE FUNCTION control.is_what_a_compaction_did(document jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT jsonb_typeof(document) = 'object'
-           AND coalesce(jsonb_typeof(document -> 'whole') = 'boolean', false)
-           AND coalesce(jsonb_typeof(document -> 'under_leases') = 'boolean', false)
-           AND NOT jsonb_path_exists(
-               document,
-               '$ ? (@.type() == "object").keyvalue()
-                    ? (@.key != "whole" && @.key != "under_leases" && @.key != "commit")')
-           AND NOT jsonb_path_exists(document, '$.commit ? (@.type() != "object")')
-           AND NOT jsonb_path_exists(
-               document,
-               '$.commit ? (!exists(@.version) || !exists(@.files_removed)
-                            || !exists(@.bytes_removed) || !exists(@.files_added)
-                            || !exists(@.bytes_added))')
-           AND NOT jsonb_path_exists(
-               document,
-               '$.commit ? (@.type() == "object").keyvalue()
-                    ? (@.key != "version" && @.key != "files_removed" && @.key != "bytes_removed"
-                       && @.key != "files_added" && @.key != "bytes_added")')
-           AND NOT jsonb_path_exists(
-               document,
-               '$.commit ? (@.type() == "object").*
-                    ? (@.type() != "number" || @ < 0 || @ != @.floor())')
+    SELECT CASE WHEN jsonb_typeof(document) = 'object' THEN
+               coalesce(jsonb_typeof(document -> 'whole') = 'boolean', false)
+               AND coalesce(jsonb_typeof(document -> 'under_leases') = 'boolean', false)
+               AND NOT EXISTS (
+                   SELECT FROM jsonb_object_keys(document) AS said
+                    WHERE said NOT IN ('whole', 'under_leases', 'commit'))
+               AND (NOT document ? 'commit'
+                    OR CASE WHEN jsonb_typeof(document -> 'commit') = 'object' THEN
+                           NOT EXISTS (
+                               SELECT FROM jsonb_object_keys(document -> 'commit') AS said
+                                WHERE said NOT IN ('version', 'files_removed', 'bytes_removed',
+                                                   'files_added', 'bytes_added'))
+                           AND control.is_a_count(document #> '{commit,version}', 0)
+                           AND control.is_a_count(document #> '{commit,files_removed}', 0)
+                           AND control.is_a_count(document #> '{commit,bytes_removed}', 0)
+                           AND control.is_a_count(document #> '{commit,files_added}', 0)
+                           AND control.is_a_count(document #> '{commit,bytes_added}', 0)
+                       ELSE false END)
+           ELSE false END
 $$;
 
 -- It is asked by the rules of the tables that hold such a document, as whoever writes them.
+REVOKE ALL ON FUNCTION control.is_a_count(jsonb, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION control.is_what_a_compaction_did(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION control.is_a_count(jsonb, bigint) TO ingest_control;
 GRANT EXECUTE ON FUNCTION control.is_what_a_compaction_did(jsonb) TO ingest_control;
 
 -- What a compaction did, written with its end, as every count of a run is. Of a compaction that
@@ -191,6 +206,50 @@ ALTER TABLE control.ingestion_run
     ADD COLUMN skipped_for_run uuid REFERENCES control.ingestion_run,
     ADD CONSTRAINT skipped_for_another_run CHECK (
         skipped_for_run IS NULL OR (status = 'SKIPPED_LOCKED' AND skipped_for_run <> run_id)
+    );
+
+-- Two documents of the migrations before this one, held to what their rules were written to
+-- hold them to (P11.10 c). The records that a run set apart by type (V11) and the commits that
+-- changed the table of a batch for it (V12) are asked by paths of JSON that filter, which look
+-- inside a list in the place of a value: a count that is a list of a number, or more than a
+-- bigint holds, and an entry or a change that is a list of one, were let through. No run of the
+-- engine writes one. The rules that were there stay, and say the rest; these ask each value what
+-- it is by its type, and are added, as what is merged is not edited.
+CREATE FUNCTION control.is_counts_of_what_was_rejected(document jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN jsonb_typeof(document) = 'object' THEN
+               NOT EXISTS (
+                   SELECT FROM jsonb_each(document) AS of_a_type
+                    WHERE NOT control.is_a_count(of_a_type.value, 1))
+           ELSE false END
+$$;
+
+CREATE FUNCTION control.is_the_changes_of_a_table(document jsonb) RETURNS boolean
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN jsonb_typeof(document) = 'array' THEN
+               NOT EXISTS (
+                   SELECT FROM jsonb_array_elements(document) AS entry
+                    WHERE NOT CASE WHEN jsonb_typeof(entry) = 'object' THEN
+                                  coalesce(jsonb_typeof(entry -> 'table') = 'string', false)
+                                  AND coalesce(jsonb_typeof(entry -> 'change') = 'string', false)
+                                  AND control.is_a_count(entry -> 'version', 0)
+                              ELSE false END)
+           ELSE false END
+$$;
+
+REVOKE ALL ON FUNCTION control.is_counts_of_what_was_rejected(jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION control.is_the_changes_of_a_table(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION control.is_counts_of_what_was_rejected(jsonb) TO ingest_control;
+GRANT EXECUTE ON FUNCTION control.is_the_changes_of_a_table(jsonb) TO ingest_control;
+
+ALTER TABLE control.ingestion_run
+    ADD CONSTRAINT rejected_by_type_counts_each_type_itself CHECK (
+        rejected_by_type IS NULL OR control.is_counts_of_what_was_rejected(rejected_by_type)
+    );
+
+ALTER TABLE control.ingestion_batch
+    ADD CONSTRAINT table_changes_say_each_value_itself CHECK (
+        table_changes IS NULL OR control.is_the_changes_of_a_table(table_changes)
     );
 
 UPDATE control.schema_version SET version = 13;

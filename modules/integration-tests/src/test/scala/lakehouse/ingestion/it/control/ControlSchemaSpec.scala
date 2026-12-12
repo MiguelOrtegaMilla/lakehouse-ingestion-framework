@@ -330,6 +330,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         rejected("""'{"unparsed": -1}'"""),
       "rejected records of a type that are no whole number" ->
         rejected("""'{"unparsed": 1.5}'"""),
+      // A list is no number, whatever is in it: a rule that looks inside a list lets it through.
+      "rejected records of a type that are a list of a number" ->
+        rejected("""'{"unparsed": [2]}'"""),
+      "rejected records of a type that are an empty list" -> rejected("""'{"unparsed": []}'"""),
+      "rejected records of a type that are more than a count holds" ->
+        rejected("""'{"unparsed": 1e30}'"""),
       "rejected records by type, of a run that set none apart" ->
         Seq("rows_rejected" -> "0", "rejected_by_type" -> """'{"unparsed": 1}'"""),
       "rejected records by type, of a run that did not count them" ->
@@ -424,7 +430,16 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "a change that is none" -> """[{"table": "bronze/t", "version": 3, "change": "drop"}]""",
         "a change that no table of a batch is made" ->
           """[{"table": "bronze/t", "version": 3, "change": "staging_emptied"}]""",
-        "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]"""
+        "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]""",
+        // A list is no entry, no version and no change, whatever is in it.
+        "an entry that is a list of an entry" -> s"[[$one]]",
+        "an entry that is an empty list" -> "[[]]",
+        "a version that is a list of a number" ->
+          """[{"table": "bronze/t", "version": [3], "change": "partitioning"}]""",
+        "a version that is more than a version holds" ->
+          """[{"table": "bronze/t", "version": 1e30, "change": "partitioning"}]""",
+        "a change that is a list of a change" ->
+          """[{"table": "bronze/t", "version": 3, "change": ["partitioning"]}]"""
       )
       notChanges.foreach { case (what, changes) =>
         withClue(s"$what: ")(
@@ -1352,7 +1367,17 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "a count that is no whole number" ->
           s"""{"whole": true, "under_leases": false, ${commit.replace("4096", "40.5")}}""",
         "a count that is a text" ->
-          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "\"12\",")}}"""
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "\"12\",")}}""",
+        // A list is no commit and no count, whatever is in it.
+        "a commit that is an empty list" ->
+          """{"whole": true, "under_leases": false, "commit": []}""",
+        "a commit that is a list of a commit" ->
+          (s"""{"whole": true, "under_leases": false, """ +
+            s"""${commit.replace("\"commit\": {", "\"commit\": [{")}]}"""),
+        "a count that is a list of a number" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "[12],")}}""",
+        "a count that is more than a count holds" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "1e30,")}}"""
       )
       notDocuments.foreach { case (what, document) =>
         withClue(s"$what: ") {
