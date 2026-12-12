@@ -94,13 +94,15 @@ Two sources of files, one of CSV and one of JSON, write one table of Bronze and 
 
 Its verdict is the first line of its report: **correct**; **incorrect**, where anything is wrong, whatever it showed; or **inconclusive**, where nothing is wrong but it did not show all in its time. A compaction under the leases of its writers, and a run skipped for one, are said and not asked: they come of how the processes meet. Beside each thing, the report names the test that shows it at a moment that the test chooses (`FanInSpec`, `SilverFanInSpec`, `CompactionSpec`, `CompactionUnderLeasesSpec`): the demo shows what is real, and the tests the edge cases.
 
+While it runs, a process of any of the three is killed with -9 now and then, and started again at once, as a scheduler retries a job that died (`KillPlan`): one in five of each role, 3 to 60 s after it was started. Which, and when, is of the seed alone: the same seed leaves the same deliveries and kills the same processes as long after their start, so that a run that found something wrong after a kill can be run again with its kills. Where in the engine a kill falls is of the speed of the machine, and the report says it of each: when, the last line that the engine logged, and what the control plane has of its last run. A process that was killed holds its leases until their time to live is past, which the drain waits for. Killing a process at each point of the engine, at a moment that the test chooses, is the workflow *Kill at every point*.
+
 ```bash
 scripts/demo-engine.sh   # runs `sbt demoEngine` and lists the reports written: up to half an hour and more, ~4 GB of free memory, Docker
-DEMO_MINUTES=60 DEMO_SEED=7 scripts/demo-engine.sh   # an hour at most, and the deliveries of a seed; what the processes do at one time is not of it
+DEMO_MINUTES=60 DEMO_SEED=7 scripts/demo-engine.sh   # an hour at most, and the deliveries and the kills of a seed; what the processes do at one time is not of it
 sbt "integration-tests/testOnly *MultiInstanceDemoSpec"   # the demo at its least, as CI runs it: a delivery of each source and a round of each process, a few minutes
 ```
 
-Each run keeps its `report.md`, `invocations.tsv`, `runs.tsv`, what each process wrote (`processes/`) and the commits of both tables (`tables/`) in `target/demo/<run>/`.
+Each run keeps its `report.md`, `invocations.tsv`, `runs.tsv`, `kills.tsv`, what each process wrote (`processes/`) and the commits of both tables (`tables/`) in `target/demo/<run>/`.
 
 ## Stress runs
 

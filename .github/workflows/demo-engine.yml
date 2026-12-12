@@ -3,8 +3,9 @@
 # of Bronze and one of Silver between them, and a compactor, each the command line in processes
 # of its own, again and again while deliveries keep coming, until the demo has shown the runs of
 # both sources at one time on each table and a compaction of each that committed while a writer
-# of it ran, or until its time is up. Then it is held to its verifier, the ledger of each source
-# and what the generator says each table is to have.
+# of it ran, or until its time is up; meanwhile a process of any of them is killed with -9 now and
+# then, and started again, as the seed has it. Then it is held to its verifier, the ledger of each
+# source and what the generator says each table is to have.
 #
 # On demand and once a week. It is evidence of what the processes make of each other as they run,
 # and not a gate. The gate is ci.yml, which runs the demo at its least on every build, and the
@@ -33,7 +34,7 @@ on:
         description: Minutes that it runs at most, if it has not shown all before (up to 120)
         default: "30"
       seed:
-        description: Seed of its deliveries (a new one for each run, if none)
+        description: Seed of its deliveries and of the processes that it kills (a new one, if none)
         default: ""
   schedule:
     # Thursdays at 03:41 UTC: off the hour, when scheduled workflows queue, and not on the Monday
