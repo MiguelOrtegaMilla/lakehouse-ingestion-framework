@@ -476,6 +476,66 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A run that is asked for again, the answer of its opening lost (P11.10 c)
+  // ---------------------------------------------------------------------------------------------
+
+  private def opening(start: RunStart, of: Source, timing: LeaseTiming = Long) =
+    LeasedRun.open(database, start, versionOf(of), timing, TakenAtItsWord)
+
+  test("a run that was given its lease, the answer lost, is given it when it asks again") {
+    val orders = newSource()
+    val start = starting(orders, Layer.Bronze)
+    // The transaction is committed, and who asked never hears of it: nothing renews the lease.
+    val unheard = opening(start, orders).value
+    unheard.close()
+    val given = lease(orders)
+    Thread.sleep(300)
+
+    // The same run, asked for again: its lease, under the epoch that it was given, and good
+    // for its time to live from this asking.
+    val again = opening(start, orders).value
+    again.epoch shouldBe unheard.epoch
+    again.tookOver shouldBe None
+    val held = lease(orders)
+    (held.epoch, held.holder.value.run) shouldBe ((given.epoch, start.id))
+    held.holder.value.expiresAt should be > given.holder.value.expiresAt
+    run(start.id).status shouldBe RunStatus.Running
+    again.finish(RunEnd.Succeeded()) shouldBe true
+    lease(orders).holder shouldBe None
+  }
+
+  test("a run that was skipped, the answer lost, is skipped as it was when it asks again") {
+    val orders = newSource()
+    val holder = open(orders).value
+    val start = starting(orders, Layer.Bronze)
+    val first = opening(start, orders).left.value
+    val again = opening(start, orders).left.value
+    (again.holder, again.instance, again.until, again.awaited) shouldBe
+      ((holder.start.id, holder.start.instance, first.until, false))
+    run(start.id).status shouldBe RunStatus.SkippedLocked
+    // And once the lease is free: it is the run that was skipped, and takes nothing.
+    holder.finish(RunEnd.Succeeded()) shouldBe true
+    opening(start, orders).left.value.holder shouldBe holder.start.id
+    lease(orders).holder shouldBe None
+    run(start.id).status shouldBe RunStatus.SkippedLocked
+  }
+
+  test("a run whose lease was taken over before it heard that it held it has lost it") {
+    val orders = newSource()
+    val start = starting(orders, Layer.Bronze)
+    opening(start, orders, Short).value.close()
+    awaitExpiry(start.leaseKey)
+    val next = open(orders).value
+    next.tookOver shouldBe Some(start.id)
+    run(start.id).status shouldBe RunStatus.Abandoned
+
+    intercept[LeaseLostException](opening(start, orders, Short)).loss shouldBe LeaseLoss.TakenOver
+    lease(orders).holder.value.run shouldBe next.start.id
+    run(start.id).status shouldBe RunStatus.Abandoned
+    next.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // A lease that a compaction waits for (ADR-0033 §1)
   // ---------------------------------------------------------------------------------------------
 
