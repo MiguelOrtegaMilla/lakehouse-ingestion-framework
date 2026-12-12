@@ -8,7 +8,7 @@ import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.CompactionPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.LeasedRun
+import lakehouse.ingestion.engine.control.{Application, LeasedRun}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.control.ReadsTheViews
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -270,9 +270,19 @@ final class CompactionViewsSpec
     val table = ours.targets.silver.value.table.value
     paused(ours, theirs) shouldBe empty
 
-    // The other source has a run in flight; the compaction takes the lease of ours, and waits
-    // for that run.
-    val running = inFlight(theirs)
+    // The other source has a run in flight, of another process, so that the instance that the
+    // view says is that of the compaction and of no other run; the compaction takes the lease
+    // of ours, and waits for that run.
+    val elsewhere = InstanceId.parse("another-host:4242:1700000000000").value
+    val running = LeasedRun
+      .open(
+        database,
+        starting(theirs, Layer.Silver).copy(instance = elsewhere),
+        versionOf(theirs),
+        timing,
+        TakenAtItsWord
+      )
+      .value
     val held = ArrayBuffer.empty[Seq[Seq[String]]]
     val compaction = meanwhile { session =>
       compactionsOn(
@@ -298,7 +308,8 @@ final class CompactionViewsSpec
         "(paused_for >= interval '0')::text, (paused_until > now())::text " +
         "FROM observability.paused_sources WHERE compaction_run = ?::uuid",
       compacts
-    ) shouldBe Seq(Seq(ours.id.value, table, running.start.instance.value, "true", "true"))
+    ) shouldBe Seq(Seq(ours.id.value, table, Application.instance.value, "true", "true"))
+    Application.instance should not be elsewhere
 
     // A run of ours that comes meanwhile is skipped.
     val skipped = toSilver(ours, others = Seq(theirs.id)) match {
