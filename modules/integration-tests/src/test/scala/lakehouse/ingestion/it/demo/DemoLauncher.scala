@@ -6,13 +6,14 @@ import java.time.Instant
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
+import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
 import lakehouse.ingestion.cli.Main
-import lakehouse.ingestion.core.config.{Source, SourceId}
+import lakehouse.ingestion.core.config.{Profile, Source, SourceId}
 import lakehouse.ingestion.core.control.Layer
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier.{Ending, Invocation}
 import lakehouse.ingestion.it.support.CommandProcess
@@ -36,12 +37,20 @@ import lakehouse.ingestion.it.support.FileGenerator.Delivery
  * '''The journal''' has each invocation: its role and its command line, its process, when it was
  * started and seen to end, how it ended, and its error output, which has its log.
  *
+ * '''Where it is given a plan of kills''' (`KillPlan`), the process of an invocation of a role
+ * that the plan kills is killed with -9 as long after its start as the plan says, if it has not
+ * ended by then, and started again at once, as a scheduler retries a job that died: the same
+ * step, as its next try. What its log said last when it was killed is written down with it
+ * (`kills`).
+ *
  * '''To stop''', the feeder stops, and each role once its invocation in flight has ended. Then
  * each source is '''drained''': a run into Bronze and then one into Silver, until both end in 0,
  * so that Silver has every delivery. A source whose last round, into Bronze and then into Silver,
- * ended in 0 twice and began after its last delivery is drained already. After a process that
- * was killed, each table is compacted once more, which finds what a compaction that died
- * committed (ADR-0033 §6).
+ * ended in 0 twice and began after its last delivery is drained already. A process that was
+ * killed holds its leases, and the marks of a compaction, until their time to live is past: a
+ * round that ends in 2 is made again after a pause, until they are (`untilWell`). After a
+ * compaction that was killed, its table is compacted once more, which finds what it committed
+ * (ADR-0033 §6).
  *
  * @param directory where the journal keeps what each process wrote, each in files of its own
  * @param heap the heap of each process
@@ -61,6 +70,10 @@ final class DemoLauncher(
   private val problems = new ConcurrentLinkedQueue[String]
   private val counter = new AtomicInteger
   private val left = new ConcurrentLinkedQueue[(SourceId, Delivery, Instant)]
+  private val killed = new ConcurrentLinkedQueue[Kill]
+
+  /** Every process that the plan of the kills was to kill, by when it was started. */
+  def kills: Seq[Kill] = killed.asScala.toSeq.sortBy(_.launched)
 
   /** Every invocation that the demo made, by when it was started. */
   def invocations: Seq[Invocation] = journal.asScala.toSeq.sortBy(_.launched)
@@ -84,8 +97,18 @@ final class DemoLauncher(
   // An invocation
   // -----------------------------------------------------------------------------------------------
 
-  /** Starts a command, waits for it to end, and writes it down: how it ended. */
-  def invoke(role: String, arguments: Seq[String]): Ending = {
+  /**
+   * Starts a command, waits for it to end, and writes it down: how it ended.
+   *
+   * @param kill which process it is to the plan of the kills, and how long after its start the
+   *   plan kills it, for one that it kills: it is then killed with -9, if it has not ended, and
+   *   what its log said last is written down with it
+   */
+  def invoke(
+      role: String,
+      arguments: Seq[String],
+      kill: Option[(KillPlan.Process, FiniteDuration)] = None
+  ): Ending = {
     val n = counter.incrementAndGet()
     val name = f"$n%03d-${role.replaceAll("[^A-Za-z0-9]+", "-")}"
     val err = directory.resolve(s"$name.err")
@@ -98,18 +121,63 @@ final class DemoLauncher(
       // As it is deployed: the classpath of the tests has their own configuration of the log.
       classpath = CommandProcess.Deployed
     )
-    val ending = process.endedWithin(within) match {
+    def awaited(): Ending = process.endedWithin(within) match {
       case Some(code) => Ending.Exited(code)
       case None =>
-        process.signal("KILL")
+        process.kill()
         process.endedWithin(1.minute): Unit
         problem(s"the process of $name ($role) did not end within $within, and was killed")
         Ending.Killed
+    }
+    val ending = kill.fold(awaited()) { case (planned, after) =>
+      def written(at: Option[Instant], endedFirst: Option[Int], doing: Option[String]): Unit =
+        killed.add(
+          Kill(planned, after, role, name, process.pid, launched, at, endedFirst, doing)
+        ): Unit
+      process.endedWithin(after) match {
+        case Some(code) =>
+          written(None, Some(code), None)
+          Ending.Exited(code)
+        case None =>
+          val doing = lastLogged(err)
+          process.kill()
+          val at = Instant.now()
+          process.endedWithin(1.minute) match {
+            case Some(CommandProcess.KilledCode) =>
+              written(Some(at), None, doing)
+              Ending.Killed
+            // It ended by itself as it was being killed.
+            case Some(code) =>
+              written(None, Some(code), None)
+              Ending.Exited(code)
+            case None =>
+              problem(s"the process of $name ($role) did not end within a minute of its kill")
+              written(Some(at), None, doing)
+              Ending.Killed
+          }
+      }
     }
     val ended = Instant.now()
     val errors = Try(Files.readAllLines(err, UTF_8).asScala.toSeq).getOrElse(Nil)
     journal.add(Invocation(role, arguments, process.pid, launched, ended, ending, errors)): Unit
     ending
+  }
+
+  /**
+   * What the last line of the log in a file of the error output of a process said: the last that
+   * the engine logged, which says where in it the process was, rather than one of Spark's own;
+   * where the engine logged none, that it had not, and the last line of any; none, where there
+   * is no line.
+   */
+  private def lastLogged(err: Path): Option[String] = {
+    val lines = Try(new String(Files.readAllBytes(err), UTF_8)).toOption.toSeq
+      .flatMap(_.linesIterator.toVector.reverse)
+      // A line that is being written is no line of the log yet.
+      .flatMap(line => Try(CommandProcess.logLine(line)).toOption.flatten)
+    lines
+      .find(_.logger.startsWith(EngineLogger))
+      .map(saidOf)
+      .orElse(lines.headOption.map(line => s"nothing of the engine yet; ${saidOf(line)}"))
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -118,26 +186,44 @@ final class DemoLauncher(
 
   /**
    * A chain of invocations, one after another, a round of its steps at a time, until it is asked
-   * to stop, which it does between two invocations, or has made `rounds` rounds.
+   * to stop, which it does between two invocations, or has made `rounds` rounds. A step whose
+   * process the plan of the kills killed is made again at once, as its next try.
    *
-   * @param after what is done with when a round began and how each of its steps ended
+   * @param planned what the plan of the kills names the role
+   * @param after what is done with when a round began and how each of its steps ended, at its
+   *   last try
    */
   final private class Role(
       name: String,
+      planned: String,
       steps: Seq[(String, Seq[String])],
       rounds: Option[Int],
+      kills: Option[KillPlan],
       after: (Instant, Seq[Ending]) => Unit
   ) {
     private val asked = new AtomicBoolean(false)
+
+    private def tries(role: String, arguments: Seq[String], round: Int, step: Int): Ending = {
+      @tailrec
+      def from(attempt: Int): Ending = {
+        val process = KillPlan.Process(planned, round, step, attempt)
+        val kill = kills.flatMap(_.after(process)).map(process -> _)
+        val ending = invoke(role, arguments, kill)
+        if (kill.nonEmpty && ending == Ending.Killed && !asked.get) from(attempt + 1) else ending
+      }
+      from(1)
+    }
+
     private val thread = new Thread(
       () =>
         try {
           var made = 0
           while (!asked.get && rounds.forall(made < _)) {
             val began = Instant.now()
-            val ended = steps.iterator
+            val round = made + 1
+            val ended = steps.iterator.zipWithIndex
               .takeWhile(_ => !asked.get)
-              .map { case (role, arguments) => invoke(role, arguments) }
+              .map { case ((role, arguments), step) => tries(role, arguments, round, step + 1) }
               .toVector
             after(began, ended)
             made += 1
@@ -166,13 +252,15 @@ final class DemoLauncher(
    */
   private val drainedSince = new java.util.concurrent.ConcurrentHashMap[SourceId, Instant]
 
-  private def sourceRole(of: Source, rounds: Option[Int]): Role = {
+  private def sourceRole(of: Source, rounds: Option[Int], kills: Option[KillPlan]): Role = {
     val steps =
       Seq(Layer.Bronze, Layer.Silver).map(layer => roleOf(of, layer) -> deployment.run(of, layer))
     new Role(
       of.id.value,
+      KillPlan.roleOf(deployment.formatOf(of).name),
       steps,
       rounds,
+      kills,
       after = (began, ended) =>
         if (ended.size == steps.size && ended.forall(_ == Ending.Exited(Main.Exit.Ok)))
           drainedSince.put(of.id, began): Unit
@@ -181,25 +269,28 @@ final class DemoLauncher(
   }
 
   /**
-   * The compactor: for as long as it is not asked to stop.
+   * The steps of a round of the compactor, which compacts for as long as it is not asked to stop:
+   * the table of Bronze, then that of Silver.
    *
-   * @param quarantines whether it compacts the quarantine of Bronze of each source as well
+   * @param quarantines whether it compacts the quarantine of Bronze of each source as well, after
+   *   the two tables, of one source and then of the other
    */
-  private def compactor(quarantines: Boolean): Role = {
+  private def compactorSteps(quarantines: Boolean): Seq[(String, Seq[String])] = {
     val tables = Seq(
       compactionOf(Layer.Bronze) -> deployment.compact(deployment.shop, Layer.Bronze),
       compactionOf(Layer.Silver) -> deployment.compact(deployment.web, Layer.Silver)
     )
-    val steps =
-      if (!quarantines) tables
-      else
-        deployment.sources.flatMap { of =>
-          tables :+
-            (quarantineCompactionOf(of, Layer.Bronze) ->
-              deployment.compact(of, Layer.Bronze, quarantine = true))
-        }
-    new Role("compactor", steps, rounds = None, after = (_, _) => ())
+    if (!quarantines) tables
+    else
+      deployment.sources.flatMap { of =>
+        tables :+
+          (quarantineCompactionOf(of, Layer.Bronze) ->
+            deployment.compact(of, Layer.Bronze, quarantine = true))
+      }
   }
+
+  /** The command line of each compaction that the compactor makes, by its role. */
+  private val compactions = new java.util.concurrent.ConcurrentHashMap[String, Seq[String]]
 
   // -----------------------------------------------------------------------------------------------
   // The feeder
@@ -221,12 +312,14 @@ final class DemoLauncher(
    * @param rounds how many rounds each source makes before it stops by itself; until it is
    *   asked to stop, if none. The compactor compacts until the sources have stopped
    * @param quarantines whether the compactor compacts the quarantines of Bronze as well
+   * @param kills which processes of the roles are killed, and when; none, if none is
    */
   def start(
       deliveries: Map[SourceId, Seq[Delivery]],
       every: FiniteDuration,
       rounds: Option[Int],
-      quarantines: Boolean = false
+      quarantines: Boolean = false,
+      kills: Option[KillPlan] = None
   ): Unit = {
     val ofEach = deployment.sources.map(of => of -> deliveries.getOrElse(of.id, Nil))
     ofEach.foreach { case (of, all) => all.headOption.foreach(leave(of, _)) }
@@ -249,11 +342,14 @@ final class DemoLauncher(
       feeder.start()
       feeders.add(feeder): Unit
     }
-    deployment.sources.map(sourceRole(_, rounds)).foreach { role =>
+    deployment.sources.map(sourceRole(_, rounds, kills)).foreach { role =>
       sourceRoles.add(role)
       role.start()
     }
-    val compacting = compactor(quarantines)
+    val steps = compactorSteps(quarantines)
+    steps.foreach { case (role, arguments) => compactions.put(role, arguments) }
+    val compacting =
+      new Role("compactor", KillPlan.Compactor, steps, None, kills, after = (_, _) => ())
     compactors.add(compacting)
     compacting.start()
   }
@@ -274,7 +370,7 @@ final class DemoLauncher(
 
   /**
    * Stops the feeder, and each role once its invocation in flight has ended; then drains each
-   * source, at one time, and compacts each table after a process that was killed.
+   * source, at one time, and compacts once more each table whose compaction was killed.
    */
   def stopAndDrain(): Unit = {
     stopping.countDown()
@@ -287,11 +383,36 @@ final class DemoLauncher(
       thread
     }
     draining.foreach(_.join())
-    if (invocations.exists(_.ending == Ending.Killed))
-      Seq(
-        compactionOf(Layer.Bronze) -> deployment.compact(deployment.shop, Layer.Bronze),
-        compactionOf(Layer.Silver) -> deployment.compact(deployment.web, Layer.Silver)
-      ).foreach { case (role, arguments) => invoke(s"last $role", arguments): Unit }
+    invocations
+      .filter(_.ending == Ending.Killed)
+      .map(_.role)
+      .distinct
+      .flatMap(role => Option(compactions.get(role)).map(role -> _))
+      .foreach { case (role, arguments) =>
+        val well = untilWell(() =>
+          Some(invoke(s"last $role", arguments)).filter(_ != Ending.Exited(Main.Exit.Ok))
+        )
+        if (!well) problem(s"the last $role did not end in 0, $UntilWellSaid")
+      }
+  }
+
+  /**
+   * Makes an attempt until it ends well, which it says with no ending: again after a pause where
+   * it ends in 2, its lease being another run's, for `LeasesFree` at most, since a process that
+   * was killed holds its leases and its marks until their time to live is past; and again at
+   * once where it ends otherwise, `DrainTries` times in all at most. Whether it ended well.
+   */
+  private def untilWell(attempt: () => Option[Ending]): Boolean = {
+    val deadline = LeasesFree.fromNow
+    @tailrec
+    def from(failed: Int): Boolean = attempt() match {
+      case None => true
+      case Some(Ending.Exited(Main.Exit.SkippedLocked)) if deadline.hasTimeLeft() =>
+        Thread.sleep(LeasePause.toMillis)
+        from(failed)
+      case Some(_) => if (failed + 1 < DrainTries) from(failed + 1) else false
+    }
+    from(0)
   }
 
   private def drain(of: Source): Unit =
@@ -299,15 +420,14 @@ final class DemoLauncher(
       val drained =
         Option(drainedSince.get(of.id)).exists(began => lastLeft(of).forall(_.isBefore(began)))
       if (!drained) {
-        def round(): Boolean =
-          Seq(Layer.Bronze, Layer.Silver).forall { layer =>
-            invoke(s"drain of ${roleOf(of, layer)}", deployment.run(of, layer)) ==
-              Ending.Exited(Main.Exit.Ok)
-          }
-        if (!Iterator.fill(DrainTries)(()).exists(_ => round()))
+        def round(): Option[Ending] =
+          Seq(Layer.Bronze, Layer.Silver).iterator
+            .map(layer => invoke(s"drain of ${roleOf(of, layer)}", deployment.run(of, layer)))
+            .find(_ != Ending.Exited(Main.Exit.Ok))
+        if (!untilWell(() => round()))
           problem(
-            s"${of.id} was not drained: in none of $DrainTries rounds did its runs into Bronze " +
-              "and then into Silver both end in 0"
+            s"${of.id} was not drained: its runs into Bronze and then into Silver did not both " +
+              s"end in 0, $UntilWellSaid"
           )
       }
     } catch {
@@ -324,8 +444,67 @@ object DemoLauncher {
   def quarantineCompactionOf(of: Source, layer: Layer): String =
     s"compaction of the quarantine of ${of.id} in ${layer.name}"
 
-  /** How many rounds of a run into Bronze and one into Silver a source is drained in, at most. */
+  /**
+   * How many rounds of a run into Bronze and one into Silver a source is drained in, at most, or
+   * tries a last compaction is made in, where none ends in 2.
+   */
   val DrainTries = 3
+
+  /**
+   * How long the leases and the marks that a process held when it was killed may take to run
+   * out: twice their time to live, which the profile of the demo leaves at its default, and a
+   * minute. A drain or a last compaction that ends in 2 is made again for that long.
+   */
+  val LeasesFree: FiniteDuration = Profile.Leases.Default.ttl * 2 + 1.minute
+
+  /** The pause before a drain or a last compaction that ended in 2 is made again. */
+  val LeasePause: FiniteDuration = 10.seconds
+
+  private val UntilWellSaid =
+    s"in $DrainTries tries that ended otherwise than in 2, or in ${LeasesFree.toMinutes} minutes"
+
+  /**
+   * A process that the plan of the kills was to kill (`KillPlan`), and what came of it.
+   *
+   * @param after how long after its start the plan was to kill it
+   * @param role its role, as the journal has it
+   * @param name its files in the directory of the journal, `NNN-role`
+   * @param launched when it was started, by the clock of this machine
+   * @param killed when it was killed, by the same clock; none, for one that ended first
+   * @param endedFirst the code that it ended in before it was killed, for one that did
+   * @param doing what the last line of its log said when it was killed; none, where it had
+   *   logged nothing yet
+   */
+  final case class Kill(
+      planned: KillPlan.Process,
+      after: FiniteDuration,
+      role: String,
+      name: String,
+      pid: Long,
+      launched: Instant,
+      killed: Option[Instant],
+      endedFirst: Option[Int],
+      doing: Option[String]
+  )
+
+  /** What the loggers of the engine are named from. */
+  private val EngineLogger = "lakehouse."
+
+  /** The most of the message of a line of the log that is said of a process that was killed. */
+  private val MaxSaid = 200
+
+  /** A line of the log, as a person reads what a process was doing: where, what, and of what. */
+  def saidOf(line: CommandProcess.LogLine): String = {
+    val message =
+      if (line.message.length > MaxSaid) line.message.take(MaxSaid) + "…" else line.message
+    val of = Seq(
+      line.context.get("run_id").map(run => s"run $run"),
+      line.context.get("layer"),
+      line.context.get("batch_seq").map(batch => s"batch $batch")
+    ).flatten
+    s"${line.logger.split('.').last}: \"$message\"" +
+      (if (of.isEmpty) "" else of.mkString(" (", ", ", ")"))
+  }
 
   /**
    * How much memory the demo took, as Linux says it (the resident memory of each process): the

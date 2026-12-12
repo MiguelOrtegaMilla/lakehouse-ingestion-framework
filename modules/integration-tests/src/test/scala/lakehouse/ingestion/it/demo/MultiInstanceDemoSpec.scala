@@ -49,9 +49,12 @@ import org.scalatest.matchers.should.Matchers
  * '''Whole''' (`DemoTest`, `scripts/demo-engine.sh`), deliveries keep coming, of new records and,
  * between them, small ones that change records of earlier ones (`changingOf`), and each role
  * runs until the demo has shown all it is to show (`askedOf`), as the control plane says it
- * while it runs, or until its time is up. A demo with nothing wrong that did not show it all is
- * inconclusive, and the test is cancelled, not failed. Its report, with what each process wrote,
- * is in `target/demo/<run>/` (`DemoReport`).
+ * while it runs, or until its time is up. Meanwhile a process of any role is killed with -9 now
+ * and then, and started again at once, as the seed has it (`killsOf`): the same seed leaves the
+ * same deliveries and kills the same processes as long after their start. A demo with nothing
+ * wrong that did not show it all is inconclusive, and the test is cancelled, not failed. Its
+ * report, with whom it killed, when and what each was doing, and what each process wrote, is in
+ * `target/demo/<run>/` (`DemoReport`).
  *
  * How much memory the processes took is said as well, with the least that the machine had.
  */
@@ -241,6 +244,7 @@ final class MultiInstanceDemoSpec
       DemoHome.resolve(s"${Stamp.format(started)}-seed-$seed")
     )
     val demo = newDemo()
+    val kills = killsOf(seed)
     val launcher = new DemoLauncher(
       demo,
       Files.createDirectories(home.resolve("processes")),
@@ -251,7 +255,8 @@ final class MultiInstanceDemoSpec
       Setting(
         "seed",
         seed.toString,
-        s"of the deliveries, `$SeedVariable`; what the processes do at one time is not of it"
+        s"of the deliveries and of the kills, `$SeedVariable`: the same seed leaves the same " +
+          "deliveries and kills the same processes; what the processes do at one time is not of it"
       ),
       Setting("time", s"$cap minutes at most", s"until it has shown all, `$MinutesVariable`"),
       Setting("heap of each process", Heap),
@@ -262,7 +267,13 @@ final class MultiInstanceDemoSpec
           s"${Compacting.leaseHold.toMinutes} minutes",
         "as a deployment has them: nothing is set to make a compaction lose, or pause the sources"
       ),
-      Setting("retries of a run", "1 minute", "longer than two writers of one table meet for")
+      Setting("retries of a run", "1 minute", "longer than two writers of one table meet for"),
+      Setting(
+        "kills",
+        s"one in ${kills.oneIn} processes of each role, with -9, ${kills.from.toSeconds} to " +
+          s"${kills.to.toSeconds} s after it was started; each started again at once",
+        "as a machine or a scheduler kills a job, at any point of it"
+      )
     )
     val load = Seq(
       Setting(
@@ -309,7 +320,13 @@ final class MultiInstanceDemoSpec
         )
 
       val memory = new MemorySampler().start()
-      launcher.start(deliveries, every = Every, rounds = None, quarantines = true)
+      launcher.start(
+        deliveries,
+        every = Every,
+        rounds = None,
+        quarantines = true,
+        kills = Some(kills)
+      )
       launched = true
       val deadline = cap.minutes.fromNow
       var seen = soFar()
@@ -343,7 +360,9 @@ final class MultiInstanceDemoSpec
         wrong,
         facts,
         took,
-        demo.sources.map(of => of.id.value -> launcher.deliveries(of).size)
+        demo.sources.map(of => of.id.value -> launcher.deliveries(of).size),
+        Some(kills),
+        launcher.kills
       )
       val report = DemoReport.write(home, ran)
       info(s"the report: $report")
@@ -465,6 +484,15 @@ object MultiInstanceDemoSpec {
   val changingSaid: String =
     "each delivery of an even number, of the records of the delivery nine before it (of the " +
       "first, for the first five), which are in Silver by then"
+
+  /**
+   * The processes that the demo whole kills, of its seed: one in five of each role, as many of
+   * a source as of the compactor, from the start of its JVM to well into a run, and later than
+   * many end. A process that is killed holds its leases until their time to live is past, and its
+   * source skips its runs meanwhile: more often would keep the sources from meeting.
+   */
+  def killsOf(seed: Long): KillPlan =
+    KillPlan(seed, oneIn = 5, from = 3.seconds, to = 60.seconds)
 
   /** How often what the demo has shown so far is read of the control plane. */
   val Poll: FiniteDuration = 15.seconds

@@ -601,6 +601,10 @@ object MultiInstanceVerifier {
       }
     }
 
+  /** The runs that a process of the demo made, as the control plane has them, by their start. */
+  def madeBy(facts: Facts, invocation: Invocation): Seq[Run] =
+    facts.runs.filter(run => invocationOf(facts, run).contains(invocation)).sortBy(_.started)
+
   /** The code of a process whose last run is `run` (discovery §14.1); none, for one running. */
   private def codeOf(run: Run): Option[Int] = run.status match {
     case RunStatus.Succeeded => Some(Main.Exit.Ok)
