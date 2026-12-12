@@ -57,7 +57,7 @@ final class WriterLeases private[control] (
 
   private var marked = Vector.empty[LeaseKey]
   private var held = Vector.empty[Held]
-  private var gone = Option.empty[LeaseKey]
+  private var gone = Option.empty[Lost]
 
   /**
    * Sets the marks that are not set, as far as the first lease that another compaction keeps a
@@ -126,7 +126,7 @@ final class WriterLeases private[control] (
       .getOrElse(lostItsOwn())
 
   /** The lease, or the mark, that a renewal found to be no longer the run's, if one did. */
-  def lost: Option[LeaseKey] = synchronized(gone)
+  def lost: Option[Lost] = synchronized(gone)
 
   /**
    * Gives up every lease of a writer that the run holds and takes away every mark that it set,
@@ -170,11 +170,13 @@ final class WriterLeases private[control] (
   private[control] def renew(connection: Connection): Boolean = synchronized {
     val notRenewed = held
       .find(one => !Leases.renew(connection, one.key, start.id, one.epoch, timing.ttl))
-      .map(_.key)
+      .map(one => Lost(one.key, ofAMark = false))
       .orElse(
-        marked.find(key => !Leases.renewMark(connection, key, start.id, epoch, timing.ttl))
+        marked
+          .find(key => !Leases.renewMark(connection, key, start.id, epoch, timing.ttl))
+          .map(Lost(_, ofAMark = true))
       )
-    notRenewed.foreach(key => gone = Some(key))
+    notRenewed.foreach(one => gone = Some(one))
     notRenewed.isEmpty
   }
 }
@@ -189,6 +191,15 @@ object WriterLeases {
    * @param tookOver the run that held it and let it expire, which the taking ended as abandoned
    */
   final case class Held(key: LeaseKey, epoch: Epoch, tookOver: Option[RunId])
+
+  /**
+   * What a renewal found to be no longer the run's.
+   *
+   * @param ofAMark whether it is a mark that the run waited with, which ran out before it was
+   *   renewed: nobody holds anything of the run then. Otherwise it is a lease that it held,
+   *   which another run took once it had run out
+   */
+  final case class Lost(key: LeaseKey, ofAMark: Boolean)
 
   /** A lease that the compaction does not hold yet, and why. */
   sealed trait Waiting {

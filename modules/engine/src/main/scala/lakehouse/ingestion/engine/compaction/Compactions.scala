@@ -259,9 +259,10 @@ final class Compactions(
             // Before anything else: whatever it is wrapped in, it says that the lease is lost.
             case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
               fenced(leased, Failures.outOfTurn(refused).get, attempt)
-            case gone: LeaseLostException => stopped(leased, gone.loss, attempt)
+            case gone: LeaseLostException => stopped(leased, gone.loss, attempt, None)
             // Whatever it is, it is of a run that is over: a job that was stopped, most often.
-            case NonFatal(_) if leased.lost.nonEmpty => stopped(leased, leased.lost.get, attempt)
+            case NonFatal(failure) if leased.lost.nonEmpty =>
+              stopped(leased, leased.lost.get, attempt, Some(failure))
             // The transaction that ends the run gave no answer, and it could not learn within its
             // budget whether it was committed (ADR-0022 §6).
             case failure @ Failures.Known(classed)
@@ -380,7 +381,7 @@ final class Compactions(
     def spent: Boolean = failed
 
     /** The lease of a writer that the run held, or waited for, and lost, if it lost one. */
-    def lostOfAWriter: Option[LeaseKey] = writers.flatMap(_.lost)
+    def lostOfAWriter: Option[WriterLeases.Lost] = writers.flatMap(_.lost)
 
     /**
      * How the run tried, said by one that ends with no commit: none, if it tried nothing. One
@@ -890,21 +891,51 @@ final class Compactions(
   private def ending(failure: FailureClass, message: String, attempt: Attempt): RunEnd =
     RunEnd.Failed(failure, message, attempt.counts, compaction = attempt.tried)
 
-  /** Ends a run that lost its lease: running again later may do what it did not. */
-  private def stopped(leased: LeasedRun, loss: LeaseLoss, attempt: Attempt): Outcome =
-    attempt.lostOfAWriter match {
-      case Some(writer) =>
-        letGo(leased, attempt, loss.reason)
-        lostTo(leased.start, writer, loss.reason)
-      case None =>
-        loss match {
-          case LeaseLoss.TakenOver => leased.close()
-          case _: LeaseLoss.NotRenewed =>
-            try leased.finish(ending(FailureClass.Transient, loss.reason, attempt)): Unit
-            catch { case NonFatal(_) => () }
-        }
-        lostTo(leased.start, leased.start.leaseKey, loss.reason)
+  /**
+   * Ends a run that lost a lease: running again later may do what it did not. Its row says
+   * which lease, and why, as what its command says does: the lease of its table, or that of a
+   * writer, which a run of that source took once it had run out, or which the run waited for
+   * with a mark that ran out before it was renewed, and that nobody holds for it.
+   *
+   * @param failedWith what the run failed with as it lost the lease, if anything: the error of
+   *   a job that was stopped, most often, and any other is one to look into
+   */
+  private def stopped(
+      leased: LeasedRun,
+      loss: LeaseLoss,
+      attempt: Attempt,
+      failedWith: Option[Throwable]
+  ): Outcome = {
+    val start = leased.start
+    failedWith.foreach { failure =>
+      log.error(
+        s"the run ${start.id} failed after it lost a lease (${loss.reason}), and ends as a run " +
+          "that lost its lease. What it failed with follows: the error of a job of Spark that " +
+          "was stopped is expected, and any other is to be looked into",
+        failure
+      )
     }
+    val message = attempt.lostOfAWriter match {
+      case Some(WriterLeases.Lost(writer, true)) =>
+        lost(
+          start,
+          writer,
+          "its mark on it ran out before it was renewed, and nothing waits for it"
+        )
+      case Some(WriterLeases.Lost(writer, false)) => lost(start, writer, loss.reason)
+      case None => lost(start, start.leaseKey, loss.reason)
+    }
+    (attempt.lostOfAWriter, loss) match {
+      // The lease of its table is still its own: given up, with its run ended.
+      case (Some(_), _) => letGo(leased, attempt, message)
+      case (None, LeaseLoss.TakenOver) => leased.close()
+      case (None, _: LeaseLoss.NotRenewed) =>
+        try leased.finish(ending(FailureClass.Transient, message, attempt)): Unit
+        catch { case NonFatal(_) => () }
+    }
+    log.error(message)
+    Outcome.Failed(start.id, FailureClass.Transient, message)
+  }
 
   /**
    * A compaction whose commit was refused for an epoch: a lease that it held is another's.
@@ -920,11 +951,11 @@ final class Compactions(
   ): Outcome = {
     val start = leased.start
     val ofItsTable = refused.epoch.key == start.leaseKey.value
-    if (ofItsTable) leased.close() else letGo(leased, attempt, refused.getMessage)
     val message = s"the run ${start.id} lost the lease of ${refused.epoch.key}: " +
       s"${refused.getMessage}. Nothing of it was committed, and " +
       (if (ofItsTable) "the compaction that holds the lease goes on with the table"
        else "the run of the source that holds the lease goes on with its batch")
+    if (ofItsTable) leased.close() else letGo(leased, attempt, message)
     log.error(message)
     Outcome.Failed(start.id, FailureClass.Transient, message)
   }
@@ -933,6 +964,8 @@ final class Compactions(
    * Gives up the lease of the table of a compaction that lost that of a writer, and ends its
    * run if the control plane still has it running: the run that took the lease of the writer
    * ended it, as abandoned, where that lease had run out.
+   *
+   * @param reason what its row says of it: which lease it lost, and why
    */
   private def letGo(leased: LeasedRun, attempt: Attempt, reason: String): Unit =
     try leased.finish(ending(FailureClass.Transient, reason, attempt)): Unit
@@ -945,10 +978,13 @@ final class Compactions(
         )
     }
 
+  /** What is said of a run that lost a lease, by its command and in its row. */
+  private def lost(start: RunStart, lease: LeaseKey, reason: String): String =
+    s"the run ${start.id} lost the lease of $lease: $reason. What it had not committed by then " +
+      "is not compacted, and a compaction that is asked for again does it"
+
   private def lostTo(start: RunStart, lease: LeaseKey, reason: String): Outcome = {
-    val message = s"the run ${start.id} lost the lease of $lease: $reason. " +
-      "What it had not committed by then is not compacted, and a compaction that is asked for " +
-      "again does it"
+    val message = lost(start, lease, reason)
     log.error(message)
     Outcome.Failed(start.id, FailureClass.Transient, message)
   }

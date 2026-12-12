@@ -940,7 +940,7 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     val deadline = System.nanoTime() + 5.seconds.toNanos
     while (compaction.lost.isEmpty && System.nanoTime() < deadline) Thread.sleep(20)
     compaction.lost shouldBe Some(LeaseLoss.TakenOver)
-    writers.lost shouldBe Some(silverOf(taken))
+    writers.lost shouldBe Some(WriterLeases.Lost(silverOf(taken), ofAMark = false))
     a[LeaseLostException] should be thrownBy compaction.verify()
 
     // What it still holds it gives up: the other writer, and its table, though its run is
