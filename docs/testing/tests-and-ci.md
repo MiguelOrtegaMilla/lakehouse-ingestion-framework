@@ -73,6 +73,8 @@ The commands killed with `-9` at every point have a workflow of their own ([`kil
 
 The stress runs have a workflow of their own ([`stress.yml`](../../.github/workflows/stress.yml)), on demand and every Monday, and not on pull requests: they take more than an hour and are evidence under load, not a gate. It runs `scripts/stress-logstore.sh` with the natural race at eight writers and 500 commits each, shows what each run's verifier found in the job summary, and keeps every report as an artifact. A change to the LogStore is run through it by hand, on its branch, before it is merged.
 
+The demo of several processes of the engine has a workflow of its own ([`demo-engine.yml`](../../.github/workflows/demo-engine.yml)), on demand and every Thursday, and not on pull requests: it is evidence of what the processes make of each other as they run, and not a gate. It runs `scripts/demo-engine.sh`, puts the report of the run in the job summary, and keeps the report, a line for each process and for each run, what each process wrote and the commits of both tables as an artifact. A run that is incorrect fails the job; one that is inconclusive leaves it green, with a warning. `ci.yml` runs the demo at its least on every build, in the ninth part.
+
 Each job of tests ends with the time of each of its suites (`scripts/suite_times.py`, from the JUnit reports of sbt), as a table in the summary of the job and as a notice on it, which the API of the checks gives with no token: the lists of the parts are made again from them when the parts drift apart. A part of the integration tests has a budget, 20 minutes of suites (`--budget`), and its job a warning when its suites took more: a part that takes the 30 minutes of its job is cut, and ends as cancelled, as a build that a push replaces does, so that a part that grows is said before it gets there. It is a warning and no failure, since the runner that a job gets decides a part of its time.
 
 Every job that runs sbt is set up by one local action ([`setup-build`](../../.github/actions/setup-build/action.yml)): the JDK, sbt, and the cache of what sbt downloads. The cache is found by the hash of the build definition, or failing that by the newest there is, so a change to the build downloads what it changed and not everything again. The job of the checks saves it, as it resolves and compiles the whole build and is the one that fetches scalafmt; the others read it, so what another job needs is something the build itself has: the plugin that resolves the dependency graph is one of the build's plugins for that reason.
@@ -85,6 +87,20 @@ The workflow token is read-only; only the submission job may write, to the depen
 scripts/check-pins.sh
 sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # needs Docker
 ```
+
+## The demo of several processes
+
+Two sources of files, one of CSV and one of JSON, write one table of Bronze and one of Silver between them, and a third process compacts both tables and the quarantines of Bronze: each the command line in processes of its own, as a scheduler starts them, again and again while deliveries keep coming, with nothing that makes one meet another at any moment (discovery §17, P11.9). The load is many deliveries of new records and, between them, small ones that change records of an earlier delivery; the profile has the defaults of the compaction. The demo runs until it has shown the runs of both sources at one time on each table and a compaction of each that committed while a writer of it ran, or until its time is up, and is then held to its verifier (`MultiInstanceVerifier`: the log of each table against the registry and the control plane, what each compaction said, the rows on each side of its commit, and what each process logged against its runs), the ledger of each source, and what the generator says each table is to have.
+
+Its verdict is the first line of its report: **correct**; **incorrect**, where anything is wrong, whatever it showed; or **inconclusive**, where nothing is wrong but it did not show all in its time. A compaction under the leases of its writers, and a run skipped for one, are said and not asked: they come of how the processes meet. Beside each thing, the report names the test that shows it at a moment that the test chooses (`FanInSpec`, `SilverFanInSpec`, `CompactionSpec`, `CompactionUnderLeasesSpec`): the demo shows what is real, and the tests the edge cases.
+
+```bash
+scripts/demo-engine.sh   # runs `sbt demoEngine` and lists the reports written: up to half an hour and more, ~4 GB of free memory, Docker
+DEMO_MINUTES=60 DEMO_SEED=7 scripts/demo-engine.sh   # an hour at most, and the deliveries of a seed; what the processes do at one time is not of it
+sbt "integration-tests/testOnly *MultiInstanceDemoSpec"   # the demo at its least, as CI runs it: a delivery of each source and a round of each process, a few minutes
+```
+
+Each run keeps its `report.md`, `invocations.tsv`, `runs.tsv`, what each process wrote (`processes/`) and the commits of both tables (`tables/`) in `target/demo/<run>/`.
 
 ## Stress runs
 
