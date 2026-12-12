@@ -1,15 +1,19 @@
 package lakehouse.ingestion.it.ingestion
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.duration._
 
 import io.delta.exceptions.ConcurrentAppendException
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.FaultPoint
-import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores}
+import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
+import lakehouse.ingestion.it.support.{CapturedLogs, CoordinationSchema, CoordinationStores}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -209,5 +213,38 @@ final class RetriesSpec
     counts.retries shouldBe None
     rowsOf(orders).map(_._1) shouldBe Seq("1")
     assertLedger(orders)
+  }
+
+  test("a run is told once of a table that asks to be compacted, however often it tries") {
+    // ADR-0033 §4, found in review (P11.10 c): it was told once by each writer, and a run that
+    // is tried again makes one more for the same table.
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${bronze(orders).uri}` " +
+          "SET TBLPROPERTIES ('delta.autoOptimize.autoCompact' = 'true')"
+      )
+      .collect(): Unit
+    drop(orders, "b.csv", "id\n2\n")
+    // The write fails once, for a reason that passes, once it has looked at its table: the run
+    // is tried again, and writes its batch with another writer.
+    val writes = new AtomicInteger
+    val failingOnce = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def afterShape(batch: PlannedBatch): Unit =
+        if (writes.incrementAndGet() == 1)
+          throw RunFailedException.transient("a failure of the write that passes")
+    }
+
+    val (done, logged) = CapturedLogs.under("lakehouse.ingestion", Level.WARN) {
+      ingested(launch(orders, service(failingOnce)))
+    }
+
+    writes.get shouldBe 2
+    retriesOf(done) shouldBe Some(1)
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2")
+    logged.map(_.message).filter(_.contains("asks to be compacted")) should have size 1
   }
 }

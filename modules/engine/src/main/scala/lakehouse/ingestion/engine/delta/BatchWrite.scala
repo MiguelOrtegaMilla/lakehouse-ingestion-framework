@@ -325,17 +325,15 @@ final class BatchWrite(
   private def has(table: TableLocation, batch: BatchId): Boolean =
     tables.lastVersion(table, batch.app).exists(_ >= batch.seq.value)
 
-  // The tables that the run was told of, which ask to be compacted after a write.
-  private val toldOf = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-
   /**
    * Says that a table that the run writes to asks Delta to compact it after each write, and
    * that the run does not (ADR-0033 §4): once for each table of the run, whatever it writes to
-   * it and however often it tries, in the log of the run and to whoever started it
-   * (`TableWarnings`), who is the one to take the property away or to run the command.
+   * it and however often it tries, which the run keeps count of and no writer does
+   * (`TableWarnings.firstOf`), in the log of the run and to whoever started it, who is the one
+   * to take the property away or to run the command.
    */
   private def notCompacted(table: TableLocation, batch: Batch): Unit =
-    if (toldOf.add(table.uri)) {
+    if (warnings.firstOf(table.uri)) {
       val asks = s"the table at ${table.uri} asks to be compacted after each write to it " +
         s"(${TableShape.AutoCompactProperty}), and the engine does not"
       val instead = "Delta would compact the table at almost every run, in the time of its " +
