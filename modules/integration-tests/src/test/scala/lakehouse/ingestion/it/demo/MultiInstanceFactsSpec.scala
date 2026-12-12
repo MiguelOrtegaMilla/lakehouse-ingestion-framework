@@ -1,11 +1,16 @@
 package lakehouse.ingestion.it.demo
 
+import java.net.URI
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Paths}
+
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control.{Layer, Quarantine, RunStatus}
 import lakehouse.ingestion.it.compaction.CompactionSuite
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier._
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -19,12 +24,14 @@ import org.scalatest.matchers.should.Matchers
  */
 final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with CompactionSuite {
 
-  /** The rules of what each process said and the code it ended in, which nothing here is. */
+  /** The rules of what each process logged and the code it ended in, which nothing here is. */
   private val OfTheProcesses: Set[Rule] = Set(
     Rule.RunOfNoInvocation,
-    Rule.MadeNotSaid,
-    Rule.SaidNotMade,
-    Rule.SaidNotAsEnded,
+    Rule.UnreadableLogLine,
+    Rule.MadeNotLogged,
+    Rule.LoggedNotMade,
+    Rule.LoggedNotAsItsRun,
+    Rule.ChainNotStopped,
     Rule.ExitNotOfItsLastRun,
     Rule.ExitNotAdmitted
   )
@@ -105,10 +112,10 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     facts.kept.map(k => k.table -> k.version) should contain theSameElementsAs
       Seq(b -> compactedBronze.version, s -> compactedSilver)
     facts.kept.foreach { kept =>
-      kept.after shouldBe kept.before
-      kept.before should not be empty
+      kept.rows.value.after shouldBe kept.rows.value.before
+      kept.rows.value.before should not be empty
     }
-    facts.kept.find(_.table == s).map(_.before.values.sum) shouldBe Some(3L)
+    facts.kept.find(_.table == s).map(_.rows.value.before.values.sum) shouldBe Some(3L)
 
     // One run after another, in one JVM: no two sources at once, and a compaction under leases.
     MultiInstanceVerifier.notShown(
@@ -161,5 +168,52 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     )
     facts.tables.find(_.name == name).map(_.commits.drop(2).map(_.operation)) shouldBe
       Some(Seq(Some("WRITE"), Some("OPTIMIZE")))
+  }
+
+  test(
+    "what the reader cannot read is said with why: the rows of a version whose file is gone, " +
+      "and a commit file that is half written"
+  ) {
+    val orders = fileSource()
+    toBronze(orders, "f1.csv", "id,name\n1,a\n")
+    toBronze(orders, "f2.csv", "id,name\n2,b\n", later)
+    val table = bronze(orders)
+    val name = orders.targets.bronze.table.value
+    val compaction = compacted(compact(orders, Layer.Bronze)).run
+    val directory = Paths.get(URI.create(table.uri))
+    val version = factsOf(orders).tables.flatMap(_.commits).find(_.run.contains(compaction)).value
+
+    // A file that the version before the compaction reads, and the compaction wrote again: gone,
+    // as a VACUUM with less retention than the table's leaves it.
+    val gone = DeltaLog
+      .forTable(spark, table.uri)
+      .getSnapshotAt(version.version - 1)
+      .allFiles
+      .collect()
+      .head
+      .path
+    Files.delete(directory.resolve(gone))
+    DeltaLog.clearCache()
+    val notRead = broken(factsOf(orders))
+    notRead.map(_.rule) shouldBe Seq(Rule.RowsNotCompared)
+    notRead.head.message should include(
+      s"version ${version.version} of $name is of a compaction, and its rows were not compared " +
+        s"with those of the version before it: Delta could not read version ${version.version - 1}: "
+    )
+    notRead.head.message should include(gone)
+
+    // The commit of the compaction, cut short in the middle of a line, as a disk that filled up
+    // leaves a file: it is no commit, and the compaction says a commit that the log has not.
+    val file = directory.resolve(f"_delta_log/${version.version}%020d.json")
+    val text = new String(Files.readAllBytes(file), UTF_8)
+    Files.write(file, text.take(text.length / 2).getBytes(UTF_8))
+    DeltaLog.clearCache()
+    val torn = broken(factsOf(orders))
+    torn.map(_.rule).toSet shouldBe
+      Set(Rule.UnreadableCommit, Rule.CompactionNotAsSaid, Rule.ViewNotAsTheLog)
+    torn.find(_.rule == Rule.UnreadableCommit).value.message should startWith(
+      s"the file of version ${version.version} of $name is no commit: its line "
+    )
+    torn.find(_.rule == Rule.UnreadableCommit).value.message should include("is no JSON: ")
   }
 }

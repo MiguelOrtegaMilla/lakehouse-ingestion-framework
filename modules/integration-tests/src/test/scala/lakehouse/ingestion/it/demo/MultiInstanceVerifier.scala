@@ -7,6 +7,7 @@ import scala.concurrent.duration._
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{FailureClass, Layer, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.engine.control.StoredJson
 
 /**
  * Holds the demo of several processes of the engine (discovery §17, P11.9) to what they did,
@@ -30,14 +31,27 @@ import lakehouse.ingestion.core.control.{FailureClass, Layer, RunId, RunKind, Ru
  *    that the log has of it, or none where the log has none.
  *  - '''A compaction keeps the rows''': its table has the same rows on each side of its commit,
  *    as many times each.
- *  - '''What each process said''' is what the control plane has: the runs that a process said
- *    are those whose instance it is, each ended as the process said, and the process ended in
- *    the code of its last run, which is one that the demo expects (`Admitted`). Every run of
- *    the control plane is of a process of the demo, and none is still running.
+ *  - '''What each process logged''' is what the control plane has: the runs whose lines a
+ *    process logged are those whose instance it is, and each line of a run says the source, the
+ *    layer and the batch that the run has; a run of a chain comes after runs that ended in 0
+ *    alone, since a chain stops at any other; and the process ended in the code of its last run,
+ *    which is one that the demo expects (`Admitted`). Every run of the control plane is of a
+ *    process of the demo, and none is still running.
+ *
+ * What a process logged is read of the fields of its log that say what a line is of (`run_id`,
+ * `source_id`, `layer`, `batch_seq`; discovery §15, P11.6), and not of what its command prints
+ * for whoever runs it, whose words are for a person and may change. How a run ended is what the
+ * control plane says, and the code of its process says it for the last run of each: no field of
+ * the log says it.
  *
  * A process killed with -9 is held to what the verifier of the stress runs holds a killed writer
- * to (P2b): what it had in flight may have been done or not. Here that is its last run, which it
- * may not have said; and whatever that run did is the ledger's to hold, and the log's.
+ * to (P2b): what it had in flight may have been done or not. Here that is its last run, of which
+ * it may have logged nothing, and the last line of its error output, which it may have left
+ * half written; whatever that run did is the ledger's to hold, and the log's.
+ *
+ * Where the reader of the facts could not read something, it says why, and so does the rule that
+ * it leaves broken: a commit file that is no commit, a table that Delta could not read to publish
+ * what a writer left, the rows of a version that it could not read.
  *
  * What the demo is to have shown is asked apart from what is wrong (`shown`): a demo in which
  * two sources never wrote a table at one time, or no compaction committed while a writer of its
@@ -83,6 +97,9 @@ object MultiInstanceVerifier {
    * @param entries every entry of the registry for the table
    * @param writers the sequences whose data, quarantine or staging the table is, by the
    *   configuration
+   * @param unreadable why each commit file that does not read as a commit does not
+   * @param notPublished why Delta could not read the table, where it could not: a reader of the
+   *   table publishes a commit that a writer took and did not, and this one could not
    */
   final case class Table(
       name: String,
@@ -91,7 +108,9 @@ object MultiInstanceVerifier {
       registeredAt: Option[Long],
       entries: Seq[Entry],
       writers: Set[Writer],
-      taint: Option[String] = None
+      taint: Option[String] = None,
+      unreadable: Map[Long, String] = Map.empty,
+      notPublished: Option[String] = None
   )
 
   /** What the view of the compactions says of the commit of one (`observability.compactions`). */
@@ -130,6 +149,7 @@ object MultiInstanceVerifier {
    * @param compaction what it compacted, for a run of the kind `compact`
    * @param skippedFor the run that held the lease that it asked for, or the compaction that
    *   waited for it, for one that was skipped
+   * @param batch the batch that it planned or recovered, for one that has one
    */
   final case class Run(
       id: RunId,
@@ -143,20 +163,18 @@ object MultiInstanceVerifier {
       failure: Option[FailureClass] = None,
       compaction: Option[Compaction] = None,
       skippedFor: Option[RunId] = None,
-      writeConflicts: Int = 0
+      writeConflicts: Int = 0,
+      batch: Option[Long] = None
   )
+
+  /** The rows of a table at two versions: each row as a text, and how many times it has it. */
+  final case class Rows(before: Map[String, Long], after: Map[String, Long])
 
   /**
    * The rows of a table on each side of the commit of a compaction, at `version - 1` and at
-   * `version`: each row as a text, with every column of it, and how many times the table has
-   * it.
+   * `version`, with every column of each; or why they could not be read.
    */
-  final case class Kept(
-      table: String,
-      version: Long,
-      before: Map[String, Long],
-      after: Map[String, Long]
-  )
+  final case class Kept(table: String, version: Long, rows: Either[String, Rows])
 
   /** How a process of the demo ended. */
   sealed trait Ending
@@ -173,7 +191,8 @@ object MultiInstanceVerifier {
    *   compactions of a table
    * @param launched when the process was started, by the clock of this machine
    * @param ended when it was seen to have ended, by the same clock
-   * @param lines what it wrote, on either of its outputs
+   * @param errors its error output, line by line: the lines of its log, each an object of JSON,
+   *   among what its command printed there for whoever runs it, which starts with no brace
    */
   final case class Invocation(
       role: String,
@@ -182,7 +201,7 @@ object MultiInstanceVerifier {
       launched: Instant,
       ended: Instant,
       ending: Ending,
-      lines: Seq[String]
+      errors: Seq[String]
   )
 
   /**
@@ -223,9 +242,11 @@ object MultiInstanceVerifier {
     case object RowsChangedByCompaction extends Rule("RowsChangedByCompaction")
     case object RowsNotCompared extends Rule("RowsNotCompared")
     case object RunOfNoInvocation extends Rule("RunOfNoInvocation")
-    case object MadeNotSaid extends Rule("MadeNotSaid")
-    case object SaidNotMade extends Rule("SaidNotMade")
-    case object SaidNotAsEnded extends Rule("SaidNotAsEnded")
+    case object UnreadableLogLine extends Rule("UnreadableLogLine")
+    case object MadeNotLogged extends Rule("MadeNotLogged")
+    case object LoggedNotMade extends Rule("LoggedNotMade")
+    case object LoggedNotAsItsRun extends Rule("LoggedNotAsItsRun")
+    case object ChainNotStopped extends Rule("ChainNotStopped")
     case object ExitNotOfItsLastRun extends Rule("ExitNotOfItsLastRun")
     case object ExitNotAdmitted extends Rule("ExitNotAdmitted")
     case object StillRunning extends Rule("StillRunning")
@@ -274,6 +295,8 @@ object MultiInstanceVerifier {
     val inLog = table.versions.toSet
     val readable = table.commits.map(_.version).toSet
     val missing = table.versions.maxOption.toSeq.flatMap(last => (0L to last).filterNot(inLog))
+    // What an entry left by a writer is waiting for, where no reader could publish it.
+    val unpublished = table.notPublished.fold("")(why => s": Delta could not read $name, $why")
 
     val registration = table.registeredAt match {
       case None =>
@@ -299,7 +322,11 @@ object MultiInstanceVerifier {
       )
       .toSeq ++
       table.versions.sorted.filterNot(readable).map { version =>
-        Violation(Rule.UnreadableCommit, s"the file of version $version of $name is no commit")
+        Violation(
+          Rule.UnreadableCommit,
+          s"the file of version $version of $name is no commit: " +
+            table.unreadable.getOrElse(version, "the reader of the facts did not read it")
+        )
       } ++
       table.taint.map(why => Violation(Rule.TaintedTable, s"the registry refuses $name: $why")) ++
       registration ++
@@ -308,14 +335,15 @@ object MultiInstanceVerifier {
           Some(
             Violation(
               Rule.UnfinishedEntry,
-              s"the entry of version ${entry.version} of $name is not complete"
+              s"the entry of version ${entry.version} of $name is not complete$unpublished"
             )
           )
         else
           Option.when(!inLog(entry.version))(
             Violation(
               Rule.EntryWithoutCommit,
-              s"version ${entry.version} of $name has a complete entry, and no commit file"
+              s"version ${entry.version} of $name has a complete entry, and no commit file" +
+                unpublished
             )
           )
       }
@@ -445,29 +473,38 @@ object MultiInstanceVerifier {
 
   private def rows(facts: Facts): Seq[Violation] = {
     val compactions = facts.runs.filter(_.kind == RunKind.Compact).map(_.id).toSet
-    val compared = facts.kept.map(kept => kept.table -> kept.version).toSet
-    val notCompared = for {
+    val kept = facts.kept.map(kept => (kept.table, kept.version) -> kept.rows).toMap
+    def notCompared(table: String, version: Long, why: String) =
+      Violation(
+        Rule.RowsNotCompared,
+        s"version $version of $table is of a compaction, and its rows were not compared with " +
+          s"those of the version before it: $why"
+      )
+    val unread = for {
       table <- facts.tables.sortBy(_.name)
       commit <- table.commits.sortBy(_.version)
-      if commit.run.exists(compactions) && !compared((table.name, commit.version))
-    } yield Violation(
-      Rule.RowsNotCompared,
-      s"version ${commit.version} of ${table.name} is of a compaction, and its rows were not " +
-        "compared with those of the version before it"
-    )
-    notCompared ++ facts.kept.sortBy(kept => (kept.table, kept.version)).flatMap { kept =>
-      val lost = difference(kept.before, kept.after)
-      val made = difference(kept.after, kept.before)
-      Option.when(lost.nonEmpty || made.nonEmpty)(
-        Violation(
-          Rule.RowsChangedByCompaction,
-          s"the compaction at version ${kept.version} of ${kept.table} changed its rows: " +
-            s"${lost.values.sum} of version ${kept.version - 1} are not at ${kept.version}, " +
-            s"and ${made.values.sum} at ${kept.version} were not at ${kept.version - 1}" +
-            lost.keys.minOption.fold("")(row => s"; one that is gone: $row") +
-            made.keys.minOption.fold("")(row => s"; one that is new: $row")
+      if commit.run.exists(compactions)
+      why <- kept.get((table.name, commit.version)) match {
+        case None => Some("the reader of the facts did not read them")
+        case Some(Left(why)) => Some(why)
+        case Some(Right(_)) => None
+      }
+    } yield notCompared(table.name, commit.version, why)
+    unread ++ facts.kept.sortBy(kept => (kept.table, kept.version)).flatMap { kept =>
+      kept.rows.toOption.flatMap { rows =>
+        val lost = difference(rows.before, rows.after)
+        val made = difference(rows.after, rows.before)
+        Option.when(lost.nonEmpty || made.nonEmpty)(
+          Violation(
+            Rule.RowsChangedByCompaction,
+            s"the compaction at version ${kept.version} of ${kept.table} changed its rows: " +
+              s"${lost.values.sum} of version ${kept.version - 1} are not at ${kept.version}, " +
+              s"and ${made.values.sum} at ${kept.version} were not at ${kept.version - 1}" +
+              lost.keys.minOption.fold("")(row => s"; one that is gone: $row") +
+              made.keys.minOption.fold("")(row => s"; one that is new: $row")
+          )
         )
-      )
+      }
     }
   }
 
@@ -479,51 +516,65 @@ object MultiInstanceVerifier {
     }
 
   // -----------------------------------------------------------------------------------------------
-  // What each process said, and the code it ended in
+  // What each process logged, and the code it ended in
   // -----------------------------------------------------------------------------------------------
 
-  /** How a line of a process says that one of its runs ended. */
-  sealed private trait Said
+  /**
+   * A line of the log of a process that is of a run: what its fields say it is of, as the log
+   * writes them, each a text (`log-layout.json` of the command line).
+   */
+  final private case class Logged(
+      run: RunId,
+      source: Option[String],
+      layer: Option[String],
+      batch: Option[String]
+  )
 
-  private object Said {
-    case object Ended extends Said
-    case object Skipped extends Said
-    final case class Failed(failure: Option[String]) extends Said
-  }
+  /** The fields of a line of the log that say what it is of (discovery §15, P11.6). */
+  private val RunField = "run_id"
+  private val SourceField = "source_id"
+  private val LayerField = "layer"
+  private val BatchField = "batch_seq"
 
-  // A line of a command that is of a run starts with the run, after "error: " or "warning: "
-  // where it says so: what the command did, said once a run has ended. A line of the log is an
-  // object of JSON, and never starts so.
-  private val OfARun =
-    """^(?:(error|warning): )?[Tt]he run ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) (.*)$""".r
-  private val SkippedLine = """^(?:of \S+ )?was skipped: .*""".r
-  private val FailedLine = """^(?:of \S+ )?failed \(([a-z]+)\):.*""".r
-
-  /** The runs that the lines of a process say, each with how it ended, in the order said. */
-  private def saidBy(invocation: Invocation): Seq[(RunId, Said)] = {
-    val lines = invocation.lines.flatMap {
-      case OfARun(prefix, id, rest) =>
-        RunId.parse(id).toOption.map { run =>
-          val said =
-            if (prefix == "error") rest match {
-              case FailedLine(failure) => Said.Failed(Some(failure))
-              case _ => Said.Failed(None)
-            }
-            else
-              rest match {
-                case SkippedLine() => Said.Skipped
-                case _ => Said.Ended
-              }
-          run -> said
-        }
-      case _ => None
+  /**
+   * The lines of the log of a process that are of a run, in the order it wrote them, and those
+   * that start as a line of its log and cannot be read as one, each by its number and why. What
+   * its command printed for whoever runs it starts with no brace, and is no line of its log; a
+   * line of its log with no run is of the command, or of a thread of Spark's own.
+   */
+  private def loggedBy(invocation: Invocation): (Seq[Logged], Seq[(Int, String)]) = {
+    val lines = invocation.errors.zipWithIndex.filter(_._1.startsWith("{"))
+    // The last line of a process killed with -9 may be half written.
+    val cut = invocation.ending match {
+      case Ending.Killed => invocation.errors.indices.lastOption
+      case _: Ending.Exited => None
     }
-    // A run may be said by several lines, as one that skipped files is: an error among them is
-    // how it ended.
-    lines.map(_._1).distinct.map { run =>
-      val all = lines.collect { case (`run`, said) => said }
-      run -> all.collectFirst { case failed: Said.Failed => failed }.getOrElse(all.last)
+    val read = lines.map { case (line, at) =>
+      at -> StoredJson.parse(line).flatMap { json =>
+        def text(field: String): Either[String, Option[String]] =
+          json.hcursor.downField(field).focus match {
+            case None => Right(None)
+            case Some(value) =>
+              value.asString.map(Some(_)).toRight(s"its field $field is no text: ${value.noSpaces}")
+          }
+        for {
+          run <- text(RunField)
+          source <- text(SourceField)
+          layer <- text(LayerField)
+          batch <- text(BatchField)
+          logged <- run.fold[Either[String, Option[Logged]]](Right(None)) { id =>
+            RunId
+              .parse(id)
+              .left
+              .map(why => s"its field $RunField is no run: $why")
+              .map(run => Some(Logged(run, source, layer, batch)))
+          }
+        } yield logged
+      }
     }
+    val logged = read.collect { case (_, Right(Some(line))) => line }
+    val unreadable = read.collect { case (at, Left(why)) if !cut.contains(at) => (at + 1) -> why }
+    (logged, unreadable)
   }
 
   /** The pid and the start of the JVM that an instance is of (`InstanceId`). */
@@ -567,29 +618,24 @@ object MultiInstanceVerifier {
     case RunStatus.Running => None
   }
 
-  private def asEnded(said: Said, run: Run): Boolean = (said, run.status) match {
-    case (Said.Ended, RunStatus.Succeeded) => true
-    case (Said.Skipped, RunStatus.SkippedLocked) => true
-    case (Said.Failed(failure), RunStatus.Failed) =>
-      failure.forall(name => run.failure.exists(_.name == name))
-    // A run that lost its lease says that it failed, as a transient failure, and the run that
-    // took the lease from it marked it ABANDONED.
-    case (Said.Failed(failure), RunStatus.Abandoned) =>
-      failure.forall(_ == FailureClass.Transient.name)
-    case _ => false
-  }
-
-  private def describe(said: Said): String = said match {
-    case Said.Ended => "ended well"
-    case Said.Skipped => "was skipped"
-    case Said.Failed(failure) => s"failed${failure.fold("")(f => s" ($f)")}"
-  }
-
   private def ended(run: Run): String =
     run.status.name + run.failure.fold("")(failure => s" ($failure)")
 
+  /** What a line of a run says otherwise than the control plane has the run; none, if nothing. */
+  private def otherwise(line: Logged, run: Run): Seq[String] =
+    Seq(
+      Option.when(!line.source.contains(run.source.value))(s"the source ${valueOf(line.source)}"),
+      Option.when(!line.layer.contains(run.layer.name))(s"the layer ${valueOf(line.layer)}"),
+      line.batch
+        .filterNot(batch => run.batch.map(_.toString).contains(batch))
+        .map(batch => s"the batch $batch")
+    ).flatten
+
+  private def valueOf(field: Option[String]): String = field.getOrElse("none")
+
   private def invocations(facts: Facts): Seq[Violation] = {
     val owner = facts.runs.map(run => run.id -> invocationOf(facts, run)).toMap
+    val byId = facts.runs.map(run => run.id -> run).toMap
     val nobody = facts.runs.sortBy(_.started).collect {
       case run if owner(run.id).isEmpty =>
         Violation(
@@ -601,31 +647,61 @@ object MultiInstanceVerifier {
     nobody ++ facts.invocations.sortBy(_.launched).flatMap { invocation =>
       val name = s"the process ${invocation.pid} (${invocation.role})"
       val made = facts.runs.filter(run => owner(run.id).contains(invocation)).sortBy(_.started)
-      val said = saidBy(invocation)
-      val saidRuns = said.map(_._1).toSet
+      val (logged, unreadable) = loggedBy(invocation)
+      val loggedRuns = logged.map(_.run).distinct
       val madeRuns = made.map(run => run.id -> run).toMap
 
-      val notMade = said.collect {
-        case (run, _) if !madeRuns.contains(run) =>
-          Violation(Rule.SaidNotMade, s"$name said the run $run, which is not one of its runs")
+      val unread = unreadable.map { case (number, why) =>
+        Violation(
+          Rule.UnreadableLogLine,
+          s"$name wrote line $number of its error output as a line of its log, and it cannot " +
+            s"be read as one: $why"
+        )
       }
-      // A process killed with -9 may not have said the run that it had in flight: its last.
+      val notMade = loggedRuns.collect {
+        case run if !madeRuns.contains(run) =>
+          val whose = byId.get(run).fold("the control plane has no row of it") { other =>
+            s"it is of the instance ${other.instance}"
+          }
+          Violation(
+            Rule.LoggedNotMade,
+            s"$name logged lines of the run $run, which is not one of its runs: $whose"
+          )
+      }
+      // A process killed with -9 may have logged nothing of the run that it had in flight: its
+      // last.
       val owed = invocation.ending match {
         case Ending.Killed => made.dropRight(1)
         case _: Ending.Exited => made
       }
-      val notSaid = owed.collect {
-        case run if !saidRuns(run.id) =>
+      val notLogged = owed.collect {
+        case run if !loggedRuns.contains(run.id) =>
           Violation(
-            Rule.MadeNotSaid,
-            s"$name made the run ${run.id}, ${of(run)}, and did not say it"
+            Rule.MadeNotLogged,
+            s"$name made the run ${run.id}, ${of(run)}, and logged no line of it"
           )
       }
-      val notAsEnded = said.collect {
-        case (id, how) if madeRuns.get(id).exists(run => !asEnded(how, run)) =>
+      val notAsItsRun = loggedRuns.flatMap { id =>
+        madeRuns.get(id).toSeq.flatMap { run =>
+          val differ = logged.filter(_.run == id).flatMap(otherwise(_, run)).distinct
+          Option.when(differ.nonEmpty)(
+            Violation(
+              Rule.LoggedNotAsItsRun,
+              s"$name logged lines of the run $id with ${differ.mkString(", ")}, and the " +
+                s"control plane has it ${of(run)}" +
+                run.batch.fold(", with no batch")(batch => s", with the batch $batch")
+            )
+          )
+        }
+      }
+      // The runs of an invocation are a chain, which goes on after a run that ended in 0 alone
+      // (`Chain`): every run but the last of a process ended so.
+      val notStopped = made.zip(made.drop(1)).collect {
+        case (before, after) if !codeOf(before).contains(Main.Exit.Ok) =>
           Violation(
-            Rule.SaidNotAsEnded,
-            s"$name said that the run $id ${describe(how)}, and it is ${ended(madeRuns(id))}"
+            Rule.ChainNotStopped,
+            s"$name made the run ${after.id} after the run ${before.id}, which is " +
+              s"${ended(before)}: a chain of runs stops at a run that does not end in 0"
           )
       }
       val exit = invocation.ending match {
@@ -649,7 +725,7 @@ object MultiInstanceVerifier {
             )
           )
       }
-      notMade ++ notSaid ++ notAsEnded ++ exit
+      unread ++ notMade ++ notLogged ++ notAsItsRun ++ notStopped ++ exit
     }
   }
 
