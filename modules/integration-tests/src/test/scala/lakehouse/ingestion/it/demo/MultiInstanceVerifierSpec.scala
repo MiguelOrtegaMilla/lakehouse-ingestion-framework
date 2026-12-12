@@ -6,6 +6,7 @@ import io.circe.Json
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{FailureClass, Layer, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.engine.control.StoredJson
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier._
 import org.scalatest.EitherValues
 import org.scalatest.funsuite.AnyFunSuite
@@ -210,6 +211,40 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       )
       .noSpaces
 
+  /**
+   * The line that ends the log of a run, as `RunEnded` writes it: how it ended, with the status
+   * of its row as it learned it, and the class of its failure.
+   */
+  private def ending(
+      run: RunId,
+      source: SourceId,
+      layer: Layer,
+      batch: Option[Long] = None,
+      outcome: String = "success",
+      status: Option[String] = Some("SUCCEEDED"),
+      failure: Option[String] = None
+  ): String =
+    StoredJson
+      .parse(logged(run, source, layer, batch, s"the run $run ended: $outcome"))
+      .value
+      .deepMerge(
+        Json.obj(
+          Seq("event" -> Json.obj("outcome" -> Json.fromString(outcome))) ++
+            status.map("run_status" -> Json.fromString(_)) ++
+            failure.map("error_class" -> Json.fromString(_)): _*
+        )
+      )
+      .noSpaces
+
+  /** `facts` with the line that ends the log of `run`, in the process `pid`, for its own. */
+  private def ofEnding(facts: Facts, pid: Long, run: RunId)(said: String): Facts =
+    ofProcess(facts, pid)(i =>
+      i.copy(errors = i.errors.map(line => if (endsTheLogOf(line, run)) said else line))
+    )
+
+  private def endsTheLogOf(line: String, run: RunId): Boolean =
+    line.contains(s""""run_id":"$run"""") && line.contains(""""event":""")
+
   /** A line of the log of the command, before it knows its run. */
   private def ofTheCommand(source: SourceId): String =
     Json
@@ -234,7 +269,9 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       // What the command prints for whoever runs it is not a line of its log.
       s"warning: The run $a1 of demo.shop read a file of no bytes.",
       logged(a1, Shop, Layer.Bronze, Some(1), "the batch is committed"),
+      ending(a1, Shop, Layer.Bronze, Some(1)),
       logged(a2, Shop, Layer.Bronze),
+      ending(a2, Shop, Layer.Bronze),
       // A line that Spark logs on a thread of its own is of no run.
       """{"log":{"level":"WARN"},"message":"Lost task 0.0 in stage 3.0"}"""
     ),
@@ -245,26 +282,53 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       12,
       ok,
       logged(b1, Web, Layer.Bronze),
-      logged(b1, Web, Layer.Bronze, Some(1))
+      logged(b1, Web, Layer.Bronze, Some(1)),
+      ending(b1, Web, Layer.Bronze, Some(1))
     ),
-    invocation("compactions of bronze", 103, 5, 14, ok, logged(c1, Shop, Layer.Bronze)),
+    invocation(
+      "compactions of bronze",
+      103,
+      5,
+      14,
+      ok,
+      logged(c1, Shop, Layer.Bronze),
+      ending(c1, Shop, Layer.Bronze)
+    ),
     invocation(
       "demo.shop into silver",
       104,
       20,
       30,
       ok,
-      logged(a3, Shop, Layer.Silver, Some(1))
+      logged(a3, Shop, Layer.Silver, Some(1)),
+      ending(a3, Shop, Layer.Silver, Some(1))
     ),
-    invocation("demo.web into silver", 105, 22, 32, ok, logged(b2, Web, Layer.Silver, Some(1))),
-    invocation("compactions of silver", 106, 25, 40, ok, logged(c2, Web, Layer.Silver)),
+    invocation(
+      "demo.web into silver",
+      105,
+      22,
+      32,
+      ok,
+      logged(b2, Web, Layer.Silver, Some(1)),
+      ending(b2, Web, Layer.Silver, Some(1))
+    ),
+    invocation(
+      "compactions of silver",
+      106,
+      25,
+      40,
+      ok,
+      logged(c2, Web, Layer.Silver),
+      ending(c2, Web, Layer.Silver)
+    ),
     invocation(
       "demo.web into silver",
       107,
       35,
       35,
       Ending.Exited(Main.Exit.SkippedLocked),
-      logged(b3, Web, Layer.Silver, message = "the run is skipped")
+      logged(b3, Web, Layer.Silver, message = "the run is skipped"),
+      ending(b3, Web, Layer.Silver, outcome = "unknown", status = Some("SKIPPED_LOCKED"))
     ),
     // Killed with -9 while it compacted, with a line of its log half written.
     invocation(
@@ -276,7 +340,15 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       logged(c3, Shop, Layer.Silver),
       logged(c3, Shop, Layer.Silver).take(40)
     ),
-    invocation("compactions of silver", 109, 61, 62, ok, logged(c4, Shop, Layer.Silver)),
+    invocation(
+      "compactions of silver",
+      109,
+      61,
+      62,
+      ok,
+      logged(c4, Shop, Layer.Silver),
+      ending(c4, Shop, Layer.Silver)
+    ),
     invocation(
       "demo.shop into silver",
       110,
@@ -284,6 +356,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       50,
       Ending.Exited(Main.Exit.Transient),
       logged(d1, Shop, Layer.Silver, Some(2)),
+      ending(d1, Shop, Layer.Silver, Some(2), "failure", Some("FAILED"), Some("transient")),
       s"error: The run $d1 of demo.shop failed (transient): the retries are spent."
     )
   )
@@ -570,10 +643,21 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   }
 
   test("a chain of runs that went on after a run that did not end in 0") {
-    val failed =
-      ofRun(clean, a1)(_.copy(status = RunStatus.Failed, failure = Some(FailureClass.Conflict)))
+    val failed = ofEnding(
+      ofRun(clean, a1)(_.copy(status = RunStatus.Failed, failure = Some(FailureClass.Conflict))),
+      101,
+      a1
+    )(ending(a1, Shop, Layer.Bronze, Some(1), "failure", Some("FAILED"), Some("conflict")))
     rules(failed) shouldBe Set(Rule.ChainNotStopped)
     MultiInstanceVerifier.check(failed).head.message should include(
+      s"made the run $a2 after the run $a1, which is said to end failure, FAILED (conflict)"
+    )
+    // With no line that ends it, by what its row says.
+    val unsaid =
+      ofProcess(failed, 101)(i => i.copy(errors = i.errors.filterNot(endsTheLogOf(_, a1))))
+    MultiInstanceVerifier.check(unsaid).map(_.rule) shouldBe
+      Seq(Rule.EndNotLogged, Rule.ChainNotStopped)
+    MultiInstanceVerifier.check(unsaid).last.message should include(
       s"made the run $a2 after the run $a1, which is FAILED (conflict)"
     )
   }
@@ -585,7 +669,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     rules(withLine("""{"run_id":"a run"}""")) shouldBe Set(Rule.UnreadableLogLine)
     rules(withLine(s"""{"run_id":"$a3","batch_seq":1}""")) shouldBe Set(Rule.UnreadableLogLine)
     MultiInstanceVerifier.check(withLine("""{"run_id":"a run"}""")).head.message should include(
-      "line 2 of its error output"
+      "line 3 of its error output"
     )
 
     // Half written, and not the last line of a process that was killed.
@@ -595,7 +679,94 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
 
   test("a run that lost its lease, which the run that took it abandoned, ends its process in 3") {
     val lost = ofRun(clean, d1)(_.copy(status = RunStatus.Abandoned, failure = None))
-    rules(lost) shouldBe empty
+    // It learned that its row was ended so, or it learned nothing of it.
+    rules(
+      ofEnding(lost, 110, d1)(
+        ending(d1, Shop, Layer.Silver, Some(2), "failure", Some("ABANDONED"), Some("transient"))
+      )
+    ) shouldBe empty
+    rules(
+      ofEnding(lost, 110, d1)(
+        ending(d1, Shop, Layer.Silver, Some(2), "failure", None, Some("transient"))
+      )
+    ) shouldBe empty
+    // And not that it recorded its failure.
+    rules(lost) shouldBe Set(Rule.EndedNotAsLogged)
+  }
+
+  test("the log of a run ends with one line, as a killed process's last run may not") {
+    val unended =
+      ofProcess(clean, 101)(i => i.copy(errors = i.errors.filterNot(endsTheLogOf(_, a2))))
+    // Its code is then what its row says, which is the code of its process.
+    MultiInstanceVerifier.check(unended).map(_.toString) shouldBe Seq(
+      s"EndNotLogged: the process 101 (demo.shop into bronze) logged lines of the run $a2, a run " +
+        "of demo.shop into bronze, and not the line that ends it"
+    )
+
+    val twice = ofProcess(clean, 102)(i =>
+      i.copy(errors = i.errors :+ ending(b1, Web, Layer.Bronze, Some(1)))
+    )
+    rules(twice) shouldBe Set(Rule.EndLoggedTwice)
+  }
+
+  test("the line that ends a run says what its row has") {
+    // A run that ended well, said to have failed, and the other way round.
+    val said =
+      ofRun(clean, b2)(_.copy(status = RunStatus.Failed, failure = Some(FailureClass.Transient)))
+    rules(said) shouldBe Set(Rule.EndedNotAsLogged)
+    MultiInstanceVerifier.check(said).head.message should include(
+      s"logged how the run $b2 ended: it says success, SUCCEEDED, and the control plane has it " +
+        "FAILED (transient)"
+    )
+    rules(
+      ofEnding(clean, 110, d1)(
+        ending(d1, Shop, Layer.Silver, Some(2), "success", Some("SUCCEEDED"))
+      )
+    ) shouldBe Set(Rule.EndedNotAsLogged, Rule.ExitNotOfItsLastRun)
+    // Another class, which is another code for its process too.
+    rules(
+      ofEnding(clean, 110, d1)(
+        ending(d1, Shop, Layer.Silver, Some(2), "failure", Some("FAILED"), Some("permanent"))
+      )
+    ) shouldBe Set(Rule.EndedNotAsLogged, Rule.ExitNotOfItsLastRun)
+    // A failure that did not learn its row: recorded with its class, or abandoned.
+    val untold = ending(d1, Shop, Layer.Silver, Some(2), "failure", None, Some("transient"))
+    rules(ofEnding(clean, 110, d1)(untold)) shouldBe empty
+    rules(
+      ofRun(ofEnding(clean, 110, d1)(untold), d1)(
+        _.copy(status = RunStatus.Succeeded, failure = None)
+      )
+    ) shouldBe
+      Set(Rule.EndedNotAsLogged)
+    // A skip that is said otherwise.
+    rules(
+      ofEnding(clean, 107, b3)(
+        ending(b3, Web, Layer.Silver, outcome = "unknown", status = Some("SUCCEEDED"))
+      )
+    ) shouldBe Set(Rule.EndedNotAsLogged, Rule.ExitNotOfItsLastRun)
+  }
+
+  test("a run that does not know whether it ended well ends its process in 3, whatever its row") {
+    // Its commit of the end was made with its answer lost, or not made: the row says which.
+    val unknown = ofEnding(clean, 110, d1)(
+      ending(d1, Shop, Layer.Silver, Some(2), "unknown", None, Some("transient"))
+    )
+    rules(ofRun(unknown, d1)(_.copy(status = RunStatus.Succeeded, failure = None))) shouldBe empty
+    rules(ofRun(unknown, d1)(_.copy(status = RunStatus.Abandoned, failure = None))) shouldBe empty
+    // It was not ending as failed.
+    rules(unknown) shouldBe Set(Rule.EndedNotAsLogged)
+  }
+
+  test("a line that says how a run ended in fields that are not those of the line that ends it") {
+    def withLine(line: String) = ofProcess(clean, 104)(i => i.copy(errors = i.errors :+ line))
+    val ofA3 = logged(a3, Shop, Layer.Silver, Some(1))
+    def adding(fields: (String, Json)*): String =
+      StoredJson.parse(ofA3).value.deepMerge(Json.obj(fields: _*)).noSpaces
+
+    rules(withLine(adding("run_status" -> Json.fromString("SUCCEEDED")))) shouldBe
+      Set(Rule.UnreadableLogLine)
+    rules(withLine(adding("event" -> Json.obj("outcome" -> Json.fromString("skipped"))))) shouldBe
+      Set(Rule.UnreadableLogLine)
   }
 
   test("a process that ended in another code than its last run") {
@@ -607,7 +778,9 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
 
   test("a process that ended in a code that no process of the demo is to end in") {
     val permanent = ofProcess(
-      ofRun(clean, d1)(_.copy(failure = Some(FailureClass.Permanent))),
+      ofEnding(ofRun(clean, d1)(_.copy(failure = Some(FailureClass.Permanent))), 110, d1)(
+        ending(d1, Shop, Layer.Silver, Some(2), "failure", Some("FAILED"), Some("permanent"))
+      ),
       110
     )(_.copy(ending = Ending.Exited(Main.Exit.Permanent)))
     rules(permanent) shouldBe Set(Rule.ExitNotAdmitted)
@@ -621,7 +794,15 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   test("a pid that two processes had, one after the other, is told apart by when each started") {
     val f1, f2 = RunId.generate()
     def chain(id: RunId, from: Int) =
-      invocation("demo.shop into bronze", 120, from, from + 10, ok, logged(id, Shop, Layer.Bronze))
+      invocation(
+        "demo.shop into bronze",
+        120,
+        from,
+        from + 10,
+        ok,
+        logged(id, Shop, Layer.Bronze),
+        ending(id, Shop, Layer.Bronze)
+      )
     val reused = clean.copy(
       runs = runs ++ Seq(
         run(f1, Shop, Layer.Bronze, 120, 100, 110),
