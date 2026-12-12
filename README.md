@@ -254,8 +254,9 @@ Under sbt the file is the records alone only when the command ends in 0: with an
 | Faults in one JVM | A run that dies, a lease that is taken over and a source that changes, at each point of the engine and inside its commits, for every kind of batch, into Bronze and into Silver, and for a batch of Silver that stages its rows | `sbt "integration-tests/testOnly *FaultMatrixSpec"` | Docker: about forty minutes |
 | Faults for real | The command killed with `kill -9` at a point, and run again; a backfill and the regular load in two processes; two sources into one table of Silver in two processes | `sbt "integration-tests/testOnly *KilledRunSpec *KilledSilverRunSpec *BackfillBesideRunSpec *SilverFanInSpec"` | Docker |
 | Stress | Several writer processes on one table, killed and cut off from PostgreSQL, checked by a verifier that reads the log by itself | `sbt stress` | Docker: minutes, and memory |
+| Demo of several processes | Two sources and a compactor, each the command in processes of its own, on tables of Bronze and of Silver that they share, until they have shown how they meet; held to a verifier, the ledger and the generator | `scripts/demo-engine.sh` | Docker: up to half an hour, and memory |
 
-CI runs all but the stress runs on every pull request, with the formatting, the dependency rules between modules, a rule that fails on code that only tests reach, and a review of the dependencies. [Every suite, what CI does, and the results of the stress runs](docs/testing/tests-and-ci.md).
+CI runs all but the stress runs and the demo whole on every pull request, with the formatting, the dependency rules between modules, a rule that fails on code that only tests reach, and a review of the dependencies. [Every suite, what CI does, the demo of several processes, and the results of the stress runs](docs/testing/tests-and-ci.md).
 
 ```bash
 sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # what CI runs: needs Docker
