@@ -33,16 +33,20 @@ import lakehouse.ingestion.engine.control.StoredJson
  *    as many times each.
  *  - '''What each process logged''' is what the control plane has: the runs whose lines a
  *    process logged are those whose instance it is, and each line of a run says the source, the
- *    layer and the batch that the run has; a run of a chain comes after runs that ended in 0
+ *    layer and the batch that the run has; the log of each run ends with one line that says how
+ *    it ended, which says what its row has; a run of a chain comes after runs that ended in 0
  *    alone, since a chain stops at any other; and the process ended in the code of its last run,
  *    which is one that the demo expects (`Admitted`). Every run of the control plane is of a
  *    process of the demo, and none is still running.
  *
  * What a process logged is read of the fields of its log that say what a line is of (`run_id`,
- * `source_id`, `layer`, `batch_seq`; discovery §15, P11.6), and not of what its command prints
- * for whoever runs it, whose words are for a person and may change. How a run ended is what the
- * control plane says, and the code of its process says it for the last run of each: no field of
- * the log says it.
+ * `source_id`, `layer`, `batch_seq`; discovery §15, P11.6), and of those of the line that ends
+ * the log of a run (`event.outcome`, `run_status`, `error_class`; P11.10, `RunEnded`), and not
+ * of what its command prints for whoever runs it, whose words are for a person and may change.
+ * The code of a run, for the chain and for the code of its process, is the one that the line
+ * that ends it says (§14.1), and the one that its row says where it has none. A run that did not
+ * learn how its row ended says none, and its row may have ended in either way that it could:
+ * the line says what the process knew, and the row what happened.
  *
  * A process killed with -9 is held to what the verifier of the stress runs holds a killed writer
  * to (P2b): what it had in flight may have been done or not. Here that is its last run, of which
@@ -246,6 +250,9 @@ object MultiInstanceVerifier {
     case object MadeNotLogged extends Rule("MadeNotLogged")
     case object LoggedNotMade extends Rule("LoggedNotMade")
     case object LoggedNotAsItsRun extends Rule("LoggedNotAsItsRun")
+    case object EndNotLogged extends Rule("EndNotLogged")
+    case object EndLoggedTwice extends Rule("EndLoggedTwice")
+    case object EndedNotAsLogged extends Rule("EndedNotAsLogged")
     case object ChainNotStopped extends Rule("ChainNotStopped")
     case object ExitNotOfItsLastRun extends Rule("ExitNotOfItsLastRun")
     case object ExitNotAdmitted extends Rule("ExitNotAdmitted")
@@ -527,14 +534,31 @@ object MultiInstanceVerifier {
       run: RunId,
       source: Option[String],
       layer: Option[String],
-      batch: Option[String]
+      batch: Option[String],
+      ended: Option[Ended] = None
   )
+
+  /**
+   * What the line that ends the log of a run says of how it ended (`RunEnded`): `event.outcome`
+   * of ECS, the status of the row of the run as the run learned it, and the class of its failure.
+   */
+  final private case class Ended(outcome: String, status: Option[String], failure: Option[String]) {
+    override def toString: String =
+      outcome + status.fold(", with no status of its row")(status => s", $status") +
+        failure.fold("")(failure => s" ($failure)")
+  }
 
   /** The fields of a line of the log that say what it is of (discovery §15, P11.6). */
   private val RunField = "run_id"
   private val SourceField = "source_id"
   private val LayerField = "layer"
   private val BatchField = "batch_seq"
+
+  /** The fields of the line that ends the log of a run (P11.10, `RunEnded`). */
+  private val OutcomeField = "event.outcome"
+  private val StatusField = "run_status"
+  private val ErrorClassField = "error_class"
+  private val Outcomes = Set("success", "failure", "unknown")
 
   /**
    * The lines of the log of a process that are of a run, in the order it wrote them, and those
@@ -552,7 +576,8 @@ object MultiInstanceVerifier {
     val read = lines.map { case (line, at) =>
       at -> StoredJson.parse(line).flatMap { json =>
         def text(field: String): Either[String, Option[String]] =
-          json.hcursor.downField(field).focus match {
+          // `event.outcome` is the field `outcome` of the object `event`, as ECS has it.
+          field.split('.').foldLeft[io.circe.ACursor](json.hcursor)(_.downField(_)).focus match {
             case None => Right(None)
             case Some(value) =>
               value.asString.map(Some(_)).toRight(s"its field $field is no text: ${value.noSpaces}")
@@ -562,12 +587,21 @@ object MultiInstanceVerifier {
           source <- text(SourceField)
           layer <- text(LayerField)
           batch <- text(BatchField)
+          outcome <- text(OutcomeField)
+          status <- text(StatusField)
+          failure <- text(ErrorClassField)
+          ended <- (outcome, status, failure) match {
+            case (None, None, None) => Right(None)
+            case (Some(said), _, _) if Outcomes(said) => Right(Some(Ended(said, status, failure)))
+            case (Some(said), _, _) => Left(s"its field $OutcomeField is $said, no outcome of ECS")
+            case _ => Left(s"it says how a run ended, and has no field $OutcomeField")
+          }
           logged <- run.fold[Either[String, Option[Logged]]](Right(None)) { id =>
             RunId
               .parse(id)
               .left
               .map(why => s"its field $RunField is no run: $why")
-              .map(run => Some(Logged(run, source, layer, batch)))
+              .map(run => Some(Logged(run, source, layer, batch, ended)))
           }
         } yield logged
       }
@@ -612,14 +646,49 @@ object MultiInstanceVerifier {
     // A run that another marked ABANDONED, having taken its lease, finds that it lost it, and
     // fails as a transient failure.
     case RunStatus.Abandoned => Some(Main.Exit.Transient)
-    case RunStatus.Failed =>
-      run.failure.map {
-        case FailureClass.Transient | FailureClass.Conflict => Main.Exit.Transient
-        case FailureClass.Permanent => Main.Exit.Permanent
-        case FailureClass.Data => Main.Exit.DataThreshold
-        case FailureClass.Internal => Main.Exit.Internal
-      }
+    case RunStatus.Failed => run.failure.map(codeOf)
     case RunStatus.Running => None
+  }
+
+  /** The code of a run that failed with `failure` (§14.1). */
+  private def codeOf(failure: FailureClass): Int = failure match {
+    case FailureClass.Transient | FailureClass.Conflict => Main.Exit.Transient
+    case FailureClass.Permanent => Main.Exit.Permanent
+    case FailureClass.Data => Main.Exit.DataThreshold
+    case FailureClass.Internal => Main.Exit.Internal
+  }
+
+  /** The code of a run as the line that ends its log says how it ended (§14.1). */
+  private def codeOf(said: Ended): Option[Int] = said match {
+    case Ended("success", _, _) => Some(Main.Exit.Ok)
+    case Ended("unknown", Some(status), None) if status == RunStatus.SkippedLocked.name =>
+      Some(Main.Exit.SkippedLocked)
+    case Ended(_, _, Some(failure)) => FailureClass.parse(failure).toOption.map(codeOf)
+    case _ => None
+  }
+
+  /**
+   * Why the line that ends the log of a run says otherwise than its row; none, where it says
+   * what the row has. The line says the status of the row as the run learned it, which the row
+   * keeps; where it says none, the row has ended as the run could have: one that failed, as
+   * `FAILED` with the class of the line, or `ABANDONED` by the run that took its lease; one that
+   * does not know whether it ended as succeeded, as `SUCCEEDED`, or `ABANDONED`.
+   */
+  private def disagreement(said: Ended, run: Run): Option[String] = {
+    val (row, failed) = (run.status.name, run.failure.map(_.name))
+    val (succeeded, skipped) = (RunStatus.Succeeded.name, RunStatus.SkippedLocked.name)
+    val (failedStatus, abandoned) = (RunStatus.Failed.name, RunStatus.Abandoned.name)
+    val agrees = said match {
+      case Ended("success", Some(status), None) => status == succeeded && row == status
+      case Ended("unknown", Some(status), None) => status == skipped && row == status
+      case Ended("unknown", None, Some(_)) => row == succeeded || row == abandoned
+      case Ended("failure", Some(status), Some(failure)) =>
+        row == status && (status == abandoned || status == failedStatus && failed.contains(failure))
+      case Ended("failure", None, Some(failure)) =>
+        row == abandoned || row == failedStatus && failed.contains(failure)
+      case _ => false
+    }
+    Option.when(!agrees)(s"it says $said, and the control plane has it ${ended(run)}")
   }
 
   private def ended(run: Run): String =
@@ -698,14 +767,42 @@ object MultiInstanceVerifier {
           )
         }
       }
+      // How each run ended, as the line that ends its log says it: one line, which says what
+      // its row has. A run that the process logged nothing of is `MadeNotLogged`'s.
+      val ends = logged.flatMap(line => line.ended.map(line.run -> _)).groupMap(_._1)(_._2)
+      val notEnded = owed.collect {
+        case run if loggedRuns.contains(run.id) && !ends.contains(run.id) =>
+          Violation(
+            Rule.EndNotLogged,
+            s"$name logged lines of the run ${run.id}, ${of(run)}, and not the line that ends it"
+          )
+      }
+      val twice = made.collect {
+        case run if ends.get(run.id).exists(_.size > 1) =>
+          Violation(
+            Rule.EndLoggedTwice,
+            s"$name logged ${ends(run.id).size} lines that end the run ${run.id}, ${of(run)}: " +
+              ends(run.id).mkString("; ")
+          )
+      }
+      val notAsLogged = made.flatMap { run =>
+        ends.getOrElse(run.id, Nil).flatMap(disagreement(_, run)).distinct.map { why =>
+          Violation(Rule.EndedNotAsLogged, s"$name logged how the run ${run.id} ended: $why")
+        }
+      }
+      // The code of a run: what the line that ends it says, else what its row says.
+      def codeOfItsRun(run: Run): Option[Int] =
+        ends.get(run.id).flatMap(_.headOption).fold(codeOf(run))(codeOf)
+      def endedOf(run: Run): String =
+        ends.get(run.id).flatMap(_.headOption).fold(ended(run))(said => s"said to end $said")
       // The runs of an invocation are a chain, which goes on after a run that ended in 0 alone
       // (`Chain`): every run but the last of a process ended so.
       val notStopped = made.zip(made.drop(1)).collect {
-        case (before, after) if !codeOf(before).contains(Main.Exit.Ok) =>
+        case (before, after) if !codeOfItsRun(before).contains(Main.Exit.Ok) =>
           Violation(
             Rule.ChainNotStopped,
             s"$name made the run ${after.id} after the run ${before.id}, which is " +
-              s"${ended(before)}: a chain of runs stops at a run that does not end in 0"
+              s"${endedOf(before)}: a chain of runs stops at a run that does not end in 0"
           )
       }
       val exit = invocation.ending match {
@@ -715,10 +812,10 @@ object MultiInstanceVerifier {
             case None =>
               Some(Violation(Rule.ExitNotOfItsLastRun, s"$name made no run, and ended in $code"))
             case Some(last) =>
-              Option.when(!codeOf(last).contains(code))(
+              Option.when(!codeOfItsRun(last).contains(code))(
                 Violation(
                   Rule.ExitNotOfItsLastRun,
-                  s"$name ended in $code, and its last run, ${last.id}, is ${ended(last)}"
+                  s"$name ended in $code, and its last run, ${last.id}, is ${endedOf(last)}"
                 )
               )
           }
@@ -729,7 +826,8 @@ object MultiInstanceVerifier {
             )
           )
       }
-      unread ++ notMade ++ notLogged ++ notAsItsRun ++ notStopped ++ exit
+      unread ++ notMade ++ notLogged ++ notAsItsRun ++ notEnded ++ twice ++ notAsLogged ++
+        notStopped ++ exit
     }
   }
 

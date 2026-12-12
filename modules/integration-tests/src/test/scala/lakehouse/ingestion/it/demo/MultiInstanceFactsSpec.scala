@@ -31,6 +31,9 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     Rule.MadeNotLogged,
     Rule.LoggedNotMade,
     Rule.LoggedNotAsItsRun,
+    Rule.EndNotLogged,
+    Rule.EndLoggedTwice,
+    Rule.EndedNotAsLogged,
     Rule.ChainNotStopped,
     Rule.ExitNotOfItsLastRun,
     Rule.ExitNotAdmitted
