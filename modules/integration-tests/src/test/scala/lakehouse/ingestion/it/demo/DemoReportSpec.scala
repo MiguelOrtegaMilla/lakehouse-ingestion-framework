@@ -68,9 +68,14 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
       At,
       At.plusSeconds(125),
       Seq(Setting("seed", "7", "of the deliveries")),
+      Seq(Setting("deliveries", "one of each source every 20 s")),
       "it had shown all",
       asked,
       Seq(Shown.SkippedForACompaction(S)),
+      Map(
+        asked.head -> "`FanInSpec`",
+        Shown.SkippedForACompaction(S) -> "`CompactionUnderLeasesSpec`"
+      ),
       shown,
       wrong,
       Facts(Nil, runs, Nil, invocations),
@@ -103,12 +108,17 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
     val rows = markdown.linesIterator.filter(_.contains(" | ")).toVector
     rows should not be empty
     all(rows) should (startWith("| ") and endWith(" |"))
-    markdown should include("| Runs of the two sources at one time | `bronze/demo/orders` | 2 |")
+    markdown should include(
+      "| Runs of the two sources at one time | `bronze/demo/orders` | 2 | `FanInSpec` |"
+    )
     markdown should include("| compaction of silver | 1 | 0 | 0 | 0 | 1 | 9 s |")
     markdown should include("| `silver/demo/orders` | 1 | 1 | 1 | 0 |")
     markdown should include("| deliveries left for `demo.shop` | 3 |  |")
+    // What the demo did not show is said with the test that shows it, at a moment it chooses.
     markdown should include(
-      "| A run of a writer skipped for a compaction (2) | `silver/demo/orders` | 0 |"
+      "| A run of a writer skipped for a compaction (2) | `silver/demo/orders` | 0 | " +
+        "`CompactionUnderLeasesSpec` |"
     )
+    markdown should include("## The load\n\n| Setting | Value | Why |")
   }
 }

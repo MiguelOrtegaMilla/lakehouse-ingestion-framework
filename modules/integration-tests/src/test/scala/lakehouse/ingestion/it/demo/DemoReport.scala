@@ -41,9 +41,12 @@ object DemoReport {
    * A demo that ran.
    *
    * @param settings what it was run with, each with why, where it is not a default
+   * @param load the deliveries that it was given
    * @param stopped why it stopped feeding its sources
    * @param asked what it was to show
    * @param said what it says how often it showed, and does not ask
+   * @param covered the test that shows each thing that it was to show or says, at a moment
+   *   that the test chooses
    * @param shown what it showed, once every process ended
    * @param left how many deliveries were left for each source
    */
@@ -51,9 +54,11 @@ object DemoReport {
       started: Instant,
       ended: Instant,
       settings: Seq[Setting],
+      load: Seq[Setting],
       stopped: String,
       asked: Seq[Shown],
       said: Seq[Shown],
+      covered: Map[Shown, String],
       shown: Map[Shown, Int],
       wrong: Seq[Wrong],
       facts: Facts,
@@ -124,9 +129,11 @@ object DemoReport {
           |verifier of the demo, the ledger of each source, and what the generator says each
           |table is to have.""".stripMargin
     def timesOf(all: Seq[Shown]): String =
-      ("| What | Table | Times |" +: "|---|---|---|" +: all.map { shown =>
-        s"| ${what(shown)} | `${shown.table}` | ${ran.shown.getOrElse(shown, 0)} |"
-      }).mkString("\n")
+      ("| What | Table | Times | At a moment that it chooses |" +: "|---|---|---|---|" +:
+        all.map { shown =>
+          s"| ${what(shown)} | `${shown.table}` | ${ran.shown.getOrElse(shown, 0)} | " +
+            s"${ran.covered.getOrElse(shown, "")} |"
+        }).mkString("\n")
     val left = ran.left.map { case (source, n) =>
       Setting(s"deliveries left for `$source`", n.toString)
     }
@@ -141,15 +148,20 @@ object DemoReport {
       verdict,
       about,
       "## What it was to show",
+      "The demo shows what came of its processes as they ran. Each thing is shown besides by a " +
+        "test, at a moment that the test chooses, named beside it: what a run of the demo did " +
+        "not show is that test's.",
       timesOf(ran.asked),
       "## What it showed besides",
-      "Said, and not asked: whether a run asks for a lease in the moments that a compaction " +
-        "holds it is chance.",
+      "Said, and not asked: whether a compaction loses to a writer, and whether a run asks for " +
+        "its lease in the moments that a compaction holds it, is what the processes make of it.",
       timesOf(ran.said),
       "## What is wrong",
       wrong(ran.wrong),
+      "## The load",
+      table(ran.load ++ left),
       "## What it was run with",
-      table(ran.settings ++ left),
+      table(ran.settings),
       "## The processes",
       processes(ran),
       "## The runs",
