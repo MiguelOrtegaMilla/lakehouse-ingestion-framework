@@ -7,7 +7,7 @@ import scala.util.Using
 
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.{Batches, ControlSchema, Runs}
+import lakehouse.ingestion.engine.control.{Batches, ControlSchema, Leases, Runs}
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, ControlPlaneSchema}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.{BeforeAndAfterAll, EitherValues, OptionValues}
@@ -117,6 +117,64 @@ final class ControlSchemaUpgradeSpec
     runs
   }
 
+  /**
+   * What a deployment of version 12 has that V13 has rules for: a run that holds the lease of
+   * its sequence and set records apart by type, a run that was skipped for it, and a batch that
+   * the first committed, with a commit that changed its table.
+   *
+   * @return the lease, the run that holds it, the run that was skipped, and the batch
+   */
+  private def rowsOfVersion12(c: Connection): (LeaseKey, RunId, RunId, BatchId) = {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    val (holder, skipped) = (RunId.generate(), RunId.generate())
+    def run(id: RunId, more: String, values: String): Unit =
+      update(
+        c,
+        s"""INSERT INTO control.ingestion_run
+           |  (run_id, source_id, layer, run_kind, txn_app_id, instance_id, app_version,
+           |   config_hash, $more)
+           |VALUES (?, ?, 'bronze', 'regular', ?, 'host:1:0', '0.1.0', ?, $values)""".stripMargin,
+        id.uuid,
+        source,
+        sequence,
+        Hash
+      ) shouldBe 1: Unit
+    run(
+      holder,
+      "status, lease_epoch, rows_rejected, rejected_by_type",
+      """'RUNNING', 3, 2, '{"unparsed": 2}'::jsonb"""
+    )
+    run(skipped, "status, finished_at", "'SKIPPED_LOCKED', now()")
+    update(
+      c,
+      "INSERT INTO control.source_lease " +
+        "(lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at) " +
+        "VALUES (?, 3, ?, 'host:1:0', now(), now() + interval '2 minutes')",
+      sequence,
+      holder.uuid
+    ) shouldBe 1
+    update(
+      c,
+      """INSERT INTO control.ingestion_batch
+        |  (txn_app_id, batch_seq, source_id, layer, run_kind, plan, planned_by_run, status,
+        |   committed_by_run, committed_at, outputs, table_changes)
+        |VALUES (?, 1, ?, 'bronze', 'regular', '{"from": 0, "to": 10}'::jsonb, ?, 'COMMITTED',
+        |        ?, now(), '[{"table": "bronze/t", "version": 4}]'::jsonb,
+        |        '[{"table": "bronze/t", "version": 3, "change": "change_data"}]'::jsonb)""".stripMargin,
+      sequence,
+      source,
+      holder.uuid,
+      holder.uuid
+    ) shouldBe 1
+    (
+      LeaseKey.parse(sequence).value,
+      holder,
+      skipped,
+      BatchId(TxnAppId.parse(sequence).value, BatchSeq.First)
+    )
+  }
+
   private def newSource(): String = s"test.s${UUID.randomUUID().toString.take(8)}"
 
   test("V3 leaves the batches of version 2 as they were, and each can end as V3 has it") {
@@ -153,12 +211,21 @@ final class ControlSchemaUpgradeSpec
     ControlPlaneSchema.migrateUpTo(pg, "6") shouldBe 4
     val operators = as(Engine)(c => actionsOfVersion6(c, committed))
 
+    // V7 to V12, and what a deployment of version 12 has that V13 has rules for (P11.10 c): a
+    // lease that a run holds, a run that was skipped for it, the records that a run set apart
+    // by type and the commits that changed the table of a batch. With none of them there, V13
+    // asks its rules of no row, and they cannot fail.
+    ControlPlaneSchema.migrateUpTo(pg, "12") shouldBe 6
+    val (heldLease, holder, skippedFor12, itsBatch) = as(Engine)(c => rowsOfVersion12(c))
+
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // And those after V6 on top of them: the engine works on the schema that it was built for.
+    // And what comes after V12 on top of them: the engine works on the schema that it was
+    // built for.
+    val after = ControlSchema.Version - 12
     ran.lines.head shouldBe
-      s"control: version ${ControlSchema.Version}, ${ControlSchema.Version - 6} migrations " +
+      s"control: version ${ControlSchema.Version}, $after migration${if (after == 1) "" else "s"} " +
       s"applied (${pg.jdbcUrl(Database)})"
     as(Engine) { c =>
       ControlSchema.verify(c) shouldBe Right(())
@@ -196,19 +263,25 @@ final class ControlSchemaUpgradeSpec
       ) shouldBe Seq(Seq("0"))
       // V11: a run of before says nothing of what its batch took the place of, of what came late
       // to it, of its records set apart by type, nor of what its plan saw.
+      // But for the run that was written under version 12, which set records apart by type.
       query(
         c,
-        "SELECT count(*)::text FROM control.ingestion_run WHERE rows_superseded IS NOT NULL " +
-          "OR rows_late IS NOT NULL OR rejected_by_type IS NOT NULL OR nothing_planned IS NOT NULL"
+        "SELECT count(*)::text FROM control.ingestion_run WHERE run_id <> ? AND (" +
+          "rows_superseded IS NOT NULL OR rows_late IS NOT NULL " +
+          "OR rejected_by_type IS NOT NULL OR nothing_planned IS NOT NULL)",
+        holder.uuid
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.counts.rowsSuperseded shouldBe None
       // V12: a batch of before says nothing of the commits that changed its table, nor of the
       // version that its table had when it was planned: the run that finishes it looks for them
       // from the first commit of the log.
+      // But for the batch that was written under version 12, with a commit that changed its
+      // table.
       query(
         c,
-        "SELECT count(*)::text FROM control.ingestion_batch " +
-          "WHERE table_changes IS NOT NULL OR planned_at_version IS NOT NULL"
+        "SELECT count(*)::text FROM control.ingestion_batch WHERE txn_app_id <> ? " +
+          "AND (table_changes IS NOT NULL OR planned_at_version IS NOT NULL)",
+        itsBatch.app.value
       ) shouldBe Seq(Seq("0"))
       Batches.find(c, committed).value.tableChanges shouldBe None
       Batches.planned(c, planned.app).value.plannedAtVersion shouldBe None
@@ -230,6 +303,17 @@ final class ControlSchemaUpgradeSpec
         "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +
           "OR waiting_epoch IS NOT NULL OR waiting_until IS NOT NULL OR marked_at IS NOT NULL"
       ) shouldBe Seq(Seq("0"))
+      // What was there under version 12 is as it was, and the engine reads it: the lease is its
+      // holder's, with no mark; the run that was skipped says no run that it was skipped for;
+      // and the two documents that V13 has a rule more for are taken as they were written.
+      val held = Leases.find(c, heldLease).value
+      (held.epoch, held.holder.map(_.run), held.awaited) shouldBe
+        ((3L, Some(holder), None))
+      val skipped = Runs.find(c, skippedFor12).value
+      (skipped.status, skipped.skippedFor) shouldBe ((RunStatus.SkippedLocked, None))
+      Runs.find(c, holder).value.counts.rejectedByType shouldBe
+        Some(Map("unparsed" -> 2L))
+      Batches.find(c, itsBatch).value.tableChanges.value.map(_.version) shouldBe Seq(3L)
       val reprocess = Batches.find(c, BatchId(committed.app, BatchSeq.First.next)).value
       reprocess.kind shouldBe RunKind.Reprocess
       reprocess.reprocessOf shouldBe Some(BatchSeq.First)

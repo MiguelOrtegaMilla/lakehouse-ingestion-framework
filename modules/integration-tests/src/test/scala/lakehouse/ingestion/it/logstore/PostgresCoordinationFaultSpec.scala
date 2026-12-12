@@ -17,7 +17,8 @@ import lakehouse.ingestion.logstore.coordination.{
   RegisterResult,
   Registration,
   TableUri,
-  TakeResult
+  TakeResult,
+  WriterEpoch
 }
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
@@ -129,6 +130,49 @@ final class PostgresCoordinationFaultSpec extends AnyFunSuite with Matchers with
       store.take(mine) shouldBe TakeResult.Taken
       store.take(claim(store, table, 0L)) shouldBe a[TakeResult.TakenBy]
       store.entry(table, 0L).map(_.tempPath) shouldBe Some(mine.tempPath)
+    }
+  }
+
+  test(
+    "a claim under an epoch, held to that of another key, whose reply is lost has taken the " +
+      "version, whatever is announced since"
+  ) {
+    // The path of every commit of the engine, which names an epoch: one transaction of several
+    // statements, and its COMMIT (P11.10 c: the reply was lost on the path of one statement
+    // alone, which no commit of a run takes).
+    Using.resource(storeWith(statementTimeout = 30.seconds, connectTimeout = 30.seconds)) { store =>
+      val table = register(store)
+      val own = WriterEpoch(s"fault.${java.util.UUID.randomUUID()}/compaction", 1L)
+      val other = WriterEpoch(s"fault.${java.util.UUID.randomUUID()}/silver", 1L)
+      store.announce(own) shouldBe 1L
+      store.announce(other) shouldBe 1L
+      val mine = claim(store, table, 0L).copy(epoch = Some(own), alsoHeldTo = Seq(other))
+
+      // Every reply is held back: the entry is on the server only once the transaction of the
+      // claim is committed, long before the answer of its COMMIT could reach the store.
+      val delay = pg.faulty.toxics().latency("slow-replies", ToxicDirection.DOWNSTREAM, 1500)
+      val attempt =
+        try {
+          val call = Future(store.take(mine))
+          eventually(60.seconds.fromNow)(entryOnServer(table, 0L).contains(mine.tempPath))
+          pg.faulty.disable()
+          Try(Await.result(call, 60.seconds))
+        } finally {
+          delay.remove()
+          pg.faulty.enable()
+        }
+      attempt shouldBe a[Failure[_]]
+      attempt.failed.get shouldBe an[IOException]
+
+      // A run takes the other key over meanwhile, and announces it. Repeated, the claim is its
+      // own all the same: the version was taken while every epoch was in force.
+      store.announce(other.copy(epoch = 2L)) shouldBe 2L
+      store.take(mine) shouldBe TakeResult.Taken
+      store.entry(table, 0L).map(_.tempPath) shouldBe Some(mine.tempPath)
+      // And nothing more is taken under what is in force no longer.
+      store.take(
+        claim(store, table, 1L).copy(epoch = Some(own), alsoHeldTo = Seq(other))
+      ) shouldBe TakeResult.OtherEpochNotInForce(other, Some(2L))
     }
   }
 

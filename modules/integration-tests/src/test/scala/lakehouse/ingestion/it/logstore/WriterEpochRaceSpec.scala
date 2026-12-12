@@ -123,8 +123,20 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
       TakeResult.Taken
   }
 
-  test("a claim held to the epoch of another key waits for its announcement, and is refused") {
-    val (table, own, source) = (registered(), newKey(), newKey())
+  /** Two keys, in the order in which a claim that is held to both locks them. */
+  private def twoKeysInOrder(): (String, String) = {
+    val Seq(first, second) = Seq(newKey(), newKey()).sorted: @unchecked
+    (first, second)
+  }
+
+  test(
+    "a claim held to the epoch of another key, its own locked, waits for the announcement " +
+      "of the other and is refused; and an announcement of its own waits for it, and no more"
+  ) {
+    // Its own key first in the order of the keys, by the choice of the test and not by chance
+    // (P11.10 c): the claim has locked the row of its own, and waits at that of the source.
+    val (own, source) = twoKeysInOrder()
+    val table = registered()
     store.announce(WriterEpoch(own, 1L)) shouldBe 1L
     store.announce(WriterEpoch(source, 1L)) shouldBe 1L
     // A compaction under the lease of its table, which holds the lease of a source for its
@@ -134,18 +146,51 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
     // A run of the source that took its lease announces its epoch, and the claim meets it in
     // flight: the epoch of the source that it names may yet be the one in force.
-    val taking = Using.resource(inFlightAnnouncement(WriterEpoch(source, 2L))) { next =>
+    val (taking, ofItsOwn) = Using.resource(inFlightAnnouncement(WriterEpoch(source, 2L))) { next =>
       val taking = Future(store.take(compaction))
       eventually(waitingForLock() == 1)
       taking.isCompleted shouldBe false
       store.entry(table, 0L) shouldBe None
 
+      // An announcement of its own key waits for the claim, which waits for the other: a
+      // chain, and no ring.
+      val ofItsOwn = Future(store.announce(WriterEpoch(own, 2L)))
+      eventually(waitingForLock() == 2)
+      ofItsOwn.isCompleted shouldBe false
+
       next.commit()
-      taking
+      (taking, ofItsOwn)
     }
 
     Await.result(taking, Patience) shouldBe
       TakeResult.OtherEpochNotInForce(WriterEpoch(source, 1L), Some(2L))
+    Await.result(ofItsOwn, Patience) shouldBe 2L
+    store.entry(table, 0L) shouldBe None
+  }
+
+  test("a claim that is refused for the first of its keys locks no key after it") {
+    // The key of the source first in the order: the claim waits at it with nothing locked.
+    val (source, own) = twoKeysInOrder()
+    val table = registered()
+    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    val compaction = claim(store, table, 0L)
+      .copy(epoch = Some(WriterEpoch(own, 1L)), alsoHeldTo = Seq(WriterEpoch(source, 1L)))
+
+    // The row of its own key is held by an announcement in flight for as long as the test
+    // says: a claim that went on to lock it would wait there.
+    Using.resource(inFlightAnnouncement(WriterEpoch(own, 2L))) { ofItsOwn =>
+      val taking = Using.resource(inFlightAnnouncement(WriterEpoch(source, 2L))) { next =>
+        val taking = Future(store.take(compaction))
+        eventually(waitingForLock() == 1)
+        taking.isCompleted shouldBe false
+        next.commit()
+        taking
+      }
+      Await.result(taking, Patience) shouldBe
+        TakeResult.OtherEpochNotInForce(WriterEpoch(source, 1L), Some(2L))
+      ofItsOwn.rollback()
+    }
     store.entry(table, 0L) shouldBe None
   }
 
