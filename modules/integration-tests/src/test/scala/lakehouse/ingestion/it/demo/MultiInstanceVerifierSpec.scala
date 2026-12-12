@@ -834,12 +834,12 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
 
   test("what a demo showed, of each table") {
     MultiInstanceVerifier.shown(clean) shouldBe Map(
-      // a1 and b1, and a2 and b1.
-      Shown.TwoSourcesAtOnce(B) -> 2,
+      // a1 and b1: a2 found nothing new, and wrote nothing.
+      Shown.TwoSourcesAtOnce(B) -> 1,
       Shown.TwoSourcesAtOnce(S) -> 1,
       Shown.CompactedBesideAWriter(B) -> 1,
-      // c2 beside a3 and b2, and c3 beside d1, which failed having run.
-      Shown.CompactedBesideAWriter(S) -> 2,
+      // c2 beside a3 and b2. c3 was killed, and d1, beside it, failed and wrote nothing.
+      Shown.CompactedBesideAWriter(S) -> 1,
       Shown.CompactedUnderLeases(S) -> 1,
       Shown.SkippedForACompaction(S) -> 1
     )
@@ -858,17 +858,55 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   }
 
   test("a compaction that committed nothing, or beside a run that was skipped, showed nothing") {
-    // c4 committed nothing, beside a run of shop into Silver.
-    val writer = run(RunId.generate(), Shop, Layer.Silver, 104, 61, 62)
-    MultiInstanceVerifier.shown(clean.copy(runs = runs :+ writer))(
-      Shown.CompactedBesideAWriter(S)
-    ) shouldBe 2
+    // c4 committed nothing, beside a run of shop into Silver that wrote its batch.
+    val writer = run(RunId.generate(), Shop, Layer.Silver, 104, 61, 62, batch = Some(3))
+    MultiInstanceVerifier.shown(
+      inTable(clean.copy(runs = runs :+ writer), S)(_ :+ write(4, writer.id, "MERGE"))
+    )(Shown.CompactedBesideAWriter(S)) shouldBe 1
 
     // c1 beside nothing but runs that were skipped.
     val skipped = Seq(a1, a2, b1).foldLeft(clean) { (facts, id) =>
       ofRun(facts, id)(_.copy(status = RunStatus.SkippedLocked))
     }
     MultiInstanceVerifier.shown(skipped).keySet should not contain Shown.CompactedBesideAWriter(B)
+  }
+
+  /** `facts`, with the commits of a table changed. */
+  private def inTable(facts: Facts, name: String)(commits: Seq[Commit] => Seq[Commit]): Facts =
+    facts.copy(tables = facts.tables.map { table =>
+      if (table.name == name) table.copy(commits = commits(table.commits)) else table
+    })
+
+  test(
+    "a run that wrote nothing to a table, or that was killed, is no writer of it beside another"
+  ) {
+    // Found in review (P11.10 c): any run that was not skipped was a writer for as long as its
+    // row said, whether it wrote or not, and a run of a process that was killed runs, by its
+    // row, until its lease is taken over.
+    def soFar(facts: Facts) = MultiInstanceVerifier.shownSoFar(
+      facts.tables.map(table => table.name -> table.writers).toMap,
+      facts.runs
+    )
+    // b1 ran beside a1 and c1, and wrote nothing to the table: the log has no commit of it.
+    val wroteNothing = inTable(clean, B)(_.filterNot(_.run.contains(b1)))
+    MultiInstanceVerifier.shown(wroteNothing).keySet should not contain Shown.TwoSourcesAtOnce(B)
+    MultiInstanceVerifier.shown(wroteNothing)(Shown.CompactedBesideAWriter(B)) shouldBe 1
+    // And so far, by the control plane alone: it committed no batch.
+    soFar(ofRun(clean, b1)(_.copy(batch = None))).keySet should not contain
+      Shown.TwoSourcesAtOnce(B)
+
+    // b1 wrote, and its process was killed: its row ends when its lease was taken over, long
+    // after, and says nothing of how long it ran.
+    val killed = ofRun(clean, b1)(_.copy(status = RunStatus.Abandoned, finished = Some(at(140))))
+    MultiInstanceVerifier.shown(killed).keySet should not contain Shown.TwoSourcesAtOnce(B)
+    soFar(killed).keySet should not contain Shown.TwoSourcesAtOnce(B)
+
+    // c3 compacted and was killed: a run that wrote while its row had it running is not beside
+    // its commit, which was made at a moment that its row does not say.
+    val beside = run(RunId.generate(), Web, Layer.Silver, 111, 45, 50, batch = Some(2))
+    val besideC3 = inTable(clean.copy(runs = runs :+ beside), S)(_ :+ write(4, beside.id, "MERGE"))
+    MultiInstanceVerifier.shown(besideC3)(Shown.CompactedBesideAWriter(S)) shouldBe 1
+    soFar(besideC3)(Shown.CompactedBesideAWriter(S)) shouldBe 1
   }
 
   test("a compaction skipped for a compaction is no run of a writer skipped for it") {
@@ -898,12 +936,14 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
 
     // A compaction whose row says no commit has committed nothing so far, and one whose row says
     // a commit has, whatever the log says: the log is read once every process has ended.
+    // c2 was the one beside a writer: c3 was killed, and its row does not say when it committed.
     soFar(ofCompaction(clean, c2)(_.copy(said = None))) shouldBe
-      MultiInstanceVerifier.shown(clean) - Shown.CompactedUnderLeases(S) +
-      (Shown.CompactedBesideAWriter(S) -> 1)
-    val writer = run(RunId.generate(), Shop, Layer.Silver, 104, 61, 62)
+      MultiInstanceVerifier.shown(clean) - Shown.CompactedUnderLeases(S) -
+      Shown.CompactedBesideAWriter(S)
+    // c4, beside a run that committed its batch: its row says a commit that the log has not.
+    val writer = run(RunId.generate(), Shop, Layer.Silver, 104, 61, 62, batch = Some(3))
     val saidByC4 = ofCompaction(clean.copy(runs = runs :+ writer), c4)(_.copy(said = Some(4)))
-    soFar(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 3
-    MultiInstanceVerifier.shown(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 2
+    soFar(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 2
+    MultiInstanceVerifier.shown(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 1
   }
 }

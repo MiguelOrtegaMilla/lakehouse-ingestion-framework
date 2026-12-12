@@ -851,10 +851,10 @@ object MultiInstanceVerifier {
 
   object Shown {
 
-    /** Runs of two sources that write the table, at one time. */
+    /** Runs of two sources that wrote to the table, at one time. */
     final case class TwoSourcesAtOnce(table: String) extends Shown
 
-    /** A compaction of the table that committed while a run of a writer of it ran. */
+    /** A compaction of the table that committed while a run of a writer of it, which wrote, ran. */
     final case class CompactedBesideAWriter(table: String) extends Shown
 
     /** A compaction of the table that committed under the leases of its writers. */
@@ -874,7 +874,12 @@ object MultiInstanceVerifier {
     shownBy(
       facts.tables.map(table => table.name -> table.writers),
       facts.runs,
-      (compaction, table) => commitsOf(facts, table, compaction.id).nonEmpty
+      (compaction, table) => commitsOf(facts, table, compaction.id).nonEmpty,
+      // A run wrote to a table where the log of the table has a commit of it that changes data.
+      (run, table) =>
+        facts.tables.exists { one =>
+          one.name == table && one.commits.exists(c => c.run.contains(run.id) && c.changesData)
+        }
     )
 
   /**
@@ -886,19 +891,37 @@ object MultiInstanceVerifier {
    * @param writers the sequences that write each table, by its name
    */
   def shownSoFar(writers: Map[String, Set[Writer]], runs: Seq[Run]): Map[Shown, Int] =
-    shownBy(writers.toSeq, runs, (compaction, _) => compaction.compaction.exists(_.said.nonEmpty))
+    shownBy(
+      writers.toSeq,
+      runs,
+      (compaction, _) => compaction.compaction.exists(_.said.nonEmpty),
+      // With no log read, a run wrote where it ended well with a batch: it committed it.
+      (run, _) => run.status == RunStatus.Succeeded && run.batch.nonEmpty
+    )
 
+  /**
+   * @param committed whether a compaction committed to a table
+   * @param wrote whether a run of a writer of a table wrote to it. A run that found nothing
+   *   new, or that failed before it wrote, ran and is no writer; and neither is one that was
+   *   abandoned, whose row ends when its lease was taken over, and not when its process died:
+   *   it says nothing of the time for which it ran. So for a compaction that was abandoned,
+   *   beside a writer: its commit was made at a moment that its row does not say
+   */
   private def shownBy(
       tables: Seq[(String, Set[Writer])],
       runs: Seq[Run],
-      committed: (Run, String) => Boolean
+      committed: (Run, String) => Boolean,
+      wrote: (Run, String) => Boolean
   ): Map[Shown, Int] = {
     val byId = runs.map(run => run.id -> run).toMap
     val counted = tables.flatMap { case (table, writers) =>
       // A compaction has the source and the layer of a writer, and is none.
       def ofAWriter(run: Run) =
         run.kind != RunKind.Compact && writers(Writer(run.source, run.layer))
-      val writes = runs.filter(run => ofAWriter(run) && run.status != RunStatus.SkippedLocked)
+      val writes = runs.filter { run =>
+        ofAWriter(run) && run.status != RunStatus.SkippedLocked &&
+        run.status != RunStatus.Abandoned && wrote(run, table)
+      }
       val compactions = runs.filter(_.compaction.exists(_.table == table))
       val made = compactions.filter(committed(_, table))
       val together = for {
@@ -913,7 +936,9 @@ object MultiInstanceVerifier {
       Seq(
         Shown.TwoSourcesAtOnce(table) -> together.size,
         Shown.CompactedBesideAWriter(table) ->
-          made.count(compaction => writes.exists(atOnce(_, compaction))),
+          made.count { compaction =>
+            compaction.status != RunStatus.Abandoned && writes.exists(atOnce(_, compaction))
+          },
         Shown.CompactedUnderLeases(table) ->
           made.count(_.compaction.exists(_.underLeases.contains(true))),
         Shown.SkippedForACompaction(table) -> skipped.size
