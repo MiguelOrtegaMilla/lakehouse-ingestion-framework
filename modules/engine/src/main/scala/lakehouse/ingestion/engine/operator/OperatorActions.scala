@@ -32,7 +32,7 @@ import lakehouse.ingestion.engine.delta.BatchLookup.Found
 import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverCursor, SilverStaging}
-import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, LogContext, RunRetries}
+import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, LogContext, RunEnded, RunRetries}
 import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
@@ -521,49 +521,67 @@ final class OperatorActions(
   ): Outcome = LogContext.ofRun(start, spark.sparkContext) {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
     opened(start, config, retried) match {
-      case Left(notOpened) => notOpened
+      case Left(notOpened) => told(None)(notOpened)
       case Right(leased) =>
-        try
-          retried(leased.lost.isEmpty && !leased.ending) {
-            val turn = WriterEpoch(start.leaseKey.value, leased.epoch.value)
-            EpochAnnouncement.announce(hadoop, start, turn) match {
-              case Left(refused) => refuse(leased, refused, retried)
-              case Right(()) => body(leased, retried)
+        told(Some(leased)) {
+          try
+            retried(leased.lost.isEmpty && !leased.ending) {
+              val turn = WriterEpoch(start.leaseKey.value, leased.epoch.value)
+              EpochAnnouncement.announce(hadoop, start, turn) match {
+                case Left(refused) => refuse(leased, refused, retried)
+                case Right(()) => body(leased, retried)
+              }
             }
+          catch {
+            case gone: LeaseLostException =>
+              stopped(leased, gone.loss, retried, deleted().map(_.notDone))
+            case NonFatal(_) if leased.lost.nonEmpty =>
+              stopped(leased, leased.lost.get, retried, deleted().map(_.notDone))
+            // The transaction that ends the action gave no answer, and it could not learn within
+            // its budget whether it was committed (ADR-0022 §6).
+            case failure @ Failures.Known(classed)
+                if leased.ending && RunRetries.mayPass(classed.failure) =>
+              unsettled(leased, classed, failure, deleted().map(_.beforeItsEnd))
+            // One that says its class, or one that the classifier knows.
+            case Failures.Known(classed) =>
+              fail(leased, classed.failure, classed.getMessage, retried, deleted().map(_.notDone))
+            // What nothing classified: a mistake of the application (ADR-0022 §3).
+            case NonFatal(unclassified) =>
+              log.error(
+                s"the run ${start.id} of ${start.source} failed with what nothing classified, a " +
+                  "mistake of the application",
+                unclassified
+              )
+              fail(
+                leased,
+                FailureClass.Internal,
+                Failures.unclassified(unclassified),
+                retried,
+                deleted().map(_.notDone)
+              )
+            case fatal: Throwable =>
+              // A fatal error of the JVM: the lease runs out, as that of a process that died.
+              leased.close()
+              throw fatal
           }
-        catch {
-          case gone: LeaseLostException =>
-            stopped(leased, gone.loss, retried, deleted().map(_.notDone))
-          case NonFatal(_) if leased.lost.nonEmpty =>
-            stopped(leased, leased.lost.get, retried, deleted().map(_.notDone))
-          // The transaction that ends the action gave no answer, and it could not learn within
-          // its budget whether it was committed (ADR-0022 §6).
-          case failure @ Failures.Known(classed)
-              if leased.ending && RunRetries.mayPass(classed.failure) =>
-            unsettled(leased, classed, failure, deleted().map(_.beforeItsEnd))
-          // One that says its class, or one that the classifier knows.
-          case Failures.Known(classed) =>
-            fail(leased, classed.failure, classed.getMessage, retried, deleted().map(_.notDone))
-          // What nothing classified: a mistake of the application (ADR-0022 §3).
-          case NonFatal(unclassified) =>
-            log.error(
-              s"the run ${start.id} of ${start.source} failed with what nothing classified, a " +
-                "mistake of the application",
-              unclassified
-            )
-            fail(
-              leased,
-              FailureClass.Internal,
-              Failures.unclassified(unclassified),
-              retried,
-              deleted().map(_.notDone)
-            )
-          case fatal: Throwable =>
-            // A fatal error of the JVM: the lease runs out, as that of a process that died.
-            leased.close()
-            throw fatal
         }
     }
+  }
+
+  /**
+   * `outcome`, once the line that ends the log of its run says it (`RunEnded`), with its row as
+   * the run that held the lease learned it, if one did.
+   */
+  private def told(leased: Option[LeasedRun])(outcome: Outcome): Outcome = {
+    val learned = leased.fold[LeasedRun.Learned](LeasedRun.Learned.NoneMade)(_.learned)
+    val said = outcome match {
+      case _: Outcome.Skipped => RunEnded.Skipped
+      case Outcome.Failed(_, failure, _) if leased.isEmpty => RunEnded.unopened(failure)
+      case Outcome.Failed(_, failure, _) => RunEnded.of(Some(failure), learned)
+      case _: Outcome.Done => RunEnded.of(None, learned)
+    }
+    RunEnded.say(outcome.run, said)
+    outcome
   }
 
   /**

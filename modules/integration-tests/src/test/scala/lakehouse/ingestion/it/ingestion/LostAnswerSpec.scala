@@ -21,7 +21,7 @@ import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
-import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService, RunEnded}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, Died}
 import org.apache.logging.log4j.Level
@@ -114,7 +114,7 @@ final class LostAnswerSpec
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
 
-    val (outcome, logged) =
+    val ((outcome, logged), ends) = CapturedLogs.endsOf {
       try
         settling(throughTheProxy(Patient) { control =>
           val losing = hookAt(FaultPoint.BeforeStateCommit) { batch =>
@@ -123,8 +123,13 @@ final class LostAnswerSpec
           launch(orders, service(losing, on = control))
         })
       finally heldBackNoMore()
+    }
 
     val done = ingested(outcome)
+    // Its log ends as its row: what the row said, read once the answer was lost.
+    ends shouldBe Seq(
+      done.run.toString -> Map(RunEnded.Outcome -> "success", RunEnded.Status -> "SUCCEEDED")
+    )
     // The answer was lost, and the row said what had happened.
     logged.filter(_.contains(CommittedLost)) should have size 1
     done.batch shouldBe batchId(orders, 1)
@@ -320,11 +325,15 @@ final class LostAnswerSpec
       Profile.Retries(budget = 4.seconds, firstBackoff = 200.millis, maxBackoff = 1.second)
 
     val started = System.nanoTime()
-    val outcome = throughTheProxy() { control =>
+    val (outcome, ends) = CapturedLogs.endsOf(throughTheProxy() { control =>
       val cutOff = hookAt(FaultPoint.BeforeStateCommit)(_ => cut())
       launch(orders, service(cutOff, on = control, tries = short))
-    }
+    })
     val took = (System.nanoTime() - started).nanos
+    // Whether it ended well is not known to it: its log ends so, with no status of its row.
+    ends shouldBe Seq(
+      outcome.run.toString -> Map(RunEnded.Outcome -> "unknown", RunEnded.ErrorClass -> "transient")
+    )
 
     val message = outcome match {
       case Outcome.Failed(_, FailureClass.Transient, said) => said

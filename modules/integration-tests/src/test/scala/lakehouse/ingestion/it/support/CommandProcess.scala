@@ -160,6 +160,8 @@ object CommandProcess {
    * @param stackTrace the stack of what the line was logged with, empty where nothing was
    * @param context the run, the source, the layer and the batch that the line is of, by the
    *   names of their fields (`ContextFields`), those that it has
+   * @param ended how its run ended, by the names of their fields (`EndFields`), those that it
+   *   has: only the line that ends the log of a run has any (`RunEnded`)
    */
   final case class LogLine(
       level: String,
@@ -167,11 +169,23 @@ object CommandProcess {
       thread: String,
       message: String,
       stackTrace: String,
-      context: Map[String, String]
+      context: Map[String, String],
+      ended: Map[String, String] = Map.empty
   )
 
   /** The fields of a line of the log that say what it is of. */
   val ContextFields: Seq[String] = Seq("run_id", "source_id", "layer", "batch_seq")
+
+  /**
+   * The fields of the line that ends the log of a run, each with where it is in the line:
+   * `event.outcome` is the field `outcome` of the object `event`, as ECS has it.
+   */
+  val EndFields: Seq[(String, String)] =
+    Seq(
+      "event.outcome" -> "/event/outcome",
+      "run_status" -> "/run_status",
+      "error_class" -> "/error_class"
+    )
 
   private val mapper = new ObjectMapper
 
@@ -189,7 +203,10 @@ object CommandProcess {
         thread = json.at("/process/thread/name").asText,
         message = json.get("message").asText,
         stackTrace = json.at("/error/stack_trace").asText,
-        context = ContextFields.flatMap(name => Option(json.get(name)).map(name -> _.asText)).toMap
+        context = ContextFields.flatMap(name => Option(json.get(name)).map(name -> _.asText)).toMap,
+        ended = EndFields.flatMap { case (name, at) =>
+          Option(json.at(at)).filterNot(_.isMissingNode).map(name -> _.asText)
+        }.toMap
       )
     }
 

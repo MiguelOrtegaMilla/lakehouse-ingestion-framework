@@ -285,7 +285,17 @@ The run 019a… of sales.orders reconciled the deletes of the source by the batc
 
 - `@timestamp` is in UTC; `error.stack_trace` is the stack of what the line was logged with, and empty where nothing was.
 - `run_id`, `source_id`, `layer` and `batch_seq` say what the line is of, where it is of something: a line of a run has the first three, and its batch from the moment that the run plans it or finds it planned, to the end of the run. The lines of the command before its first run have its source alone. The tasks of the jobs of a run, and the threads of the heartbeat of its lease, log as the run. A line that Spark logs on a thread of its own, as its scheduler's warning that a task was lost, is of nothing (discovery §20): the engine's line of how the run ended names the run. The four are those of `observability.runs` ([the views](#lineage-and-observability-the-views)), so a line is joined with its run by `run_id`, and a reader of the log alone tells the runs, the sources and the layers apart.
-- A run that does not get its lease, because another holds it, has its id in its lines and in what the command prints, and no row: it never ran.
+- **The last line of a run says how it ended**, in three fields that no other line has, for a tool of logs to filter and alert on without reading the message (from P11.10; logger `lakehouse.ingestion.engine.RunEnded`, at INFO: the failure itself is logged where it was classified, as an error, with its stack):
+  - `event.outcome`, the field of ECS: `success`; `failure`; or `unknown`, for a run that was skipped, which is no failure and no success, so that a source that is skipped every time does not look sound, and for a run that could not learn, within its budget, whether the transaction that ended it as succeeded was committed (it ends in 3, and the next run finds what happened);
+  - `run_status`: the status of the row of the run, as the run learned it from the transaction that ended it, by the names of `observability.runs` (`SUCCEEDED`, `FAILED`, `SKIPPED_LOCKED`, or `ABANDONED` where the run that took its lease had ended it); none where the run did not learn it, as when its control plane did not answer;
+  - `error_class`: the class of the failure that the run ended with (`transient`, `conflict`, `permanent`, `data`, `internal`), where it failed, as the row has it.
+
+  A process that dies (`kill -9`, a fatal error of the JVM, a second signal) leaves none.
+
+  ```json
+  {"@timestamp":"2026-12-12T18:02:11.402Z","log":{"level":"INFO","logger":"lakehouse.ingestion.engine.RunEnded"},"process":{"thread":{"name":"main"}},"message":"the run 01a25063-de8b-7c1e-9a52-3f0c2d1b8e41 ended: failure; its row says FAILED; it failed (permanent)","error":{"stack_trace":""},"event":{"outcome":"failure"},"run_status":"FAILED","error_class":"permanent","layer":"bronze","run_id":"01a25063-de8b-7c1e-9a52-3f0c2d1b8e41","source_id":"sales.orders"}
+  ```
+- A run that does not get its lease, because another holds it, has its id in its lines and in what the command prints, and a row of its own, `SKIPPED_LOCKED`, that says which run it found the lease taken by (`skipped_for_run`): it read and wrote nothing.
 - What the command prints to its error output for whoever runs it (a problem of its arguments or of its configuration, a warning, what it did not do) is not of its log: it is text, and starts with no brace.
 
 To read it, with `jq`: `-R` and `fromjson?` take the lines of the log and leave out those of text.
@@ -298,6 +308,9 @@ jq -rR 'fromjson? | "\(.["@timestamp"]) \(.log.level) \(.log.logger | split(".")
 # The lines of one run, or of the runs into Silver.
 jq -cR 'fromjson? | select(.run_id == "01a25063-de8b-7c1e-9a52-3f0c2d1b8e41")' run.log
 jq -cR 'fromjson? | select(.layer == "silver")' run.log
+# How each run ended, and the runs that failed.
+jq -rR 'fromjson? | select(.event.outcome) | "\(.run_id) \(.source_id) \(.layer): \(.event.outcome) \(.run_status // "-") \(.error_class // "")"' run.log
+jq -cR 'fromjson? | select(.event.outcome == "failure")' run.log
 # What failed, with its stack.
 jq -rR 'fromjson? | select(.error.stack_trace != "") | .message, .error.stack_trace' run.log
 # What the command printed to its error output.

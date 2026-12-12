@@ -416,7 +416,7 @@ final class IngestionService(
   /**
    * Takes the lease for `start`, and does `body` with the run that holds it; a run that does not
    * get the lease is skipped. How the run ends, whatever `body` throws, is said here, for every
-   * kind of run that reads a source.
+   * kind of run that reads a source, and its log ends with the line that says it (`RunEnded`).
    *
    * @param sequence what the run reads and how it writes, which is of the layer of `start`
    */
@@ -431,60 +431,82 @@ final class IngestionService(
     val source = sequence.source
     val retried = new RunRetries(retries, s"the run ${start.id} of ${source.id}", draw)
     opened(start, config, retried) match {
-      case Left(notOpened) => notOpened
+      case Left(notOpened) => told(None)(notOpened)
       case Right(leased) =>
-        val jobs = new RunJobs(spark, start.id)
-        // Before the first job of the run: what is running when the lease is lost is stopped.
-        leased.onLost { loss =>
-          jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
-        }
-        val attempt = new Attempt(leased, sequence, config, horizon, retried)
-        // Tried again where the run is durable: its body, which recovers what it planned. Each
-        // time with no batch, until it plans one or finds one planned.
-        try
-          jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
-            LogContext.batch(None, spark.sparkContext)
-            body(attempt)
-          })
-        catch {
-          // Before anything else: whatever it is wrapped in, it says that the lease is lost.
-          case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
-            leased.close()
-            fenced(start, Failures.outOfTurn(refused).fold("")(_.getMessage))
-          case lost: LeaseLostException =>
-            stopped(leased, lost.loss, failedWith = None, retried)
-          // Whatever it is, it is of a run that is over: a job that was stopped, most often.
-          case NonFatal(failure) if leased.lost.nonEmpty =>
-            stopped(leased, leased.lost.get, failedWith = Some(failure), retried)
-          // The transaction that ends the run gave no answer, and the run could not learn within
-          // its budget whether it was committed (ADR-0022 §6).
-          case failure @ Failures.Known(classed)
-              if leased.ending && RunRetries.mayPass(classed.failure) =>
-            unsettled(leased, classed, failure)
-          // One that says its class, or one that the classifier knows (ADR-0022 §2).
-          case failure @ Failures.Known(classed) =>
-            log.error(s"the run ${start.id} of ${source.id} failed (${classed.failure})", failure)
-            ended(leased, RunEnd.Failed(classed.failure, classed.getMessage), retried)
-          // What nothing classified: a mistake of the application (ADR-0022 §3). The run says
-          // so, and gives its lease up; the log has the failure whole.
-          case NonFatal(unclassified) =>
-            log.error(
-              s"the run ${start.id} of ${source.id} failed with what nothing classified, a " +
-                "mistake of the application",
-              unclassified
-            )
-            ended(
-              leased,
-              RunEnd.Failed(FailureClass.Internal, Failures.unclassified(unclassified)),
-              retried
-            )
-          case fatal: Throwable =>
-            // A fatal error of the JVM: nothing is said of it, and the lease runs out, as that of
-            // a process that died.
-            leased.close()
-            throw fatal
+        told(Some(leased)) {
+          val jobs = new RunJobs(spark, start.id)
+          // Before the first job of the run: what is running when the lease is lost is stopped.
+          leased.onLost { loss =>
+            jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
+          }
+          val attempt = new Attempt(leased, sequence, config, horizon, retried)
+          // Tried again where the run is durable: its body, which recovers what it planned. Each
+          // time with no batch, until it plans one or finds one planned.
+          try
+            jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
+              LogContext.batch(None, spark.sparkContext)
+              body(attempt)
+            })
+          catch {
+            // Before anything else: whatever it is wrapped in, it says that the lease is lost.
+            case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
+              leased.close()
+              fenced(start, Failures.outOfTurn(refused).fold("")(_.getMessage))
+            case lost: LeaseLostException =>
+              stopped(leased, lost.loss, failedWith = None, retried)
+            // Whatever it is, it is of a run that is over: a job that was stopped, most often.
+            case NonFatal(failure) if leased.lost.nonEmpty =>
+              stopped(leased, leased.lost.get, failedWith = Some(failure), retried)
+            // The transaction that ends the run gave no answer, and the run could not learn within
+            // its budget whether it was committed (ADR-0022 §6).
+            case failure @ Failures.Known(classed)
+                if leased.ending && RunRetries.mayPass(classed.failure) =>
+              unsettled(leased, classed, failure)
+            // One that says its class, or one that the classifier knows (ADR-0022 §2).
+            case failure @ Failures.Known(classed) =>
+              log.error(s"the run ${start.id} of ${source.id} failed (${classed.failure})", failure)
+              ended(leased, RunEnd.Failed(classed.failure, classed.getMessage), retried)
+            // What nothing classified: a mistake of the application (ADR-0022 §3). The run says
+            // so, and gives its lease up; the log has the failure whole.
+            case NonFatal(unclassified) =>
+              log.error(
+                s"the run ${start.id} of ${source.id} failed with what nothing classified, a " +
+                  "mistake of the application",
+                unclassified
+              )
+              ended(
+                leased,
+                RunEnd.Failed(FailureClass.Internal, Failures.unclassified(unclassified)),
+                retried
+              )
+            case fatal: Throwable =>
+              // A fatal error of the JVM: nothing is said of it, and the lease runs out, as that of
+              // a process that died.
+              leased.close()
+              throw fatal
+          }
         }
     }
+  }
+
+  /**
+   * `outcome`, once the line that ends the log of its run says it (`RunEnded`), with its row as
+   * the run that held the lease learned it, if one did.
+   */
+  private def told(leased: Option[LeasedRun])(outcome: Outcome): Outcome = {
+    val learned = leased.fold[LeasedRun.Learned](LeasedRun.Learned.NoneMade)(_.learned)
+    val said = outcome match {
+      case _: Outcome.Skipped => RunEnded.Skipped
+      case Outcome.Failed(_, failure, _) if leased.isEmpty => RunEnded.unopened(failure)
+      case Outcome.Failed(_, failure, _) => RunEnded.of(Some(failure), learned)
+      // Given up for files that changed under its plan: the run failed, and it may pass.
+      case _: Outcome.GivenUp => RunEnded.of(Some(FailureClass.Transient), learned)
+      case _: Outcome.NothingNew | _: Outcome.Ingested | _: Outcome.RolledForward |
+          _: Outcome.FilesSkipped | _: Outcome.LeftToItsKind =>
+        RunEnded.of(None, learned)
+    }
+    RunEnded.say(outcome.run, said)
+    outcome
   }
 
   /**

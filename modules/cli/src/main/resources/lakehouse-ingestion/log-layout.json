@@ -36,6 +36,20 @@
       "stackTraceEnabled": false
     }
   },
+  "event": {
+    "outcome": {
+      "$resolver": "mdc",
+      "key": "event.outcome"
+    }
+  },
+  "run_status": {
+    "$resolver": "mdc",
+    "key": "run_status"
+  },
+  "error_class": {
+    "$resolver": "mdc",
+    "key": "error_class"
+  },
   "context": {
     "$resolver": "mdc",
     "flatten": true,
