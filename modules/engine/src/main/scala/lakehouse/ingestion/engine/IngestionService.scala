@@ -686,6 +686,9 @@ final class IngestionService(
       retried: RunRetries
   ) {
     private val start = leased.start
+    // What the run is told of its tables, once for each however often it writes to it: each
+    // write has a writer of its own, and so has each time that the run is tried again.
+    private val told = TableWarnings.ofARun(warnings)
     private val bound = sequence.reads
     private val source = bound.source
     private val table = locator.locate(sequence.table)
@@ -1536,7 +1539,7 @@ final class IngestionService(
             val held = BatchWrite.Held(
               Some(CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, unparsed))
             )
-            new QuarantineWriter(confinement, tables, commits, held, warnings)
+            new QuarantineWriter(confinement, tables, commits, held, told)
               .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
           }
         }
@@ -1644,7 +1647,7 @@ final class IngestionService(
         () => { afterShape(); hooks.afterShape(batch) },
         counted,
         rows => hooks.given(batch, rows),
-        warnings
+        told
       )
 
     /**
