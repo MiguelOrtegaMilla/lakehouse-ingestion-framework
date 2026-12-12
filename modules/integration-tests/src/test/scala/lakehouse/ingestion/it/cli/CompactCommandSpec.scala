@@ -495,6 +495,30 @@ final class CompactCommandSpec
       "written again as 1 file"
     )
   }
+
+  test("a signal before the compaction ends in 128 + the signal, with nothing compacted") {
+    // Discovery §14.1, with no test of its own until the review of P11.10: the signal comes
+    // before the command has done anything, and no run is recorded.
+    val of = intoBothLayers()
+    drop(of, "f1.csv", "id,name\n1,a\n")
+    ok(ran("run", of))
+    val (out, err) = (new ByteArrayOutputStream, new ByteArrayOutputStream)
+
+    val exit = Main.run(
+      Seq("compact") ++ arguments(of, files.validProfile).tail,
+      new PrintStream(out, true, "UTF-8"),
+      new PrintStream(err, true, "UTF-8"),
+      Map.empty[String, String].get,
+      new Stop { override def requested: Option[Int] = Some(15) }
+    )
+
+    exit shouldBe 143
+    out.toString("UTF-8") shouldBe empty
+    err.toString("UTF-8").linesIterator.filterNot(_.startsWith("warning: ")).toSeq shouldBe
+      Seq("error: SIGTERM came before the compaction. Nothing was compacted.")
+    compactionsOf(of) shouldBe empty
+    operationsOf(tableOf(of, "bronze")) shouldBe Seq("WRITE")
+  }
 }
 
 object CompactCommandSpec {

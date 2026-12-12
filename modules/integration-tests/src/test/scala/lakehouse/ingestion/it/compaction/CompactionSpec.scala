@@ -1,9 +1,13 @@
 package lakehouse.ingestion.it.compaction
 
+import scala.concurrent.duration._
+
+import lakehouse.ingestion.core.config.Profile
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.{FaultPoint, RunEnded}
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -359,6 +363,61 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
   // One compaction of a table at a time
   // ---------------------------------------------------------------------------------------------
 
+  test(
+    "a compaction of Bronze that a writer from outside the engine fails is tried again as a " +
+      "conflict of any run, and ends in a conflict once its budget is spent"
+  ) {
+    // ADR-0031 §2: nothing that the engine writes to Bronze fails its compaction, and what is
+    // left is a change from outside, met as a conflict and tried again within the budget of
+    // the retries of a run (P11.10 c: no test had one).
+    val ours = fileSource()
+    toBronze(ours, "a1.csv", "id,name\n1,a\n")
+    toBronze(ours, "a2.csv", "id,name\n2,b\n", later)
+    toBronze(ours, "a3.csv", "id,name\n3,c\n", laterStill)
+    val table = bronze(ours)
+    def rewrittenElsewhere(): Unit = elsewhere { session =>
+      session.sql(s"UPDATE delta.`${table.uri}` SET name = name").collect(): Unit
+    }
+
+    // Once: the attempt after it compacts what the other left.
+    val (outcome, others) = underItsCommits(table)(_ => rewrittenElsewhere())(
+      compact(ours, Layer.Bronze)
+    )
+    others.loneElement.isSuccess shouldBe true
+    val done = compacted(outcome)
+    val record = runOf(done.run)
+    (record.status, record.counts.writeConflicts) shouldBe ((RunStatus.Succeeded, Some(1)))
+    record.compaction.value.underLeases shouldBe false
+    rowsOf(ours).map(_._1) shouldBe Seq("1", "2", "3")
+
+    // At every commit, for longer than the budget: it ends as a conflict, in 3, having taken
+    // the lease of no writer.
+    toBronze(ours, "a4.csv", "id,name\n4,d\n", laterStill.plusSeconds(60))
+    val brief =
+      Profile.Retries(budget = 3.seconds, firstBackoff = 100.millis, maxBackoff = 200.millis)
+    val losing = new Compactions(
+      database,
+      spark,
+      lakeRoot,
+      timing,
+      brief,
+      Profile.Compaction.Default
+    )
+    val (lost, again) = underItsCommits(table, times = 100)(_ => rewrittenElsewhere())(
+      losing.compact(ours, versionOf(ours), Layer.Bronze)
+    )
+    again.size should be >= 2
+    val failed = notCompacted(lost)
+    failed.failure shouldBe FailureClass.Conflict
+    val spent = runOf(failed.run)
+    (spent.status, spent.failure.value.failure) shouldBe
+      ((RunStatus.Failed, FailureClass.Conflict))
+    spent.counts.writeConflicts.value should be >= 2
+    spent.compaction.value.underLeases shouldBe false
+    holderOf(table) shouldBe None
+    rowsOf(ours).map(_._1) shouldBe Seq("1", "2", "3", "4")
+  }
+
   test("of two compactions of one table, whichever of its sources asks, the second is skipped") {
     val ours = fileSource()
     val theirs = fileSource(table = Some(ours.targets.bronze.table.value))
@@ -366,15 +425,24 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     toBronze(theirs, "t1.csv", "id,name\n7,g\n")
     filesOf(bronze(ours)) shouldBe 2
 
-    val (outcome, others) = underItsCommits(bronze(ours)) { _ =>
-      compactElsewhere(theirs, Layer.Bronze)
-    }(compact(ours, Layer.Bronze))
+    val ((outcome, others), ends) = CapturedLogs.endsOf {
+      underItsCommits(bronze(ours)) { _ =>
+        compactElsewhere(theirs, Layer.Bronze)
+      }(compact(ours, Layer.Bronze))
+    }
 
     val done = compacted(outcome)
     val skipped = others.loneElement.get match {
       case skipped: Compactions.Outcome.Skipped => skipped
       case other => fail(s"the second compaction was not skipped: $other")
     }
+    // The log of each ends with how it ended: one that was skipped is neither a failure nor a
+    // success (P11.10 c).
+    ends shouldBe Seq(
+      skipped.run.toString ->
+        Map(RunEnded.Outcome -> "unknown", RunEnded.Status -> "SKIPPED_LOCKED"),
+      done.run.toString -> Map(RunEnded.Outcome -> "success", RunEnded.Status -> "SUCCEEDED")
+    )
     skipped.holder shouldBe done.run
     skipped.table shouldBe ours.targets.bronze.table
     val record = runOf(skipped.run)
