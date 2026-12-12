@@ -1,13 +1,13 @@
 package lakehouse.ingestion.it.compaction
 
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.{CompactionPoint, FaultPoint}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
@@ -648,18 +648,36 @@ final class CompactionUnderLeasesSpec
 
   test("a commit that is being made when the time under the leases runs out is made, and stands") {
     val ours = twoFilesInSilver()
+    val hold = 10.seconds
 
-    // The compaction is held at its commit, with its jobs done, until the time that it has is
-    // past: ten seconds, which the jobs of a compaction of two small files take a small part of.
-    val started = System.nanoTime()
+    // The compaction is held at its commit, with its jobs done, until two seconds past the time
+    // that it has, counted from the moment at which it held the leases, as the engine counts
+    // it: ten seconds, which the jobs of a compaction of two small files take a small part of.
+    // Counted from before the compaction was asked for, the commit of a slow machine would be
+    // let go before the time ran out, with nothing shown (found in review, P11.10 c).
+    val heldAt = new AtomicLong(0L)
+    val letGoAt = new AtomicLong(0L)
+    val atItsCommit = new AtomicInteger
     HookedLogStore.runAt(LogPoint.BeforeInsert, 1)(inTheLogOf(silver(ours).uri)) { _ =>
-      val left = 12.seconds - (System.nanoTime() - started).nanos
-      if (left > Duration.Zero) Thread.sleep(left.toMillis)
+      atItsCommit.incrementAndGet()
+      val left = (hold + 2.seconds).toNanos - (System.nanoTime() - heldAt.get)
+      if (left > 0) Thread.sleep(left / 1000000L + 1)
+      letGoAt.set(System.nanoTime())
     }
     val outcome =
-      try underLeases(ours, hold = Some(10.seconds))
+      try
+        compactionsOn(
+          attempts = 0,
+          hooks = compactingAt(CompactionPoint.WithTheLeasesOfItsWriters) { _ =>
+            heldAt.set(System.nanoTime())
+          }
+        ).compact(ours, versionOf(ours), Layer.Silver, leaseHold = Some(hold))
       finally HookedLogStore.disarm()
 
+    // Its commit was reached, once, under the leases, and was let go past the time that it had.
+    atItsCommit.get shouldBe 1
+    heldAt.get should not be 0L
+    (letGoAt.get - heldAt.get).nanos should be >= hold + 2.seconds
     val done = compacted(outcome)
     done.compaction.value.underLeases shouldBe true
     done.compaction.value.commit.value.filesRemoved shouldBe 2L
