@@ -659,6 +659,69 @@ object LeasedRun {
   )
 
   /**
+   * What the transaction that opened `start` did, for whoever did not hear its answer: the run
+   * is in the control plane as `written`.
+   */
+  private def heard(
+      connection: Connection,
+      start: RunStart,
+      written: RunRecord,
+      timing: LeaseTiming
+  ): Either[Skipped, Leases.Acquisition.Acquired] = {
+    def lease = Leases
+      .find(connection, start.leaseKey)
+      .getOrElse(throw new IllegalStateException(s"the lease ${start.leaseKey} has no row"))
+    written.status match {
+      case RunStatus.Running =>
+        val epoch = written.epoch.getOrElse {
+          throw new IllegalStateException(s"the run ${start.id} is running under no epoch")
+        }
+        // Locked, and renewed: the lease is good for its time to live from this asking, which
+        // is what the run that is given it counts from.
+        if (
+          Leases.holds(connection, start.leaseKey, start.id, epoch) &&
+          Leases.renew(connection, start.leaseKey, start.id, epoch, timing.ttl)
+        ) {
+          logger.info(
+            s"the run ${start.id} holds the lease of ${start.leaseKey} already: it was given " +
+              "it, and the answer was lost"
+          )
+          val expiresAt = lease.holder.fold(Instant.EPOCH)(_.expiresAt)
+          Right(Leases.Acquisition.Acquired(epoch, expiresAt, tookOver = None))
+        } else throw new LeaseLostException(start.leaseKey.value, LeaseLoss.TakenOver)
+      case RunStatus.SkippedLocked =>
+        val busyFor = written.skippedFor.getOrElse {
+          throw new IllegalStateException(s"the run ${start.id} was skipped for no run")
+        }
+        val instance = Runs
+          .find(connection, busyFor)
+          .map(_.start.instance)
+          .getOrElse(throw new IllegalStateException(s"the run $busyFor has no row"))
+        // Until when, as the lease says it now; where that run is gone from it, the moment at
+        // which this one was skipped.
+        val now = lease
+        val held = now.holder.filter(_.run == busyFor).map(_.expiresAt)
+        val waited = now.awaited.filter(_.run == busyFor).map(_.until)
+        Left(
+          Skipped(
+            start,
+            busyFor,
+            instance,
+            held.orElse(waited).getOrElse(written.startedAt),
+            awaited = held.isEmpty && waited.nonEmpty
+          )
+        )
+      // Ended by the run that took its lease over, between the two askings.
+      case RunStatus.Abandoned =>
+        throw new LeaseLostException(start.leaseKey.value, LeaseLoss.TakenOver)
+      case other =>
+        throw new IllegalStateException(
+          s"the run ${start.id} is asked to start, and the control plane has it $other"
+        )
+    }
+  }
+
+  /**
    * Starts a run: stores its configuration, takes the lease of its source and writes the run,
    * `RUNNING` under the epoch of the lease, or `SKIPPED_LOCKED` if another run holds it.
    *
@@ -666,9 +729,19 @@ object LeasedRun {
    * held it before and let it expire: no moment has a lease whose holder is not a run that is
    * running.
    *
+   * '''Asked again for a run that it wrote, it says what it did.''' The transaction may be
+   * committed with its answer lost, and whoever started the run then asks again, with the same
+   * run (ADR-0022 §4). The row of the run says what became of it: it holds its lease, which is
+   * renewed here, so that what the run counts its lease good by is counted from this asking;
+   * it was skipped, and is skipped; or another run took its lease over meanwhile and ended it,
+   * and it has lost its lease before it did anything (''found in review, P11.10 c'': made
+   * again, the transaction took the lease of its own run for one that another holds).
+   *
    * @param config the configuration that `start` names by its hash
    * @param settling how the run settles a transaction that ends it and gives no answer: its
    *   retries, within their budget
+   * @throws LeaseLostException for a run that was opened, with its answer lost, and whose lease
+   *   another run took over before it was asked for again
    */
   @throws[SQLException]
   def open(
@@ -693,18 +766,24 @@ object LeasedRun {
     // Before the lease is asked for: what the run counts from runs out before the lease does.
     val askedAt = System.nanoTime()
     val taken = database.transaction { connection =>
-      Leases.acquire(connection, start.leaseKey, start.id, start.instance, timing.ttl) match {
-        case acquired: Leases.Acquisition.Acquired =>
-          // It held the lease and let it expire: it ended halfway, and said nothing.
-          acquired.tookOver.foreach(Runs.abandon(connection, _))
-          Runs.open(connection, start, acquired.epoch)
-          Right(acquired)
-        case Leases.Acquisition.Busy(holder) =>
-          Runs.skip(connection, start, holder.run)
-          Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
-        case Leases.Acquisition.Awaited(by, instance) =>
-          Runs.skip(connection, start, by.run)
-          Left(Skipped(start, by.run, instance, by.until, awaited = true))
+      // A run that has a row was opened already, by this very transaction, made before with
+      // its answer lost: whoever asks again is told what that one did, and nothing is written.
+      Runs.find(connection, start.id) match {
+        case Some(written) => heard(connection, start, written, timing)
+        case None =>
+          Leases.acquire(connection, start.leaseKey, start.id, start.instance, timing.ttl) match {
+            case acquired: Leases.Acquisition.Acquired =>
+              // It held the lease and let it expire: it ended halfway, and said nothing.
+              acquired.tookOver.foreach(Runs.abandon(connection, _))
+              Runs.open(connection, start, acquired.epoch)
+              Right(acquired)
+            case Leases.Acquisition.Busy(holder) =>
+              Runs.skip(connection, start, holder.run)
+              Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
+            case Leases.Acquisition.Awaited(by, instance) =>
+              Runs.skip(connection, start, by.run)
+              Left(Skipped(start, by.run, instance, by.until, awaited = true))
+          }
       }
     }
 

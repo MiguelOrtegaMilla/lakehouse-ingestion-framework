@@ -110,6 +110,41 @@ final class LostAnswerSpec
   private def heldBackNoMore(): Unit =
     proxied.faulty.toxics().getAll.asScala.foreach(_.remove())
 
+  test("a run whose lease is taken with the answer lost goes on as the run that holds it") {
+    // Found in review (P11.10 c): the transaction that takes the lease and writes the run is
+    // committed, and its answer is lost. Made again, it found the lease held by its own run,
+    // took it for busy, and failed for good as it wrote itself down as skipped for itself.
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+
+    val (outcome, ends) = CapturedLogs.endsOf {
+      try
+        throughTheProxy(Patient) { control =>
+          loseTheAnswer(holderOf(orders).nonEmpty)
+          launch(orders, service(on = control))
+        }
+      finally heldBackNoMore()
+    }
+
+    // One run, which did what it was asked: its lease was its own all along.
+    val done = ingested(outcome)
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text, status FROM control.ingestion_run WHERE source_id = ?",
+        orders.id.value
+      )
+    } shouldBe Seq(Seq(done.run.toString, "SUCCEEDED"))
+    ends shouldBe Seq(
+      done.run.toString -> Map(RunEnded.Outcome -> "success", RunEnded.Status -> "SUCCEEDED")
+    )
+    // The failure that passed is counted, as that of any run that is tried again.
+    runOf(done.run).counts.retries.value should be >= 1
+    rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"))
+    holderOf(orders) shouldBe None
+    assertLedger(orders)
+  }
+
   test("a run whose commit is made with its answer lost says that it ended well") {
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")

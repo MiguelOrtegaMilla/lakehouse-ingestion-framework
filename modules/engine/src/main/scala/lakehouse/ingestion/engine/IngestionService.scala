@@ -531,6 +531,13 @@ final class IngestionService(
           Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
       }
     catch {
+      // Opened, with its answer lost, and its lease taken over before it was asked for again
+      // (`LeasedRun.open`): it lost its lease before it did anything, and it may pass.
+      case lost: LeaseLostException =>
+        val message = s"the run ${start.id} lost the lease of ${start.leaseKey} before it did " +
+          s"anything: ${lost.loss.reason}. The run that holds the lease goes on"
+        log.error(message)
+        Left(Outcome.Failed(start.id, FailureClass.Transient, message))
       case failure @ Failures.Known(classed) =>
         log.error(
           s"the run ${start.id} of ${start.source} could not take the lease of " +
