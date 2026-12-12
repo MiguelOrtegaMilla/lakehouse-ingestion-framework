@@ -50,7 +50,7 @@ import lakehouse.ingestion.engine.delta.{
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException}
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.udf
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.util.LongAccumulator
@@ -448,9 +448,9 @@ final class IngestionService(
           })
         catch {
           // Before anything else: whatever it is wrapped in, it says that the lease is lost.
-          case refused: Throwable if outOfTurn(refused).nonEmpty =>
+          case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
             leased.close()
-            fenced(start, outOfTurn(refused).fold("")(_.getMessage))
+            fenced(start, Failures.outOfTurn(refused).fold("")(_.getMessage))
           case lost: LeaseLostException =>
             stopped(leased, lost.loss, failedWith = None, retried)
           // Whatever it is, it is of a run that is over: a job that was stopped, most often.
@@ -2066,21 +2066,6 @@ object IngestionService {
       changed: Outcome.TableChanged = Outcome.TableChanged.Nothing,
       rowsGiven: Option[Long] = None
   )
-
-  /**
-   * The commit that the LogStore refused for its epoch, if that is what a failure of a run is,
-   * in whatever Spark and Delta wrapped it (ADR-0019). It says that the lease of the run is
-   * another's: the run stops, and is not tried again.
-   */
-  private def outOfTurn(failure: Throwable): Option[EpochNotInForceException] =
-    Iterator
-      .iterate(failure)(_.getCause)
-      .takeWhile(_ != null)
-      .take(MaxCauses)
-      .collectFirst { case refused: EpochNotInForceException => refused }
-
-  /** How far the causes of a failure are followed: further than any chain that ends. */
-  private val MaxCauses = 64
 
   /** How many things that changed are kept with a batch that is given up, of however many. */
   val ChangedKept = 1000
