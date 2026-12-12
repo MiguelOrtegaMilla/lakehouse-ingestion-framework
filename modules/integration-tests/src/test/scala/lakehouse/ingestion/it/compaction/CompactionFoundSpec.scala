@@ -3,9 +3,12 @@ package lakehouse.ingestion.it.compaction
 import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.CompactionPoint
+import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
+import org.apache.logging.log4j.Level
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -90,6 +93,56 @@ final class CompactionFoundSpec extends AnyFunSuite with Matchers with Compactio
     foundOf(dead).value.by shouldBe next.run.toString
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
     assertLedger(orders)
+  }
+
+  test(
+    "a compaction whose commit the log no longer keeps is said to be not known, and not to " +
+      "have committed nothing"
+  ) {
+    // ADR-0033 §6, found in review (P11.10 c): what the log of a table no longer keeps is not
+    // known, and what is written of it is written once.
+    val orders = threeFilesInBronze()
+    val table = bronze(orders)
+    val before = versionAt(table)
+
+    // Its commit is published, and it dies before it says anything of it.
+    val dead = diesAtItsCommit(LogPoint.AfterPublish, table)(compact(orders, Layer.Bronze))
+    filesOf(table) shouldBe 1
+    compactionsIn(table).map(_._1) shouldBe Seq(before + 1)
+
+    // A batch more, forty days, and a checkpoint: the log lets the commit of the compaction go.
+    toBronze(orders, "f4.csv", "id,name\n4,d\n", laterStill.plusSeconds(60))
+    logCleanedUp(orders)
+    compactionsIn(table) shouldBe empty
+
+    val (next, logged) =
+      CapturedLogs.under(classOf[Compactions].getName, Level.INFO) {
+        compacted(compact(orders, Layer.Bronze))
+      }
+
+    // It is looked for, once, and nothing is found; with where the log was read from, which is
+    // past the version after the one that it looked at its table from.
+    foundOf(dead).value shouldBe Found(next.run.toString, None)
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT committed, coalesce(version::text, '-'), found_by_run::text, " +
+          "compaction_from_version::text, found_from_version::text " +
+          "FROM observability.compactions WHERE run_id = ?",
+        dead.uuid
+      )
+    } shouldBe Seq(
+      Seq("unknown", "-", next.run.toString, before.toString, (before + 2).toString)
+    )
+    val said = logged.map(_.message).filter(_.contains(s"the run $dead, a compaction"))
+    said should have size 1
+    said.head should include(
+      "may have compacted it, and that is not known: the log of the table no longer keeps " +
+        s"its commits before version ${before + 2}"
+    )
+    // And it is looked for no more.
+    compacted(compact(orders, Layer.Bronze))
+    foundOfThoseOf(table) shouldBe 1
   }
 
   test(

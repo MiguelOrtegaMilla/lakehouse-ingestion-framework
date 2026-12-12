@@ -52,6 +52,7 @@ ALTER TABLE control.ingestion_run
 -- It is said in two places, and is one document in both: by the run, with its end (compacted,
 -- below), and of a compaction that ended with no commit said, by the one that looked for its
 -- commit in the log of the table (control.compaction_found).
+
 -- A count, as a document says one: a number of JSON, whole, not below `at_least`, and one that a
 -- bigint holds, which is what reads it. Asked of the value itself, and of nothing inside it: a
 -- list of a number is no number.
@@ -139,8 +140,15 @@ ALTER TABLE control.ingestion_run
 --  - run_id: the compaction that ended with no commit said;
 --  - found_by_run: the compaction that looked for its commit;
 --  - compacted: what the commit says, as the run itself would have said it with its end: whether
---    of the table whole, whether under the leases of its writers, and the commit. None: it had
---    committed nothing.
+--    of the table whole, whether under the leases of its writers, and the commit. None: the log
+--    that was read has no commit of it;
+--  - looked_from_version: the first version of the log of the table that whoever looked read.
+--    A commit of the run is after the version that the run looked at its table from
+--    (compaction_from_version), so the look is whole where it starts at the version after that
+--    one, and no commit found then says that the run had committed nothing. A log keeps its
+--    commits for a time, and lets them go at a checkpoint: where the look starts later, the
+--    commits before it are gone, and whether the run committed in them is not known, and will
+--    not be (ADR-0033 §6; found in review, P11.10 c).
 --
 -- Until a compaction of the table runs again, such a compaction has no row here, as a batch that
 -- a run left planned waits for the next run of its sequence: what a compaction did is what its
@@ -153,7 +161,12 @@ CREATE TABLE control.compaction_found (
         CHECK (compacted IS NULL OR (
                control.is_what_a_compaction_did(compacted)
                AND coalesce(jsonb_typeof(compacted -> 'commit') = 'object', false))),
-    CHECK (found_by_run <> run_id)
+    looked_from_version bigint NOT NULL CHECK (looked_from_version >= 0),
+    CHECK (found_by_run <> run_id),
+    -- A commit that was found is one of the log that was read.
+    CONSTRAINT found_in_what_was_read CHECK (
+        compacted IS NULL OR compacted #> '{commit,version}' >= to_jsonb(looked_from_version)
+    )
 );
 
 -- The compactions of a table that ended with no commit said, having looked at it: what the next

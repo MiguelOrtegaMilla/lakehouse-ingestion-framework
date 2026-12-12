@@ -15,7 +15,10 @@
 --  - 'no': it committed nothing. There was nothing to put together, or it failed or died
 --    before, as whoever looked for its commit found, or without getting as far as its table;
 --  - 'unknown': it is running, or it died or failed having looked at its table, and no
---    compaction of the table has looked for its commit yet. The table may be compacted.
+--    compaction of the table has looked for its commit yet; or one has, and found none, in a
+--    log that no longer kept every commit after the version that the run looked from
+--    (found_from_version is then past the version after compaction_from_version): that one is
+--    not known, and stays so. The table may be compacted.
 CREATE VIEW observability.compactions AS
 SELECT r.run_id,
        r.source_id,
@@ -30,7 +33,8 @@ SELECT r.run_id,
             WHEN r.status = 'RUNNING' THEN 'unknown'
             WHEN r.status IN ('FAILED', 'ABANDONED')
                  AND r.compaction_from_version IS NOT NULL
-                 AND f.run_id IS NULL THEN 'unknown'
+                 AND (f.run_id IS NULL
+                      OR f.looked_from_version > r.compaction_from_version + 1) THEN 'unknown'
             ELSE 'no' END                        AS committed,
        (did.document ->> 'whole')::boolean       AS whole,
        (did.document ->> 'under_leases')::boolean AS under_leases,
@@ -43,6 +47,7 @@ SELECT r.run_id,
        r.compaction_from_version,
        f.found_by_run,
        f.found_at,
+       f.looked_from_version                     AS found_from_version,
        r.skipped_for_run,
        r.error_class,
        r.error_message

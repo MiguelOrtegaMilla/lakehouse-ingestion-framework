@@ -429,16 +429,21 @@ final class Compactions(
      */
     private def sayOfTheOthers(): Unit =
       leased.unsaid().foreach { other =>
-        val found = tables.compactionBy(table, other.run, other.from)
-        if (leased.found(other.run, found)) {
-          val did = found.flatMap(_.commit) match {
+        val looked = tables.lookedFor(table, other.run, other.from)
+        if (leased.found(other.run, looked.compaction, looked.from)) {
+          val did = looked.compaction.flatMap(_.commit) match {
             case Some(commit) =>
               s"had compacted it at version ${commit.version}: ${files(commit.filesRemoved)} " +
                 s"(${commit.bytesRemoved} bytes) written again as ${files(commit.filesAdded)} " +
                 s"(${commit.bytesAdded} bytes)"
-            case None =>
+            case None if looked.whole =>
               "had committed nothing: the log of the table has no commit of it after version " +
                 s"${other.from}, where it looked at the table from"
+            // The log lets its commits go after a time, at a checkpoint.
+            case None =>
+              "may have compacted it, and that is not known: the log of the table no longer " +
+                s"keeps its commits before version ${looked.from}, and it looked at the table " +
+                s"from version ${other.from}. No commit of it is among those that the log keeps"
           }
           val ended =
             if (other.ended == RunStatus.Failed) "failed, and said no commit"

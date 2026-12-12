@@ -445,6 +445,12 @@ final class DeltaTableTransactionsSpec
     // Not after it, and not of another run.
     delta.compactionBy(table, run, 3L) shouldBe None
     delta.compactionBy(table, RunId.generate(), -1L) shouldBe None
+    // With how far back the log was read: every commit after the version asked, so that none
+    // found is none made.
+    val looked = delta.lookedFor(table, run, 2L)
+    (looked.compaction, looked.from, looked.whole) shouldBe ((Some(did), 3L, true))
+    val nothing = delta.lookedFor(table, run, 3L)
+    (nothing.compaction, nothing.from, nothing.whole) shouldBe ((None, 4L, true))
 
     // Forty days pass, and a checkpoint cleans the log up: it keeps the commit of version 4.
     writeBatch(table, returns, 4).value shouldBe 4
@@ -462,6 +468,14 @@ final class DeltaTableTransactionsSpec
     delta.compactionBy(table, run, -1L) shouldBe None
     delta.compactionBy(table, run, 2L) shouldBe None
     delta.compactionBy(table, run, 3L) shouldBe None
+    // And the look says so: it read from the version that the log keeps, which is past the one
+    // after the version asked, and so none found is not none made (P11.10 c).
+    val past = delta.lookedFor(table, run, 2L)
+    (past.compaction, past.from, past.whole) shouldBe ((None, 4L, false))
+    // From a version whose next commit the log keeps, and from the last, it is whole.
+    delta.lookedFor(table, run, 3L).whole shouldBe true
+    val last = delta.lookedFor(table, run, 4L)
+    (last.compaction, last.from, last.whole) shouldBe ((None, 5L, true))
   }
 
   test("a commit that took its version and is not published yet is in what a table says") {

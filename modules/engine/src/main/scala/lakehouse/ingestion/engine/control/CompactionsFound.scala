@@ -24,7 +24,9 @@ import lakehouse.ingestion.core.control.{Compaction, LeaseKey, RunId, RunStatus}
  * saying its run. The control plane and a table may not disagree for good about it: a compaction
  * of the table that comes after looks in the log of the table for the commit of each such run,
  * and what it finds is written here, once, in a row of its own (`control.compaction_found`): the
- * commit, or that there is none.
+ * commit, or that there is none, with how far back the log was read. A log lets its commits go
+ * after a time: a look that could not read every commit after the version that the run looked
+ * from, and found none, says that what the run committed is not known.
  *
  * '''Which runs are looked for''': those of the lease of the table that were abandoned, or
  * failed, having looked at the table (`Runs.lookedFrom`), whose row says no commit, and that
@@ -99,7 +101,10 @@ object CompactionsFound {
    * Writes what the commit of a compaction that ended with none said says, as `by` found it in
    * the log of its table; or that it made none.
    *
-   * @param compacted what its commit says; none, if the log has no commit of it
+   * @param compacted what its commit says; none, if the log that was read has no commit of it
+   * @param lookedFrom the first version of the log that was read. Past the version after the one
+   *   that `of` looked at its table from, the log no longer kept the commits between, and none
+   *   found says that what it committed is not known, and not that it committed nothing
    * @return false if nothing was written: it is said already, or `of` is no compaction that
    *   ended so
    * @throws IllegalArgumentException for what is said to be a commit and has none
@@ -109,7 +114,8 @@ object CompactionsFound {
       connection: Connection,
       of: RunId,
       by: RunId,
-      compacted: Option[Compaction]
+      compacted: Option[Compaction],
+      lookedFrom: Long
   ): Boolean = {
     require(
       compacted.forall(_.commit.nonEmpty),
@@ -117,8 +123,9 @@ object CompactionsFound {
     )
     Using.resource(
       connection.prepareStatement(
-        s"""INSERT INTO control.compaction_found (run_id, found_by_run, compacted)
-           |SELECT run.run_id, ?, ?::jsonb
+        s"""INSERT INTO control.compaction_found
+           |  (run_id, found_by_run, compacted, looked_from_version)
+           |SELECT run.run_id, ?, ?::jsonb, ?
            |  FROM control.ingestion_run run
            | WHERE run.run_id = ?
            |   AND $MayHaveCommitted
@@ -127,7 +134,8 @@ object CompactionsFound {
     ) { statement =>
       statement.setObject(1, by.uuid)
       statement.setString(2, compacted.map(Runs.compacted(_).noSpaces).orNull)
-      statement.setObject(3, of.uuid)
+      statement.setLong(3, lookedFrom)
+      statement.setObject(4, of.uuid)
       statement.executeUpdate() == 1
     }
   }

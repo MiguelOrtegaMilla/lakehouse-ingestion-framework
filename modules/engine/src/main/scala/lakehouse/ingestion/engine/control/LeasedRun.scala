@@ -239,13 +239,14 @@ final class LeasedRun private (
    * said: what its commit says, or that it made none. Its to say once its epoch is announced,
    * after which no commit of that run can come.
    *
+   * @param lookedFrom the first version of the log that was read for it
    * @return false if it was said already
    * @throws LeaseLostException if the lease is another run's by now
    */
   @throws[SQLException]
   @throws[LeaseLostException]
-  def found(of: RunId, compacted: Option[Compaction]): Boolean =
-    holding(CompactionsFound.found(_, of, start.id, compacted))
+  def found(of: RunId, compacted: Option[Compaction], lookedFrom: Long): Boolean =
+    holding(CompactionsFound.found(_, of, start.id, compacted, lookedFrom))
 
   /**
    * The files of `directory` with these names that batches of the source have taken: what a
