@@ -1009,6 +1009,67 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     ingesting.finish(RunEnd.Succeeded()) shouldBe true
   }
 
+  test("a compaction whose mark ran out is told so by its heartbeat: a mark, and no lease") {
+    // P11.10 c: a renewal that loses a mark, which no test reached.
+    val orders = newSource()
+    val ingesting = open(orders, Layer.Silver).value
+    val compaction = compacting(orders, timing = Short)
+    val writers = compaction.writers(Seq(silverOf(orders)))
+    writers.ask().waiting.map(_.key) shouldBe Seq(silverOf(orders))
+    writers.lost shouldBe None
+
+    // Its mark runs out, as one whose renewals did not get through in time.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        silverOf(orders).value
+      ) shouldBe 1
+    }
+    val deadline = System.nanoTime() + 20.seconds.toNanos
+    while (compaction.lost.isEmpty && System.nanoTime() < deadline) Thread.sleep(50)
+    compaction.lost shouldBe Some(LeaseLoss.TakenOver)
+    writers.lost shouldBe Some(WriterLeases.Lost(silverOf(orders), ofAMark = true))
+    // The run in flight was never touched.
+    lease(orders, Layer.Silver).holder.value.run shouldBe ingesting.start.id
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a compaction whose mark another replaced waits for that one once the lease is free") {
+    // P11.10 c: the answer of a lease that is free and waited for by another, for a compaction
+    // that has it among those that it marked.
+    val orders = newSource()
+    val ingesting = open(orders, Layer.Silver).value
+    val first = compacting(orders)
+    val writers = first.writers(Seq(silverOf(orders)))
+    writers.ask().waiting shouldBe
+      Seq(WriterLeases.Waiting.ForItsHolder(silverOf(orders), ingesting.start.id))
+
+    // Its mark runs out, and a compaction of another table of the source sets its own.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        silverOf(orders).value
+      ) shouldBe 1
+    }
+    val second = compacting(newSource())
+    second.writers(Seq(silverOf(orders))).ask().waiting.map(_.key) shouldBe Seq(silverOf(orders))
+    val mark = lease(orders, Layer.Silver).awaited.value
+    mark.run shouldBe second.start.id
+
+    // The run in flight ends: the lease is free, and the second's to take. The first is told
+    // which mark it waits for, and takes nothing.
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+    val asked = writers.ask()
+    asked.taken shouldBe empty
+    asked.waiting shouldBe Seq(WriterLeases.Waiting.ForAMark(silverOf(orders), mark))
+    lease(orders, Layer.Silver).holder shouldBe None
+    lease(orders, Layer.Silver).awaited.value shouldBe mark
+  }
+
   test("a compaction asks for the leases of its writers once, and they are of sequences") {
     val orders = newSource()
     val compaction = compacting(orders)
