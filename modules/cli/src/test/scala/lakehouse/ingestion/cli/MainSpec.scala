@@ -224,6 +224,33 @@ final class MainSpec
     usage should include("64 the command line is not one")
   }
 
+  test("the warning of the first signal says what the command does with it") {
+    // The commands that ask before each run of a chain (P6.10), as they said before.
+    Seq("run", "backfill", "reconcile-deletes").foreach { command =>
+      Main.onASignal(Seq(command, "--profile", "p.yaml")) shouldBe
+        "the batch in course finishes, and no other starts"
+    }
+    // A compaction asks before it starts and while it waits for the leases of its writers,
+    // and nowhere else (ADR-0033 §2): it has no batch.
+    Main.onASignal(Seq("compact", "--layer", "silver")) shouldBe
+      "a compaction that has not started, or that waits for the leases of the sources that " +
+      "write its table, stops, and gives up what it holds; one that compacts goes on to its commit"
+    // No other command asks.
+    Seq(
+      "validate",
+      "migrate",
+      "abandon-batch",
+      "reprocess",
+      "reset-state",
+      "quarantine",
+      "maintain-table",
+      "ingest"
+    ).foreach { command =>
+      Main.onASignal(Seq(command)) shouldBe "the command goes on to its end"
+    }
+    Main.onASignal(Nil) shouldBe "the command goes on to its end"
+  }
+
   test("a command line that is not one ends in 64, with what is wrong and how it is written") {
     val wrong = Seq(
       Seq.empty[String] -> "error: no command",
@@ -756,6 +783,147 @@ final class MainSpec
       "lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory> --source <id>"
     )
     usage should include("the deletes were reconciled, or Silver has nothing of the source")
+  }
+
+  test("compact: a source, its layer and whether its quarantine, or the command line is not one") {
+    def compact(more: String*): Ran =
+      run(Seq("compact", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    compact().errors.head shouldBe "error: --source must be given"
+    compact("--source", "Sales.Orders").errors.head should startWith(
+      "error: --source must be words of lower-case letters"
+    )
+    compact("--source", "sales.orders", "--layer", "gold").errors.head shouldBe
+      "error: --layer 'gold' must be one of bronze, silver"
+    // It is no action of an operator, and it compacts once: neither is said.
+    compact("--source", "sales.orders", "--reason", "x").errors.head shouldBe
+      "error: '--reason' is not an option of this command"
+    compact("--source", "sales.orders", "--max-batches", "1").errors.head shouldBe
+      "error: '--max-batches' is not an option of this command"
+    // The quarantine is said, or not: it takes no value.
+    compact("--source", "sales.orders", "--quarantine", "--quarantine").errors.head shouldBe
+      "error: --quarantine is given twice"
+    compact("--source", "sales.orders", "--quarantine", "yes").errors.head shouldBe
+      "error: 'yes' is not an option of this command"
+    Seq(
+      compact(),
+      compact("--source", "sales.orders", "--layer", "gold"),
+      compact("--source", "sales.orders", "--reason", "x"),
+      compact("--source", "sales.orders", "--quarantine", "yes")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    usage should include(
+      "lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>"
+    )
+    usage should include("[--layer <layer>] [--quarantine | --lease-hold <duration>]")
+    usage should include("--quarantine compact: the quarantine of the source in the layer")
+    usage should include(
+      "or a compaction waits for it or holds it, or another compaction holds that of the " +
+        "table: nothing was done"
+    )
+  }
+
+  test("compact: --lease-hold is of a compaction of Silver, and a time that a profile may say") {
+    def compact(more: String*): Ran =
+      run(
+        Seq("compact", "--profile", "p.yaml", "--sources", "conf/sources", "--source", "s.o") ++
+          more: _*
+      )
+    val noBound = "error: --lease-hold is of a compaction of a table of Silver (--layer silver), " +
+      "which may take the leases of the sources that write it: one of Bronze and one of a " +
+      "quarantine (--quarantine) take none, and have no such bound"
+
+    // A compaction that takes the lease of no writer has no bound to raise (ADR-0033 §2):
+    // Bronze, which is the layer unless another is said, and a quarantine of either.
+    compact("--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "bronze", "--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "silver", "--quarantine", "--lease-hold", "30m").errors.head shouldBe noBound
+    compact("--layer", "silver", "--lease-hold", "soon").errors.head should startWith(
+      "error: --lease-hold 'soon' "
+    )
+    compact("--layer", "silver", "--lease-hold", "500ms").errors.head shouldBe
+      "error: --lease-hold '500ms' is not from 1s to 1d, as compaction.lease_hold is"
+    compact("--layer", "silver", "--lease-hold", "2d").errors.head shouldBe
+      "error: --lease-hold '2d' is not from 1s to 1d, as compaction.lease_hold is"
+    compact("--layer", "silver", "--lease-hold").errors.head shouldBe
+      "error: --lease-hold has no value after it"
+    Seq(
+      compact("--lease-hold", "30m"),
+      compact("--layer", "silver", "--quarantine", "--lease-hold", "30m"),
+      compact("--layer", "silver", "--lease-hold", "2d")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    // One that is a time that it may have is taken: the command goes on to its profile, which
+    // is not there.
+    val taken = compact("--layer", "silver", "--lease-hold", "45m")
+    taken.exit should not be Main.Exit.Usage
+    usage should include(
+      "--lease-hold compact --layer silver: for how long this compaction may hold the leases"
+    )
+    usage should include("or did not fit in the time that it has under them")
+  }
+
+  test(
+    "compact: each way a compaction ends has its code, and one that a signal stopped the signal's"
+  ) {
+    import lakehouse.ingestion.engine.compaction.Compactions.{Outcome => Compacted}
+    val run = RunId.generate()
+    val table = RelativePath.parse("silver/sales/orders").value
+
+    CompactCommand.exitOf(Compacted.Done(run, None, "nothing to compact")) shouldBe 0
+    CompactCommand.exitOf(Compacted.Skipped(run, table, RunId.generate(), Instant.EPOCH)) shouldBe 2
+    Seq(
+      FailureClass.Transient -> 3,
+      FailureClass.Conflict -> 3,
+      FailureClass.Permanent -> 4,
+      FailureClass.Internal -> 70
+    ).foreach { case (failure, code) =>
+      CompactCommand.exitOf(Compacted.Failed(run, failure, "it failed")) shouldBe code
+    }
+    // Asked to stop while it waited for the leases of its writers (ADR-0033 §2): the code of
+    // the signal, as for one that came before it started.
+    val stopped = Compacted.Stopped(run, "it was asked to stop")
+    CompactCommand.exitOf(stopped, Some(15)) shouldBe 143
+    CompactCommand.exitOf(stopped, Some(2)) shouldBe 130
+    // A signal changes the code of no other end.
+    CompactCommand.exitOf(Compacted.Done(run, None, "nothing to compact"), Some(15)) shouldBe 0
+    CompactCommand.exitOf(Compacted.Failed(run, FailureClass.Conflict, "x"), Some(15)) shouldBe 3
+    // And with no signal to say, which no command gives, it is a run to make again.
+    CompactCommand.exitOf(stopped) shouldBe 3
+    usage should include(
+      "Or compact was, before it started or while it waited for the leases of the sources that " +
+        "write what it compacts: nothing was compacted, and it holds none of them"
+    )
+  }
+
+  test(
+    "compact: a source with no table of Silver has no Silver to compact: 4, before any database"
+  ) {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("compact")
+    val sources = runSources("compact")
+    def compact(more: String*): Ran = {
+      val ran = run(
+        Seq("compact", "--profile", profile.toString, "--sources", sources.toString) ++
+          Seq("--source", "sales.returns") ++ more: _*
+      )
+      ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+    }
+    // Its table of Silver, and the quarantine of its Silver: it has neither.
+    Seq(compact("--layer", "silver"), compact("--layer", "silver", "--quarantine")).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Permanent
+      ran.errors shouldBe Seq(
+        "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+          "Silver of it to compact",
+        "Nothing was compacted."
+      )
+      ran.out shouldBe empty
+    }
+    SparkSession.getDefaultSession shouldBe empty
   }
 
   test("reconcile-deletes: what run --layer silver is refused for ends in 4, before any database") {
@@ -1335,6 +1503,10 @@ final class MainSpec
     engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
+    // No compaction by Delta after a write, whatever a table says, and no VACUUM that keeps the
+    // files of a table for less than the table says (ADR-0031 §3, §4).
+    engine("spark.databricks.delta.autoCompact.enabled") shouldBe "false"
+    engine("spark.databricks.delta.retentionDurationCheck.enabled") shouldBe "true"
     // What a value of Silver is typed in: as Spark has both by default.
     engine("spark.sql.legacy.timeParserPolicy") shouldBe "CORRECTED"
     engine("spark.sql.timestampType") shouldBe "TIMESTAMP_LTZ"

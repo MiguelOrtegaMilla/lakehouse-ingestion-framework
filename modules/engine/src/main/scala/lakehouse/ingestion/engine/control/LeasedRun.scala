@@ -2,6 +2,7 @@ package lakehouse.ingestion.engine.control
 
 import java.sql.{Connection, SQLException}
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -26,6 +27,8 @@ import org.slf4j.LoggerFactory
  *   marked `ABANDONED`, and what it left halfway is this run's to recover
  * @param settling how a transaction that ends the run is settled when it gives no answer
  *   (ADR-0022 §6): `commit`, `abandon`, `reset`, and `finish` of a run that succeeds
+ * @param renewedWith what the heartbeat renews with the lease, in one transaction, once the run
+ *   says so (`writers`)
  */
 final class LeasedRun private (
     database: ControlDatabase,
@@ -33,7 +36,9 @@ final class LeasedRun private (
     val epoch: Epoch,
     val tookOver: Option[RunId],
     heartbeat: LeaseHeartbeat,
-    settling: Settling
+    settling: Settling,
+    timing: LeaseTiming,
+    renewedWith: AtomicReference[Option[Connection => Boolean]]
 ) extends AutoCloseable
     with FileRegistry {
 
@@ -47,6 +52,23 @@ final class LeasedRun private (
   /** What to do the moment the lease is lost: stop what the run is in the middle of. */
   def onLost(callback: LeaseLoss => Unit): Unit = heartbeat.onLost(callback)
 
+  /**
+   * The leases of the sequences that write what this run compacts, for it to mark and to take
+   * (ADR-0033 §1). From here on they are renewed with the lease of the run, by its heartbeat
+   * and in one transaction: a run that loses one of them has lost its lease (`lost`, `verify`,
+   * `onLost`), and which one it was is theirs to say.
+   *
+   * @param keys the keys of those leases, in any order
+   * @throws java.lang.IllegalStateException if the run has asked for them before: it takes the
+   *   leases of its writers once
+   */
+  def writers(keys: Seq[LeaseKey]): WriterLeases = {
+    val leases = new WriterLeases(database, start, epoch, timing, keys.sortBy(_.value))
+    if (!renewedWith.compareAndSet(None, Some(leases.renew(_))))
+      throw new IllegalStateException(s"the run ${start.id} has the leases of its writers already")
+    leases
+  }
+
   @volatile private var endingStarted = false
 
   /**
@@ -57,6 +79,38 @@ final class LeasedRun private (
    * committed, and only what the control plane has says so (§6).
    */
   def ending: Boolean = endingStarted
+
+  @volatile private var learnedOf: LeasedRun.Learned = LeasedRun.Learned.NoneMade
+
+  /**
+   * What the transactions that end the run have learned of its row, the last of them: how the
+   * row was ended, that the answer ended nothing, or that no answer came. What the line that
+   * ends the log of the run says of its row (`RunEnded`).
+   */
+  def learned: LeasedRun.Learned = learnedOf
+
+  /**
+   * `transaction`, a transaction that ends the run as `ends`, with what it learned of the row
+   * kept: ended so, where it says it did; `otherwise`, where it says it did not; ended nothing,
+   * where it refused with nothing changed (`IllegalStateException`); and no answer, where it
+   * gave none that settled it.
+   */
+  private def ending(ends: RunStatus, otherwise: LeasedRun.Learned)(
+      transaction: => Boolean
+  ): Boolean = {
+    val done =
+      try transaction
+      catch {
+        case refused: IllegalStateException =>
+          learnedOf = LeasedRun.Learned.NotEnded
+          throw refused
+        case unanswered: Throwable =>
+          learnedOf = LeasedRun.Learned.NoAnswer(ends)
+          throw unanswered
+      }
+    learnedOf = if (done) LeasedRun.Learned.Ended(ends) else otherwise
+    done
+  }
 
   /** The transaction that ends the run starts: the lease is no longer renewed. */
   private def toEnd(): Unit = {
@@ -149,6 +203,51 @@ final class LeasedRun private (
     }
 
   /**
+   * Records the version that the table of this compaction has, the first time that the run looks
+   * at it: every commit of the run is after it, and a compaction that comes after one that ended
+   * with no commit said looks for its commit from there (`CompactionsFound`).
+   *
+   * @return the version that the run looks from: `version`, or the one that it had recorded
+   *   already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def lookingFrom(version: Long): Long = holding { connection =>
+    Runs.lookedFrom(connection, start.id, version).getOrElse {
+      throw new IllegalStateException(
+        s"the run ${start.id} holds the lease of ${start.leaseKey}, and is no compaction that " +
+          "is running"
+      )
+    }
+  }
+
+  /**
+   * The compactions of the table of this one that ended with no commit said, abandoned or
+   * failed, having looked at it, and whose commit nobody has looked for yet
+   * (`CompactionsFound.unsaid`).
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def unsaid(): Seq[CompactionsFound.Unsaid] =
+    holding(CompactionsFound.unsaid(_, start.leaseKey))
+
+  /**
+   * Writes what this compaction found, in the log of its table, of one that ended with no commit
+   * said: what its commit says, or that it made none. Its to say once its epoch is announced,
+   * after which no commit of that run can come.
+   *
+   * @return false if it was said already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def found(of: RunId, compacted: Option[Compaction]): Boolean =
+    holding(CompactionsFound.found(_, of, start.id, compacted))
+
+  /**
    * The files of `directory` with these names that batches of the source have taken: what a
    * file source plans its next batch without (`FilePlanner`).
    */
@@ -213,58 +312,64 @@ final class LeasedRun private (
     )
     require(!completes || start.backfill.nonEmpty, "only a backfill is complete")
     toEnd()
-    settled(RunStatus.Succeeded)(database.transaction { connection =>
-      Leases.holds(connection, start.leaseKey, start.id, epoch) && {
-        // Each says whether it did. One that did not is a state that is not what this run
-        // took it for, and the transaction ends with nothing done.
-        def must(done: Boolean, what: String): Unit =
-          if (!done) throw new IllegalStateException(s"the batch $batch was not committed: $what")
+    ending(RunStatus.Succeeded, LeasedRun.Learned.NotEnded)(
+      settled(RunStatus.Succeeded)(
+        database.transaction { connection =>
+          Leases.holds(connection, start.leaseKey, start.id, epoch) && {
+            // Each says whether it did. One that did not is a state that is not what this run
+            // took it for, and the transaction ends with nothing done.
+            def must(done: Boolean, what: String): Unit =
+              if (!done)
+                throw new IllegalStateException(s"the batch $batch was not committed: $what")
 
-        start.backfill match {
-          case None =>
+            start.backfill match {
+              case None =>
+                must(
+                  SourceStates
+                    .advance(connection, start.source, start.layer, watermark, batch.seq, start.id),
+                  s"the state of ${start.txnAppId} is at this batch already, or past it"
+                )
+              case Some(_) =>
+                must(
+                  Backfills.advance(connection, batch, watermark.get, start.id, completes),
+                  s"the backfill ${start.txnAppId} is at this chunk already, past it, or complete"
+                )
+            }
+            files.foreach { plan =>
+              // The files that are recorded are those that the batch read: the plan that was
+              // written down for it, and not what a caller says it was.
+              val written = Batches.planned(connection, start.txnAppId).filter(_.id == batch)
+              must(written.nonEmpty, "it is not a planned batch")
+              must(
+                written.exists(planned => FilePlan.fromJson(planned.plan) == Right(plan)),
+                "the files given are not those of its plan"
+              )
+              // A batch that reads again the files of another records none: that batch took them,
+              // and the plan of this one is the record that they were read again (ADR-0021 §4).
+              if (written.forall(_.reprocessOf.isEmpty))
+                must(
+                  ProcessedFiles.record(connection, start.source, batch, plan),
+                  "a file of its plan was taken by a batch already"
+                )
+            }
             must(
-              SourceStates
-                .advance(connection, start.source, start.layer, watermark, batch.seq, start.id),
-              s"the state of ${start.txnAppId} is at this batch already, or past it"
+              Batches
+                .commit(connection, batch, start.id, outputs, inputs, sourceClock, tableChanges),
+              "it is not a planned batch"
             )
-          case Some(_) =>
             must(
-              Backfills.advance(connection, batch, watermark.get, start.id, completes),
-              s"the backfill ${start.txnAppId} is at this chunk already, past it, or complete"
+              Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
+              s"the run ${start.id} is not running"
             )
+            must(
+              Leases.release(connection, start.leaseKey, start.id, epoch),
+              "its lease could not be given up"
+            )
+            true
+          }
         }
-        files.foreach { plan =>
-          // The files that are recorded are those that the batch read: the plan that was
-          // written down for it, and not what a caller says it was.
-          val written = Batches.planned(connection, start.txnAppId).filter(_.id == batch)
-          must(written.nonEmpty, "it is not a planned batch")
-          must(
-            written.exists(planned => FilePlan.fromJson(planned.plan) == Right(plan)),
-            "the files given are not those of its plan"
-          )
-          // A batch that reads again the files of another records none: that batch took them,
-          // and the plan of this one is the record that they were read again (ADR-0021 §4).
-          if (written.forall(_.reprocessOf.isEmpty))
-            must(
-              ProcessedFiles.record(connection, start.source, batch, plan),
-              "a file of its plan was taken by a batch already"
-            )
-        }
-        must(
-          Batches.commit(connection, batch, start.id, outputs, inputs, sourceClock, tableChanges),
-          "it is not a planned batch"
-        )
-        must(
-          Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
-          s"the run ${start.id} is not running"
-        )
-        must(
-          Leases.release(connection, start.leaseKey, start.id, epoch),
-          "its lease could not be given up"
-        )
-        true
-      }
-    })
+      )
+    )
   }
 
   /**
@@ -314,7 +419,7 @@ final class LeasedRun private (
     Batches.abandonable(reason, detail)
     val ends = end.status
     toEnd()
-    settled(ends)(database.transaction { connection =>
+    ending(ends, LeasedRun.Learned.NotEnded)(settled(ends)(database.transaction { connection =>
       Leases.holds(connection, start.leaseKey, start.id, epoch) && {
         def must(done: Boolean, what: String): Unit =
           if (!done) throw new IllegalStateException(s"the batch $batch was not given up: $what")
@@ -347,7 +452,7 @@ final class LeasedRun private (
         )
         true
       }
-    })
+    }))
   }
 
   /**
@@ -384,36 +489,42 @@ final class LeasedRun private (
     )
     watermark.foreach(Batches.readable("watermark", _))
     toEnd()
-    settled(RunStatus.Succeeded)(database.transaction { connection =>
-      Leases.holds(connection, start.leaseKey, start.id, epoch) && {
-        def must(done: Boolean, what: String): Unit =
-          if (!done)
-            throw new IllegalStateException(s"the state of ${start.txnAppId} was not reset: $what")
+    ending(RunStatus.Succeeded, LeasedRun.Learned.NotEnded)(
+      settled(RunStatus.Succeeded)(
+        database.transaction { connection =>
+          Leases.holds(connection, start.leaseKey, start.id, epoch) && {
+            def must(done: Boolean, what: String): Unit =
+              if (!done)
+                throw new IllegalStateException(
+                  s"the state of ${start.txnAppId} was not reset: $what"
+                )
 
-        Batches.planned(connection, start.txnAppId).foreach { batch =>
-          must(done = false, s"the batch ${batch.id} is planned")
+            Batches.planned(connection, start.txnAppId).foreach { batch =>
+              must(done = false, s"the batch ${batch.id} is planned")
+            }
+            must(
+              SourceStates.reset(connection, before, watermark, start.id),
+              "it is not the state that was read"
+            )
+            StateChanges.record(
+              connection,
+              start.id,
+              before,
+              StateChanges.document(watermark, before.lastCommitted, start.id)
+            )
+            must(
+              Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
+              s"the run ${start.id} is not running"
+            )
+            must(
+              Leases.release(connection, start.leaseKey, start.id, epoch),
+              "its lease could not be given up"
+            )
+            true
+          }
         }
-        must(
-          SourceStates.reset(connection, before, watermark, start.id),
-          "it is not the state that was read"
-        )
-        StateChanges.record(
-          connection,
-          start.id,
-          before,
-          StateChanges.document(watermark, before.lastCommitted, start.id)
-        )
-        must(
-          Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
-          s"the run ${start.id} is not running"
-        )
-        must(
-          Leases.release(connection, start.leaseKey, start.id, epoch),
-          "its lease could not be given up"
-        )
-        true
-      }
-    })
+      )
+    )
   }
 
   /**
@@ -449,7 +560,8 @@ final class LeasedRun private (
    *   stays `RUNNING` and its lease expires: the next run of the source takes it over
    * @throws java.lang.IllegalStateException if it is to end as succeeded with a batch of its
    *   sequence planned and not committed: the only way past a batch is `commit`. Nothing was
-   *   changed, and the lease is no longer renewed
+   *   changed, and the lease is no longer renewed. Not for a compaction, which holds the lease
+   *   of its table and not that of the sequence: the batch is of a run of its source
    * @throws java.lang.Exception a failure that may pass, once a run that succeeds could not
    *   learn within its budget whether the transaction was committed
    */
@@ -457,7 +569,10 @@ final class LeasedRun private (
   def finish(end: => RunEnd): Boolean = {
     val ends = end.status
     toEnd()
-    if (ends == RunStatus.Succeeded) settled(ends)(ended(end)) else ended(end)
+    // Only another run ends a run that is not `RUNNING`, and as `ABANDONED`.
+    ending(ends, LeasedRun.Learned.Ended(RunStatus.Abandoned)) {
+      if (ends == RunStatus.Succeeded) settled(ends)(ended(end)) else ended(end)
+    }
   }
 
   /** The transaction of `finish`. */
@@ -467,7 +582,10 @@ final class LeasedRun private (
       // takes the lease over locks the lease and then ends this run; this one, ending itself
       // first and giving the lease up after, would wait for it while it waits for this.
       val held = Leases.holds(connection, start.leaseKey, start.id, epoch)
-      if (held && end.status == RunStatus.Succeeded)
+      // A compaction holds the lease of its table, and not that of the sequence that it is seen
+      // beside (ADR-0031 §1): a batch that a run of its source has planned there is that run's
+      // to commit, and is in the way of no compaction.
+      if (held && end.status == RunStatus.Succeeded && start.compacts.isEmpty)
         Batches.planned(connection, start.txnAppId).foreach { batch =>
           throw new IllegalStateException(
             s"the run ${start.id} cannot end as succeeded: the batch ${batch.id} is planned and " +
@@ -500,14 +618,44 @@ object LeasedRun {
 
   private val logger = LoggerFactory.getLogger(classOf[LeasedRun])
 
+  /** What the transactions that end a run have learned of its row (`LeasedRun.learned`). */
+  sealed trait Learned
+
+  object Learned {
+
+    /** No transaction that ends the run was made: the run stopped before one. */
+    case object NoneMade extends Learned
+
+    /** The row of the run is ended, with this status: by the run, or `ABANDONED` by another. */
+    final case class Ended(status: RunStatus) extends Learned
+
+    /** The transaction answered, and ended nothing: the run did not hold its lease. */
+    case object NotEnded extends Learned
+
+    /**
+     * The transaction that was to end the run as `ends` gave no answer that settled it: the row
+     * may be ended so, or still `RUNNING`, until the run that takes its lease over ends it.
+     */
+    final case class NoAnswer(ends: RunStatus) extends Learned
+  }
+
   /**
    * The lease was taken, and the run was recorded as `SKIPPED_LOCKED`: nothing was read or
    * written, and it is not a failure (exit code 2).
    *
-   * @param holder the run that holds the lease
-   * @param until when its lease expires, unless it is renewed
+   * @param holder the run that holds the lease; or, for a lease that nobody holds, the
+   *   compaction that waits for it (ADR-0033 §1)
+   * @param until when its lease expires, or its mark runs out, unless it is renewed
+   * @param awaited whether `holder` is a compaction that waits for the lease, and does not
+   *   hold it
    */
-  final case class Skipped(start: RunStart, holder: RunId, instance: InstanceId, until: Instant)
+  final case class Skipped(
+      start: RunStart,
+      holder: RunId,
+      instance: InstanceId,
+      until: Instant,
+      awaited: Boolean = false
+  )
 
   /**
    * Starts a run: stores its configuration, takes the lease of its source and writes the run,
@@ -551,14 +699,22 @@ object LeasedRun {
           Runs.open(connection, start, acquired.epoch)
           Right(acquired)
         case Leases.Acquisition.Busy(holder) =>
-          Runs.skip(connection, start)
+          Runs.skip(connection, start, holder.run)
           Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
+        case Leases.Acquisition.Awaited(by, instance) =>
+          Runs.skip(connection, start, by.run)
+          Left(Skipped(start, by.run, instance, by.until, awaited = true))
       }
     }
 
     taken.left.foreach { skipped =>
       logger.info(
-        s"the lease of ${start.leaseKey} is held by the run ${skipped.holder} (${skipped.instance}) " +
+        (if (skipped.awaited)
+           s"the lease of ${start.leaseKey} is waited for by a compaction, the run " +
+             s"${skipped.holder} (${skipped.instance}), "
+         else
+           s"the lease of ${start.leaseKey} is held by the run ${skipped.holder} " +
+             s"(${skipped.instance}) ") +
           s"until ${skipped.until}, unless it is renewed: the run ${start.id} is skipped"
       )
     }
@@ -569,13 +725,32 @@ object LeasedRun {
             s"; it expired for the run $previous, which ended halfway and is marked ABANDONED"
           )
       )
+      def renew(connection: Connection): Boolean =
+        Leases.renew(connection, start.leaseKey, start.id, acquired.epoch, timing.ttl)
+      // Nothing more than the lease, for every run but a compaction at its last attempt.
+      val renewedWith = new AtomicReference(Option.empty[Connection => Boolean])
       val heartbeat = new LeaseHeartbeat(
         start.leaseKey.value,
         timing,
         askedAt,
-        () => database.run(Leases.renew(_, start.leaseKey, start.id, acquired.epoch, timing.ttl))
+        () =>
+          renewedWith.get() match {
+            case None => database.run(renew)
+            // All of them or none seen renewed: what the run counts its lease good by is one.
+            case Some(more) =>
+              database.transaction(connection => renew(connection) && more(connection))
+          }
       )
-      new LeasedRun(database, start, acquired.epoch, acquired.tookOver, heartbeat, settling)
+      new LeasedRun(
+        database,
+        start,
+        acquired.epoch,
+        acquired.tookOver,
+        heartbeat,
+        settling,
+        timing,
+        renewedWith
+      )
     }
   }
 }

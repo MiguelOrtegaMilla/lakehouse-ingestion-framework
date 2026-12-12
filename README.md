@@ -6,7 +6,7 @@ A metadata-driven ingestion framework on Apache Spark and Delta Lake: adding a s
 
 It runs on one machine, with no cloud service: Spark in local mode, Delta Lake on a local disk, and one PostgreSQL in Docker.
 
-> **Status: Bronze and Silver (P10).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, and a source whose schema changes is held to its table by a policy of its own. Silver is made of Bronze by the same engine, as one more sequence of a source: a rebuild of all that Bronze has of it, then ranges of versions of Bronze read as change data and merged by key, with a guard of order, under the number of their batch. A column is typed, renamed and masked as the source says, deletes are marked from the snapshots of a full load or by reconciling the keys of the source, and several sources write one table, each in its partition. Lineage and observability come next ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
+> **Status: Bronze and Silver, with their lineage and observability (P11).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, and a source whose schema changes is held to its table by a policy of its own. Silver is made of Bronze by the same engine, as one more sequence of a source: a rebuild of all that Bronze has of it, then ranges of versions of Bronze read as change data and merged by key, with a guard of order, under the number of their batch. A column is typed, renamed and masked as the source says, deletes are marked from the snapshots of a full load or by reconciling the keys of the source, and several sources write one table, each in its partition. What every run, batch and compaction did is in views of the control plane, read by a role that reads nothing else, and each line of the log is JSON with the run that it is of; a table is compacted beside the runs that write it. A demo of several processes at once with a compaction among them, and the close of the phase, come next ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
 
 ## What it does, and what shows it
 
@@ -29,7 +29,9 @@ Each line is something the framework is to guarantee, with the test that fails i
 | **Silver has one row for each key of a source, and a batch of Silver is in its table once** | A batch reads a range of versions of Bronze that its plan fixes, keeps the last image of each key, and merges it with a guard of order under the number of the batch; a change older than the row of its key changes nothing ([ADR-0028](docs/adr/0028-the-silver-of-a-source.md)). Its rows are made of Bronze once, and kept until they are written: on the disks of the run, or staged in the lake from a size, so that the run that finishes a batch that another left need not make them again ([ADR-0029](docs/adr/0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)) | `SilverFaultMatrixSpec` and `SilverStagedFaultMatrixSpec`: a run into Silver that dies or loses its lease at each point, for each kind of batch; `KilledSilverRunSpec` with `kill -9`; `SilverEquivalenceSpec`; a ledger of Silver after every test |
 | **A row is typed, named and masked as its source says**, and one that cannot be is set apart | Eight types and the formats of dates, names in `snake_case`, and a mask: `hmac`, a token of the value by a key that is never in the configuration, which still joins, or `redact`; a value that does not cast goes to the quarantine of Silver with its row of Bronze | `SilverCastSpec`, `SilverChangesSpec`, `MaskKeySpec`, and the demo below, checked by SQL against the source |
 | **What the source deleted is marked, and never removed** | The last snapshot of a full load says which keys are gone; `reconcile-deletes` reads the keys that a table of the source has, and marks the rest as of its clock less the margin of its load | `FullLoadDeletesSpec`, `ReconcileDeletesSpec`, `GeneratedSilverFullLoadCommandSpec` |
-| **Several sources and several processes write one table of Silver** | In a table partitioned by its source, as it is by default, each source writes its own partition and its `MERGE` names it, so writers of different sources do not meet; where they do, in a table partitioned otherwise, Delta's conflict is tried again within the budget of the run | `SilverFanInSpec`, in two processes; `SilverConflictSpec`, with a real conflict of Delta |
+| **Several sources and several processes write one table of Silver** | In a table partitioned by its source (`partition_by: [_source_id]`), each source writes its own partition and its `MERGE` names it, so writers of different sources do not meet; where they do, in a table partitioned otherwise, Delta's conflict is tried again within the budget of the run | `SilverFanInSpec`, in two processes; `SilverConflictSpec`, with a real conflict of Delta |
+| **A table is compacted beside the runs that write it**, with none of its rows changed and no source kept out for longer than a bound | `compact` puts the files of a table together under a lease of the table. Bronze is only appended to, and nothing that a run writes fails its compaction; a table of Silver is tried with no lease, and then once under the leases of the sources that write it, which it marks so that their runs skip, with a bound on its wait and on its time ([ADR-0033](docs/adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md)). What one that died had committed is found by the next | `CompactionSpec`, `CompactionUnderLeasesSpec`, `CompactionFoundSpec`; `KilledCompactionSpec`, killed with `kill -9` at each point |
+| **What happened can be read, as lineage and as observability** | Views of the control plane: each batch with what it read and wrote, each version of a table with the batch that made it, each run with its counts, how fresh a source is, a run that holds its lease and moves nothing, what a compaction did and which sources it pauses. A role reads them and nothing else; each line of the log is JSON, with its run, source, layer and batch | `LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `ReaderRoleSpec`, `RunLogContextSpec` |
 
 The [table of decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) has all 197 of them, each with the code that enforces it and its tests, and CI fails when a row names something that is no longer there.
 
@@ -97,7 +99,7 @@ The last column is the start of the hash of the configuration that each source w
 
 ## Run the demo
 
-About ten minutes, most of them the first download. It needs Docker, JDK 17 and `sbt` ([environment](docs/setup/dev-environment.md)).
+About ten minutes, most of them the first download. It needs Linux, or WSL2 on Windows: the commands are those of bash, which PowerShell does not run. And Docker, JDK 17 and `sbt` ([environment](docs/setup/dev-environment.md)).
 
 ```bash
 scripts/dev-secrets.sh                                     # a random password for each role, and the key of the masks, in docker/secrets/ (git-ignored)
@@ -105,17 +107,19 @@ docker compose -f docker/docker-compose.yml up -d --wait   # PostgreSQL: the con
 sed "s|/home/CHANGE_ME|$HOME|" conf/app/local.example.yaml > conf/app/local.yaml
 mkdir -p ~/lakehouse-data/lake ~/lakehouse-data/landing/sales/returns
 
-for role in ingest_migrator ingest_control ingest_coordination sales_owner sales_ro; do
-  export "$(echo $role | tr a-z A-Z)_PASSWORD=$(cat docker/secrets/${role}_password)"
-done
-export INGEST_HMAC_KEY="$(cat docker/secrets/hmac_key)"   # the key of the masks of Silver (masks.hmac_key)
+source scripts/dev-env.sh                                  # the passwords, and the key of the masks of Silver, into this shell
 sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATOR_PASSWORD"
 ```
 
 ```text
-control: version 10, 10 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 13, 13 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 4, 4 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
+
+**A command reads its passwords from the environment of its shell**, by the references of its configuration (`env:INGEST_CONTROL_PASSWORD`), and never from a file of the configuration. `source scripts/dev-env.sh` exports them into the shell that it is sourced from, and into no other: a new terminal sources it again. Run as a command, it says so and exports nothing.
+
+**Under sbt, the exit code of a command is not what sbt ends in.** A command run as `sbt "cli/run …"` that ends in anything but 0 has sbt print `[error] nonzero exit code returned from runner: N`, where N is the code of the command, and sbt itself ends in 1, whatever N was. The codes ([below](#how-it-is-tested), and [what each means](docs/operations/running-a-source.md#running-a-source)) are those of the command as a deployment runs it, with no sbt, which comes with the package of E1.
 
 **A table, loaded incrementally.** The source [`sales.orders`](conf/sources/sales.orders.yaml) reads `public.orders` by its column `updated_at`, four weeks a batch. A demo makes the table, as the source system would, and `run` loads it:
 
@@ -250,8 +254,9 @@ Under sbt the file is the records alone only when the command ends in 0: with an
 | Faults in one JVM | A run that dies, a lease that is taken over and a source that changes, at each point of the engine and inside its commits, for every kind of batch, into Bronze and into Silver, and for a batch of Silver that stages its rows | `sbt "integration-tests/testOnly *FaultMatrixSpec"` | Docker: about forty minutes |
 | Faults for real | The command killed with `kill -9` at a point, and run again; a backfill and the regular load in two processes; two sources into one table of Silver in two processes | `sbt "integration-tests/testOnly *KilledRunSpec *KilledSilverRunSpec *BackfillBesideRunSpec *SilverFanInSpec"` | Docker |
 | Stress | Several writer processes on one table, killed and cut off from PostgreSQL, checked by a verifier that reads the log by itself | `sbt stress` | Docker: minutes, and memory |
+| Demo of several processes | Two sources and a compactor, each the command in processes of its own, on tables of Bronze and of Silver that they share, until they have shown how they meet, with a process killed with -9 now and then, as its seed has it; held to a verifier, the ledger and the generator | `scripts/demo-engine.sh` | Docker: up to half an hour, and memory |
 
-CI runs all but the stress runs on every pull request, with the formatting, the dependency rules between modules, a rule that fails on code that only tests reach, and a review of the dependencies. [Every suite, what CI does, and the results of the stress runs](docs/testing/tests-and-ci.md).
+CI runs all but the stress runs and the demo whole on every pull request, with the formatting, the dependency rules between modules, a rule that fails on code that only tests reach, and a review of the dependencies. [Every suite, what CI does, the demo of several processes, and the results of the stress runs](docs/testing/tests-and-ci.md).
 
 ```bash
 sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # what CI runs: needs Docker
@@ -266,7 +271,7 @@ Java 17 · Scala 2.13.17 · Apache Spark 4.1.4 · Delta Lake 4.4.1 · sbt 1.13.1
 | `core` | The configuration and its validation, the planning of a batch, the model of the control plane and the decision of recovery. No Spark, no JDBC |
 | [`delta-pg-logstore`](modules/delta-pg-logstore/README.md) | The PostgreSQL-coordinated Delta `LogStore`. It depends on no other module, and can be taken out as a library |
 | `engine` | The connectors (files, JDBC), the writers of Bronze, of Silver and of the quarantines, the changes that a batch of Silver makes of Bronze and its staging, the repositories of the control plane, and one run of one source in a layer |
-| `cli` | The commands: `validate`, `migrate`, `run`, `reconcile-deletes`, `backfill`, `abandon-batch`, `reset-state`, `reprocess`, `maintain-table`, `quarantine`, and their exit codes |
+| `cli` | The commands: `validate`, `migrate`, `run`, `reconcile-deletes`, `backfill`, `abandon-batch`, `reset-state`, `reprocess`, `compact`, `maintain-table`, `quarantine`, and their exit codes |
 | `integration-tests` | The tests against real services, the fault injection, the stress harness and its verifier |
 
 What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-module-structure.md)): `sbt checkBoundaries` reads the classpath as it is resolved, and fails as well on two packages of `core` or of `engine` that depend on each other. `sbt checkUnconnected` fails on code of production that no code of production reaches; what is left so on purpose is in [`project/unconnected.txt`](project/unconnected.txt), each with its reason.
@@ -284,7 +289,7 @@ What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-m
 
 ## What it does not do yet
 
-Lineage and observability (P11) are the phase that follows: the lineage of a row is in its columns and in the control plane today, and the numbers of a run in its row of the audit trail, with no metrics or traces outside them. Silver keeps the state of each key now, and no history of it: the versions of a key over time (SCD2), and exact versions of Silver for reproducible snapshots, are extensions. A delete is seen by a reconciliation as often as it is run, and a full load must read its whole table, since a key that a snapshot lacks is marked deleted. Masks, types and names are of the columns of the first level: a struct keeps its fields as Bronze has them. `quarantine` as a value of the schema policy, for the rows of a batch that the policy refuses, is a candidate for later. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
+Lineage is of a table and a batch, and of a row by its columns, and not of a column; the numbers of a run are in the control plane and its views, with no metrics or traces outside them: OpenLineage, Prometheus and OpenTelemetry are extensions. The files that a compaction takes away are deleted by no command yet: the `VACUUM` of a table is P12's. Silver keeps the state of each key now, and no history of it: the versions of a key over time (SCD2), and exact versions of Silver for reproducible snapshots, are extensions. A delete is seen by a reconciliation as often as it is run, and a full load must read its whole table, since a key that a snapshot lacks is marked deleted. Masks, types and names are of the columns of the first level: a struct keeps its fields as Bronze has them. `quarantine` as a value of the schema policy, for the rows of a batch that the policy refuses, is a candidate for later. It runs on one machine and a local disk; a cluster and object storage are extensions that the design allows for and that are not built. What is known to be left, phase by phase, is in [the open items](docs/architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions).
 
 ## License
 

@@ -55,6 +55,18 @@ import org.slf4j.LoggerFactory
  * rows before, which is finished with them, with nothing of Bronze read, and the rebuild is the
  * plan of the batch after it.
  *
+ * '''A file of Bronze that is not on disk''' (P11.8 g). A batch reads the files that the commits
+ * of its range added, and a compaction of the table takes them away, written again: a `VACUUM`
+ * may then delete them, sooner than the table keeps the files of a version for where a session
+ * that turns the check of Delta off runs it. Such a file is of the table no more, and its rows
+ * are in the table still: the plan is a rebuild that says why, a batch that was planned before
+ * is given up before it is read, and the next plan is the rebuild (`BronzeRanges`, which asks
+ * the disk only for what a commit took away). Where the file is deleted between that and the
+ * read, the read fails at it, which is a conflict, and the read of the attempt after gives the
+ * batch up. A file that the table has, as it is, and that is not on disk is another thing: the
+ * table lost it, and a rebuild would read the same table. It fails the batch for good, which
+ * stays planned, and says what whoever keeps the table can do (`failure`).
+ *
  * '''A table that has every batch rebuilt is warned of''' at every read: one whose change data
  * an operator set off, or with a column under a name that change data takes. The engine changes
  * neither, and Silver reads Bronze whole while the table stays so.
@@ -104,6 +116,10 @@ final class BronzeAsSource(
   // The rows of the batch that this run keeps on its disks, where the plan of the batch says so:
   // those of its last read.
   private val onItsDisks = new AtomicReference[Option[(BatchId, DataFrame)]](None)
+
+  // The files of Bronze that a read of this run did not find, and that the table has no more:
+  // each is told once as a conflict (`failure`).
+  private val toldGone = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
 
   /**
    * The next batch of the sequence: what is new in Bronze, for a run into Silver; and for a run
@@ -200,6 +216,20 @@ final class BronzeAsSource(
           )
         )
       case Right(Some(plan)) =>
+        plan match {
+          case whole: SilverPlan.Rebuild if whole.why.contains(SilverPlan.Unreadable.FilesGone) =>
+            // Said as it is planned, with the file: a table that is compacted and then cleaned
+            // up sooner than it says is one that whoever keeps it is to know of.
+            val gone = ranges.values.flatten.flatMap(_.gone).headOption
+            log.warn(
+              s"the next batch of $sequence reads the table of Bronze of ${of.id} at " +
+                s"${bronze.uri} whole, up to its version ${whole.to}, in place of the versions " +
+                s"after its cursor as change data: ${SilverPlan.Unreadable.FilesGone.text}" +
+                gone.fold("")(file => s": ${file.said}") + ". The rows that the file had are " +
+                "in the table still, in the files that were written in its place"
+            )
+          case _ => ()
+        }
         Planned.Batch {
           val rows = plan match {
             case read: SilverPlan.Range =>
@@ -333,16 +363,24 @@ final class BronzeAsSource(
    * The table of Bronze at the version that a rebuild reads, as Delta reads it. A version that
    * became older than what the table keeps the files of a version for while the batch was
    * planned gives the batch up before it is read (`stillMade`); one that Delta refuses so as it
-   * reads it, the instant after, gives it up as well.
+   * reads it, the instant after, gives it up as well; and so does one with a file that the table
+   * no longer has and that is not on disk (`BronzeRanges.goneAt`).
    *
    * @throws SourceChangedException for such a batch
    */
-  private def imagesOf(rebuild: SilverPlan.Rebuild, spark: SparkSession): DataFrame =
+  private def imagesOf(rebuild: SilverPlan.Rebuild, spark: SparkSession): DataFrame = {
+    // A file that the table had at that version, taken away since and deleted from the disk
+    // sooner than the table says: nothing is asked of the disk for a rebuild at the last
+    // version of the table, which is what a rebuild is planned at.
+    changeData.goneAt(bronze, rebuild.to).foreach { gone =>
+      throw wholeGone(rebuild.to, s"${SilverPlan.Unreadable.FilesGone.text}: ${gone.said}")
+    }
     try imagesAt(rebuild.to, spark)
     catch {
       case e: Exception if BronzeRanges.pastItsRetention(e) =>
         throw wholeGone(rebuild.to, SilverPlan.Unreadable.BeyondRetention.text)
     }
+  }
 
   /**
    * What the batch of a plan makes of its rows of Bronze (`SilverChanges.pass`): as it is staged,
@@ -731,9 +769,9 @@ final class BronzeAsSource(
   private def changesOf(range: SilverPlan.Range): DataFrame = {
     def changed(why: String): SourceChangedException = rangeGone(range, why)
     val latest = tables.shapeOf(bronze).getOrElse(throw changed("the table is not there"))
-    changeData
-      .unreadable(bronze, range.from, range.to, latest)
-      .foreach(why => throw changed(why.text))
+    changeData.unreadable(bronze, range.from, range.to, latest).foreach { case (why, gone) =>
+      throw changed(why.text + gone.fold("")(file => s": ${file.said}"))
+    }
     try changeData.changesOf(bronze, range.from, range.to)
     catch {
       case e: Exception if BronzeRanges.refused(e) => throw changed(firstLine(e.getMessage))
@@ -788,6 +826,11 @@ final class BronzeAsSource(
         log.warn(
           s"$what. Every batch of Silver of the source reads the table whole until change data " +
             s"is set on for it ('${TableShape.ChangeDataProperty}' = 'true')"
+        )
+      case SilverPlan.Unreadable.FilesGone =>
+        log.warn(
+          s"$what. The rows that the file had are in the table still, in the files that were " +
+            "written in its place, and the batches after it read ranges"
         )
       case _ => log.info(s"$what. The batches after it read ranges")
     }
@@ -885,18 +928,62 @@ final class BronzeAsSource(
         )
       )
     else
-      // The rows that a batch keeps on the disks of its run are gone with the executor that had
-      // them. Nothing of the batch is lost with them: it is planned, and its rows are made of
-      // Bronze again by the attempt after this one.
-      Option.when(KeptRows.lost(error))(
-        RunFailedException.transient(
-          s"the rows that a batch of $sequence kept on the disks of its run while it wrote " +
-            "them are no longer there, as when an executor that had them is gone: " +
-            s"${firstLine(error.getMessage)}. The batch stays planned, and its rows are made " +
-            "again of Bronze when it is run again",
-          error
-        )
-      )
+      // A file of rows of the table of Bronze that is not on disk, which is another thing than
+      // a copy that the run kept of its rows: by whether the table has the file, as it is.
+      BronzeRanges
+        .missing(error)
+        .flatMap(path => changeData.has(bronze, path).map(path -> _)) match {
+        case Some((path, true)) => Some(RunFailedException.permanent(lostToTheTable(path), error))
+        // Told once to a run: the read of the attempt after it finds the file gone before it
+        // reads, and gives the batch up. A read that fails at that file again is no such
+        // attempt, and is nothing that this knows the class of.
+        case Some((path, false)) =>
+          Option.when(toldGone.add(path))(
+            RunFailedException.conflict(
+              s"a batch of $sequence read a file of the table of Bronze at ${bronze.uri} that " +
+                s"is not on disk, $path, and that the table has no more: a commit took it " +
+                "away, as a compaction takes away what it writes again, and a VACUUM deleted " +
+                "it sooner than the table keeps the files of a version for. Its rows are in " +
+                "the table still. The batch is read again, and given up",
+              error
+            )
+          )
+        // The rows that a batch keeps on the disks of its run are gone with the executor that
+        // had them. Nothing of the batch is lost with them: it is planned, and its rows are
+        // made of Bronze again by the attempt after this one.
+        case None =>
+          Option.when(KeptRows.lost(error))(
+            RunFailedException.transient(
+              s"the rows that a batch of $sequence kept on the disks of its run while it wrote " +
+                "them are no longer there, as when an executor that had them is gone: " +
+                s"${firstLine(error.getMessage)}. The batch stays planned, and its rows are made " +
+                "again of Bronze when it is run again",
+              error
+            )
+          )
+      }
+
+  /**
+   * What is said of a file that the table of Bronze has, as it is, and that is not on disk: the
+   * table lost it, no read of its rows goes past it, and a rebuild of Silver would read the same
+   * table. With what whoever keeps the table can do, as Delta and Spark have it
+   * (`DeltaVacuumContractSpec`): put the file back; or, with no copy of it, take it out of the
+   * table, which no statement of Delta does, and which an `OPTIMIZE` or an overwrite of the table
+   * does in a session that ignores the files that are missing.
+   */
+  private def lostToTheTable(path: String): String =
+    s"the table of Bronze of ${of.id} at ${bronze.uri} has lost a file that it has: $path is " +
+      "of the table as it is, and is not on disk. A batch of " + s"$sequence reads it, and so " +
+      "does every read of the rows of the table, a rebuild of Silver among them: the batch " +
+      "stays planned, and nothing of the engine makes the file again. Restore the file at that " +
+      "path, from a copy, and run again. Where there is no copy, the rows of the file are lost " +
+      "to the table, and what is left is to take the file out of it, which no statement of " +
+      "Delta does: in a session of Spark that ignores the files that are missing " +
+      "(spark.sql.files.ignoreMissingFiles=true), an OPTIMIZE of the table takes it out where " +
+      "it puts it together with other files, and writing the table over with what that session " +
+      "reads of it does wherever it does not. The next run then gives this batch up and reads " +
+      "the table whole, as it is; and what the source still has of those rows is taken again " +
+      "(reprocess, or a backfill)"
 
   /** Silver follows Bronze by its versions: a backfill of a source is into Bronze. */
   override def ranges: Option[RangePlanner] = None

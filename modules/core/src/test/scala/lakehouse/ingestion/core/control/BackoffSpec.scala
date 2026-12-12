@@ -54,6 +54,55 @@ final class BackoffSpec extends AnyFunSuite with Matchers with OptionValues {
     ceilingOf(Int.MaxValue) shouldBe 30.seconds
   }
 
+  test("the ceiling of every attempt is first_backoff doubled or max_backoff, whichever is less") {
+    // The doubling goes past what a duration holds long before it goes past what a Long does:
+    // at the attempt 35 from a second, at the 37 from 200 ms, at the 23 from an hour.
+    val backoffs = Seq(
+      1.second -> 30.seconds,
+      1.second -> 5.seconds,
+      200.millis -> 5.seconds,
+      100.millis -> 100.millis,
+      100.millis -> 1.hour,
+      1500.millis -> 30.seconds,
+      1.hour -> 1.hour,
+      1.nano -> 1.day
+    )
+    for ((first, most) <- backoffs; attempt <- 1 to 200) withClue(s"$first, $most, $attempt: ") {
+      val of = Profile.Retries(budget = 1.day, firstBackoff = first, maxBackoff = most)
+      val doubled = BigInt(first.toNanos) * BigInt(2).pow(attempt - 1)
+      val ceiling = Backoff.waitBefore(of, attempt, Duration.Zero, highest).value
+      // A wait is of whole milliseconds.
+      BigInt(ceiling.toMillis) shouldBe doubled.min(BigInt(most.toNanos)) / 1000000
+      ceiling should be <= most
+    }
+  }
+
+  test(
+    "a run that fails for four minutes, with waits of five seconds at most, has a wait each time"
+  ) {
+    // Each attempt fails at once and each wait is the longest that may be drawn: the fewest
+    // attempts that such a failure takes, and more than the 35 at which the doubling of a
+    // second goes past what a duration holds.
+    val of = Profile.Retries(budget = 10.minutes, firstBackoff = 1.second, maxBackoff = 5.seconds)
+    var since: FiniteDuration = Duration.Zero
+    var attempts = 0
+    while (since < 4.minutes) {
+      attempts += 1
+      val wait = Backoff.waitBefore(of, attempts, since, highest).value
+      wait should be <= 5.seconds
+      since += wait
+    }
+    attempts shouldBe 50
+
+    // And one that goes on failing has its last wait when its budget ends.
+    while (
+      Backoff.waitBefore(of, attempts + 1, since, highest).exists { wait => since += wait; true }
+    )
+      attempts += 1
+    since shouldBe 10.minutes
+    attempts shouldBe 122
+  }
+
   test("a draw outside its bound, an attempt before the first or a failure to come is refused") {
     an[IllegalArgumentException] should be thrownBy
       Backoff.waitBefore(retries, 1, Duration.Zero, bound => bound + 1)

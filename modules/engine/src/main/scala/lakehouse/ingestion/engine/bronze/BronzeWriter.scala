@@ -13,7 +13,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableWarnings}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column => SparkColumn, DataFrame, Row, SparkSession}
 import lakehouse.ingestion.engine.connector.ReadResult.Part
@@ -79,17 +79,19 @@ final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingested
  * @param context the context of the run that every batch given here is written by
  * @param afterShape what a test does once the rows of an attempt are shaped, before the write
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
+ * @param warnings where a write says what whoever started its run is to look at in its table
  */
 final class BronzeWriter(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => (),
-    held: BatchWrite.Held = BatchWrite.Held.Nothing
+    held: BatchWrite.Held = BatchWrite.Held.Nothing,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
   import BronzeWriter._
 
-  private val writes = new BatchWrite(lake, tables, context, afterShape, held)
+  private val writes = new BatchWrite(lake, tables, context, afterShape, held, warnings)
 
   /**
    * @param rows what was read for the batch: the columns of the source, and those of the

@@ -224,6 +224,36 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(1) shouldBe None
   }
 
+  test("a commit held to the epoch of another key is refused once that one is replaced") {
+    val lake = new Lake().withCommits(last = 0)
+    val turn = WriterEpoch("compaction:file:/lake/silver/orders", 2L)
+    val source = WriterEpoch("sales.orders/silver", 6L)
+    lake.memory.announce(turn) shouldBe 2L
+    lake.memory.announce(source) shouldBe 6L
+    // A compaction that holds the lease of the source that writes what it compacts.
+    val compaction = CommitContext.forRun(UUID.randomUUID(), turn, Seq(source))
+    compaction.attribute(lake.commit(1)(append(1)))
+    lake.entry(1).value.runId shouldBe Some(compaction.runId)
+
+    // A run of the source takes its lease, and says so before it asks the table anything.
+    lake.memory.announce(WriterEpoch("sales.orders/silver", 7L)) shouldBe 7L
+    val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
+
+    val refused =
+      the[EpochNotInForceException] thrownBy compaction.attribute(lake.commit(2)(append(2)))
+
+    // For the epoch of the source, and not for its own, which is in force.
+    (refused.version, refused.epoch, refused.inForce) shouldBe ((2L, source, Some(7L)))
+    refused.getMessage should include("commits under epoch 6 of sales.orders/silver")
+    refused should not be a[FileAlreadyExistsException]
+    lake.store.calls.count(_ == Take) - takesBefore shouldBe 1
+    lake.entry(2) shouldBe None
+    lake.temps shouldBe tempsBefore
+    compaction.contention shouldBe 0L
+    // A compaction under the same lease of its table, with no lease of the source, commits.
+    CommitContext.forRun(UUID.randomUUID(), turn).attribute(lake.commit(2)(append(2)))
+  }
+
   test("a table is not made by a writer out of its turn") {
     val lake = new Lake
     lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L)) shouldBe 2L

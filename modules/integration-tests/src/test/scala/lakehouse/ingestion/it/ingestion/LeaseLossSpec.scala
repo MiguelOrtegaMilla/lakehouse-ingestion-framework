@@ -19,7 +19,7 @@ import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.control.{ControlDatabase, LeasedRun}
 import lakehouse.ingestion.engine.files.FileSourceConnector
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService, RunJobs}
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService, RunEnded, RunJobs}
 import lakehouse.ingestion.it.support.CapturedLogs.Logged
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{
@@ -378,8 +378,16 @@ final class LeaseLossSpec extends AnyFunSuite with Matchers with IngestionSuite 
         proxied.faulty.enable()
       }
 
-      val outcome = launch(orders, service(cutOff, on = control))
+      val (outcome, ends) = CapturedLogs.endsOf(launch(orders, service(cutOff, on = control)))
 
+      // Its log ends as its row does: failed, by its own word.
+      ends shouldBe Seq(
+        outcome.run.toString -> Map(
+          RunEnded.Outcome -> "failure",
+          RunEnded.Status -> "FAILED",
+          RunEnded.ErrorClass -> "transient"
+        )
+      )
       stoppedForItsLease(stoppedWith, orders)
       val message = lostItsLease(outcome, orders)
       message should include("it was not renewed in time")
@@ -458,12 +466,19 @@ final class LeaseLossSpec extends AnyFunSuite with Matchers with IngestionSuite 
     ).foreach { case (source, point, failure, said) =>
       val first = batchId(source, 1)
 
-      val outcome = throughTheProxy { control =>
+      val (outcome, ends) = CapturedLogs.endsOf(throughTheProxy { control =>
         // The run is cut off from its control plane before it fails, and stays so: what it
         // has to say of how it ended reaches nobody. Its lease is still good by its count.
         val cutOff = hookAt(point)(_ => proxied.faulty.disable())
         launch(source, service(cutOff, on = control))
-      }
+      })
+      // Its log ends with its failure, and with no status of its row, which it did not learn.
+      ends shouldBe Seq(
+        outcome.run.toString -> Map(
+          RunEnded.Outcome -> "failure",
+          RunEnded.ErrorClass -> failure.name
+        )
+      )
 
       // What the process reports is what the run failed with, and not that nobody was told.
       withClue(s"$failure: ") {

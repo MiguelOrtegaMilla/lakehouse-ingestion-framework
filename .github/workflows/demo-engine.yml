@@ -1,0 +1,113 @@
+# The demo of several processes of the engine, whole (discovery §17, P11.9; `sbt demoEngine`,
+# scripts/demo-engine.sh): two sources of files, one of CSV and one of JSON, that write one table
+# of Bronze and one of Silver between them, and a compactor, each the command line in processes
+# of its own, again and again while deliveries keep coming, until the demo has shown the runs of
+# both sources at one time on each table and a compaction of each that committed while a writer
+# of it ran, or until its time is up; meanwhile a process of any of them is killed with -9 now and
+# then, and started again, as the seed has it. Then it is held to its verifier, the ledger of each
+# source and what the generator says each table is to have.
+#
+# On demand and once a week. It is evidence of what the processes make of each other as they run,
+# and not a gate. The gate is ci.yml, which runs the demo at its least on every build, and the
+# tests that show each thing at a moment that they choose.
+#
+# For now, also on the pull request that brings it, until P11.10, which takes that trigger away
+# before the pull request is merged: a workflow that only runs on demand cannot be started from a
+# branch until it is on the default one. For a pull request, GitHub matches the paths against
+# everything that the pull request changes, and not against each push: while it has the demo, the
+# demo runs on every push to it.
+#
+# Its verdict is the first line of its report, which is the summary of the job: correct;
+# incorrect, which fails the job; or inconclusive, nothing wrong but not all shown in its time,
+# which leaves the job green with a warning. The report, a line for each process and for each
+# run, what each process wrote and the commits of both tables are kept as an artifact.
+#
+# Three processes of the engine with 512 MB of heap each, the test JVM and PostgreSQL: some 4 GB.
+#
+# Every third-party action is pinned by commit SHA, as in ci.yml (scripts/check-pins.sh).
+name: Demo of several processes
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes that it runs at most, if it has not shown all before (up to 120)
+        default: "30"
+      seed:
+        description: Seed of its deliveries and of the processes that it kills (a new one, if none)
+        default: ""
+  schedule:
+    # Thursdays at 03:41 UTC: off the hour, when scheduled workflows queue, and not on the Monday
+    # of the stress runs.
+    - cron: "41 3 * * 4"
+  # Until P11.10 (above).
+  pull_request:
+    paths:
+      - .github/workflows/demo-engine.yml
+      - scripts/demo-engine.sh
+      - modules/integration-tests/src/test/scala/lakehouse/ingestion/it/demo/**
+
+permissions:
+  contents: read
+
+# A push to the pull request cancels the demo of the push before it: the head of the pull request
+# is what is merged, and has its demo whole. A run on demand or of the week is never cancelled by
+# another: each is evidence of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  demo:
+    name: The demo of several processes, whole
+    runs-on: ubuntu-24.04
+    # Its minutes; a process that may take 25 more, a compaction that waits for the leases of its
+    # writers and holds them; the drain, the verifier and the setup.
+    timeout-minutes: 180
+    env:
+      # A scheduled run, or one of a pull request, has no inputs: 30 minutes, and a new seed.
+      DEMO_MINUTES: ${{ inputs.minutes || '30' }}
+      DEMO_SEED: ${{ inputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The JDK, sbt, and the cache that the tests of ci.yml save.
+      - uses: ./.github/actions/setup-build
+      - name: Resolve the build
+        run: scripts/retry-on-429.sh sbt -batch update
+      # PostgreSQL is started by Testcontainers: Docker is on the runner.
+      - name: The demo
+        run: scripts/demo-engine.sh
+      - name: Its report
+        if: always()
+        run: |
+          shopt -s nullglob
+          reports=(target/demo/*/report.md)
+          if ((${#reports[@]} == 0)); then
+            echo "No report: the demo did not get as far as one." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for report in "${reports[@]}"; do
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+            verdict="$(sed -n '3p' "$report" | tr -d '*')"
+            if [[ "$verdict" == Inconclusive.* ]]; then
+              echo "::warning title=The demo is inconclusive::$verdict"
+            fi
+          done
+      - name: Upload the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-engine
+          path: target/demo/
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: modules/*/target/test-reports/
+          retention-days: 7
+          if-no-files-found: ignore

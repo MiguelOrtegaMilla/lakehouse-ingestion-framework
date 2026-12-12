@@ -432,6 +432,26 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "compaction among them, fails no write whose commit is written, as its batch is in its " +
         "table"
     )
+    // Off in every session of the engine, whatever a table says of it.
+    settings("spark.databricks.delta.autoCompact.enabled") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.autoCompact.enabled is set by the engine: " +
+        "no run compacts a table after it writes to it, whatever the table says, as Delta " +
+        "would compact it at almost every run, in the time of its batch. The command compact " +
+        "puts the files of a table together (ADR-0031)"
+    )
+    // On in every session of the engine, as by default; and under another case, as every key.
+    Seq(
+      "spark.databricks.delta.retentionDurationCheck.enabled",
+      "spark.databricks.delta.RetentionDurationCheck.enabled"
+    ).foreach { key =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine: a VACUUM that keeps the files of " +
+            "a table for less than the table says deletes those of a write that has not " +
+            "committed, and those of a version that a batch of Silver reads (ADR-0031)"
+        )
+      )
+    }
     settings("spark.sql.session.timeZone") shouldBe Seq(
       s"$File: spark.settings.spark.sql.session.timeZone is set by the engine: every session " +
         "of a run is in UTC, as its JVM is, so that a time means the same to the engine, to " +
@@ -545,6 +565,47 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     }
     errorsOf(staged("{ staging: { rows: 5 } }")).head should
       startWith(s"$File: silver.staging.rows is not a field that is known here")
+  }
+
+  test(
+    "how a compaction waits for its writers is three settings, each with what it is unless said"
+  ) {
+    def compacting(compaction: String): String = Valid + s"compaction: $compaction\n"
+    def of(text: String): Profile.Compaction = Profile.load(File, text).value.value.compaction
+
+    // ADR-0031 §2: three attempts with no lease, measured on one machine. ADR-0033 §2: five
+    // minutes of wait and fifteen under the leases, which are judgments.
+    val default =
+      Profile.Compaction(attemptsWithoutLease = 3, leaseWait = 5.minutes, leaseHold = 15.minutes)
+    Profile.Compaction.Default shouldBe default
+    of(Valid) shouldBe default
+    of(compacting("{}")) shouldBe default
+    of(compacting("{ lease_hold: 1h }")) shouldBe default.copy(leaseHold = 1.hour)
+    of(compacting("{ lease_wait: 30s }")) shouldBe default.copy(leaseWait = 30.seconds)
+    // With no attempt of its own, a compaction takes the leases of its writers for its first.
+    of(compacting("{ attempts_without_lease: 0 }")) shouldBe default.copy(attemptsWithoutLease = 0)
+    of(compacting("{ attempts_without_lease: 10, lease_wait: 1m, lease_hold: 2h }")) shouldBe
+      Profile.Compaction(10, 1.minute, 2.hours)
+
+    Seq("-1", "1.5", "many", "101").foreach { value =>
+      withClue(s"$value attempts: ") {
+        errorsOf(compacting(s"{ attempts_without_lease: $value }")).head should startWith(
+          s"$File: compaction.attempts_without_lease must be a whole number from 0 to 100"
+        )
+      }
+    }
+    Seq("lease_wait", "lease_hold").foreach { field =>
+      withClue(s"$field: ") {
+        errorsOf(compacting(s"{ $field: 500ms }")).head shouldBe
+          s"$File: compaction.$field is 500ms, and the shortest it may be is 1s"
+        errorsOf(compacting(s"{ $field: 2d }")).head shouldBe
+          s"$File: compaction.$field is 2d, and the longest it may be is 1d"
+        errorsOf(compacting(s"{ $field: 300 }")).head shouldBe
+          s"$File: compaction.$field has no unit: write it as 500ms, 30s, 10m, 2h or 7d"
+      }
+    }
+    errorsOf(compacting("{ attempts: 5 }")).head should
+      startWith(s"$File: compaction.attempts is not a field that is known here")
   }
 
   test("a profile whose databases cannot be reached is validated all the same, and at once") {

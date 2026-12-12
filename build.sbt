@@ -154,18 +154,32 @@ lazy val excludeStress = Tests.Argument(TestFrameworks.ScalaTest, "-l", stressTa
 
 addCommandAlias("stress", "integration-tests/Stress/test")
 
+/**
+ * The demo of several processes of the engine, whole (P11.9): the test tagged `DemoTest`, up to
+ * half an hour and four JVMs. Neither `test` nor `stress` runs it, and `sbt demoEngine` runs it
+ * alone (`scripts/demo-engine.sh`). The configuration extends `Test`, as `Stress` does.
+ */
+lazy val Demo = config("demo").extend(Test)
+lazy val demoTag = "lakehouse.ingestion.it.Demo"
+lazy val excludeDemo = Tests.Argument(TestFrameworks.ScalaTest, "-l", demoTag)
+
+addCommandAlias("demoEngine", "integration-tests/Demo/test")
+
 /** Testcontainers, end-to-end, fault injection, stress harness and verifier. Never published. */
 lazy val integrationTests = module("integration-tests", artifact = "integration-tests")
   // `test->test`: the LogStore module's contract suites and test doubles are reused here against
   // real services.
   .dependsOn(core, deltaPgLogstore % "compile->compile;test->test", engine, cli)
-  .configs(Stress)
+  .configs(Stress, Demo)
   .settings(SparkTestJvm.settings)
   .settings(inConfig(Stress)(Defaults.testTasks))
+  .settings(inConfig(Demo)(Defaults.testTasks))
   .settings(
-    Test / testOptions += excludeStress,
+    Test / testOptions ++= Seq(excludeStress, excludeDemo),
     Stress / testOptions := (Test / testOptions).value.filterNot(_ == excludeStress) :+
       Tests.Argument(TestFrameworks.ScalaTest, "-n", stressTag),
+    Demo / testOptions := (Test / testOptions).value.filterNot(_ == excludeDemo) :+
+      Tests.Argument(TestFrameworks.ScalaTest, "-n", demoTag),
     rules(forbidden = Nil),
     publish / skip := true,
     libraryDependencies ++= Seq(

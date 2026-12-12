@@ -26,6 +26,11 @@ import io.circe.{Json, JsonNumber}
  *  - '''Repeated files.''' Another file of the delivery again, with the same bytes and under
  *    another name: a producer that sent a file twice.
  *
+ * A delivery may say the regions of its records (`regions`): then every file has the column
+ * `region` after `id`, which no file lacks, and the region of each record is decided by its id,
+ * with nothing drawn of the seed. A delivery that says none is what it was before regions, byte
+ * for byte.
+ *
  * With the files comes what is in them (`Generated`): the records of each that parse, value by
  * value, and the text of those that do not. A test compares what the engine wrote with that,
  * and not with what it reads back from the lake.
@@ -67,6 +72,9 @@ object FileGenerator {
 
   /** The column that only the files with a column more have, unless a delivery says others. */
   val Added = "channel"
+
+  /** The column of the region of a record, in a delivery that says its regions. */
+  val Region = "region"
 
   /**
    * What a delivery has. Every number is of files, but `corrupt` and `records`.
@@ -157,6 +165,11 @@ object FileGenerator {
    *   which gives the same files as before dialects, byte for byte
    * @param adds the columns that the files with a column more have after the others, in this
    *   order: `Added` alone unless it says others. Each has values of its own.
+   * @param regions the regions of its records: none, unless it says them, and then every file
+   *   has the column `Region` after `id`, with one of them in each record, by its id
+   * @param changing an earlier delivery of the producer, by its number, whose records this one
+   *   changes: its records have the ids that that one's have, from the first, with values of
+   *   their own, and as many more as it has; its own ids, unless it says one
    */
   def deliver(
       seed: Long,
@@ -164,16 +177,24 @@ object FileGenerator {
       mix: Mix,
       number: Int = 1,
       dialect: Dialect = Dialect.Rfc4180,
-      adds: Seq[String] = Seq(Added)
+      adds: Seq[String] = Seq(Added),
+      regions: Seq[String] = Nil,
+      changing: Option[Int] = None
   ): Delivery = {
     require(number >= 1 && number <= 99, "a delivery from 1 to 99")
+    require(changing.forall(earlier => earlier >= 1 && earlier < number), "an earlier delivery")
     require(format == Format.Csv || dialect == Dialect.Rfc4180, "a dialect is of CSV")
     require(format == Format.Json || mix.retyped == 0, "an amount of another type is of JSON")
     require(
-      adds.nonEmpty && adds.distinct == adds && !adds.exists(Columns.contains),
+      adds.nonEmpty && adds.distinct == adds && !adds.exists(Columns.contains) &&
+        !adds.contains(Region),
       "columns more, each once, none of the delivery's"
     )
-    val values = new Values(dialect, adds)
+    require(regions.distinct == regions && regions.forall(_.nonEmpty), "regions, each once")
+    val values = new Values(dialect, adds, regions)
+    // The columns that every file with records has, but one that lacks one of them.
+    val columnsOf: Seq[String] =
+      if (regions.isEmpty) Columns else Columns.head +: Region +: Columns.tail
     // The number is spread over every bit of the seed (by the constant of the golden ratio), so
     // that the deliveries of one seed, and the first deliveries of seeds next to each other,
     // have nothing in common.
@@ -192,7 +213,8 @@ object FileGenerator {
     )
     // The file that each record that cannot be parsed is in: one of those that have records.
     val corruptIn = Vector.fill(mix.corrupt)(random.nextInt(mix.withRecords))
-    val ids = Iterator.from(1).map(n => f"d$number%02d-$n%06d")
+    val idsOf = changing.getOrElse(number)
+    val ids = Iterator.from(1).map(n => f"d$idsOf%02d-$n%06d")
     def name(position: Int, suffix: String = ""): String =
       f"orders-d$number%02d-${position + 1}%04d$suffix.${format.name}"
 
@@ -205,12 +227,12 @@ object FileGenerator {
         // The seed decides for the first, and the next is the other kind: two have both.
         headerOnly = !headerOnly
         val header = format == Format.Csv && headerOnly
-        val text = if (header) csvLine(dialect, Columns) + "\n" else ""
+        val text = if (header) csvLine(dialect, columnsOf) + "\n" else ""
         Some(
           Generated(
             name(at),
             text,
-            if (header) Columns else Nil,
+            if (header) columnsOf else Nil,
             Vector.empty,
             Vector.empty,
             Kind.Empty
@@ -219,9 +241,9 @@ object FileGenerator {
       case (Kind.Again(_), _) => None
       case (kind, at) =>
         val columns = kind match {
-          case Kind.WithAdded => Columns ++ adds
-          case Kind.Without(column) => Columns.filterNot(_ == column)
-          case _ => Columns
+          case Kind.WithAdded => columnsOf ++ adds
+          case Kind.Without(column) => columnsOf.filterNot(_ == column)
+          case _ => columnsOf
         }
         val corrupt = corruptIn.count(_ == withRecords)
         withRecords += 1
@@ -268,7 +290,13 @@ object FileGenerator {
       random,
       Vector.fill(parsed)(true) ++ Vector.fill(corrupt)(false)
     ).map { parses =>
-      val record = columns.map(column => column -> values.of(random, column, ids)).toMap
+      // The region of a record is of its id, and draws nothing of the seed.
+      val drawn =
+        columns.filterNot(_ == Region).map(column => column -> values.of(random, column, ids))
+      val record = drawn.toMap ++ Option
+        .when(columns.contains(Region))(drawn.collectFirst { case ("id", id) => id })
+        .flatten
+        .map(id => Region -> values.regionOf(id))
       if (parses) Right(record)
       else
         Left(format match {
@@ -329,7 +357,11 @@ object FileGenerator {
    * for a dialect of its own, those that its encoding can write, and some with each of the
    * characters of the dialect, its own letters and the euro among them.
    */
-  final private class Values(dialect: Dialect, adds: Seq[String]) {
+  final private class Values(dialect: Dialect, adds: Seq[String], regions: Seq[String]) {
+
+    /** The region of a record, by the number of its id: each region in turn. */
+    def regionOf(id: String): String =
+      regions((id.dropWhile(_ != '-').drop(1).toInt - 1) % regions.size)
 
     private def ofTheDialect(more: Vector[String]): Vector[String] => Vector[String] =
       default =>

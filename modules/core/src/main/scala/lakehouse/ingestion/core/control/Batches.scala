@@ -87,7 +87,14 @@ object TableChange {
   /** The rows of a staging taken away, and its files deleted. */
   case object StagingEmptied extends TableChange("staging_emptied")
 
-  val All: Seq[TableChange] = Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied)
+  /**
+   * The files of a table, or of the partition of a source in it, written again as fewer, by a
+   * compaction (ADR-0031 §1): a commit of a run of its own, and of no batch.
+   */
+  case object Compaction extends TableChange("compaction")
+
+  val All: Seq[TableChange] =
+    Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied, Compaction)
 
   def parse(name: String): Either[String, TableChange] =
     All.find(_.name == name).toRight(s"'$name' is no change of a table")

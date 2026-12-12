@@ -8,7 +8,13 @@ import scala.concurrent.duration.FiniteDuration
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.connector.KeptRows
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  DeltaTableTransactions,
+  Lake,
+  TableShape,
+  TableWarnings
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{coalesce, col, lit, when}
@@ -68,17 +74,19 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  * @param context the context of the run that every batch given here is written by
  * @param afterShape what a test does once the rows of an attempt are held to their table,
  *   before the write starts (`FaultHooks.afterShape`): nothing, outside tests
+ * @param warnings where a write says what whoever started its run is to look at in its table
  */
 final class SilverWriter(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => (),
-    held: BatchWrite.Held = BatchWrite.Held.Nothing
+    held: BatchWrite.Held = BatchWrite.Held.Nothing,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
   import SilverWriter._
 
-  private val writes = new BatchWrite(lake, tables, context, afterShape, held)
+  private val writes = new BatchWrite(lake, tables, context, afterShape, held, warnings)
 
   /**
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns

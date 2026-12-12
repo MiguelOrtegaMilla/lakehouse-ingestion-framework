@@ -330,6 +330,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         rejected("""'{"unparsed": -1}'"""),
       "rejected records of a type that are no whole number" ->
         rejected("""'{"unparsed": 1.5}'"""),
+      // A list is no number, whatever is in it: a rule that looks inside a list lets it through.
+      "rejected records of a type that are a list of a number" ->
+        rejected("""'{"unparsed": [2]}'"""),
+      "rejected records of a type that are an empty list" -> rejected("""'{"unparsed": []}'"""),
+      "rejected records of a type that are more than a count holds" ->
+        rejected("""'{"unparsed": 1e30}'"""),
       "rejected records by type, of a run that set none apart" ->
         Seq("rows_rejected" -> "0", "rejected_by_type" -> """'{"unparsed": 1}'"""),
       "rejected records by type, of a run that did not count them" ->
@@ -424,7 +430,16 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "a change that is none" -> """[{"table": "bronze/t", "version": 3, "change": "drop"}]""",
         "a change that no table of a batch is made" ->
           """[{"table": "bronze/t", "version": 3, "change": "staging_emptied"}]""",
-        "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]"""
+        "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]""",
+        // A list is no entry, no version and no change, whatever is in it.
+        "an entry that is a list of an entry" -> s"[[$one]]",
+        "an entry that is an empty list" -> "[[]]",
+        "a version that is a list of a number" ->
+          """[{"table": "bronze/t", "version": [3], "change": "partitioning"}]""",
+        "a version that is more than a version holds" ->
+          """[{"table": "bronze/t", "version": 1e30, "change": "partitioning"}]""",
+        "a change that is a list of a change" ->
+          """[{"table": "bronze/t", "version": 3, "change": ["partitioning"]}]"""
       )
       notChanges.foreach { case (what, changes) =>
         withClue(s"$what: ")(
@@ -866,14 +881,25 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
 
   private val Asked = Seq("requested_by" -> "'ops'", "reason" -> "'load the history'")
 
-  /** A run of `kind` on `sequence`, which an operator asked for unless the kind is regular. */
+  /** The table that a compaction says it compacts, and the lease that it does it under. */
+  private val Compacts = Seq(
+    "compaction_table" -> "'silver/sales/orders'",
+    "compaction_lease_key" -> "'compaction:file:/srv/lake/silver/sales/orders'"
+  )
+
+  /**
+   * A run of `kind` on `sequence`, which an operator asked for where its kind is an operator's,
+   * and which says its table where it is a compaction.
+   */
   private def runOn(c: Connection, source: String, sequence: String, kind: RunKind)(
       columns: (String, String)*
   ): RunId = {
     val run = RunId.generate()
     val asked = if (kind.operators) Asked else Nil
+    val compacts = if (kind == RunKind.Compact) Compacts else Nil
     insertRun(c, source, run)(
-      (Seq("run_kind" -> text(kind), "txn_app_id" -> text(sequence)) ++ asked ++ columns): _*
+      (Seq("run_kind" -> text(kind), "txn_app_id" -> text(sequence)) ++ asked ++ compacts ++
+        columns): _*
     )
     run
   }
@@ -1149,6 +1175,392 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("a compaction is a run of its source and layer that says its table, and plans no batch") {
+    val source = newSource()
+    val (ofSilver, ofBronze) = (s"$source/silver", s"$source/bronze")
+    val history = s"$source/bronze/backfill/history-2024"
+    val silver = "layer" -> text(Layer.Silver)
+    as(Engine) { c =>
+      snapshot(c)
+      // ADR-0031 §1: of the regular sequence of its source in either layer, beside whose runs it
+      // is seen; it says neither who asked for it nor why, and it says its table and its lease.
+      val run = runOn(c, source, ofSilver, RunKind.Compact)(silver)
+      query(
+        c,
+        "SELECT run_kind, coalesce(reason, 'none'), compaction_table, compaction_lease_key, " +
+          "coalesce(batch_seq::text, 'none') FROM control.ingestion_run WHERE run_id = ?",
+        run.uuid
+      ) shouldBe Seq(
+        Seq(
+          "compact",
+          "none",
+          "silver/sales/orders",
+          "compaction:file:/srv/lake/silver/sales/orders",
+          "none"
+        )
+      )
+      // And of the quarantine of the source, which is another table (ADR-0033 §5).
+      runOn(c, source, ofBronze, RunKind.Compact)(
+        "compaction_table" -> text(s"_quarantine/bronze/$source"),
+        "compaction_lease_key" -> text(s"compaction:file:/srv/lake/_quarantine/bronze/$source")
+      )
+      // One that found the lease of its table taken says which table it was for.
+      runOn(c, source, ofSilver, RunKind.Compact)(
+        silver,
+        "status" -> text(RunStatus.SkippedLocked),
+        "lease_epoch" -> "NULL",
+        "finished_at" -> "now()"
+      )
+
+      val regular = runOn(c, source, ofSilver, RunKind.Regular)(silver)
+      insertBatch(c, source, 1, regular)(silver, "txn_app_id" -> text(ofSilver))
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "one that says who asked and why",
+          RunKind.Compact,
+          silver +: Asked,
+          "asked_for_iff_an_operator_action"
+        ),
+        (
+          "one on the sequence of a backfill",
+          RunKind.Compact,
+          Seq("txn_app_id" -> text(history)),
+          "run_of_a_sequence_of_its_kind"
+        ),
+        (
+          "one that says no table",
+          RunKind.Compact,
+          Seq(silver, "compaction_table" -> "NULL"),
+          "compaction_says_its_table_and_its_lease"
+        ),
+        (
+          "one that says no lease",
+          RunKind.Compact,
+          Seq(silver, "compaction_lease_key" -> "NULL"),
+          "compaction_says_its_table_and_its_lease"
+        ),
+        (
+          "a table that is no name",
+          RunKind.Compact,
+          Seq(silver, "compaction_table" -> "' '"),
+          "ingestion_run_compaction_table_check"
+        ),
+        (
+          "the lease of a sequence",
+          RunKind.Compact,
+          Seq(silver, "compaction_lease_key" -> text(ofSilver)),
+          "ingestion_run_compaction_lease_key_check"
+        ),
+        (
+          "the lease of no table",
+          RunKind.Compact,
+          Seq(silver, "compaction_lease_key" -> "'compaction: '"),
+          "ingestion_run_compaction_lease_key_check"
+        ),
+        (
+          "one that took a batch",
+          RunKind.Compact,
+          Seq(silver, "batch_seq" -> "1"),
+          "compaction_takes_no_batch"
+        ),
+        (
+          "a regular run that says a table to compact",
+          RunKind.Regular,
+          silver +: Compacts,
+          "compaction_says_its_table_and_its_lease"
+        ),
+        (
+          "a regular run that says what it compacted",
+          RunKind.Regular,
+          Seq(silver, "compacted" -> """'{"whole": true, "under_leases": false}'"""),
+          "compacted_by_a_compaction_that_ended"
+        ),
+        (
+          "one that says what it compacted, and is still running",
+          RunKind.Compact,
+          Seq(silver, "compacted" -> """'{"whole": true, "under_leases": false}'"""),
+          "compacted_by_a_compaction_that_ended"
+        ),
+        (
+          "one that was skipped, and says what it compacted",
+          RunKind.Compact,
+          Seq(
+            silver,
+            "status" -> text(RunStatus.SkippedLocked),
+            "lease_epoch" -> "NULL",
+            "finished_at" -> "now()",
+            "compacted" -> """'{"whole": true, "under_leases": false}'"""
+          ),
+          "compacted_by_a_compaction_that_ended"
+        )
+      )
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, ofSilver, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+      // No batch is of its kind: it plans none. Two rules of a batch refuse one, the kinds that
+      // a batch has and those that plan in a sequence.
+      sqlState(
+        insertBatch(c, source, 2, run)(
+          silver,
+          "txn_app_id" -> text(ofSilver),
+          "run_kind" -> text(RunKind.Compact)
+        )
+      ) shouldBe CheckViolation
+    }
+  }
+
+  test(
+    "what a compaction did is written with its end: how it tried, and its commit if it made one"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    val commit = """"commit": {"version": 12, "files_removed": 40, "bytes_removed": 4096, """ +
+      """"files_added": 1, "bytes_added": 4000}"""
+    // Each looked at its table first, at version 3, as a run does before it compacts anything.
+    def ended(c: Connection, status: String, compacted: String): Int = {
+      val run = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "3")
+      val failure = if (status == "FAILED") ", error_class = 'conflict'" else ""
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET status = '$status', finished_at = now()$failure, " +
+          "compacted = ?::jsonb WHERE run_id = ? AND status = 'RUNNING'",
+        compacted,
+        run.uuid
+      )
+    }
+    as(Engine) { c =>
+      snapshot(c)
+      // One that put files together, one that found nothing to put together, and one that lost
+      // every attempt, the last of them under the leases of its writers.
+      ended(c, "SUCCEEDED", s"""{"whole": false, "under_leases": false, $commit}""") shouldBe 1
+      ended(c, "SUCCEEDED", """{"whole": true, "under_leases": false}""") shouldBe 1
+      ended(c, "FAILED", """{"whole": true, "under_leases": true}""") shouldBe 1
+      // And one whose table is not there yet says none of it.
+      val nothing = runOn(c, source, sequence, RunKind.Compact)()
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?",
+        nothing.uuid
+      ) shouldBe 1
+
+      val notDocuments = Seq(
+        "a list" -> "[true, false]",
+        "a text" -> """"whole"""",
+        "one that does not say whether the table whole" -> """{"under_leases": false}""",
+        "one that does not say whether under the leases" -> """{"whole": true}""",
+        "a table whole that is no yes or no" -> """{"whole": "yes", "under_leases": false}""",
+        "leases that are a number" -> """{"whole": true, "under_leases": 1}""",
+        "a field more" -> """{"whole": true, "under_leases": false, "attempts": 2}""",
+        "a commit that is a number" -> """{"whole": true, "under_leases": false, "commit": 12}""",
+        "a commit with no version" ->
+          ("""{"whole": true, "under_leases": false, "commit": {"files_removed": 40, """ +
+            """"bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""),
+        "a commit with a count missing" ->
+          ("""{"whole": true, "under_leases": false, "commit": {"version": 12, """ +
+            """"files_removed": 40, "bytes_removed": 4096, "files_added": 1}}"""),
+        "a commit with a field more" ->
+          s"""{"whole": true, "under_leases": false, ${commit.dropRight(1)}, "rows": 0}}""",
+        "a count that is below none" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("40", "-40")}}""",
+        "a count that is no whole number" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("4096", "40.5")}}""",
+        "a count that is a text" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "\"12\",")}}""",
+        // A list is no commit and no count, whatever is in it.
+        "a commit that is an empty list" ->
+          """{"whole": true, "under_leases": false, "commit": []}""",
+        "a commit that is a list of a commit" ->
+          (s"""{"whole": true, "under_leases": false, """ +
+            s"""${commit.replace("\"commit\": {", "\"commit\": [{")}]}"""),
+        "a count that is a list of a number" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "[12],")}}""",
+        "a count that is more than a count holds" ->
+          s"""{"whole": true, "under_leases": false, ${commit.replace("12,", "1e30,")}}"""
+      )
+      notDocuments.foreach { case (what, document) =>
+        withClue(s"$what: ") {
+          violated(ended(c, "SUCCEEDED", document)) shouldBe "ingestion_run_compacted_check"
+        }
+      }
+    }
+  }
+
+  test(
+    "a compaction writes down the version that it first looked at its table from, and its " +
+      "commit is after it"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    def commitAt(version: Int): String =
+      s"""{"whole": true, "under_leases": false, "commit": {"version": $version, """ +
+        """"files_removed": 2, "bytes_removed": 80, "files_added": 1, "bytes_added": 70}}"""
+    def endedWith(c: Connection, run: RunId, compacted: String): Int = update(
+      c,
+      s"UPDATE control.ingestion_run SET $Ended, compacted = ?::jsonb WHERE run_id = ?",
+      compacted,
+      run.uuid
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      // P11.8 f: written by the run while it runs, before it compacts anything, so that the
+      // commit of one that then dies is looked for from there.
+      val run = runOn(c, source, sequence, RunKind.Compact)()
+      update(
+        c,
+        "UPDATE control.ingestion_run SET compaction_from_version = 7 WHERE run_id = ?",
+        run.uuid
+      ) shouldBe 1
+      // A table has a version from its first commit, which is 0.
+      runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "0")
+
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "a regular run that looks at a table to compact it",
+          RunKind.Regular,
+          Seq("compaction_from_version" -> "7"),
+          "looked_at_its_table_as_a_compaction_that_ran"
+        ),
+        (
+          "a compaction that was skipped, and looked at its table",
+          RunKind.Compact,
+          Seq(
+            "status" -> text(RunStatus.SkippedLocked),
+            "lease_epoch" -> "NULL",
+            "finished_at" -> "now()",
+            "compaction_from_version" -> "7"
+          ),
+          "looked_at_its_table_as_a_compaction_that_ran"
+        ),
+        (
+          "a version below the first",
+          RunKind.Compact,
+          Seq("compaction_from_version" -> "-1"),
+          "ingestion_run_compaction_from_version_check"
+        )
+      )
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, sequence, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+
+      // Its commit is after the version that it looked from: the next, at the least.
+      endedWith(c, run, commitAt(8)) shouldBe 1
+      Seq("at that version" -> 7, "before it" -> 6).foreach { case (what, version) =>
+        withClue(s"a commit $what: ") {
+          val looked = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "7")
+          violated(endedWith(c, looked, commitAt(version))) shouldBe
+            "commit_of_a_compaction_after_what_it_looked_from"
+        }
+      }
+      // And a run that says its commit looked at its table.
+      withClue("a commit of a run that did not look at its table: ") {
+        val blind = runOn(c, source, sequence, RunKind.Compact)()
+        violated(endedWith(c, blind, commitAt(8))) shouldBe
+          "commit_of_a_compaction_after_what_it_looked_from"
+      }
+      // One that found nothing to put together looked too, and says no commit.
+      val nothing = runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "7")
+      endedWith(c, nothing, """{"whole": true, "under_leases": false}""") shouldBe 1
+    }
+  }
+
+  test(
+    "what a compaction that ended with no commit said had committed is written once, by the " +
+      "one that looked for it, and its own row stays as it ended"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/silver"
+    val silver = "layer" -> text(Layer.Silver)
+    val commit = """{"whole": false, "under_leases": true, "commit": {"version": 12, """ +
+      """"files_removed": 40, "bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""
+    def found(c: Connection, dead: RunId, by: RunId, compacted: String): Int = update(
+      c,
+      "INSERT INTO control.compaction_found (run_id, found_by_run, compacted) " +
+        "VALUES (?, ?, ?::jsonb)",
+      dead.uuid,
+      by.uuid,
+      compacted
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      // Two compactions of a table that died having looked at it, and the one that came after.
+      def died(): RunId = {
+        val dead = runOn(c, source, sequence, RunKind.Compact)(
+          silver,
+          "compaction_from_version" -> "7"
+        )
+        update(
+          c,
+          "UPDATE control.ingestion_run SET status = 'ABANDONED', finished_at = now() " +
+            "WHERE run_id = ?",
+          dead.uuid
+        ) shouldBe 1
+        dead
+      }
+      val (committed, empty, another) = (died(), died(), died())
+      val next = runOn(c, source, sequence, RunKind.Compact)(silver)
+
+      // P11.8 f: what the log of its table says of each, in a row of its own: its commit, as
+      // the run would have said it with its end, or that it made none.
+      found(c, committed, next, commit) shouldBe 1
+      found(c, empty, next, null) shouldBe 1
+      query(
+        c,
+        "SELECT found_by_run::text, found_at <= now(), compacted #>> '{commit,version}', " +
+          "compacted ->> 'under_leases' FROM control.compaction_found WHERE run_id = ?",
+        committed.uuid
+      ) shouldBe Seq(Seq(next.toString, "t", "12", "true"))
+      query(
+        c,
+        "SELECT coalesce(compacted::text, 'none') FROM control.compaction_found " +
+          "WHERE run_id = ?",
+        empty.uuid
+      ) shouldBe Seq(Seq("none"))
+
+      // Once: a compaction that died has one row, whoever looks again.
+      sqlState(found(c, committed, next, commit)) shouldBe UniqueViolation
+      sqlState(found(c, empty, next, commit)) shouldBe UniqueViolation
+      // What it says is a commit, whole; and it is said by another run, which is one.
+      val notFound = Seq(
+        "how it tried, and no commit" -> """{"whole": false, "under_leases": true}""",
+        "a commit and nothing else" -> """{"commit": {"version": 12}}""",
+        "a commit with a count missing" -> commit.replace(""", "bytes_added": 4000""", ""),
+        "a list" -> "[12]"
+      )
+      notFound.foreach { case (what, document) =>
+        withClue(s"$what: ") {
+          violated(found(c, another, next, document)) shouldBe
+            "compaction_found_compacted_check"
+        }
+      }
+      withClue("said by itself: ") {
+        violated(found(c, another, another, commit)) shouldBe "compaction_found_check"
+      }
+      withClue("said by a run that is none: ") {
+        sqlState(found(c, another, RunId.generate(), commit)) shouldBe ForeignKeyViolation
+      }
+      withClue("of a run that is none: ") {
+        sqlState(found(c, RunId.generate(), next, commit)) shouldBe ForeignKeyViolation
+      }
+
+      // The row of the run that died says nothing of it, and stays as it ended (V1): it is
+      // why what was found has a row of its own.
+      val refused = intercept[SQLException](
+        update(
+          c,
+          "UPDATE control.ingestion_run SET compacted = ?::jsonb WHERE run_id = ?",
+          commit,
+          committed.uuid
+        )
+      )
+      refused.getSQLState shouldBe CheckViolation
+      refused.getMessage should include("and what ended does not change")
+    }
+  }
+
   test("a backfill is created by a run of its sequence, and what it reads is written once") {
     val source = newSource()
     val history = s"$source/bronze/backfill/history-2024"
@@ -1369,6 +1781,51 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("a run that was skipped says the run that it was skipped for, and no other run says one") {
+    val source = newSource()
+    val sequence = s"$source/silver"
+    val skipped = Seq(
+      "layer" -> text(Layer.Silver),
+      "status" -> text(RunStatus.SkippedLocked),
+      "lease_epoch" -> "NULL",
+      "finished_at" -> "now()"
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      val silver = "layer" -> text(Layer.Silver)
+      val holder = runOn(c, source, sequence, RunKind.Compact)(silver)
+      // For a run of any kind, whichever its own is; and one of before V13 does not say it.
+      runOn(c, source, sequence, RunKind.Regular)(
+        skipped :+ ("skipped_for_run" -> text(holder)): _*
+      )
+      runOn(c, source, sequence, RunKind.Compact)(
+        skipped :+ ("skipped_for_run" -> text(holder)): _*
+      )
+      runOn(c, source, sequence, RunKind.Regular)(skipped: _*)
+
+      withClue("one that was not skipped: ") {
+        violated(
+          runOn(c, source, sequence, RunKind.Regular)(silver, "skipped_for_run" -> text(holder))
+        ) shouldBe "skipped_for_another_run"
+      }
+      withClue("one that was skipped for itself: ") {
+        val run = RunId.generate()
+        violated(
+          runOn(c, source, sequence, RunKind.Regular)(
+            skipped ++ Seq("run_id" -> text(run), "skipped_for_run" -> text(run)): _*
+          )
+        ) shouldBe "skipped_for_another_run"
+      }
+      withClue("for a run that is none: ") {
+        sqlState(
+          runOn(c, source, sequence, RunKind.Regular)(
+            skipped :+ ("skipped_for_run" -> text(RunId.generate())): _*
+          )
+        ) shouldBe ForeignKeyViolation
+      }
+    }
+  }
+
   test("a lease is held whole or not at all, by a run that exists when its transaction ends") {
     val key = s"${newSource()}/bronze"
     as(Engine) { c =>
@@ -1420,6 +1877,93 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
   }
 
   test(
+    "a lease is waited for whole or not at all, by a run that exists when its transaction ends"
+  ) {
+    val source = newSource()
+    val key = s"$source/silver"
+    as(Engine) { c =>
+      snapshot(c)
+      // ADR-0033 §1: the lease of the runs of a source into Silver, held by one of them, and a
+      // compaction that waits for it.
+      val holder = runOn(c, source, key, RunKind.Regular)("layer" -> text(Layer.Silver))
+      val waiting = runOn(c, source, key, RunKind.Compact)("layer" -> text(Layer.Silver))
+      update(
+        c,
+        "INSERT INTO control.source_lease " +
+          "(lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at) " +
+          "VALUES (?, 4, ?, 'host:1', now(), now() + interval '2 minutes')",
+        key,
+        holder.uuid
+      ) shouldBe 1
+      def mark = query(
+        c,
+        "SELECT coalesce(waiting_run_id::text, 'nobody'), coalesce(waiting_epoch::text, 'none'), " +
+          "waiting_until IS NOT NULL, holder_run_id::text, epoch::text " +
+          "FROM control.source_lease WHERE lease_key = ?",
+        key
+      )
+      mark shouldBe Seq(Seq("nobody", "none", "f", holder.toString, "4"))
+
+      val notMarks = Seq(
+        "a run and nothing else" -> s"waiting_run_id = '$waiting'",
+        "a run and its epoch, with no end" ->
+          s"waiting_run_id = '$waiting', waiting_epoch = 1, marked_at = now()",
+        "a run, its epoch and its end, and not since when" ->
+          s"waiting_run_id = '$waiting', waiting_epoch = 1, waiting_until = now()",
+        "an end and no run" -> "waiting_until = now() + interval '2 minutes'",
+        "an epoch before the first" -> (s"waiting_run_id = '$waiting', waiting_epoch = 0, " +
+          "waiting_until = now(), marked_at = now()")
+      )
+      notMarks.foreach { case (what, set) =>
+        withClue(s"$what: ") {
+          sqlState(
+            update(c, s"UPDATE control.source_lease SET $set WHERE lease_key = ?", key)
+          ) shouldBe CheckViolation
+        }
+      }
+
+      // Set whole, it says nothing of who holds the lease, nor of its epoch.
+      val whole =
+        "waiting_epoch = 7, waiting_until = now() + interval '2 minutes', marked_at = now()"
+      update(
+        c,
+        s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
+        waiting.uuid,
+        key
+      ) shouldBe 1
+      mark shouldBe Seq(Seq(waiting.toString, "7", "t", holder.toString, "4"))
+      // And only on condition of that run and that epoch is it taken away.
+      def away(epoch: Int) = "UPDATE control.source_lease " +
+        "SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL " +
+        s"WHERE lease_key = ? AND waiting_run_id = ? AND waiting_epoch = $epoch"
+      update(c, away(6), key, waiting.uuid) shouldBe 0
+      update(c, away(7), key, waiting.uuid) shouldBe 1
+      mark shouldBe Seq(Seq("nobody", "none", "f", holder.toString, "4"))
+      // Since when it was set stays with a lease that is held, as that of the compaction that
+      // waited for it is, and with none that is neither held nor waited for.
+      val free = "UPDATE control.source_lease SET holder_run_id = NULL, instance_id = NULL, " +
+        "acquired_at = NULL, expires_at = NULL"
+      violated(update(c, s"$free WHERE lease_key = ?", key)) shouldBe
+        "marked_while_it_is_waited_for_or_held"
+
+      // The run that waits is written in the transaction that sets its mark, or before it.
+      c.setAutoCommit(false)
+      update(
+        c,
+        s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
+        UUID.randomUUID(),
+        key
+      ) shouldBe 1
+      withClue("waited for by a run that is none: ") {
+        sqlState(c.commit()) shouldBe ForeignKeyViolation
+      }
+      c.rollback()
+      c.setAutoCommit(true)
+      mark shouldBe Seq(Seq("nobody", "none", "f", holder.toString, "4"))
+    }
+  }
+
+  test(
     "the engine's role cannot delete, rewrite what identifies a run, define, or read elsewhere"
   ) {
     val denied = Seq(
@@ -1443,6 +1987,15 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       s"UPDATE control.ingestion_run SET config_hash = '$Hash'",
       "UPDATE control.ingestion_run SET lease_epoch = 9",
       "UPDATE control.ingestion_run SET started_at = now()",
+      // Nor do the table that a compaction is for, and the lease that it ran under (V13).
+      "UPDATE control.ingestion_run SET compaction_table = 'silver/other'",
+      "UPDATE control.ingestion_run SET compaction_lease_key = 'compaction:file:/other'",
+      // Nor does the run that one was skipped for.
+      "UPDATE control.ingestion_run SET skipped_for_run = gen_random_uuid()",
+      // What a compaction that said no commit was found to have committed is written once.
+      "UPDATE control.compaction_found SET compacted = NULL",
+      "UPDATE control.compaction_found SET found_by_run = gen_random_uuid()",
+      "DELETE FROM control.compaction_found",
       // A batch is committed or abandoned. Its plan is the one that was written down.
       "UPDATE control.ingestion_batch SET plan = '{}'::jsonb",
       "UPDATE control.ingestion_batch SET batch_seq = 9",

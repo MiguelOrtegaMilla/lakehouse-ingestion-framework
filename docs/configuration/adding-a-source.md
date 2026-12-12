@@ -155,7 +155,7 @@ Anything else can change freely: the owner, the lookback, the margin, the start,
 Several sources may go to one table: the customers of two countries, each from a database of its own.
 
 - **Into Bronze**, they just do. Appends do not read, so they do not get in each other's way.
-- **Into Silver**, the table is partitioned by the column that separates the sources, the same in all of them. `_source_id` is that column when the sources have none of their own: the engine adds it to every row.
+- **Into Silver**, the table is partitioned by the column that separates the sources, the same in all of them. `_source_id` is that column when the sources have none of their own: the engine adds it to every row. It is also what `compact` puts together a source at a time by: a table partitioned by another column is compacted whole, and its compaction may pause every source of it ([running a source](../operations/running-a-source.md#compacting-a-table-compact)).
 
 ```yaml
 # conf/sources/crm_es.customers.yaml, and the same in crm_pt.customers.yaml

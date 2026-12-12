@@ -246,7 +246,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val skipped = launch(orders)
 
     skipped match {
-      case Outcome.Skipped(_, held, _) => held shouldBe holder.start.id
+      case Outcome.Skipped(_, held, _, false) => held shouldBe holder.start.id
       case other => fail(s"the run was not skipped: $other")
     }
     val recorded = runOf(skipped.run)

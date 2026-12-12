@@ -212,6 +212,24 @@ final class ControlSchemaUpgradeSpec
       ) shouldBe Seq(Seq("0"))
       Batches.find(c, committed).value.tableChanges shouldBe None
       Batches.planned(c, planned.app).value.plannedAtVersion shouldBe None
+      // V13: a run of before is no compaction, and says neither a table to compact nor what a
+      // compaction did, nor which run it was skipped for; and no lease of before is waited for
+      // by a compaction, nor kept by one.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_run WHERE compaction_table IS NOT NULL " +
+          "OR compaction_lease_key IS NOT NULL OR compacted IS NOT NULL " +
+          "OR compaction_from_version IS NOT NULL OR skipped_for_run IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
+      Runs.find(c, plannedBy).value.start.compacts shouldBe None
+      Runs.find(c, plannedBy).value.compaction shouldBe None
+      Runs.find(c, plannedBy).value.compactionFrom shouldBe None
+      query(c, "SELECT count(*)::text FROM control.compaction_found") shouldBe Seq(Seq("0"))
+      query(
+        c,
+        "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +
+          "OR waiting_epoch IS NOT NULL OR waiting_until IS NOT NULL OR marked_at IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
       val reprocess = Batches.find(c, BatchId(committed.app, BatchSeq.First.next)).value
       reprocess.kind shouldBe RunKind.Reprocess
       reprocess.reprocessOf shouldBe Some(BatchSeq.First)

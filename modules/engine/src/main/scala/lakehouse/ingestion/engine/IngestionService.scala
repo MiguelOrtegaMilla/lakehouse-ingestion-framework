@@ -40,11 +40,17 @@ import lakehouse.ingestion.engine.control.{
   ProcessedFiles,
   SourceStates
 }
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, SchemaChange}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  DeltaTableTransactions,
+  Lake,
+  SchemaChange,
+  TableWarnings
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException}
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.udf
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.util.LongAccumulator
@@ -228,6 +234,9 @@ import org.slf4j.LoggerFactory
  * @param clock what "now" is for a plan, and when the rows of a batch were read
  * @param hooks what a run does at each fault point: nothing, outside tests
  * @param draw how the wait before a retry is drawn, from 0 to the bound given
+ * @param warnings where a write of a run says what whoever started the run is to look at in a
+ *   table that it writes to, beside the log: the error output of a command, and nowhere for a
+ *   service that no command made
  */
 final class IngestionService(
     database: ControlDatabase,
@@ -238,7 +247,8 @@ final class IngestionService(
     retries: Profile.Retries,
     clock: Clock = Clock.systemUTC(),
     hooks: FaultHooks = FaultHooks.Off,
-    draw: Long => Long = RunRetries.Uniform
+    draw: Long => Long = RunRetries.Uniform,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone
 ) {
   import IngestionService._
 
@@ -406,7 +416,7 @@ final class IngestionService(
   /**
    * Takes the lease for `start`, and does `body` with the run that holds it; a run that does not
    * get the lease is skipped. How the run ends, whatever `body` throws, is said here, for every
-   * kind of run that reads a source.
+   * kind of run that reads a source, and its log ends with the line that says it (`RunEnded`).
    *
    * @param sequence what the run reads and how it writes, which is of the layer of `start`
    */
@@ -421,60 +431,82 @@ final class IngestionService(
     val source = sequence.source
     val retried = new RunRetries(retries, s"the run ${start.id} of ${source.id}", draw)
     opened(start, config, retried) match {
-      case Left(notOpened) => notOpened
+      case Left(notOpened) => told(None)(notOpened)
       case Right(leased) =>
-        val jobs = new RunJobs(spark, start.id)
-        // Before the first job of the run: what is running when the lease is lost is stopped.
-        leased.onLost { loss =>
-          jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
-        }
-        val attempt = new Attempt(leased, sequence, config, horizon, retried)
-        // Tried again where the run is durable: its body, which recovers what it planned. Each
-        // time with no batch, until it plans one or finds one planned.
-        try
-          jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
-            LogContext.batch(None, spark.sparkContext)
-            body(attempt)
-          })
-        catch {
-          // Before anything else: whatever it is wrapped in, it says that the lease is lost.
-          case refused: Throwable if outOfTurn(refused).nonEmpty =>
-            leased.close()
-            fenced(start, outOfTurn(refused).fold("")(_.getMessage))
-          case lost: LeaseLostException =>
-            stopped(leased, lost.loss, failedWith = None, retried)
-          // Whatever it is, it is of a run that is over: a job that was stopped, most often.
-          case NonFatal(failure) if leased.lost.nonEmpty =>
-            stopped(leased, leased.lost.get, failedWith = Some(failure), retried)
-          // The transaction that ends the run gave no answer, and the run could not learn within
-          // its budget whether it was committed (ADR-0022 §6).
-          case failure @ Failures.Known(classed)
-              if leased.ending && RunRetries.mayPass(classed.failure) =>
-            unsettled(leased, classed, failure)
-          // One that says its class, or one that the classifier knows (ADR-0022 §2).
-          case failure @ Failures.Known(classed) =>
-            log.error(s"the run ${start.id} of ${source.id} failed (${classed.failure})", failure)
-            ended(leased, RunEnd.Failed(classed.failure, classed.getMessage), retried)
-          // What nothing classified: a mistake of the application (ADR-0022 §3). The run says
-          // so, and gives its lease up; the log has the failure whole.
-          case NonFatal(unclassified) =>
-            log.error(
-              s"the run ${start.id} of ${source.id} failed with what nothing classified, a " +
-                "mistake of the application",
-              unclassified
-            )
-            ended(
-              leased,
-              RunEnd.Failed(FailureClass.Internal, Failures.unclassified(unclassified)),
-              retried
-            )
-          case fatal: Throwable =>
-            // A fatal error of the JVM: nothing is said of it, and the lease runs out, as that of
-            // a process that died.
-            leased.close()
-            throw fatal
+        told(Some(leased)) {
+          val jobs = new RunJobs(spark, start.id)
+          // Before the first job of the run: what is running when the lease is lost is stopped.
+          leased.onLost { loss =>
+            jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
+          }
+          val attempt = new Attempt(leased, sequence, config, horizon, retried)
+          // Tried again where the run is durable: its body, which recovers what it planned. Each
+          // time with no batch, until it plans one or finds one planned.
+          try
+            jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
+              LogContext.batch(None, spark.sparkContext)
+              body(attempt)
+            })
+          catch {
+            // Before anything else: whatever it is wrapped in, it says that the lease is lost.
+            case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
+              leased.close()
+              fenced(start, Failures.outOfTurn(refused).fold("")(_.getMessage))
+            case lost: LeaseLostException =>
+              stopped(leased, lost.loss, failedWith = None, retried)
+            // Whatever it is, it is of a run that is over: a job that was stopped, most often.
+            case NonFatal(failure) if leased.lost.nonEmpty =>
+              stopped(leased, leased.lost.get, failedWith = Some(failure), retried)
+            // The transaction that ends the run gave no answer, and the run could not learn within
+            // its budget whether it was committed (ADR-0022 §6).
+            case failure @ Failures.Known(classed)
+                if leased.ending && RunRetries.mayPass(classed.failure) =>
+              unsettled(leased, classed, failure)
+            // One that says its class, or one that the classifier knows (ADR-0022 §2).
+            case failure @ Failures.Known(classed) =>
+              log.error(s"the run ${start.id} of ${source.id} failed (${classed.failure})", failure)
+              ended(leased, RunEnd.Failed(classed.failure, classed.getMessage), retried)
+            // What nothing classified: a mistake of the application (ADR-0022 §3). The run says
+            // so, and gives its lease up; the log has the failure whole.
+            case NonFatal(unclassified) =>
+              log.error(
+                s"the run ${start.id} of ${source.id} failed with what nothing classified, a " +
+                  "mistake of the application",
+                unclassified
+              )
+              ended(
+                leased,
+                RunEnd.Failed(FailureClass.Internal, Failures.unclassified(unclassified)),
+                retried
+              )
+            case fatal: Throwable =>
+              // A fatal error of the JVM: nothing is said of it, and the lease runs out, as that of
+              // a process that died.
+              leased.close()
+              throw fatal
+          }
         }
     }
+  }
+
+  /**
+   * `outcome`, once the line that ends the log of its run says it (`RunEnded`), with its row as
+   * the run that held the lease learned it, if one did.
+   */
+  private def told(leased: Option[LeasedRun])(outcome: Outcome): Outcome = {
+    val learned = leased.fold[LeasedRun.Learned](LeasedRun.Learned.NoneMade)(_.learned)
+    val said = outcome match {
+      case _: Outcome.Skipped => RunEnded.Skipped
+      case Outcome.Failed(_, failure, _) if leased.isEmpty => RunEnded.unopened(failure)
+      case Outcome.Failed(_, failure, _) => RunEnded.of(Some(failure), learned)
+      // Given up for files that changed under its plan: the run failed, and it may pass.
+      case _: Outcome.GivenUp => RunEnded.of(Some(FailureClass.Transient), learned)
+      case _: Outcome.NothingNew | _: Outcome.Ingested | _: Outcome.RolledForward |
+          _: Outcome.FilesSkipped | _: Outcome.LeftToItsKind =>
+        RunEnded.of(None, learned)
+    }
+    RunEnded.say(outcome.run, said)
+    outcome
   }
 
   /**
@@ -496,7 +528,7 @@ final class IngestionService(
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
         skipped =>
-          Outcome.Skipped(start.id, skipped.holder, skipped.until)
+          Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
       }
     catch {
       case failure @ Failures.Known(classed) =>
@@ -1497,7 +1529,7 @@ final class IngestionService(
             val held = BatchWrite.Held(
               Some(CommitContext.Expected.exactly(DeltaTableTransactions.RowsWritten, unparsed))
             )
-            new QuarantineWriter(confinement, tables, commits, held)
+            new QuarantineWriter(confinement, tables, commits, held, warnings)
               .write(quarantine, QuarantineBatch(start.id, source.id, batch.id, readAt), records)
           }
         }
@@ -1604,7 +1636,8 @@ final class IngestionService(
         commits,
         () => { afterShape(); hooks.afterShape(batch) },
         counted,
-        rows => hooks.given(batch, rows)
+        rows => hooks.given(batch, rows),
+        warnings
       )
 
     /**
@@ -1888,8 +1921,16 @@ object IngestionService {
 
   object Outcome {
 
-    /** Another run holds the lease of the source: `SKIPPED_LOCKED`, and not a failure (2). */
-    final case class Skipped(run: RunId, holder: RunId, until: Instant) extends Outcome
+    /**
+     * Another run holds the lease of the source: `SKIPPED_LOCKED`, and not a failure (2). Or
+     * nobody does, and a compaction waits for it, which then is busy for every other run
+     * (ADR-0033 §1).
+     *
+     * @param holder the run that holds the lease, or the compaction that waits for it
+     * @param awaited whether `holder` waits for the lease, and does not hold it
+     */
+    final case class Skipped(run: RunId, holder: RunId, until: Instant, awaited: Boolean = false)
+        extends Outcome
 
     /** The source had nothing new. The run succeeded, with no batch (0). */
     final case class NothingNew(run: RunId) extends Outcome
@@ -2047,21 +2088,6 @@ object IngestionService {
       changed: Outcome.TableChanged = Outcome.TableChanged.Nothing,
       rowsGiven: Option[Long] = None
   )
-
-  /**
-   * The commit that the LogStore refused for its epoch, if that is what a failure of a run is,
-   * in whatever Spark and Delta wrapped it (ADR-0019). It says that the lease of the run is
-   * another's: the run stops, and is not tried again.
-   */
-  private def outOfTurn(failure: Throwable): Option[EpochNotInForceException] =
-    Iterator
-      .iterate(failure)(_.getCause)
-      .takeWhile(_ != null)
-      .take(MaxCauses)
-      .collectFirst { case refused: EpochNotInForceException => refused }
-
-  /** How far the causes of a failure are followed: further than any chain that ends. */
-  private val MaxCauses = 64
 
   /** How many things that changed are kept with a batch that is given up, of however many. */
   val ChangedKept = 1000

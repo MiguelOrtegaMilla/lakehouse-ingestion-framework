@@ -68,12 +68,17 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
   override def take(claim: Claim): TakeResult = synchronized {
     val key = (claim.table, claim.version)
     val owner = entries.get(key)
-    val outOfTurn = claim.epoch.filterNot(epoch => epochs.get(epoch.key).contains(epoch.epoch))
+    // The first in the order of the keys, of the epochs that the claim is held to.
+    val outOfTurn = (claim.epoch.toSeq ++ claim.alsoHeldTo)
+      .sortBy(_.key)
+      .find(epoch => !epochs.get(epoch.key).contains(epoch.epoch))
     // A version that is the claim's already is its own whatever was announced since; and a
     // claim out of its turn is told so before anything else.
     if (owner.exists(_.tempPath == claim.tempPath)) TakeResult.Taken
-    else if (outOfTurn.nonEmpty)
+    else if (outOfTurn.exists(claim.epoch.contains))
       TakeResult.EpochNotInForce(outOfTurn.flatMap(e => epochs.get(e.key)))
+    else if (outOfTurn.nonEmpty)
+      TakeResult.OtherEpochNotInForce(outOfTurn.get, epochs.get(outOfTurn.get.key))
     else
       registrations.get(claim.table) match {
         case None => TakeResult.NotRegistered

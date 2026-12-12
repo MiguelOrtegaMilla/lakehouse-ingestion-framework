@@ -50,7 +50,8 @@ trait CoordinationStore {
   /**
    * Gives the claimed version to the claim if nobody has it, if the table's registration is
    * still of the generation the claim names, for a claim that names an epoch, if that epoch is
-   * the one in force under its key, and, for a claim that names a base, if every entry after
+   * the one in force under its key, and so is each epoch of another key that it is held to as
+   * well (ADR-0033 §3), and, for a claim that names a base, if every entry after
    * the base and before the version says that its commit does not change the metadata or the
    * protocol of the table: the linearisation point of a commit. Every condition is decided in
    * the one step that takes the version, also against an operator's change of the registration
@@ -66,7 +67,8 @@ trait CoordinationStore {
    * Announces that `epoch` is in force under its key (ADR-0019), unless a later one is. An
    * epoch only grows: announcing one that is not beyond the one in force changes nothing.
    *
-   * It and `take` exclude each other, for a claim that names an epoch of the same key. Once
+   * It and `take` exclude each other, for a claim that names an epoch of the same key, as its
+   * own or as one that it is held to as well. Once
    * this has returned an epoch, every claim under an earlier one has either taken its version,
    * and its entry is there for whoever reads the registry from now on, or is refused, now and
    * for ever. A writer that announces its epoch before it asks a table anything is therefore
@@ -133,6 +135,19 @@ object TakeResult {
    * @param inForce the epoch in force under the key of the claim; none, if none was announced
    */
   final case class EpochNotInForce(inForce: Option[Long]) extends TakeResult
+
+  /**
+   * The claim is held to the epoch of another key as well, and that one is not the one in force
+   * under its key (ADR-0033 §3): the writer held some work of others for its commit, and has
+   * lost it. It gets no version, and will get none, as a claim whose own epoch is not in force.
+   * Of several that are not, the one that is told is the first in the order of the keys, the
+   * claim's own among them.
+   *
+   * @param epoch the epoch that the claim is held to, and is not in force
+   * @param inForce the epoch in force under its key; none, if none was announced
+   */
+  final case class OtherEpochNotInForce(epoch: WriterEpoch, inForce: Option[Long])
+      extends TakeResult
 
   /**
    * The claim names a base, and a commit after it may have changed the metadata or the

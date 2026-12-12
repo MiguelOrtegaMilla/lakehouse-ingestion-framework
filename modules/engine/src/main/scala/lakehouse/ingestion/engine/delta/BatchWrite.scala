@@ -106,6 +106,11 @@ import org.slf4j.LoggerFactory
  * the write: Delta does not write them, and a read of the change data would give the column
  * twice.
  *
+ * '''No write compacts its table''' (ADR-0031 §3). Every session of the engine has Delta's
+ * compaction after a write off, and the session is obeyed whatever its table says. A table that
+ * asks for it (`delta.autoOptimize.autoCompact`) is written as any other, and its run is told
+ * so once: what puts the files of a table together is the command `compact`.
+ *
  * '''A commit of rows shaped against the table names the version that they were shaped against'''
  * (ADR-0026), and so does the commit that turns type widening on for them, or change data: the LogStore refuses
  * either where a commit after that version may have changed the metadata or the protocol of the
@@ -121,13 +126,19 @@ import org.slf4j.LoggerFactory
  *   starts (`FaultHooks.afterShape`): nothing, outside tests
  * @param held what the commit of the rows of the write is held to (ADR-0032), and what a test
  *   does to the rows that it is given
+ * @param warnings where a write says, beside the log of its run, what whoever started the run
+ *   is to look at in its table: a table that asks to be compacted after each write (ADR-0033 §4)
+ * @param ofQuarantines whether the tables written to are quarantines, which the command that
+ *   compacts a table is told of (ADR-0033 §5): what a warning of one names the command with
  */
 final class BatchWrite(
     lake: Lake,
     tables: DeltaTableTransactions,
     context: CommitContext,
     afterShape: () => Unit = () => (),
-    held: BatchWrite.Held = BatchWrite.Held.Nothing
+    held: BatchWrite.Held = BatchWrite.Held.Nothing,
+    warnings: TableWarnings = TableWarnings.InTheLogAlone,
+    ofQuarantines: Boolean = false
 ) {
   import BatchWrite._
 
@@ -314,6 +325,32 @@ final class BatchWrite(
   private def has(table: TableLocation, batch: BatchId): Boolean =
     tables.lastVersion(table, batch.app).exists(_ >= batch.seq.value)
 
+  // The tables that the run was told of, which ask to be compacted after a write.
+  private val toldOf = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+
+  /**
+   * Says that a table that the run writes to asks Delta to compact it after each write, and
+   * that the run does not (ADR-0033 §4): once for each table of the run, whatever it writes to
+   * it and however often it tries, in the log of the run and to whoever started it
+   * (`TableWarnings`), who is the one to take the property away or to run the command.
+   */
+  private def notCompacted(table: TableLocation, batch: Batch): Unit =
+    if (toldOf.add(table.uri)) {
+      val asks = s"the table at ${table.uri} asks to be compacted after each write to it " +
+        s"(${TableShape.AutoCompactProperty}), and the engine does not"
+      val instead = "Delta would compact the table at almost every run, in the time of its " +
+        "batch. What puts the files of a table together is the command compact, for " +
+        (if (ofQuarantines)
+           "the source that the quarantine is of and its layer (compact --source <id> " +
+             "--layer <layer> --quarantine)"
+         else "a source that writes it and its layer (compact --source <id> --layer <layer>)")
+      log.warn(
+        s"$asks: the run ${batch.run} writes ${batch.id} to it and compacts nothing, as " +
+          s"every run does. $instead"
+      )
+      warnings.say(s"$asks: no run compacts a table after it writes to it. $instead")
+    }
+
   @tailrec
   private def attempts(
       table: TableLocation,
@@ -334,6 +371,7 @@ final class BatchWrite(
       // attempt before (ADR-0025 §10). A shape that the table as it is now refuses ends the
       // write here, for good.
       val now = tables.shapeOf(table)
+      if (now.exists(_.asksToBeCompacted)) notCompacted(table, batch)
       val against = now.map(_.schema)
       val base = Option.when(shapedAgainstTheTable)(now.fold(TableShape.NoTable)(_.version))
       val shaped = shape(now)

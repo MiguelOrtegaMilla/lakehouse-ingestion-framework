@@ -32,22 +32,24 @@ object Stop {
 
   /**
    * Handles `SIGTERM` and `SIGINT` from now on, for the rest of the process. The first raises
-   * the flag that `requested` reads, and says so; a second ends the process at once, in
-   * 128 + its number, as the signal itself would.
+   * the flag that `requested` reads, and says so, with what the command does with it; a second
+   * ends the process at once, in 128 + its number, as the signal itself would.
    *
    * It is a handler of the signal, and not a shutdown hook: a JVM that shuts down stops the
    * session of Spark by a hook of Spark's own, and the batch in course with it. A process that
    * is ended at once leaves its batch planned, for the next run to finish (ADR-0005).
+   *
+   * @param first what the command of the process does when it is asked to stop
+   *   (`Main.onASignal`), as the warning of the first signal says it
    */
-  def onSignals(err: PrintStream): Stop = {
+  def onSignals(err: PrintStream, first: String): Stop = {
     val asked = new AtomicReference[Option[Int]](None)
     val handler = new SignalHandler {
       override def handle(signal: Signal): Unit = {
         val number = signal.getNumber
         if (asked.compareAndSet(None, Some(number)))
           err.println(
-            s"warning: ${name(number)} received: the batch in course finishes, and no other " +
-              "starts. Another signal ends the process at once."
+            s"warning: ${name(number)} received: $first. Another signal ends the process at once."
           )
         else Runtime.getRuntime.halt(128 + number)
       }

@@ -61,7 +61,10 @@ object CoordinationSchemaException {
  * wait for each other: an announcement returns once every claim that read the epoch before it
  * has committed its entry or given up, and a claim that waited for an announcement reads what
  * it announced. Claims of one key do not wait for each other. A claim that names no epoch locks
- * nothing.
+ * nothing. One that is held to the epochs of other keys as well (ADR-0033 §3) locks the row of
+ * each, its own among them, in the order of the keys, and inserts its entry only if every epoch
+ * is the one in force: an announcement locks one row and waits for no other, and the claims
+ * take theirs in one order, so none waits for another that waits for it.
  *
  * '''A claim that names a base''' (ADR-0026), once its INSERT has taken the version, looks at
  * the entries between its base and its version, by the primary key, and undoes the INSERT if
@@ -152,10 +155,16 @@ final class PostgresCoordinationStore(
       // there; one that got to the row first is waited for, and what it announced is what the
       // lock reads.
       val attempt = transactionUnless[Attempt](action) { connection =>
-        val outOfTurn = claim.epoch.flatMap { epoch =>
-          val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(_.getLong(1))
-          Option.when(!inForce.contains(epoch.epoch))(OutOfTurn(inForce))
-        }
+        // Every epoch that the claim is held to, in the order of the keys. The first that is
+        // not in force ends the claim: no row after it is locked for a claim that takes nothing.
+        val outOfTurn = (claim.epoch.toSeq ++ claim.alsoHeldTo)
+          .sortBy(_.key)
+          .iterator
+          .map { epoch =>
+            val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(_.getLong(1))
+            Option.when(!inForce.contains(epoch.epoch))(OutOfTurn(epoch, inForce))
+          }
+          .collectFirst { case Some(refused) => refused }
         outOfTurn.toLeft(()).flatMap { _ =>
           insert(connection, claim) match {
             // The foreign key ended the transaction: there is nothing to keep.
@@ -173,10 +182,12 @@ final class PostgresCoordinationStore(
         // Unless the version is this claim's already: an earlier call took it while its epoch
         // was in force, and its reply was lost. The commit exists, and its writer is told so,
         // whatever was announced since.
-        case OutOfTurn(inForce) =>
+        case OutOfTurn(epoch, inForce) =>
           val owned = run(action)(readEntry(_, claim.table, claim.version))
             .exists(_.tempPath == claim.tempPath)
-          if (owned) TakeResult.Taken else TakeResult.EpochNotInForce(inForce)
+          if (owned) TakeResult.Taken
+          else if (claim.epoch.contains(epoch)) TakeResult.EpochNotInForce(inForce)
+          else TakeResult.OtherEpochNotInForce(epoch, inForce)
         // The INSERT was this call's: an earlier one would have left it nothing to insert.
         case Changed(version) => TakeResult.ChangedSinceBase(version)
       }
@@ -416,8 +427,8 @@ object PostgresCoordinationStore {
   /** @param rows what the INSERT said: `insert` */
   final private case class Inserted(rows: Option[Int]) extends Attempt
 
-  /** The epoch of the claim is not the one in force, and nothing was inserted. */
-  final private case class OutOfTurn(inForce: Option[Long]) extends Attempt
+  /** An epoch that the claim is held to is not the one in force, and nothing was inserted. */
+  final private case class OutOfTurn(epoch: WriterEpoch, inForce: Option[Long]) extends Attempt
 
   /** A commit after the base of the claim may have changed the table: the INSERT is undone. */
   final private case class Changed(version: Long) extends Attempt

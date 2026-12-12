@@ -25,6 +25,7 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{
   CommandProcess,
   DeploymentFiles,
+  HeldMain,
   LocalSparkSuite,
   TakenAtItsWord
 }
@@ -813,10 +814,16 @@ final class RunCommandSpec
 
   test("a second signal ends the process at once, and the next invocation finishes the rest") {
     val source = oneAtATime(8)
-    val process = CommandProcess.start(arguments(source), files.newLog())
-    eventually(timeout(Span(120, Seconds))) {
-      committedOf(source) should be >= 1
-    }
+    // The batch in course is held where it is, so that both signals find a batch with work left,
+    // whatever the machine. A first signal that comes once a run has committed its batch ends the
+    // chain there, and the second then finds a process that is ending by itself, in the code of
+    // its last run: with nothing in course there is nothing for it to end.
+    val process = CommandProcess.start(
+      Seq("--hold", FaultPoint.AfterCounts.name, "--") ++ arguments(source),
+      files.newLog(),
+      main = HeldMain.getClass.getName.stripSuffix("$")
+    )
+    process.awaitPrinted(HeldMain.heldAt(FaultPoint.AfterCounts), 120.seconds)
 
     // The second once the first is taken: two of a kind that come before the first is delivered
     // are one signal, and the process would end well, as the first asks.
@@ -826,7 +833,8 @@ final class RunCommandSpec
     val ended = process.await()
 
     withClue(ended.log)(ended.exit shouldBe 143)
-    // What it left, a batch planned or a lease held, is the next run's to finish.
+    // What it left, its batch planned and its lease held, is the next run's to finish.
+    batchesOf(source) shouldBe Seq("1" -> "PLANNED")
     expireLease(source)
     val rest = invoke(source)
     withClue(rest.err)(rest.exit shouldBe Main.Exit.Ok)

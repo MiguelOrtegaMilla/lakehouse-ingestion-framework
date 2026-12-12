@@ -108,6 +108,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  settings: { spark.sql.shuffle.partitions: 4 }
       |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
       |silver: { staging: { from_rows: 250000 } }
+      |compaction: { attempts_without_lease: 5, lease_wait: 10m, lease_hold: 30m }
       |""".stripMargin
 
   private val FullJdbcSource =

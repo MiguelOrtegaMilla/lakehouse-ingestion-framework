@@ -291,6 +291,24 @@ final class CommitContextSpec extends AnyFunSuite with Matchers with LakeFixture
     a[NullPointerException] should be thrownBy CommitContext.forRun(run, null)
   }
 
+  test("a context says the epochs of other keys that its commits are held to, one of each key") {
+    val run = UUID.randomUUID()
+    val turn = WriterEpoch("compaction:file:/lake/silver/orders", 3L)
+    val sources =
+      Seq(WriterEpoch("sales.orders/silver", 7L), WriterEpoch("sales.returns/silver", 2L))
+
+    CommitContext.forRun(run, turn).alsoHeldTo shouldBe Nil
+    val held = CommitContext.forRun(run, turn, sources)
+    (held.epoch, held.alsoHeldTo) shouldBe ((Some(turn), sources))
+    held.toString shouldBe s"CommitContext($run, epoch 3 of compaction:file:/lake/silver/orders, " +
+      "held to epoch 7 of sales.orders/silver, epoch 2 of sales.returns/silver)"
+    an[IllegalArgumentException] should be thrownBy
+      CommitContext.forRun(run, turn, Seq(WriterEpoch(turn.key, 1L)))
+    an[IllegalArgumentException] should be thrownBy
+      CommitContext.forRun(run, turn, Seq(sources.head, sources.head.copy(epoch = 8L)))
+    a[NullPointerException] should be thrownBy CommitContext.forRun(run, turn, null)
+  }
+
   test("a commit under an epoch is refused for its epoch alone: it is no contention") {
     val lake = new Lake().withCommits(last = 0)
     lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L)) shouldBe 2L

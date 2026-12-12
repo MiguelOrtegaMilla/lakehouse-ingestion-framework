@@ -83,20 +83,20 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in eight parts side by side. Stress runs are tagged and left out
+  # Delta and real files, in nine parts side by side. Stress runs are tagged and left out
   # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 8)
+    name: Integration tests (${{ matrix.part }} of 9)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     env:
-      # The suites of the first seven parts, by their whole names, as `testOnly` takes them. The
-      # heaviest are shared between them, by the times of each suite that the jobs publish
+      # The suites of every part but the eighth, by their whole names, as `testOnly` takes them.
+      # The heaviest are shared between them, by the times of each suite that the jobs publish
       # (scripts/suite_times.py), so that no part comes near the time that a job has. A part
       # costs besides about a second for each of its suites, which starts and stops what it
       # needs, and a minute and a half of sbt and of the compilation of the tests. The eighth
@@ -126,24 +126,62 @@ jobs:
       # run and the VACUUM of the LogStore, and the contracts of OPTIMIZE and of the staging. The
       # seventh has as well the copies that a run keeps of what it reads, lost with an executor
       # and let go once the attempt at a batch is over (P11.7), which the eighth, at 878 seconds,
-      # would have had.
+      # would have had. The first takes Delta on the LogStore, which the eighth had, at 1,084
+      # seconds on a runner, and which the facts of P11.8 add a compaction to. The fifth takes
+      # the table that asks to be compacted after a write, which no run does (P11.8). The
+      # compaction of a table beside the runs that write it is in the first, and its command in
+      # the sixth (P11.8 d): some 170 and 145 seconds on a machine of two cores, which the
+      # eighth has no room for, and which one part would not take with what it has. Its last
+      # attempt, under the leases of its writers, is in the fifth (P11.8 e): some 175 seconds
+      # there.
+      #
+      # The suites of P11.8 f, and the parts shared again by the times of the runners of three
+      # builds of it (500f27d, 141da29, 1473fd6), each suite by the longest that it took in
+      # them. The eighth had come to 1,159 seconds of suites, and to 1,398 with what a part
+      # costs besides: for its hundred and more suites that is some four minutes, where a part
+      # of a few suites costs a minute and a half to two. So the eighth gives six of its suites
+      # to the first, the second, the third and the sixth, among them the command that compacts
+      # killed with -9, which nobody had listed; the matrix of the faults of a compaction goes
+      # from the third to the fourth; and the fifth and the seventh, which a slower runner had
+      # taken to 1,103 and 1,025 seconds, give two each to the second and the sixth. What was
+      # found of a compaction that said no commit is in the first, beside the compaction. By
+      # those times no part has more than some 1,000 seconds of suites, and the eighth some
+      # 860: each under 1,200 with what it costs besides. What the views say of a compaction
+      # (P11.8 h) is in the fourth, beside the matrix of its faults.
+      #
+      # The ninth (P11.9) is the demo of several processes at its least, three processes at one
+      # time, and what its verifier reads of a real lake, which the third had had since P11.9 b;
+      # and a suite of each part that the runners of seven builds of P11.8 and P11.9 (c0890b9 to
+      # d2b475c) had taken past 1,200 seconds of step, or near them: the coordinated harness of
+      # P2b from the first, the backfill beside a run from the second, the runs into Silver
+      # killed with -9 from the fourth, the contract of MERGE from the fifth and the VACUUM of the
+      # LogStore from the sixth. The first takes the contract of VACUUM, which the eighth had.
+      # Each part is shared by the longest time that each of its suites took in those builds,
+      # and the demo, seen in one of them only, by two fifths more: no part has more than some
+      # 1,020 seconds of suites, and the eighth some 870, which with what a part costs besides
+      # is some 1,140 seconds of step at the most, so that the warning of a part over its budget
+      # says something when it comes.
       PART_1: >-
-        lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
         lakehouse.ingestion.it.ingestion.LostAnswerSpec
         lakehouse.ingestion.it.ingestion.FanInSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreEndToEndSpec
+        lakehouse.ingestion.it.logstore.PostgresLogStoreDeltaSpec
         lakehouse.ingestion.it.ingestion.SchemaPolicySpec
         lakehouse.ingestion.it.cli.BackfillCommandSpec
         lakehouse.ingestion.it.ingestion.RetriesSpec
+        lakehouse.ingestion.it.compaction.CompactionSpec
+        lakehouse.ingestion.it.compaction.CompactionFoundSpec
         lakehouse.ingestion.it.delta.DeltaTableTransactionsSpec
         lakehouse.ingestion.it.ingestion.UnreadableFilesSpec
         lakehouse.ingestion.it.ingestion.BackfillSpec
         lakehouse.ingestion.it.ingestion.SqlInjectionSpec
+        lakehouse.ingestion.it.compaction.KilledCompactionSpec
+        lakehouse.ingestion.it.silver.SilverReadsOfBronzeSpec
+        lakehouse.ingestion.it.delta.DeltaVacuumContractSpec
       PART_2: >-
         lakehouse.ingestion.it.ingestion.FaultMatrixSpec
-        lakehouse.ingestion.it.ingestion.BackfillBesideRunSpec
         lakehouse.ingestion.it.cli.QuarantineCommandSpec
         lakehouse.ingestion.it.cli.RunCommandLogsSpec
         lakehouse.ingestion.it.ingestion.LeaseLossSpec
@@ -152,41 +190,55 @@ jobs:
         lakehouse.ingestion.it.logstore.DeltaLogStoreContractSpec
         lakehouse.ingestion.it.ingestion.QuarantineReaderSpec
         lakehouse.ingestion.it.control.LeaseFencingSpec
+        lakehouse.ingestion.it.cli.SourcePasswordSpec
+        lakehouse.ingestion.it.silver.SilverRebuildSpec
+        lakehouse.ingestion.it.silver.GeneratedSilverFilesSpec
+        lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
+        lakehouse.ingestion.it.silver.BronzeRangesSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
-        lakehouse.ingestion.it.silver.KilledSilverRunSpec
         lakehouse.ingestion.it.silver.SilverEquivalenceSpec
         lakehouse.ingestion.it.silver.FullLoadDeletesSpec
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
+        lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
+        lakehouse.ingestion.it.compaction.CompactionViewsSpec
       PART_5: >-
         lakehouse.ingestion.it.cli.RunCommandSpec
-        lakehouse.ingestion.it.delta.DeltaMergeContractSpec
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandSpec
         lakehouse.ingestion.it.delta.DeltaSchemaContractSpec
-        lakehouse.ingestion.it.cli.SourcePasswordSpec
         lakehouse.ingestion.it.delta.DeltaReplaceWhereContractSpec
         lakehouse.ingestion.it.silver.SilverMergeSpec
         lakehouse.ingestion.it.bronze.BronzeWriterSpec
         lakehouse.ingestion.it.silver.SilverRangesSpec
-        lakehouse.ingestion.it.silver.SilverRebuildSpec
+        lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
+        lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
         lakehouse.ingestion.it.silver.SilverLocalBatchSpec
-        lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
+        lakehouse.ingestion.it.cli.CompactCommandSpec
+        lakehouse.ingestion.it.ingestion.KeptCopiesSpec
+        lakehouse.ingestion.it.ingestion.LostExecutorSpec
+        lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
-        lakehouse.ingestion.it.ingestion.LostExecutorSpec
-        lakehouse.ingestion.it.ingestion.KeptCopiesSpec
+      PART_9: >-
+        lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
+        lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
+        lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
+        lakehouse.ingestion.it.ingestion.BackfillBesideRunSpec
+        lakehouse.ingestion.it.silver.KilledSilverRunSpec
+        lakehouse.ingestion.it.delta.DeltaMergeContractSpec
+        lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -198,6 +250,8 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
+          # When the step started: what its budget is measured from (scripts/suite_times.py).
+          echo "SUITES_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
           case "$PART" in
             1) suites="$PART_1" ;;
             2) suites="$PART_2" ;;
@@ -206,12 +260,18 @@ jobs:
             5) suites="$PART_5" ;;
             6) suites="$PART_6" ;;
             7) suites="$PART_7" ;;
-            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7)" ;;
+            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9)" ;;
+            9) suites="$PART_9" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
-      # The budget of a part: 20 minutes of suites. The heaviest takes about 16 on a slower
-      # runner, and a job is cut at about 26, with what it takes to set up and to compile.
+      # The budget of a part: 20 minutes of the step above, which is its suites and what running
+      # them costs besides, sbt, the compilation of the tests, and what each suite starts and
+      # stops: a minute and a half for a part of a few suites, and some four for the eighth. It
+      # is measured from the start of that step to here, and not by the suites alone, whose
+      # 1,159 seconds in the eighth were a step of 1,398 with no warning (P11.8 f). The heaviest
+      # part takes about 19 on a slower runner, and a job is cut at 30, with what it takes to
+      # set up.
       - name: Time of each suite
         if: always()
         run: python3 -I scripts/suite_times.py --budget 1200 modules/*/target/test-reports
@@ -226,7 +286,7 @@ jobs:
 
   # The check that main requires, under the name that it had when it was one job. It runs
   # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
-  # result of the integration tests is that of their six parts: success only if each is): a
+  # result of the integration tests is that of their nine parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:

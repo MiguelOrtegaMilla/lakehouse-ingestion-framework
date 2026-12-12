@@ -2,7 +2,15 @@ package lakehouse.ingestion.engine.delta
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TableChange, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
+  Compaction,
+  Layer,
+  RunId,
+  TableChange,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.control.StoredJson
 import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType, StructField}
 import org.scalatest.{EitherValues, OptionValues}
@@ -226,6 +234,60 @@ final class CommitMetadataSpec
       CommitMetadata.emptiedStaging(run, source, batch.app, Some(batch.seq)),
       batch
     ) shouldBe Some(TableChange.StagingEmptied)
+  }
+
+  test(
+    "the commit of a compaction says its run, that it is one and how it compacted, and is of " +
+      "no batch"
+  ) {
+    // ADR-0031 §1: of the source that asked for it and of the regular sequence of that source
+    // in its layer, beside whose runs it is seen.
+    val sequence = TxnAppId.of(source, Layer.Silver)
+    val said = CommitMetadata.compaction(run, source, sequence, whole = false, underLeases = true)
+    said shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/silver","table_change":"compaction","whole":false,""" +
+      """"under_leases":true}"""
+    TableChange.Compaction.name shouldBe "compaction"
+    TableChange.parse("compaction") shouldBe Right(TableChange.Compaction)
+    CommitMetadata.runOf(said) shouldBe Some(run)
+
+    // It is found by its run, among the commits that its run made, with how it compacted: all
+    // that the run says of it with its end but what the commit itself counts (P11.8 f).
+    CommitMetadata.compactionOf(said, run) shouldBe
+      Some(Compaction(whole = false, underLeases = true, commit = None))
+    CommitMetadata.compactionOf(
+      CommitMetadata.compaction(run, source, sequence, whole = true, underLeases = false),
+      run
+    ) shouldBe Some(Compaction(whole = true, underLeases = false, commit = None))
+    CommitMetadata.compactionOf(said, RunId.generate()) shouldBe None
+    // Not the commit of the rows of a batch of that run, nor one that changes its table for
+    // it, nor what no line of the engine says.
+    CommitMetadata.compactionOf(CommitMetadata(run, source, batch).text, run) shouldBe None
+    CommitMetadata.compactionOf(
+      CommitMetadata(run, source, batch, tableChange = Some(TableChange.ChangeData)).text,
+      run
+    ) shouldBe None
+    CommitMetadata.compactionOf("the notes of an operator", run) shouldBe None
+    // Nor one that says that it is a compaction of the run, and not how.
+    Seq(
+      """"table_change":"compaction"}""",
+      """"table_change":"compaction","whole":false}""",
+      """"table_change":"compaction","under_leases":true}""",
+      """"table_change":"compaction","whole":"no","under_leases":true}"""
+    ).foreach { rest =>
+      withClue(s"$rest: ") {
+        CommitMetadata.compactionOf(s"""{"run_id":"$run",$rest""", run) shouldBe None
+      }
+    }
+
+    // And no batch takes it for a commit that changed its table for it, whatever its number:
+    // a compaction that commits in the middle of a batch of its source is none of that batch's.
+    Seq(1L, 42L).foreach { seq =>
+      CommitMetadata.tableChangeOf(said, BatchId(sequence, BatchSeq.of(seq).value)) shouldBe None
+    }
+    CommitMetadata.planOf(said) shouldBe None
+    CommitMetadata.sourceClockOf(said) shouldBe None
   }
 
   test("a commit that changes nothing says nothing of a schema") {

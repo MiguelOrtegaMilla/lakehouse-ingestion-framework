@@ -5,7 +5,14 @@ import java.time.Instant
 import scala.annotation.tailrec
 
 import lakehouse.ingestion.core.config.TableLocation
-import lakehouse.ingestion.core.control.{BatchId, TableChange, TableTransactions, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  Compaction,
+  RunId,
+  TableChange,
+  TableTransactions,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
@@ -150,7 +157,8 @@ final class DeltaTableTransactions(
         },
         snapshot.version,
         TableShape.Setting.of(snapshot.metadata.configuration, TableShape.ChangeDataProperty),
-        snapshot.metadata.partitionColumns
+        snapshot.metadata.partitionColumns,
+        TableShape.asksToBeCompacted(snapshot.metadata.configuration)
       )
     }
 
@@ -199,6 +207,60 @@ final class DeltaTableTransactions(
         .sortBy(_._1)
         .toVector
     }
+
+  /**
+   * What a compaction of `run` did in `table` after version `after`, as its commit says it: how
+   * it compacted (`CommitMetadata.compaction`), the version that it made, and what it counts of
+   * the files and the bytes that it took away and added. None, if the run made no commit: an
+   * `OPTIMIZE` that finds nothing to put together commits nothing (`DeltaOptimizeContractSpec`).
+   *
+   * It is found by what the commit says of itself, among the commits that the run made under its
+   * own lease, which no other run makes; and it is all in the log, so that it is the same
+   * whoever asks: the run itself, or a compaction that comes after one that ended halfway. A run
+   * that compacted, failed before its end and compacted again made two, and the last is given.
+   * Those of the commits that the log no longer keeps are not known.
+   *
+   * @param after the version that the table had before the run compacted anything; -1, for the
+   *   log from its first commit
+   * @throws IllegalStateException for a commit of a compaction that does not count one of the
+   *   four: Delta counts them all (`DeltaOptimizeContractSpec`)
+   */
+  def compactionBy(table: TableLocation, run: RunId, after: Long): Option[Compaction] = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    val last = log.update().version
+    if (last <= after) None
+    else
+      log.history
+        .getHistory(after + 1, Some(last))
+        .flatMap { commit =>
+          for {
+            version <- commit.version
+            how <- commit.userMetadata.flatMap(CommitMetadata.compactionOf(_, run))
+          } yield (version, how, commit.operationMetrics.getOrElse(Map.empty))
+        }
+        .sortBy(_._1)
+        .lastOption
+        .map { case (version, how, counted) =>
+          def count(name: String): Long =
+            counted.get(name).flatMap(_.toLongOption).getOrElse {
+              throw new IllegalStateException(
+                s"the commit $version of the compaction of the run $run in ${table.uri} does " +
+                  s"not count $name"
+              )
+            }
+          how.copy(commit =
+            Some(
+              Compaction.Commit(
+                version,
+                filesRemoved = count(FilesRemoved),
+                bytesRemoved = count(BytesRemoved),
+                filesAdded = count(FilesAdded),
+                bytesAdded = count(BytesAdded)
+              )
+            )
+          )
+        }
+  }
 
   /**
    * The batches of a sequence that the commits of a table from version `first` to version `last`
@@ -330,6 +392,15 @@ object DeltaTableTransactions {
 
   /** The metric of a write that counts the rows it put in the table. */
   val RowsWritten = "numOutputRows"
+
+  /**
+   * What the commit of an `OPTIMIZE` counts of the files that it took away and of those that it
+   * added, and of their bytes (`DeltaOptimizeContractSpec`).
+   */
+  val FilesRemoved = "numRemovedFiles"
+  val BytesRemoved = "numRemovedBytes"
+  val FilesAdded = "numAddedFiles"
+  val BytesAdded = "numAddedBytes"
 
   /** The metric of a write that counts the files it added to the table. */
   private val FilesWritten = "numFiles"

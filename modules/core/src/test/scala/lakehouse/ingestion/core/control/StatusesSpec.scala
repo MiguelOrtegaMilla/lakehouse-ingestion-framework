@@ -51,25 +51,32 @@ final class StatusesSpec extends AnyFunSuite with Matchers with EitherValues {
 
   test("a run is of a kind: a regular run, or what an operator does to a source") {
     RunKind.All.map(_.name) shouldBe
-      Seq("regular", "abandon", "reset", "reprocess", "backfill", "reconcile")
+      Seq("regular", "abandon", "reset", "reprocess", "backfill", "reconcile", "compact")
     RunKind.All.foreach(kind => RunKind.parse(kind.name).value shouldBe kind)
-    // ADR-0021 §1: an operator asks for every kind but the regular one and a reconciliation,
-    // which whoever schedules the source runs (ADR-0028 §8).
+    // ADR-0021 §1: an operator asks for every kind but the regular one, a reconciliation
+    // (ADR-0028 §8) and a compaction (ADR-0031 §1), which whoever schedules the source runs.
     RunKind.All.filter(_.operators) shouldBe
       Seq(RunKind.Abandon, RunKind.Reset, RunKind.Reprocess, RunKind.Backfill)
     // A batch is of a kind that plans one: a regular batch, the files of one read again, a
-    // chunk of a backfill, or a reconciliation.
+    // chunk of a backfill, or a reconciliation. A compaction plans none.
     RunKind.OfBatches shouldBe
       Seq(RunKind.Regular, RunKind.Reprocess, RunKind.Backfill, RunKind.Reconcile)
     RunKind.parse("replay").left.value shouldBe
-      "must be one of regular, abandon, reset, reprocess, backfill, reconcile"
+      "must be one of regular, abandon, reset, reprocess, backfill, reconcile, compact"
   }
 
   test("a kind acts on the regular sequence of its source, on a backfill's, or on either") {
     // ADR-0021 §5: a backfill on its own sequence alone; a batch is given up in the sequence
     // that it is planned in; the state of a source and its files are its regular sequence's.
-    RunKind.All.filter(_.ofRegular) shouldBe
-      Seq(RunKind.Regular, RunKind.Abandon, RunKind.Reset, RunKind.Reprocess, RunKind.Reconcile)
+    // And a compaction is seen beside the runs of the regular sequence of its source.
+    RunKind.All.filter(_.ofRegular) shouldBe Seq(
+      RunKind.Regular,
+      RunKind.Abandon,
+      RunKind.Reset,
+      RunKind.Reprocess,
+      RunKind.Reconcile,
+      RunKind.Compact
+    )
     RunKind.All.filter(_.ofBackfills) shouldBe Seq(RunKind.Abandon, RunKind.Backfill)
     // Each acts on one at least.
     RunKind.All.filterNot(kind => kind.ofRegular || kind.ofBackfills) shouldBe empty

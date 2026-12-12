@@ -187,6 +187,47 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     countOf(path) shouldBe 30L
   }
 
+  test("an OPTIMIZE under an epoch that a later one replaced is refused, and not tried again") {
+    // Files to put together, and a compaction that held the turn at the table, and lost it.
+    val path = create("compacted-out-of-turn")
+    append(path, 10L, 20L)
+    append(path, 20L, 30L)
+    val conf = spark.sessionState.newHadoopConf()
+    val key = s"compaction-out-of-turn.${UUID.randomUUID()}"
+    val lost = WriterEpoch(key, 1L)
+    WriterEpochs.announce(conf, lost) shouldBe 1L
+    val zombie = CommitContext.forRun(UUID.randomUUID(), lost)
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    def files(): Seq[String] =
+      DeltaLog.forTable(spark, path).update().allFiles.collect().toSeq.map(_.path).sorted
+    val before = files()
+    before.size should be > 1
+    def compact(of: CommitContext): Unit =
+      of.attribute(DeltaTable.forPath(spark, path).optimize().executeCompaction(): Unit)
+
+    val failure = intercept[Exception](compact(zombie))
+
+    // The refusal of the store is what the compaction fails with, on the thread that ran it.
+    val refusal = causesOf(failure).collectFirst { case e: EpochNotInForceException => e }
+    refusal.map(e => (e.epoch, e.inForce)) shouldBe Some((lost, Some(2L)))
+    // Delta neither tried the version again nor made the compaction again: the table is as it
+    // was, with its files, and no version was taken for the commit.
+    versionOf(path) shouldBe 2L
+    files() shouldBe before
+    countOf(path) shouldBe 30L
+    store.latestEntry(keyOf(path)).map(_.version) shouldBe Some(2L)
+    Files.exists(commitFile(path, 3)) shouldBe false
+    zombie.contention shouldBe 0L
+
+    // The one that has the turn compacts the table, in a commit that is its run's.
+    val inTurn = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L))
+    compact(inTurn)
+    versionOf(path) shouldBe 3L
+    files() should have size 1
+    countOf(path) shouldBe 30L
+    entry(path, 3).runId shouldBe Some(inTurn.runId)
+  }
+
   test("Delta's commit that says another count than its run expects is refused, and not retried") {
     val path = create("counted")
     val run = CommitContext.forRun(UUID.randomUUID())

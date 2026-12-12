@@ -212,8 +212,32 @@ object SilverPlan {
           lasting = false
         )
 
-    val All: Seq[Unreadable] =
-      Seq(NamedColumn, ChangeDataOff, ChangeDataNotOn, TypeChanged, LogCleaned, BeyondRetention)
+    /**
+     * A file that the batch reads is of the table no more, and is not on disk. A commit after
+     * the one that added it took it away, as a compaction takes away the files that it writes
+     * again, and a `VACUUM` deleted it sooner than the table keeps the files of a version for,
+     * which only a session that turns the check of Delta off runs (ADR-0031 §4). Its rows are
+     * in the table still, in the files that the compaction wrote: the table whole is read
+     * (`BronzeRanges`, P11.8 g).
+     */
+    case object FilesGone
+        extends Unreadable(
+          "files_gone",
+          "a file that it reads is of the table no more, taken away by a commit after the one " +
+            "that added it, as a compaction takes away what it writes again, and is not on " +
+            "disk: a VACUUM deleted it sooner than the table keeps the files of a version for",
+          lasting = false
+        )
+
+    val All: Seq[Unreadable] = Seq(
+      NamedColumn,
+      ChangeDataOff,
+      ChangeDataNotOn,
+      TypeChanged,
+      LogCleaned,
+      BeyondRetention,
+      FilesGone
+    )
 
     def of(code: String): Option[Unreadable] = All.find(_.code == code)
   }

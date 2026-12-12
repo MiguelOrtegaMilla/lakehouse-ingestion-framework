@@ -498,6 +498,28 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     breaking(version(), last = january) shouldBe empty
   }
 
+  test("how a compaction waits for its writers changes the hash, and breaks nothing") {
+    def compacting(compaction: String): String = ProfileText + s"compaction: $compaction\n"
+    val slower = compacting("{ attempts_without_lease: 5, lease_hold: 1h }")
+
+    // The profiles of before the fields, and one that says their defaults, keep their hash.
+    version().text should not include "compaction"
+    version(profile = compacting("{}")).hash shouldBe version().hash
+    version(
+      profile = compacting("{ attempts_without_lease: 3, lease_wait: 5m, lease_hold: 15m }")
+    ).hash shouldBe version().hash
+
+    // Another value is another configuration, which a run records, with each of the three.
+    version(profile = slower).hash should not be version().hash
+    version(profile = slower).text should include(
+      """"compaction":{"attempts_without_lease":5,"lease_hold":"1h","lease_wait":"5m"}"""
+    )
+    // And no change of it is one that what was ingested cannot follow, either way: it says how a
+    // compaction waits for the runs of a source, and nothing of what they write.
+    breaking(version(profile = slower)) shouldBe empty
+    breaking(version(), last = version(profile = slower)) shouldBe empty
+  }
+
   test("from how many rows a batch of Silver stages them changes the hash, and breaks nothing") {
     def staging(fromRows: Long): String =
       ProfileText + s"silver: { staging: { from_rows: $fromRows } }\n"

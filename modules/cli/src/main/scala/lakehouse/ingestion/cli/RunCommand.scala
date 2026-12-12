@@ -6,7 +6,7 @@ import java.nio.file.{Files, Path, Paths}
 
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
-import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
+import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming, RunId}
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
@@ -62,7 +62,8 @@ object RunCommand {
       hooks: FaultHooks = FaultHooks.Off,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
   ): Int = {
-    def service(ready: SourceCommand.Ready): IngestionService = serviceOf(ready, secrets, hooks)
+    def service(ready: SourceCommand.Ready): IngestionService =
+      serviceOf(ready, secrets, hooks, err)
     val limits = Chain.Limits(maxBatches, stop)
     layer match {
       case Layer.Bronze =>
@@ -115,11 +116,17 @@ object RunCommand {
     }
   }
 
-  /** The service that runs the source of a command, with the connectors of the application. */
+  /**
+   * The service that runs the source of a command, with the connectors of the application.
+   *
+   * @param err the error output of the command, for what a run warns whoever started it of in
+   *   a table that it writes to: once for the invocation (`SaidOnce`)
+   */
   private[cli] def serviceOf(
       ready: SourceCommand.Ready,
       secrets: SecretResolver,
-      hooks: FaultHooks
+      hooks: FaultHooks,
+      err: PrintStream
   ): IngestionService = new IngestionService(
     ready.database,
     connectors(ready.profile, secrets),
@@ -127,7 +134,8 @@ object RunCommand {
     ready.profile.lake.uri,
     LeaseTiming(ready.profile.leases.ttl),
     ready.profile.retries,
-    hooks = hooks
+    hooks = hooks,
+    warnings = new SaidOnce(err)
   )
 
   /**
@@ -220,6 +228,16 @@ object RunCommand {
   private val OfTheSource = "the source"
   private val OfBronze = "Bronze"
 
+  /**
+   * Why a lease is not a run's to take: a run holds it, or nobody does and a compaction waits
+   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1).
+   *
+   * @param of what the lease is of, as a line says it
+   */
+  def busy(of: String, holder: RunId, awaited: Boolean): String =
+    if (awaited) s"a compaction, the run $holder, waits for the lease of $of"
+    else s"the run $holder holds the lease of $of"
+
   /** The code of a run, by how it ended (discovery §14.1). */
   def exitOf(outcome: Outcome): Int = outcome match {
     case _: Outcome.NothingNew | _: Outcome.Ingested | _: Outcome.RolledForward => Main.Exit.Ok
@@ -262,8 +280,8 @@ object RunCommand {
       case Outcome.RolledForward(_, batch, outputs, _) =>
         Stream.Out -> (s"$run committed the batch $batch, which a run before it had written " +
           s"and not committed: nothing was read${written(outputs)}.")
-      case Outcome.Skipped(_, holder, until) =>
-        Stream.Out -> (s"$run was skipped: the run $holder holds the lease of the source, " +
+      case Outcome.Skipped(_, holder, until, awaited) =>
+        Stream.Out -> (s"$run was skipped: ${busy("the source", holder, awaited)}, " +
           s"until $until at the latest. Nothing was read or written.")
       case Outcome.GivenUp(_, batch, reason) =>
         Stream.Err -> (s"error: $run gave up the batch $batch: ${Text.printable(reason)}. The " +

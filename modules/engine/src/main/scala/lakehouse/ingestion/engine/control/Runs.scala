@@ -8,7 +8,7 @@ import scala.util.Using
 
 import io.circe.Json
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.SourceId
+import lakehouse.ingestion.core.config.{RelativePath, SourceId}
 import lakehouse.ingestion.core.control._
 
 /**
@@ -43,13 +43,15 @@ object Runs {
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
       |requested_by, reason, rows_superseded, rows_late, rejected_by_type,
-      |nothing_planned""".stripMargin
+      |nothing_planned, compaction_table, compaction_lease_key, compacted,
+      |compaction_from_version, skipped_for_run""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
       |  (run_id, source_id, layer, run_kind, txn_app_id, status, instance_id, app_version,
-      |   config_hash, lease_epoch, finished_at, requested_by, reason)
-      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?)""".stripMargin
+      |   config_hash, lease_epoch, finished_at, requested_by, reason, compaction_table,
+      |   compaction_lease_key, skipped_for_run)
+      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?)""".stripMargin
 
   /**
    * Opens a run that took its lease: `RUNNING`, under the epoch it was given.
@@ -58,22 +60,26 @@ object Runs {
    */
   @throws[SQLException]
   def open(connection: Connection, start: RunStart, epoch: Epoch): Unit =
-    insert(connection, start, RunStatus.Running, Some(epoch))
+    insert(connection, start, RunStatus.Running, Some(epoch), None)
 
   /**
    * Records a run that found the lease of its source taken: `SKIPPED_LOCKED`. It read nothing
    * and wrote nothing, and is in the audit trail all the same: that a trigger found the source
-   * busy is something an operator asks about.
+   * busy is something an operator asks about, and so is which run it found.
+   *
+   * @param busyFor the run that holds the lease, or the compaction that waits for it
+   *   (ADR-0033 §1): a run that exists
    */
   @throws[SQLException]
-  def skip(connection: Connection, start: RunStart): Unit =
-    insert(connection, start, RunStatus.SkippedLocked, None)
+  def skip(connection: Connection, start: RunStart, busyFor: RunId): Unit =
+    insert(connection, start, RunStatus.SkippedLocked, None, Some(busyFor))
 
   private def insert(
       connection: Connection,
       start: RunStart,
       status: RunStatus,
-      epoch: Option[Epoch]
+      epoch: Option[Epoch],
+      busyFor: Option[RunId]
   ): Unit =
     Using.resource(connection.prepareStatement(Insert)) { statement =>
       statement.setObject(1, start.id.uuid)
@@ -90,6 +96,11 @@ object Runs {
       // Who asked for an operator's action, and why (ADR-0021 §1); a regular run has neither.
       statement.setString(12, start.request.map(_.requestedBy).orNull)
       statement.setString(13, start.request.map(request => Text.printable(request.reason)).orNull)
+      // The table that a compaction is to put together, and the lease that it does it under
+      // (ADR-0031 §1): said when it starts, whether it gets the lease or is skipped.
+      statement.setString(14, start.compacts.map(_.name.value).orNull)
+      statement.setString(15, start.compacts.map(_.lease.value).orNull)
+      statement.setObject(16, busyFor.map(_.uuid).orNull)
       statement.executeUpdate(): Unit
     }
 
@@ -108,13 +119,13 @@ object Runs {
           |       rows_read = ?, rows_written = ?, rows_rejected = ?, bytes_read = ?,
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
           |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?,
-          |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb
+          |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb, compacted = ?::jsonb
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
     ) { statement =>
       val (failure, nothingPlanned) = end match {
-        case RunEnd.Failed(failure, message, _) => (Some(RunFailure(failure, message)), None)
-        case RunEnd.Succeeded(_, nothing) => (None, nothing)
+        case RunEnd.Failed(failure, message, _, _) => (Some(RunFailure(failure, message)), None)
+        case RunEnd.Succeeded(_, nothing, _) => (None, nothing)
       }
       statement.setString(1, end.status.name)
       setLong(statement, 2, end.counts.rowsRead)
@@ -130,7 +141,8 @@ object Runs {
       setLong(statement, 12, end.counts.rowsLate)
       statement.setString(13, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
       statement.setString(14, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
-      statement.setObject(15, run.uuid)
+      statement.setString(15, end.compaction.map(compacted(_).noSpaces).orNull)
+      statement.setObject(16, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -173,6 +185,33 @@ object Runs {
       statement.executeUpdate() == 1
     }
 
+  /**
+   * Records the version that the table of a compaction had when the run first looked at it,
+   * once, while the run is running: every commit that the run makes is after it, and it is where
+   * the commit of a run that ended with none said is looked for from (`CompactionsFound`). A run
+   * that is told a version again, as one that is tried again after an answer that was lost, keeps
+   * the one that it had.
+   *
+   * @return the version that the run looks from: `version`, or the one that it had already; none
+   *   if the run is not a compaction that is `RUNNING`, and nothing was changed
+   */
+  @throws[SQLException]
+  def lookedFrom(connection: Connection, run: RunId, version: Long): Option[Long] =
+    Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.ingestion_run
+          |   SET compaction_from_version = coalesce(compaction_from_version, ?)
+          | WHERE run_id = ? AND run_kind = 'compact' AND status = 'RUNNING'
+          |RETURNING compaction_from_version""".stripMargin
+      )
+    ) { statement =>
+      statement.setLong(1, version)
+      statement.setObject(2, run.uuid)
+      Using.resource(statement.executeQuery()) { rows =>
+        Option.when(rows.next())(rows.getLong("compaction_from_version"))
+      }
+    }
+
   @throws[SQLException]
   def find(connection: Connection, run: RunId): Option[RunRecord] =
     Using.resource(
@@ -203,15 +242,19 @@ object Runs {
     }
     def instant(column: String) =
       Option(row.getObject(column, classOf[OffsetDateTime])).map(_.toInstant)
+    def run(column: String): Option[RunId] =
+      Option(row.getObject(column, classOf[UUID])).map { uuid =>
+        RunId
+          .of(uuid)
+          .fold(
+            reason => throw new IllegalStateException(s"control.ingestion_run.$column $reason"),
+            identity
+          )
+      }
 
     RunRecord(
       start = RunStart(
-        id = RunId
-          .of(row.getObject("run_id", classOf[UUID]))
-          .fold(
-            reason => throw new IllegalStateException(s"control.ingestion_run.run_id $reason"),
-            identity
-          ),
+        id = run("run_id").get,
         source = known("source_id", SourceId.parse),
         layer = known("layer", Layer.parse),
         kind = known("run_kind", RunKind.parse),
@@ -223,7 +266,11 @@ object Runs {
         },
         // The sequence that it acts on is the one it was written with: that of a backfill, or
         // the regular one of its source (ADR-0021 §5).
-        backfill = known("txn_app_id", TxnAppId.parse).backfill
+        backfill = known("txn_app_id", TxnAppId.parse).backfill,
+        // Both or neither: the table sees to it.
+        compacts = optional("compaction_table", RelativePath.stored).map { table =>
+          CompactedTable(table, known("compaction_lease_key", LeaseKey.parse))
+        }
       ),
       txnAppId = known("txn_app_id", TxnAppId.parse),
       batch = long("batch_seq").map(seq => known("batch_seq", _ => BatchSeq.of(seq))),
@@ -249,9 +296,61 @@ object Runs {
       nothingPlanned = optional(
         "nothing_planned",
         text => StoredJson.parse(text).flatMap(_.asObject.toRight("is no object"))
-      )
+      ),
+      compaction = optional("compacted", compactedOf),
+      compactionFrom = long("compaction_from_version"),
+      skippedFor = run("skipped_for_run")
     )
   }
+
+  /** What a compaction did, as a document: its commit is there where it made one. */
+  private[control] def compacted(compaction: Compaction): Json =
+    Json.fromFields(
+      Seq(
+        "whole" -> Json.fromBoolean(compaction.whole),
+        "under_leases" -> Json.fromBoolean(compaction.underLeases)
+      ) ++ compaction.commit.map { commit =>
+        "commit" -> Json.obj(
+          "version" -> Json.fromLong(commit.version),
+          "files_removed" -> Json.fromLong(commit.filesRemoved),
+          "bytes_removed" -> Json.fromLong(commit.bytesRemoved),
+          "files_added" -> Json.fromLong(commit.filesAdded),
+          "bytes_added" -> Json.fromLong(commit.bytesAdded)
+        )
+      }
+    )
+
+  private def compactedOf(text: String): Either[String, Compaction] =
+    StoredJson.parse(text).flatMap { document =>
+      val fields = document.hcursor
+      def count(of: io.circe.ACursor, name: String): Either[String, Long] =
+        of.get[Long](name)
+          .left
+          .map(_ => s"says no $name that is a number")
+          .filterOrElse(
+            _ >= 0,
+            s"says a $name below zero"
+          )
+      def flag(name: String): Either[String, Boolean] =
+        fields.get[Boolean](name).left.map(_ => s"does not say whether $name")
+      val commit = fields.downField("commit")
+      for {
+        whole <- flag("whole")
+        underLeases <- flag("under_leases")
+        made <-
+          if (commit.failed) Right(None)
+          else
+            for {
+              version <- count(commit, "version")
+              filesRemoved <- count(commit, "files_removed")
+              bytesRemoved <- count(commit, "bytes_removed")
+              filesAdded <- count(commit, "files_added")
+              bytesAdded <- count(commit, "bytes_added")
+            } yield Some(
+              Compaction.Commit(version, filesRemoved, bytesRemoved, filesAdded, bytesAdded)
+            )
+      } yield Compaction(whole, underLeases, made)
+    }
 
   /** The records that a run set apart by type, as a document of one object: by name, each once. */
   private def byType(counts: Map[String, Long]): Json =

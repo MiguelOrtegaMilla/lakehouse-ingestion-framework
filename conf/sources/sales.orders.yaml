@@ -8,7 +8,7 @@ connector:
   connection:
     url: "jdbc:postgresql://localhost:5432/sales"
     user: sales_ro
-    # export SALES_RO_PASSWORD="$(cat docker/secrets/sales_ro_password)"
+    # Exported into a shell by `source scripts/dev-env.sh`, with the others.
     password: { secretRef: "env:SALES_RO_PASSWORD" }
     tls: { mode: disable }   # the database is on this machine
   table: public.orders

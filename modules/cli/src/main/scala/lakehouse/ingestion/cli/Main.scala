@@ -38,6 +38,9 @@ import org.slf4j.LoggerFactory
  *  - `reconcile-deletes` holds what Silver has of a source to the keys that the source has, and
  *    marks deleted the rows whose keys it no longer has: a run of its own kind, which whoever
  *    schedules the source starts as it starts `run` (ADR-0028 §8; `ReconcileDeletesCommand`);
+ *  - `compact` puts together the files of a table that a source writes, or of its quarantine:
+ *    a run of its own kind too, under the lease of the compaction of the table, which whoever
+ *    schedules the source starts beside it (ADR-0031, ADR-0033; `CompactCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -127,6 +130,8 @@ object Main {
        |                               [--layer <layer>] [--max-batches <n>]
        |       lakehouse-ingestion reconcile-deletes --profile <file> --sources <directory>
        |                               --source <id>
+       |       lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>
+       |                               [--layer <layer>] [--quarantine | --lease-hold <duration>]
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id> | --layer <layer>]
@@ -169,6 +174,19 @@ object Main {
        |              A run of its own, under the lease of the Silver of the source, which
        |              finishes first a batch that a run left planned. Started as run is, at the
        |              pace that the deletes of the source need.
+       |  compact     Puts together the files of the table of a source, in a commit of no row:
+       |              the partition of the source, where its table is partitioned by
+       |              _source_id, and the table whole where it is not. With --quarantine, the
+       |              quarantine of the source in that layer. A run of its own, under the
+       |              lease of the compaction of the table: one of a table at a time, whichever
+       |              of its sources asks, and the runs of its sources are not kept out. Where
+       |              a write of a source meets it, a compaction of Silver is tried again, a
+       |              few times, and then once more under the leases of the sources that write
+       |              what it compacts: it waits for them, compaction.lease_wait at most, and
+       |              has compaction.lease_hold to commit, or what --lease-hold says, while
+       |              their runs into Silver are skipped. The files that it took away stay
+       |              until a VACUUM deletes them. Started as run is, at the pace that the
+       |              files of the table need.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -216,10 +234,15 @@ object Main {
        |  --profile   the file of the profile, as conf/app/local.yaml
        |  --sources   the directory of the sources, one .yaml file for each, as conf/sources
        |  --source    the id of the source to run, as sales.returns
-       |  --layer     run, quarantine, abandon-batch, reset-state: the layer, one of ${Layer.All
+       |  --layer     run, quarantine, abandon-batch, reset-state, compact: the layer, one of ${Layer.All
         .map(_.name)
         .mkString(", ")};
        |              bronze unless said
+       |  --quarantine  compact: the quarantine of the source in the layer, and not its table
+       |  --lease-hold  compact --layer silver: for how long this compaction may hold the leases
+       |              of the sources that write what it compacts, as a configuration writes
+       |              it: 45m. compaction.lease_hold of the profile unless said. For a
+       |              partition that does not fit in that
        |  --password  where the password of that role is, and never the password itself:
        |              env:NAME or file:/run/secrets/name
        |  --user      migrate: the role that owns the schemas, $Migrator unless said;
@@ -266,18 +289,22 @@ object Main {
        |              source to reconcile, the backfill ended well (chunks committed, or it is
        |              complete), the batch was given up or reprocessed, the state was reset,
        |              the table was maintained, or what was asked of a quarantine was shown,
-       |              were it nothing;
-       |            2 another run holds the lease of the source, or of the backfill: nothing
-       |              was done;
+       |              were it nothing, or the table was compacted, had nothing to put together,
+       |              or is not there yet;
+       |            2 another run holds the lease of the source, or of the backfill, or a
+       |              compaction waits for it or holds it, or another compaction holds that of
+       |              the table: nothing was done;
        |            3 a database could not be reached, the run lost its lease, its batch was
-       |              given up, a table could not be read, or a table is being written while it
-       |              is maintained, and running again later may do;
+       |              given up, a table could not be read, a table is being written while it
+       |              is maintained, or a compaction did not come to hold the leases of the
+       |              writers of its table in time, or did not fit in the time that it has
+       |              under them, and running again later may do;
        |            4 the configuration is not valid, a database refused, the run failed for a
        |              reason that running again does not mend, the batch was not given up:
        |              none is planned, another is, or its table has it, or the backfill named
        |              is not there, or the state was not reset: a batch is planned, the source
        |              has no state, or no such watermark, or the source has no table of Silver
-       |              that an action of --layer silver is on, or the batch was not reprocessed: it
+       |              that an action or a compaction of --layer silver is on, or the batch was not reprocessed: it
        |              was not committed, read no files, or another is planned, or the backfill
        |              was refused: its source reads no range, it has no chunk, to has not
        |              settled, its id has another range or chunk, or its configuration changed
@@ -291,10 +318,37 @@ object Main {
        |              has it whole; or a batch whose counts do not agree, which stays planned;
        |            128 + n run, reconcile-deletes or backfill was stopped by the signal n before
        |              its first run: nothing was run. One stopped after a run ends in the code
-       |              of its last""".stripMargin
+       |              of its last. Or compact was, before it started or while it waited for
+       |              the leases of the sources that write what it compacts: nothing was
+       |              compacted, and it holds none of them""".stripMargin
 
   def main(args: Array[String]): Unit =
-    sys.exit(run(args.toSeq, System.out, System.err, sys.env.get, Stop.onSignals(System.err)))
+    sys.exit(
+      run(
+        args.toSeq,
+        System.out,
+        System.err,
+        sys.env.get,
+        Stop.onSignals(System.err, onASignal(args.toSeq))
+      )
+    )
+
+  /**
+   * What the command of a command line does when the process is asked to stop, as the warning
+   * of the first signal says it (`Stop.onSignals`). `run`, `backfill` and `reconcile-deletes`
+   * ask before each run of their chain (P6.10); `compact` asks before it starts and while it
+   * waits for the leases of the sources that write its table, and nowhere else (ADR-0033 §2);
+   * no other command asks.
+   */
+  def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
+    case Some("run" | "backfill" | "reconcile-deletes") =>
+      "the batch in course finishes, and no other starts"
+    case Some("compact") =>
+      "a compaction that has not started, or that waits for the leases of the sources that " +
+        "write its table, stops, and gives up what it holds; one that compacts goes on to its " +
+        "commit"
+    case _ => "the command goes on to its end"
+  }
 
   /**
    * Runs a command line, and gives the exit code of the process.
@@ -411,6 +465,61 @@ object Main {
             stop,
             hooks,
             waits
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "compact" :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources", "--source"),
+          optional = Set("--layer", "--lease-hold"),
+          flags = Set("--quarantine")
+        )
+        source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+        layer <- layerOf(found.get("--layer"))
+        quarantine = found.contains("--quarantine")
+        hold <- found.get("--lease-hold") match {
+          case None => Right(None)
+          // Only a compaction that takes the leases of its writers has a bound to raise
+          // (ADR-0033 §2): one of Bronze, and one of a quarantine, take none.
+          case Some(_) if layer != Layer.Silver || quarantine =>
+            Left(
+              "--lease-hold is of a compaction of a table of Silver (--layer silver), which " +
+                "may take the leases of the sources that write it: one of Bronze and one of " +
+                "a quarantine (--quarantine) take none, and have no such bound"
+            )
+          case Some(text) =>
+            Durations
+              .parse(text)
+              .filterOrElse(
+                hold =>
+                  hold >= Profile.Compaction.ShortestBound &&
+                    hold <= Profile.Compaction.LongestBound,
+                s"is not from ${Durations.render(Profile.Compaction.ShortestBound)} to " +
+                  s"${Durations.render(Profile.Compaction.LongestBound)}, as " +
+                  "compaction.lease_hold is"
+              )
+              .map(Some(_))
+              .left
+              .map(reason => s"--lease-hold '${shown(text)}' $reason")
+        }
+      } yield (found("--profile"), found("--sources"), source, layer, quarantine, hold)
+      asked match {
+        case Right((profile, sources, source, layer, quarantine, hold)) =>
+          CompactCommand.run(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            layer,
+            quarantine,
+            hold,
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits,
+            hooks
           )
         case Left(problem) => usage(problem, err)
       }

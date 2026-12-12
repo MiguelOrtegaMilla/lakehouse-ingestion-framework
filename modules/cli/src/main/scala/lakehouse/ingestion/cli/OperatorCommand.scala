@@ -74,11 +74,11 @@ private[cli] object OperatorCommand {
         case Outcome.Done(_, message, warnings) =>
           out.println(s"${capitalized(message)}.")
           warnings.foreach(warning => err.println(s"warning: $warning."))
-        case Outcome.Skipped(run, holder, until) =>
+        case Outcome.Skipped(run, holder, until, awaited) =>
           out.println(
-            s"The run $run of ${id.value} was skipped: the run $holder holds the lease of " +
-              s"$lease until $until, unless it is renewed. Nothing was changed; ask again once " +
-              "it has ended."
+            s"The run $run of ${id.value} was skipped: " +
+              s"${RunCommand.busy(lease.toString, holder, awaited)} until $until, unless it " +
+              "is renewed. Nothing was changed; ask again once it has ended."
           )
         case Outcome.Failed(_, _, message) => err.println(s"error: ${Text.printable(message)}")
       }

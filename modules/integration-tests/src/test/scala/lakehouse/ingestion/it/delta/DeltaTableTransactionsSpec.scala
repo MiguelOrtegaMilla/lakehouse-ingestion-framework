@@ -9,8 +9,10 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import io.circe.Json
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{
   PathTableLocator,
+  Profile,
   RelativePath,
   RootUri,
   SourceId,
@@ -18,6 +20,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{
   BatchId,
+  Compaction,
   FailureClass,
   Layer,
   RunId,
@@ -406,6 +409,59 @@ final class DeltaTableTransactionsSpec
       Vector(4L -> TableChange.ChangeData, 5L -> TableChange.TypeWidening)
     // A range that the log no longer keeps a commit of has nothing that is known.
     delta.changesWithin(table, batch(returns, 5), 0L, 3L) shouldBe empty
+  }
+
+  test(
+    "the commit of a compaction is found by its run, from any version before it, and is not " +
+      "known once the log no longer keeps it"
+  ) {
+    val table = newTable("compacted-and-cleaned-up")
+    (1L to 3L).map(seq => writeBatch(table, returns, seq).value) shouldBe (0L to 2L)
+    val run = RunId.generate()
+    // As the engine compacts: in a session of its own, whose commits say what it is.
+    val own = spark.newSession()
+    own.conf.set(
+      Profile.EngineSpark.CommitUserMetadata,
+      CommitMetadata.compaction(
+        run,
+        returns,
+        TxnAppId.of(returns, Layer.Bronze),
+        whole = true,
+        underLeases = false
+      )
+    )
+    DeltaTable.forPath(own, table.uri).optimize().executeCompaction(): Unit
+    versionOf(table.uri) shouldBe 3
+
+    // By the run itself, from the version that it looked at the table from; and by a
+    // compaction that looks for the commit of one that ended halfway, from as far back as that
+    // one looked (P11.8 f): how it compacted is what the commit says, and so is what it counts.
+    val did = delta.compactionBy(table, run, 2L).value
+    val commit = did.commit.value
+    did shouldBe Compaction(whole = true, underLeases = false, Some(commit))
+    (commit.version, commit.filesAdded) shouldBe ((3L, 1L))
+    commit.filesRemoved should be >= 3L
+    delta.compactionBy(table, run, -1L) shouldBe Some(did)
+    // Not after it, and not of another run.
+    delta.compactionBy(table, run, 3L) shouldBe None
+    delta.compactionBy(table, RunId.generate(), -1L) shouldBe None
+
+    // Forty days pass, and a checkpoint cleans the log up: it keeps the commit of version 4.
+    writeBatch(table, returns, 4).value shouldBe 4
+    val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    (0L to 4L).foreach(version =>
+      Files.setLastModifiedTime(commitFile(table.uri, version), fortyDaysAgo)
+    )
+    val log = DeltaLog.forTable(spark, table.uri)
+    log.checkpoint(log.update())
+    (0L to 4L).filter(version => Files.exists(commitFile(table.uri, version))) shouldBe Seq(4L)
+    DeltaLog.clearCache()
+
+    // What the log no longer keeps is not known: asked from a version that it has let go, or
+    // from one that it keeps, nothing is found, and nothing fails.
+    delta.compactionBy(table, run, -1L) shouldBe None
+    delta.compactionBy(table, run, 2L) shouldBe None
+    delta.compactionBy(table, run, 3L) shouldBe None
   }
 
   test("a commit that took its version and is not published yet is in what a table says") {

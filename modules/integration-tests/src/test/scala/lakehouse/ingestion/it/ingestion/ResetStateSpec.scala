@@ -379,7 +379,7 @@ final class ResetStateSpec extends AnyFunSuite with Matchers with JdbcIngestionS
       finally holder.finish(RunEnd.Succeeded()): Unit
 
     skipped match {
-      case OperatorActions.Outcome.Skipped(run, by, _) =>
+      case OperatorActions.Outcome.Skipped(run, by, _, false) =>
         by shouldBe holder.start.id
         runOf(run).status shouldBe RunStatus.SkippedLocked
       case other => fail(s"the reset was not skipped: $other")

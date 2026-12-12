@@ -1,9 +1,11 @@
 package lakehouse.ingestion.it.support
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.jdk.CollectionConverters._
 
+import lakehouse.ingestion.engine.{LogContext, RunEnded}
 import org.apache.logging.log4j.core.appender.AbstractAppender
 import org.apache.logging.log4j.core.config.{Configurator, Property}
 import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
@@ -16,6 +18,9 @@ import org.apache.logging.log4j.{Level, LogManager}
  * (`under`).
  */
 object CapturedLogs {
+
+  /** How many captures were made, for the name of each. */
+  private val Captures = new AtomicLong
 
   /**
    * @param thrown what the line was logged with, whole: its causes are those of the failure
@@ -60,6 +65,18 @@ object CapturedLogs {
       }
       context.updateLoggers()
     }
+  }
+
+  /**
+   * What the line that ends the log of each run of `body` says of how it ended (`RunEnded`), in
+   * the order they ended: the run, and the fields of the line that it has.
+   */
+  def endsOf[T](body: => T): (T, Seq[(String, Map[String, String])]) = {
+    val (value, logged) = under(RunEnded.log.getName, Level.INFO)(body)
+    val fields = Set(RunEnded.Outcome, RunEnded.Status, RunEnded.ErrorClass)
+    value -> logged.map(line =>
+      line.context.getOrElse(LogContext.Run, "") -> line.context.filter(field => fields(field._1))
+    )
   }
 
   /**
@@ -146,8 +163,11 @@ object CapturedLogs {
 
   private def capture[T](by: String => Boolean)(body: => T): (T, Seq[Logged]) = {
     val events = new ConcurrentLinkedQueue[Logged]
+    // A name of its own: the root logger keeps its appenders by name, and one capture within
+    // another would take its place, and then take it away.
+    val name = s"captured-by-test-${Captures.incrementAndGet()}"
     val appender =
-      new AbstractAppender("captured-by-test", null, null, false, Property.EMPTY_ARRAY) {
+      new AbstractAppender(name, null, null, false, Property.EMPTY_ARRAY) {
         // An event may be used again by log4j once this returns: what is kept is read here.
         override def append(event: LogEvent): Unit =
           if (by(event.getLoggerName))

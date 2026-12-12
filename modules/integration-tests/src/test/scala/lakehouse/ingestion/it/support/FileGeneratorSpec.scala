@@ -155,6 +155,92 @@ final class FileGeneratorSpec extends AnyFunSuite with Matchers {
     }
   }
 
+  test("a delivery with regions has the region of each record after its id, in every file") {
+    val regions = Seq("north", "south", "east")
+    def regionOf(record: Map[String, String]): String =
+      regions((record("id").split('-')(1).toInt - 1) % regions.size)
+    for (format <- formats; seed <- 1L to 10L) withClue(s"$format, seed $seed: ") {
+      val retyped = if (format == Format.Json) 1 else 0
+      val mix = Mix(files = 3, added = 1, missing = 2, empty = 2, repeated = 1, retyped = retyped)
+      val plain = deliver(seed, format, mix)
+      val regional = deliver(seed, format, mix, regions = regions)
+
+      // With no broken record, the same files, each with the region after the id, and the same
+      // values besides.
+      regional.files.map(file => (file.name, file.kind)) shouldBe
+        plain.files.map(file => (file.name, file.kind))
+      regional.files.zip(plain.files).foreach { case (withRegion, without) =>
+        withRegion.columns shouldBe
+          (if (without.columns.isEmpty) Nil
+           else without.columns.head +: Region +: without.columns.tail)
+        withRegion.records.map(_ - Region) shouldBe without.records
+        withRegion.records.foreach(record => record(Region) shouldBe regionOf(record))
+      }
+      regional.files.flatMap(_.records).map(_(Region)).toSet shouldBe regions.toSet
+
+      // And with broken records, each file holds what it says.
+      deliver(seed, format, mix.copy(corrupt = 4), regions = regions).files.foreach { file =>
+        file.records.foreach(record => record(Region) shouldBe regionOf(record))
+        if (format == Format.Csv && file.columns.nonEmpty) {
+          val records = csv(file.text)
+          records.head shouldBe file.columns
+          val (whole, broken) = records.tail.partition(_.size == file.columns.size)
+          whole.map(values => file.columns.zip(values).toMap) shouldBe file.records
+          broken.map(_.mkString(",")) shouldBe file.corrupt
+        }
+        if (format == Format.Json) {
+          val lines = file.text.linesIterator.toVector.map(line => line -> json(line))
+          lines.collect { case (line, None) => line } shouldBe file.corrupt
+          lines.collect { case (_, Some(node)) =>
+            node.properties().asScala.map(field => field.getKey -> field.getValue.asText()).toMap
+          } shouldBe file.records
+        }
+      }
+    }
+  }
+
+  test("a delivery that changes an earlier one has its ids, from the first, and its own values") {
+    for (format <- formats; seed <- 1L to 10L) withClue(s"$format, seed $seed: ") {
+      val mix = Mix(files = 3, added = 1, missing = 1, corrupt = 2, empty = 1, repeated = 1)
+      def ids(delivery: Delivery): Seq[String] =
+        delivery.files.filterNot(_.kind.isInstanceOf[Kind.Again]).flatMap(_.records).map(_("id"))
+      val earlier = deliver(seed, format, mix, number = 2)
+      val own = deliver(seed, format, mix, number = 5)
+      val changing = deliver(seed, format, mix, number = 5, changing = Some(2))
+
+      // The files of its own number, with what its own would have, but the ids of the earlier
+      // one, in the same order, from the first.
+      changing.files.map(file => (file.name, file.kind, file.columns)) shouldBe
+        own.files.map(file => (file.name, file.kind, file.columns))
+      changing.files.zip(own.files).foreach { case (changed, mine) =>
+        changed.records.map(_ - "id") shouldBe mine.records.map(_ - "id")
+        changed.corrupt.size shouldBe mine.corrupt.size
+      }
+      ids(changing) shouldBe ids(own).map(_.replace("d05-", "d02-"))
+      // So it changes records of the earlier one: a broken record takes an id too, and the two
+      // have them elsewhere.
+      ids(changing).toSet.intersect(ids(earlier).toSet) should not be empty
+
+      // A record of each id is new, and its region is that of the earlier record of its id.
+      val regions = Seq("north", "south")
+      def regionsOf(delivery: Delivery): Map[String, String] =
+        delivery.files.flatMap(_.records).map(record => record("id") -> record(Region)).toMap
+      val before = regionsOf(deliver(seed, format, mix, number = 2, regions = regions))
+      val after = regionsOf(
+        deliver(seed, format, mix, number = 5, regions = regions, changing = Some(2))
+      )
+      after.keySet.intersect(before.keySet) should not be empty
+      after.keySet.intersect(before.keySet).foreach(id => after(id) shouldBe before(id))
+    }
+    an[IllegalArgumentException] should be thrownBy deliver(
+      1,
+      Format.Csv,
+      Mix(files = 1),
+      number = 2,
+      changing = Some(2)
+    )
+  }
+
   test("a file of CSV in a dialect of its own is written in it, and holds what it says") {
     val dialects = Seq(
       Dialect(';', '"', '\\', Charset.forName("windows-1252")),

@@ -41,7 +41,24 @@ final class CommandProcess private (process: Process, log: Path) {
       Assertions.fail(s"kill -$name of the process did not end well")
   }
 
+  /**
+   * Kills the process with -9, if it is still running, and does nothing to one that has ended:
+   * for a launcher that may kill it as it ends by itself, which `signal` would fail the test for.
+   */
+  def kill(): Unit = process.destroyForcibly(): Unit
+
   def isAlive: Boolean = process.isAlive
+
+  /** The id of the process, as the instance of each of its runs has it (`InstanceId`). */
+  def pid: Long = process.pid()
+
+  /**
+   * Waits for the process to end, for `within` at most: its code, or none if it is still running,
+   * with nothing done to it. For a launcher that decides itself what a process that does not end
+   * means.
+   */
+  def endedWithin(within: FiniteDuration): Option[Int] =
+    Option.when(process.waitFor(within.toMillis, TimeUnit.MILLISECONDS))(process.exitValue())
 
   /** What the process printed so far. */
   def printed: String = new String(Files.readAllBytes(log), UTF_8)
@@ -79,6 +96,9 @@ object CommandProcess {
    * @param log the end of what it printed, for the clue of a test that expected another code
    */
   final case class Ended(exit: Int, log: String)
+
+  /** The code that a process killed with -9 ends in, as the JVM says it: 128 + 9. */
+  val KilledCode = 137
 
   /** A heap that a run of a few small files fits in, beside the JVM of the tests (§7.3). */
   val Heap = "768m"
@@ -140,6 +160,8 @@ object CommandProcess {
    * @param stackTrace the stack of what the line was logged with, empty where nothing was
    * @param context the run, the source, the layer and the batch that the line is of, by the
    *   names of their fields (`ContextFields`), those that it has
+   * @param ended how its run ended, by the names of their fields (`EndFields`), those that it
+   *   has: only the line that ends the log of a run has any (`RunEnded`)
    */
   final case class LogLine(
       level: String,
@@ -147,11 +169,23 @@ object CommandProcess {
       thread: String,
       message: String,
       stackTrace: String,
-      context: Map[String, String]
+      context: Map[String, String],
+      ended: Map[String, String] = Map.empty
   )
 
   /** The fields of a line of the log that say what it is of. */
   val ContextFields: Seq[String] = Seq("run_id", "source_id", "layer", "batch_seq")
+
+  /**
+   * The fields of the line that ends the log of a run, each with where it is in the line:
+   * `event.outcome` is the field `outcome` of the object `event`, as ECS has it.
+   */
+  val EndFields: Seq[(String, String)] =
+    Seq(
+      "event.outcome" -> "/event/outcome",
+      "run_status" -> "/run_status",
+      "error_class" -> "/error_class"
+    )
 
   private val mapper = new ObjectMapper
 
@@ -169,7 +203,10 @@ object CommandProcess {
         thread = json.at("/process/thread/name").asText,
         message = json.get("message").asText,
         stackTrace = json.at("/error/stack_trace").asText,
-        context = ContextFields.flatMap(name => Option(json.get(name)).map(name -> _.asText)).toMap
+        context = ContextFields.flatMap(name => Option(json.get(name)).map(name -> _.asText)).toMap,
+        ended = EndFields.flatMap { case (name, at) =>
+          Option(json.at(at)).filterNot(_.isMissingNode).map(name -> _.asText)
+        }.toMap
       )
     }
 

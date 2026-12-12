@@ -1,6 +1,7 @@
 package lakehouse.ingestion.core.control
 
-import lakehouse.ingestion.core.config.SourceId
+import lakehouse.ingestion.core.Text
+import lakehouse.ingestion.core.config.{SourceId, Unwritten}
 
 /** A layer of the lake that a source is ingested into (ADR-0008). */
 sealed abstract class Layer(val name: String) {
@@ -61,12 +62,43 @@ object BackfillId {
  * It is not a lock on a table. Several sources may write one table at the same time, each
  * under its own key, and so may a backfill beside the regular sequence of its own source;
  * keeping their commits apart is the LogStore's work (ADR-0004).
+ *
+ * '''Or the compaction of a table''' (ADR-0031 §1): `compaction:<table>`, the table by the key
+ * that its commits are coordinated under, which is one for a table however its path is spelled
+ * (ADR-0011). Whoever holds it is the one run that compacts the table, whichever of the sources
+ * of the table asked for it. It is no lock on the table either: its sources write it meanwhile,
+ * each under the key of its own sequence. No id of a source has a `:`, so no key is of two
+ * forms.
  */
 final class LeaseKey private (val value: String) extends AnyVal {
+
+  /** Whether it is the lease of the compaction of a table, and not that of a sequence. */
+  def ofACompaction: Boolean = value.startsWith(Keys.Compaction)
+
   override def toString: String = value
 }
 
 object LeaseKey {
+
+  /**
+   * The key of the lease of the compaction of a table.
+   *
+   * @param table the key that the commits of the table are coordinated under, as the LogStore
+   *   makes it (`TableIdentity`, which `core` may not depend on): what is said here of it is
+   *   that it names something, and has no character that is not written, since a key is read
+   *   by a person, in a message and in the row of its lease
+   */
+  def compaction(table: String): Either[String, LeaseKey] =
+    if (table.isBlank) Left("names no table: the lease of a compaction is that of its table")
+    else
+      Unwritten.firstOutside(table, Text.isWritten) match {
+        case Some((codePoint, at)) =>
+          Left(
+            s"names a table with ${Unwritten.describe(codePoint)} at position $at: a key has " +
+              "no character that is not written"
+          )
+        case None => Right(new LeaseKey(s"${Keys.Compaction}$table"))
+      }
 
   def of(source: SourceId, layer: Layer): LeaseKey = new LeaseKey(Keys.regular(source, layer))
 
@@ -76,7 +108,8 @@ object LeaseKey {
 
   /** A key as it is read back from the database. */
   def parse(text: String): Either[String, LeaseKey] =
-    Keys.sequence(text).map(_ => new LeaseKey(text))
+    if (text.startsWith(Keys.Compaction)) compaction(text.drop(Keys.Compaction.length))
+    else Keys.sequence(text).map(_ => new LeaseKey(text))
 }
 
 /**
@@ -161,6 +194,9 @@ private object Keys {
 
   /** The word between the layer and the id, in the name of the sequence of a backfill. */
   private val Backfill = "backfill"
+
+  /** What the key of the lease of the compaction of a table starts with, before the table. */
+  val Compaction = "compaction:"
 
   def regular(source: SourceId, layer: Layer): String = s"$source/$layer"
 

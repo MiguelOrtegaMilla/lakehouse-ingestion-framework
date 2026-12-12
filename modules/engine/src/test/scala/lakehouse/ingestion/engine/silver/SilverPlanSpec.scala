@@ -69,7 +69,8 @@ final class SilverPlanSpec extends AnyFunSuite with Matchers with EitherValues w
         "change_data_not_on",
         "type_changed",
         "log_cleaned",
-        "beyond_retention"
+        "beyond_retention",
+        "files_gone"
       )
     // A range, by its cursor and the last version that it reads.
     Range(7, 12, Some(ThisKey)).json shouldBe Json.obj(

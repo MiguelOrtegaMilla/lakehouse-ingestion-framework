@@ -52,7 +52,7 @@ object ReconcileDeletesCommand {
       waits = waits,
       before = (profile, source) => RunCommand.keyOf(profile, source, secrets)
     ) { (ready, key) =>
-      val service = RunCommand.serviceOf(ready, secrets, hooks)
+      val service = RunCommand.serviceOf(ready, secrets, hooks, err)
       val sequence = SilverSequence.reconciling(
         ready.source,
         Configuration.writingTheSilverOf(ready.source, ready.sources),
