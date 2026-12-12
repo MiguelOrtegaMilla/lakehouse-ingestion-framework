@@ -301,6 +301,19 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     next.finish(RunEnd.Succeeded()) shouldBe true
   }
 
+  test("a run that ends as failed over a row that is ended learns what the row says") {
+    // Found in review (P11.10 c): a run that its end did not end took its row for one that the
+    // run that took its lease had ended, without reading it, and its log then said ABANDONED of
+    // a row that its own commit had ended, with its answer lost and never settled.
+    import LeasedRun.Learned
+    val orders = newSource()
+    val leased = open(orders).value
+    database.transaction(Runs.end(_, leased.start.id, RunEnd.Succeeded())) shouldBe true
+    leased.finish(RunEnd.Failed(FailureClass.Transient, "it lost its lease")) shouldBe false
+    run(leased.start.id).status shouldBe RunStatus.Succeeded
+    leased.learned shouldBe Learned.Ended(RunStatus.Succeeded)
+  }
+
   test("a run that ended and left its lease behind is not ended again by the one that takes it") {
     val orders = newSource()
     val first = open(orders, timing = Short).value

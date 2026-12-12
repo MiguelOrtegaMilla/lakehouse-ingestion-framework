@@ -5,6 +5,7 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, TableLocation}
@@ -105,7 +106,7 @@ final class LeasedRun private (
    * where it refused with nothing changed (`IllegalStateException`); and no answer, where it
    * gave none that settled it.
    */
-  private def ending(ends: RunStatus, otherwise: LeasedRun.Learned)(
+  private def ending(ends: RunStatus, otherwise: => LeasedRun.Learned)(
       transaction: => Boolean
   ): Boolean = {
     val done =
@@ -580,11 +581,25 @@ final class LeasedRun private (
   def finish(end: => RunEnd): Boolean = {
     val ends = end.status
     toEnd()
-    // Only another run ends a run that is not `RUNNING`, and as `ABANDONED`.
-    ending(ends, LeasedRun.Learned.Ended(RunStatus.Abandoned)) {
+    ending(ends, asItsRowSays()) {
       if (ends == RunStatus.Succeeded) settled(ends)(ended(end)) else ended(end)
     }
   }
+
+  /**
+   * How the row of a run that `finish` did not end has ended, read of the row: by the run that
+   * took its lease over, as `ABANDONED`, almost always; and as its own transaction left it,
+   * where that one was committed with its answer lost and never settled, which the run then
+   * does not take for a lease that it lost (''found in review, P11.10 c''). Where the row
+   * cannot be read, nothing is learned of it.
+   */
+  private def asItsRowSays(): LeasedRun.Learned =
+    try
+      standing() match {
+        case RunStatus.Running => LeasedRun.Learned.NotEnded
+        case ended => LeasedRun.Learned.Ended(ended)
+      }
+    catch { case NonFatal(_) => LeasedRun.Learned.NotEnded }
 
   /** The transaction of `finish`. */
   private def ended(end: RunEnd): Boolean =
@@ -642,7 +657,10 @@ object LeasedRun {
     /** No transaction that ends the run was made: the run stopped before one. */
     case object NoneMade extends Learned
 
-    /** The row of the run is ended, with this status: by the run, or `ABANDONED` by another. */
+    /**
+     * The row of the run is ended, with this status: by the run, or by another, as `ABANDONED`,
+     * which the run reads of its row.
+     */
     final case class Ended(status: RunStatus) extends Learned
 
     /** The transaction answered, and ended nothing: the run did not hold its lease. */
