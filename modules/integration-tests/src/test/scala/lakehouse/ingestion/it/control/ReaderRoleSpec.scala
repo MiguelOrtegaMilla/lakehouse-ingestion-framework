@@ -109,11 +109,23 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
   }
 
   test("no other role of the application has anything of the views") {
+    // Of every view, and not of one that stands for them (P11.10 c): those of the compaction
+    // among them, as a migration that grants one to more than the reader is a migration of one.
+    val views = asSuperuser { c =>
+      query(
+        c,
+        "SELECT table_name FROM information_schema.views WHERE table_schema = 'observability' " +
+          "ORDER BY table_name"
+      ).map(_.head)
+    }
+    views should contain allOf ("runs", "batches", "compactions", "paused_sources")
     Seq(Engine, "ingest_coordination", "ingest_maintenance").foreach { role =>
       as(role) { c =>
-        withClue(s"$role: ") {
-          sqlState(query(c, "SELECT count(*) FROM observability.runs")) shouldBe
-            InsufficientPrivilege
+        views.foreach { view =>
+          withClue(s"$role, observability.$view: ") {
+            sqlState(query(c, s"SELECT count(*) FROM observability.$view")) shouldBe
+              InsufficientPrivilege
+          }
         }
       }
     }
