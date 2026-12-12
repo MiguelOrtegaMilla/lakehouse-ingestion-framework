@@ -7,13 +7,15 @@ import scala.concurrent.duration._
 
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.{CompactionPoint, FaultPoint}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.failure.RunFailedException
+import lakehouse.ingestion.engine.silver.SilverSequence
+import lakehouse.ingestion.engine.{CompactionPoint, FaultPoint, RunEnded}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{HeldTasks, TakenAtItsWord}
+import lakehouse.ingestion.it.support.{CapturedLogs, HeldTasks, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -258,7 +260,18 @@ final class CompactionUnderLeasesSpec
     val oursBefore = silverLease(ours).epoch
     val running = inFlight(theirs)
 
-    val failed = notCompacted(underLeases(ours, others = Seq(theirs.id), wait = 2.seconds))
+    val (ended, ends) = CapturedLogs.endsOf {
+      underLeases(ours, others = Seq(theirs.id), wait = 2.seconds)
+    }
+    val failed = notCompacted(ended)
+    // Its log ends with how it ended, as its row has it (P11.10 c).
+    ends shouldBe Seq(
+      failed.run.toString -> Map(
+        RunEnded.Outcome -> "failure",
+        RunEnded.Status -> "FAILED",
+        RunEnded.ErrorClass -> "conflict"
+      )
+    )
 
     failed.failure shouldBe FailureClass.Conflict
     failed.message should include("did not come to hold the leases of the sources that write it")
@@ -416,9 +429,20 @@ final class CompactionUnderLeasesSpec
     compaction.isCompleted shouldBe false
 
     // Whoever started it asks it to stop, as a signal to its process does.
-    asked.set(true)
+    val (awaited, ends) = CapturedLogs.endsOf {
+      asked.set(true)
+      Await.result(compaction, 1.minute)
+    }
 
-    val ended = stopped(Await.result(compaction, 1.minute))
+    val ended = stopped(awaited)
+    // Its log ends as that of a run that failed for a reason that passes, as its row has it.
+    ends shouldBe Seq(
+      ended.run.toString -> Map(
+        RunEnded.Outcome -> "failure",
+        RunEnded.Status -> "FAILED",
+        RunEnded.ErrorClass -> "transient"
+      )
+    )
     ended.run shouldBe waiting
     ended.message should include(
       s"was asked to stop while it waited for the leases of the sources that write " +
@@ -521,6 +545,169 @@ final class CompactionUnderLeasesSpec
     done.compaction.value.commit.value.filesRemoved shouldBe 2L
     filesOf(silver(ours), Some(ours)) shouldBe 1
     silverLease(ours).holder shouldBe None
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The last attempt, made once, and what fails it (P11.10 c)
+  // ---------------------------------------------------------------------------------------------
+
+  test("the last attempt of a compaction is made once: a failure of it that passes ends the run") {
+    // ADR-0033 §2: a second wait and a second compaction would be a second pause of its sources.
+    val ours = twoFilesInSilver()
+    val reached = new AtomicInteger
+    val failing = compactingAt(CompactionPoint.WithTheLeasesOfItsWriters) { _ =>
+      reached.incrementAndGet()
+      throw RunFailedException.transient("a failure under the leases, which passes")
+    }
+
+    val (ended, ends) = CapturedLogs.endsOf {
+      compactionsOn(attempts = 0, hooks = failing).compact(ours, versionOf(ours), Layer.Silver)
+    }
+
+    // It is not tried again, within the budget that a run has for a failure that passes.
+    val failed = notCompacted(ended)
+    failed.failure shouldBe FailureClass.Transient
+    reached.get shouldBe 1
+    val record = runOf(failed.run)
+    (record.status, record.counts.retries) shouldBe ((RunStatus.Failed, None))
+    // It held the leases, and gave them up as it failed, with that of its table.
+    record.compaction shouldBe Some(Compaction(whole = false, underLeases = true, None))
+    silverLease(ours).holder shouldBe None
+    holderOf(silver(ours)) shouldBe None
+    compactionsIn(silver(ours)) shouldBe empty
+    ends shouldBe Seq(
+      failed.run.toString -> Map(
+        RunEnded.Outcome -> "failure",
+        RunEnded.Status -> "FAILED",
+        RunEnded.ErrorClass -> "transient"
+      )
+    )
+  }
+
+  test(
+    "a compaction that loses the lease of a writer while it compacts has its jobs stopped, " +
+      "says which lease, and gives up that of its table"
+  ) {
+    val ours = twoFilesInSilver()
+    val table = silver(ours)
+    // A job of its attempt under the leases runs, held, for as long as the test says.
+    val hold = HeldTasks.hold(UnderLeases)
+    try {
+      // With leases short enough for its heartbeat to find one lost within seconds.
+      val running = meanwhile { session =>
+        compactionsOn(session, attempts = 0, leases = LeaseTiming(12.seconds))
+          .compact(ours, versionOf(ours), Layer.Silver)
+      }
+      hold.awaitHeld(1.minute) shouldBe true
+      val compaction = holderOf(table).value
+      silverLease(ours).holder.value.run shouldBe compaction
+
+      // The lease of its source runs out from under it, and a run of the source takes it.
+      runsOut(silverKey(ours))
+      val taker = inFlight(ours)
+      taker.tookOver shouldBe Some(compaction)
+
+      // Its heartbeat finds it so, with its tasks still held: its jobs are stopped, and it ends.
+      val lost = notCompacted(Await.result(running, 1.minute))
+      lost.run shouldBe compaction
+      lost.failure shouldBe FailureClass.Transient
+      lost.message should include(s"lost the lease of ${silverKey(ours)}: another run holds it")
+      // The run of the source ended it, as abandoned; and it gave up the lease of its table,
+      // which was still its own.
+      runOf(compaction).status shouldBe RunStatus.Abandoned
+      hold.letGo()
+      holderOf(table) shouldBe None
+      compactionsIn(table) shouldBe empty
+      silverLease(ours).holder.value.run shouldBe taker.start.id
+      taker.finish(RunEnd.Succeeded()) shouldBe true
+    } finally hold.letGo()
+  }
+
+  test(
+    "a commit of a writer from outside the engine fails the attempt under the leases, which " +
+      "says so, and is not tried again"
+  ) {
+    val ours = twoFilesInSilver()
+    val table = silver(ours)
+    val before = commitsOf(table).size
+
+    // Under the commit of the compaction, a session that is not the engine's writes every row
+    // of the table again, as it was: no lease of the engine keeps it out.
+    val (outcome, others) = underItsCommits(table) { _ =>
+      elsewhere { session =>
+        session.sql(s"UPDATE delta.`${table.uri}` SET amount = amount").collect().length
+      }
+    }(underLeases(ours))
+
+    others.loneElement.isSuccess shouldBe true
+    val failed = notCompacted(outcome)
+    failed.failure shouldBe FailureClass.Conflict
+    failed.message should include("a commit of what it compacts failed it under the leases")
+    failed.message should include("of a writer from outside the engine")
+    failed.message should include("Nothing was compacted")
+    val record = runOf(failed.run)
+    (record.status, record.failure.value.failure) shouldBe
+      ((RunStatus.Failed, FailureClass.Conflict))
+    record.compaction shouldBe Some(Compaction(whole = false, underLeases = true, None))
+    commitsOf(table).drop(before).map(_._2) shouldBe Seq("UPDATE")
+    silverLease(ours).holder shouldBe None
+    holderOf(table) shouldBe None
+    amountsOf(ours) shouldBe Seq("1" -> "10", "2" -> "20", "3" -> "30")
+  }
+
+  test(
+    "a table that is no longer partitioned by its source once the leases are held is not " +
+      "compacted under the lease of one source"
+  ) {
+    // The source is run here and not by the suite, which would ask its ledger of a table that
+    // the test writes over.
+    val ours = orders()
+    def intoSilver() = ingested(
+      service().run(
+        SilverSequence.of(ours, Nil, None, spark, lakeRoot, database, stagesFrom),
+        versionOf(ours),
+        None
+      )
+    )
+    toBronze(ours, "a1.csv", "id,amount\n1,10\n2,20\n")
+    intoSilver()
+    toBronze(ours, "a2.csv", "id,amount\n3,30\n", later)
+    intoSilver()
+    val table = silver(ours)
+    filesOf(table, Some(ours)) shouldBe 2
+
+    // As it holds the lease of its source, for the partition of the source, somebody writes
+    // the table over with the rows that it has, partitioned by nothing.
+    val rewritten = new AtomicInteger
+    val repartitioning = compactingAt(CompactionPoint.WithTheLeasesOfItsWriters) { _ =>
+      elsewhere { session =>
+        session.read
+          .format("delta")
+          .load(table.uri)
+          .write
+          .format("delta")
+          .mode("overwrite")
+          .option("overwriteSchema", "true")
+          .save(table.uri)
+      }
+      rewritten.incrementAndGet(): Unit
+    }
+
+    val failed = notCompacted(
+      compactionsOn(attempts = 0, hooks = repartitioning)
+        .compact(ours, versionOf(ours), Layer.Silver)
+    )
+
+    rewritten.get shouldBe 1
+    failed.failure shouldBe FailureClass.Conflict
+    failed.message should include(
+      s"was partitioned by ${EngineColumns.SourceId} when the run asked for the lease of " +
+        s"${ours.id}, and is not now"
+    )
+    failed.message should include("Nothing was compacted")
+    compactionsIn(table) shouldBe empty
+    silverLease(ours).holder shouldBe None
+    holderOf(table) shouldBe None
   }
 
   // ---------------------------------------------------------------------------------------------
