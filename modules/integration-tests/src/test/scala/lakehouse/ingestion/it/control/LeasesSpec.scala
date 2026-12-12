@@ -711,7 +711,7 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     // A mark that is taken away.
     marks(first)
     markedAt(orders) should not be empty
-    database.run(Leases.unmark(_, key, first.start.id, first.epoch)) shouldBe true
+    database.transaction(Leases.letGoOf(_, key, first.start.id)) shouldBe ((false, true))
     markedAt(orders) shouldBe None
 
     // One that ran out, where another compaction then sets its own: since it did.
@@ -816,15 +816,14 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
       Leases.mark(_, key, another.start.id, another.epoch, Long.ttl)
     ) shouldBe Some(mark)
     database.run(Leases.renewMark(_, key, another.start.id, another.epoch, Long.ttl)) shouldBe false
-    database.run(Leases.unmark(_, key, another.start.id, another.epoch)) shouldBe false
-    database.run(Leases.unmark(_, key, id, epoch(at.value + 1))) shouldBe false
+    database.transaction(Leases.letGoOf(_, key, another.start.id)) shouldBe ((false, false))
     lease(orders, Layer.Silver).awaited.value shouldBe mark
 
     // Its own run sets it again, renews it and takes it away.
     database.transaction(Leases.mark(_, key, id, at, Long.ttl)) shouldBe None
     database.run(Leases.renewMark(_, key, id, at, Long.ttl)) shouldBe true
     lease(orders, Layer.Silver).awaited.value.until should be >= mark.until
-    database.run(Leases.unmark(_, key, id, at)) shouldBe true
+    database.transaction(Leases.letGoOf(_, key, id)) shouldBe ((false, true))
     lease(orders, Layer.Silver) shouldBe Leases.Lease(key, 0L, None)
     database.run(Leases.renewMark(_, key, id, at, Long.ttl)) shouldBe false
     // And a run that does not exist waits for nothing, as it holds nothing.
@@ -939,6 +938,62 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     compaction.finish(RunEnd.Failed(FailureClass.Transient, "it lost a lease")) shouldBe false
     database.run(Leases.find(_, compaction.start.leaseKey)).value.holder shouldBe None
     next.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a compaction whose lease of its table was taken over takes no lease of a writer") {
+    // ADR-0006 has each transaction of a run ask first whether its lease is its own: those
+    // that mark and take the leases of the writers did not (found in review, P11.10 c).
+    val orders = newSource()
+    // Its heartbeat stops, as that of a machine that is suspended, and its lease runs out.
+    val zombie = compacting(orders, timing = Short)
+    val writers = zombie.writers(Seq(silverOf(orders)))
+    zombie.close()
+    awaitExpiry(zombie.start.leaseKey)
+    val next = compacting(orders)
+    next.tookOver shouldBe Some(zombie.start.id)
+    run(zombie.start.id).status shouldBe RunStatus.Abandoned
+
+    // It wakes, and asks for the leases of its writers: it holds no lease of its table, is
+    // told so, and has neither marked nor taken anything, the row of the lease among it.
+    intercept[LeaseLostException](writers.ask()).loss shouldBe LeaseLoss.TakenOver
+    database.run(Leases.find(_, silverOf(orders))) shouldBe None
+    // The compaction that holds the lease of the table takes them as ever.
+    next.writers(Seq(silverOf(orders))).ask().taken.map(_.key) shouldBe Seq(silverOf(orders))
+  }
+
+  test(
+    "a compaction gives up a lease, and a mark, that it was given with the answer lost: what " +
+      "the control plane has of it, and not what it knows of"
+  ) {
+    // Found in review (P11.10 c): a transaction that takes a lease of a writer, or sets a
+    // mark, may be committed with its answer lost. The run did not know of it, and gave up
+    // what it knew of: the lease stayed with a run that had ended, until it ran out.
+    val Seq(taken, marked, ended) = inKeyOrder(3): @unchecked
+    val compaction = compacting(taken)
+    val writers = compaction.writers(Seq(taken, marked, ended).map(silverOf))
+    val (run, epoch) = (compaction.start.id, compaction.epoch)
+    def unheard(of: Source) = database.transaction { c =>
+      Leases.acquire(c, silverOf(of), run, compaction.start.instance, Long.ttl)
+    }
+    val ingesting = open(marked, Layer.Silver).value
+    unheard(taken) shouldBe a[Leases.Acquisition.Acquired]
+    database.transaction(Leases.mark(_, silverOf(marked), run, epoch, Long.ttl)) shouldBe None
+    lease(taken, Layer.Silver).holder.value.run shouldBe run
+    lease(marked, Layer.Silver).awaited.value.run shouldBe run
+
+    // As soon as it gives the attempt up.
+    writers.giveUp()
+    lease(taken, Layer.Silver).holder shouldBe None
+    lease(marked, Layer.Silver).awaited shouldBe None
+    lease(marked, Layer.Silver).holder.value.run shouldBe ingesting.start.id
+
+    // And with its end, for what it could not give up then: the control plane away, as it
+    // tried.
+    unheard(ended) shouldBe a[Leases.Acquisition.Acquired]
+    compaction.finish(RunEnd.Failed(FailureClass.Transient, "it could not give them up")) shouldBe
+      true
+    lease(ended, Layer.Silver).holder shouldBe None
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
   }
 
   test("a compaction asks for the leases of its writers once, and they are of sequences") {

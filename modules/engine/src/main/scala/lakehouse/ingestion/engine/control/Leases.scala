@@ -44,7 +44,7 @@ object Leases {
    *
    * @param run the run that waits
    * @param epoch the epoch of the lease of that run, which is that of the table that it
-   *   compacts: what the run renews its mark and takes it away on condition of
+   *   compacts: what the run renews its mark on condition of
    * @param until when the mark runs out, unless it is renewed
    */
   final case class Mark(run: RunId, epoch: Epoch, until: Instant)
@@ -346,27 +346,42 @@ object Leases {
     }
 
   /**
-   * Takes the mark of `run` away from the lease of `key`, if it is still there under `epoch`:
-   * the next run of the sequence has the lease at once, and does not wait for the mark to run
-   * out. Only the run that set a mark takes it away.
+   * Gives up the lease of `key` if `run` holds it, under whatever epoch, and takes away the mark
+   * of `run` on it if it has one: all that the control plane has of the run on that lease, for
+   * a run that may not know all of it. A transaction that took a lease, or set a mark, may have
+   * been committed with its answer lost, and then the run has neither the epoch nor the word of
+   * it. A run holds a lease once, and waits for it once, so its name is condition enough.
    *
-   * @return false if it was not this run's to take away, and nothing was changed
+   * @return whether it held the lease, and whether it had a mark on it
    */
   @throws[SQLException]
-  def unmark(connection: Connection, key: LeaseKey, run: RunId, epoch: Epoch): Boolean =
-    Using.resource(
+  def letGoOf(connection: Connection, key: LeaseKey, run: RunId): (Boolean, Boolean) = {
+    val unmarked = Using.resource(
       connection.prepareStatement(
         """UPDATE control.source_lease
           |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
           |       marked_at = NULL
-          | WHERE lease_key = ? AND waiting_run_id = ? AND waiting_epoch = ?""".stripMargin
+          | WHERE lease_key = ? AND waiting_run_id = ?""".stripMargin
       )
     ) { statement =>
       statement.setString(1, key.value)
       statement.setObject(2, run.uuid)
-      statement.setLong(3, epoch.value)
       statement.executeUpdate() == 1
     }
+    val released = Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.source_lease
+          |   SET holder_run_id = NULL, instance_id = NULL, acquired_at = NULL, expires_at = NULL,
+          |       marked_at = CASE WHEN waiting_run_id IS NOT NULL THEN marked_at END
+          | WHERE lease_key = ? AND holder_run_id = ?""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      statement.setObject(2, run.uuid)
+      statement.executeUpdate() == 1
+    }
+    (released, unmarked)
+  }
 
   /** The lease of `key`, if it was ever asked for. */
   @throws[SQLException]
