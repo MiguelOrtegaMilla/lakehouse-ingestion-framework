@@ -309,15 +309,19 @@ object Runs {
       Seq(
         "whole" -> Json.fromBoolean(compaction.whole),
         "under_leases" -> Json.fromBoolean(compaction.underLeases)
-      ) ++ compaction.commit.map { commit =>
-        "commit" -> Json.obj(
-          "version" -> Json.fromLong(commit.version),
-          "files_removed" -> Json.fromLong(commit.filesRemoved),
-          "bytes_removed" -> Json.fromLong(commit.bytesRemoved),
-          "files_added" -> Json.fromLong(commit.filesAdded),
-          "bytes_added" -> Json.fromLong(commit.bytesAdded)
-        )
-      }
+      ) ++
+        // Said of one that waited for the leases of its writers and did not hold them all, and
+        // of no other.
+        Option.when(compaction.waitedForLeases)("waited_for_leases" -> Json.True) ++
+        compaction.commit.map { commit =>
+          "commit" -> Json.obj(
+            "version" -> Json.fromLong(commit.version),
+            "files_removed" -> Json.fromLong(commit.filesRemoved),
+            "bytes_removed" -> Json.fromLong(commit.bytesRemoved),
+            "files_added" -> Json.fromLong(commit.filesAdded),
+            "bytes_added" -> Json.fromLong(commit.bytesAdded)
+          )
+        }
     )
 
   private def compactedOf(text: String): Either[String, Compaction] =
@@ -337,6 +341,10 @@ object Runs {
       for {
         whole <- flag("whole")
         underLeases <- flag("under_leases")
+        // Said only of one that waited for the leases and did not hold them all.
+        waited <-
+          if (fields.downField("waited_for_leases").failed) Right(false)
+          else flag("waited_for_leases")
         made <-
           if (commit.failed) Right(None)
           else
@@ -349,7 +357,13 @@ object Runs {
             } yield Some(
               Compaction.Commit(version, filesRemoved, bytesRemoved, filesAdded, bytesAdded)
             )
-      } yield Compaction(whole, underLeases, made)
+        compaction <- Either.cond(
+          !waited || (!underLeases && made.isEmpty),
+          Compaction(whole, underLeases, made, waited),
+          "says that it waited for the leases of its writers and did not hold them all, and " +
+            "that it held them, or a commit"
+        )
+      } yield compaction
     }
 
   /** The records that a run set apart by type, as a document of one object: by name, each once. */

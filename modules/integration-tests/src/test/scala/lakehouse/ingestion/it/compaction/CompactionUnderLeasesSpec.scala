@@ -12,6 +12,7 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{HeldTasks, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.scalatest.LoneElement
@@ -270,7 +271,19 @@ final class CompactionUnderLeasesSpec
     val record = runOf(failed.run)
     record.status shouldBe RunStatus.Failed
     record.failure.value.failure shouldBe FailureClass.Conflict
-    record.compaction shouldBe Some(Compaction(whole = true, underLeases = true, None))
+    // It waited for the leases and did not hold them all: it compacted nothing under them, and
+    // its row says the one and not the other (P11.10 c).
+    record.compaction shouldBe Some(
+      Compaction(whole = true, underLeases = false, None, waitedForLeases = true)
+    )
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT under_leases::text, waited_for_leases::text FROM observability.compactions " +
+          "WHERE run_id = ?",
+        failed.run.uuid
+      )
+    } shouldBe Seq(Seq("false", "true"))
     // The lease that it had taken is given up, and its mark on the other is taken away: the
     // run in flight was never touched, and no source is kept out.
     silverLease(ours) shouldBe Leases.Lease(silverKey(ours), oursBefore + 1, None)
@@ -381,7 +394,9 @@ final class CompactionUnderLeasesSpec
     record.status shouldBe RunStatus.Failed
     record.failure.value.failure shouldBe FailureClass.Transient
     record.failure.value.message shouldBe ended.message
-    record.compaction shouldBe Some(Compaction(whole = true, underLeases = true, None))
+    record.compaction shouldBe Some(
+      Compaction(whole = true, underLeases = false, None, waitedForLeases = true)
+    )
     running.finish(RunEnd.Succeeded()) shouldBe true
     toBronze(ours, "a2.csv", "id,region,amount\n2,south,20\n", later)
     ingested(toSilver(ours, others = Seq(theirs.id))): Unit

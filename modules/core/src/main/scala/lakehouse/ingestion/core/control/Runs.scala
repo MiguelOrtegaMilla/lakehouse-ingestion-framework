@@ -174,12 +174,27 @@ final case class RunStart(
  *
  * @param whole whether it compacted its table whole, or the partition of its source alone,
  *   which it does where the table is partitioned by its source when the compaction reads it
- * @param underLeases whether the attempt that ended it held the leases of what writes what it
- *   compacted, which a compaction takes once it lost its attempts with none (ADR-0033)
+ * @param underLeases whether its last attempt held the lease of every sequence that writes
+ *   what it compacted, which a compaction takes once it lost its attempts with none
+ *   (ADR-0033): it held them, whatever became of the attempt after
  * @param commit what its commit says; none where it made none: there was nothing to put
  *   together, or it failed
+ * @param waitedForLeases whether its last attempt asked for those leases and did not come to
+ *   hold them all: its wait ran out, it was asked to stop while it waited, or it lost one of
+ *   them meanwhile. It compacted nothing under them, and committed nothing
  */
-final case class Compaction(whole: Boolean, underLeases: Boolean, commit: Option[Compaction.Commit])
+final case class Compaction(
+    whole: Boolean,
+    underLeases: Boolean,
+    commit: Option[Compaction.Commit],
+    waitedForLeases: Boolean = false
+) {
+  require(
+    !waitedForLeases || (!underLeases && commit.isEmpty),
+    s"a compaction that waited for the leases of its writers and did not hold them all " +
+      s"compacted nothing under them, and committed nothing: $this"
+  )
+}
 
 object Compaction {
 

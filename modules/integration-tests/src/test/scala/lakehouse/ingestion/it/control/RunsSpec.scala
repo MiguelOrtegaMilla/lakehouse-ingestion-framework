@@ -320,6 +320,18 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
       database.run(CompactionsFound.found(_, third.id, next.id, Some(tried), 13))
     }
     unsaid shouldBe Seq(CompactionsFound.Unsaid(third.id, RunStatus.Abandoned, 12))
+    // One that waited for the leases of its writers and did not hold them all says so, apart
+    // from having held them (P11.10 c): it is looked for as any that failed having looked.
+    val waited = Compaction(whole = true, underLeases = false, None, waitedForLeases = true)
+    val unheld = ended(
+      opened(under = 10, from = Some(12)),
+      RunEnd.Failed(FailureClass.Conflict, "it did not hold them", compaction = Some(waited))
+    )
+    find(unheld.id).value.compaction shouldBe Some(waited)
+    database.run { c =>
+      query(c, "SELECT compacted::text FROM control.ingestion_run WHERE run_id = ?", unheld.id.uuid)
+    } shouldBe Seq(Seq("""{"whole": true, "under_leases": false, "waited_for_leases": true}"""))
+    unsaid.map(_.run) shouldBe Seq(third.id, unheld.id)
     // The rows of the runs say nothing of it, as they ended.
     Seq(first, second).foreach(dead => find(dead.id).value.compaction shouldBe None)
     find(first.id).value.status shouldBe RunStatus.Abandoned

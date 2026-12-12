@@ -363,6 +363,8 @@ final class Compactions(
     private var lost = 0
     // The leases of the writers, from the moment the last attempt asks for them.
     @volatile private var writers = Option.empty[WriterLeases]
+    // Whether the last attempt came to hold every one of them: it then compacts under them.
+    @volatile private var heldThemAll = false
     // Whether the last attempt ended, and how: made, or failed.
     private var made = false
     @volatile private var failed = false
@@ -373,9 +375,21 @@ final class Compactions(
     /** The lease of a writer that the run held, or waited for, and lost, if it lost one. */
     def lostOfAWriter: Option[LeaseKey] = writers.flatMap(_.lost)
 
-    /** How the run tried, said by one that ends with no commit: none, if it tried nothing. */
+    /**
+     * How the run tried, said by one that ends with no commit: none, if it tried nothing. One
+     * whose last attempt asked for the leases of its writers says whether it held them all, or
+     * waited for them and did not: the one is not the other.
+     */
     def tried: Option[Compaction] =
-      whole.map(Compaction(_, underLeases = writers.nonEmpty, commit = None))
+      whole.map { ofTheTable =>
+        Compaction(
+          ofTheTable,
+          underLeases = heldThemAll,
+          commit = None,
+          // Asked for, and not all held: its wait ran out, it was asked to stop, or it lost one.
+          waitedForLeases = writers.nonEmpty && !heldThemAll
+        )
+      }
 
     /**
      * What the run counted, as its end says it: the attempts that it lost and made again at
@@ -459,7 +473,7 @@ final class Compactions(
     /** Ends the run well, with what it did: as its commit says it, where it made one. */
     private def done(committed: Option[Compaction]): Outcome = {
       val did = committed.getOrElse(
-        Compaction(whole.getOrElse(true), underLeases = writers.nonEmpty, commit = None)
+        Compaction(whole.getOrElse(true), underLeases = heldThemAll, commit = None)
       )
       def end = RunEnd.Succeeded(counts, compaction = Some(did))
       ended(end) {
@@ -543,6 +557,7 @@ final class Compactions(
       )
       try {
         val outcome = awaited(asked).flatMap { held =>
+          heldThemAll = true
           val epochs = held.map(one => WriterEpoch(one.key.value, one.epoch.value))
           hooks.compacting(CompactionPoint.WithTheLeasesOfItsWriters, start)
           within(asked) {
