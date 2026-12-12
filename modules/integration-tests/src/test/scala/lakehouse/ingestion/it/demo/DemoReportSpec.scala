@@ -1,9 +1,15 @@
 package lakehouse.ingestion.it.demo
 
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 import java.time.Instant
+
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{Layer, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.it.demo.DemoLauncher.Kill
 import lakehouse.ingestion.it.demo.DemoReport.{Ran, Verdict, Wrong}
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier.{
   Compaction,
@@ -63,7 +69,33 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
   )
   private val asked = Seq(Shown.TwoSourcesAtOnce(B), Shown.CompactedUnderLeases(S))
 
-  private def ran(shown: Map[Shown, Int], wrong: Seq[Wrong] = Nil): Ran =
+  /** A process of the plan that was killed 7 s after its start, and one that had ended first. */
+  private val kills = Seq(
+    Kill(
+      KillPlan.Process(KillPlan.Compactor, 1, 2, 1),
+      7.seconds,
+      "compaction of silver",
+      "002-compaction-of-silver",
+      2,
+      At,
+      Some(At.plusSeconds(7)),
+      None,
+      Some("Compactions: \"compacting | the table\" (run x, silver)")
+    ),
+    Kill(
+      KillPlan.Process(KillPlan.roleOf("csv"), 1, 1, 1),
+      50.seconds,
+      "demo.shop into bronze",
+      "001-demo-shop-into-bronze",
+      1,
+      At,
+      None,
+      Some(0),
+      None
+    )
+  )
+
+  private def ran(shown: Map[Shown, Int], wrong: Seq[Wrong] = Nil, killed: Seq[Kill] = Nil): Ran =
     Ran(
       At,
       At.plusSeconds(125),
@@ -80,7 +112,9 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
       wrong,
       Facts(Nil, runs, Nil, invocations),
       None,
-      Seq("demo.shop" -> 3)
+      Seq("demo.shop" -> 3),
+      Some(KillPlan(7L, 5, 3.seconds, 60.seconds)),
+      killed
     )
 
   private val everything = Map[Shown, Int](asked.head -> 2, asked(1) -> 1)
@@ -111,7 +145,7 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
     markdown should include(
       "| Runs of the two sources at one time | `bronze/demo/orders` | 2 | `FanInSpec` |"
     )
-    markdown should include("| compaction of silver | 1 | 0 | 0 | 0 | 1 | 9 s |")
+    markdown should include("| compaction of silver | 1 | 0 | 0 | 0 | 1 | 0 | 9 s |")
     markdown should include("| `silver/demo/orders` | 1 | 1 | 1 | 0 |")
     markdown should include("| deliveries left for `demo.shop` | 3 |  |")
     // What the demo did not show is said with the test that shows it, at a moment it chooses.
@@ -120,5 +154,40 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
         "`CompactionUnderLeasesSpec` |"
     )
     markdown should include("## The load\n\n| Setting | Value | Why |")
+  }
+
+  test("whom it killed, when, and what it was doing; and how to kill the same again") {
+    val killing = ran(everything, killed = kills)
+    killing.killed shouldBe kills.take(1)
+    val markdown = DemoReport.markdown(killing)
+    markdown.linesIterator.toVector(2) shouldBe
+      "**Correct.** Nothing is wrong, and it showed all it was to show, in 2 min 5 s. It " +
+      "killed 1 process with -9 on its way, and started it again (below)."
+    markdown should include(
+      "To kill the same again, with the same deliveries: `DEMO_SEED=7 scripts/demo-engine.sh`"
+    )
+    markdown should include(
+      "| `002-compaction-of-silver` (2) | compaction of silver | 1, 2, 1 | 7 s | 7 s into the " +
+        "demo | Compactions: \"compacting \\| the table\" (run x, silver) | " +
+        s"`${runs(1).id}`, ${RunKind.Compact.name} into silver: ${RunStatus.Succeeded.name} |"
+    )
+    markdown should include(
+      "| `001-demo-shop-into-bronze` (1) | demo.shop into bronze | 1, 1, 1 | 50 s | no: it had " +
+        "ended, in 0 |  |  |"
+    )
+    all(markdown.linesIterator.filter(_.contains(" | ")).toVector) should
+      (startWith("| ") and endWith(" |"))
+
+    val home = Files.createTempDirectory("demo-report-")
+    DemoReport.write(home, killing)
+    val lines = Files.readAllLines(home.resolve("kills.tsv"), UTF_8).asScala.toVector
+    lines should have size 3
+    lines.map(_.split("\t", -1).length).distinct shouldBe Vector(11)
+    lines(2).split("\t", -1).toVector.slice(0, 5) shouldBe
+      Vector(KillPlan.roleOf("csv"), "1", "1", "1", "50")
+
+    DemoReport.markdown(killing.copy(plan = None, kills = Nil)) should include(
+      "## The processes it killed\n\nNone: it was given no plan of kills."
+    )
   }
 }

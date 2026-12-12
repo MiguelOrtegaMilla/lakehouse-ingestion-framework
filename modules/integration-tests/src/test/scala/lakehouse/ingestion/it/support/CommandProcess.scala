@@ -41,6 +41,12 @@ final class CommandProcess private (process: Process, log: Path) {
       Assertions.fail(s"kill -$name of the process did not end well")
   }
 
+  /**
+   * Kills the process with -9, if it is still running, and does nothing to one that has ended:
+   * for a launcher that may kill it as it ends by itself, which `signal` would fail the test for.
+   */
+  def kill(): Unit = process.destroyForcibly(): Unit
+
   def isAlive: Boolean = process.isAlive
 
   /** The id of the process, as the instance of each of its runs has it (`InstanceId`). */
@@ -90,6 +96,9 @@ object CommandProcess {
    * @param log the end of what it printed, for the clue of a test that expected another code
    */
   final case class Ended(exit: Int, log: String)
+
+  /** The code that a process killed with -9 ends in, as the JVM says it: 128 + 9. */
+  val KilledCode = 137
 
   /** A heap that a run of a few small files fits in, beside the JVM of the tests (§7.3). */
   val Heap = "768m"

@@ -6,7 +6,7 @@ import java.time.{Duration, Instant}
 
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.control.{RunKind, RunStatus}
-import lakehouse.ingestion.it.demo.DemoLauncher.Memory
+import lakehouse.ingestion.it.demo.DemoLauncher.{Kill, Memory}
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier.{Ending, Facts, Invocation, Run, Shown}
 import lakehouse.ingestion.it.stress.StressReport.Setting
 
@@ -18,6 +18,10 @@ import lakehouse.ingestion.it.stress.StressReport.Setting
  * The verdict comes first. What is wrong makes the demo '''incorrect''', whatever it showed; a
  * demo with nothing wrong that did not show all it was to show is '''inconclusive''', which is
  * not incorrect: what was not shown was not tried.
+ *
+ * Each process that its plan of kills was to kill is said, killed or not: when, and what it was
+ * doing, as the last line that the engine logged and its last run say it; and how to kill the
+ * same again.
  */
 object DemoReport {
 
@@ -49,6 +53,8 @@ object DemoReport {
    *   that the test chooses
    * @param shown what it showed, once every process ended
    * @param left how many deliveries were left for each source
+   * @param plan which processes it was to kill, and when; none, for a demo that killed none
+   * @param kills each process that its plan was to kill, and what came of it
    */
   final case class Ran(
       started: Instant,
@@ -63,9 +69,14 @@ object DemoReport {
       wrong: Seq[Wrong],
       facts: Facts,
       memory: Option[Memory],
-      left: Seq[(String, Int)]
+      left: Seq[(String, Int)],
+      plan: Option[KillPlan],
+      kills: Seq[Kill]
   ) {
     def notShown: Seq[Shown] = asked.filterNot(shown.contains)
+
+    /** The processes that it killed: those of its plan that had not ended first. */
+    def killed: Seq[Kill] = kills.filter(_.killed.nonEmpty)
 
     def verdict: Verdict =
       if (wrong.nonEmpty) Verdict.Incorrect
@@ -80,6 +91,7 @@ object DemoReport {
   def write(home: Path, ran: Ran): Path = {
     Files.write(home.resolve("invocations.tsv"), invocations(ran).getBytes(UTF_8))
     Files.write(home.resolve("runs.tsv"), runs(ran).getBytes(UTF_8))
+    Files.write(home.resolve("kills.tsv"), killsTsv(ran).getBytes(UTF_8))
     Files.write(home.resolve("report.md"), markdown(ran).getBytes(UTF_8))
   }
 
@@ -106,7 +118,12 @@ object DemoReport {
 
   def markdown(ran: Ran): String = {
     val took = minutes(Duration.between(ran.started, ran.ended))
-    val verdict = ran.verdict match {
+    val killedSaid = ran.killed.size match {
+      case 0 => ""
+      case 1 => " It killed 1 process with -9 on its way, and started it again (below)."
+      case n => s" It killed $n processes with -9 on its way, and started each again (below)."
+    }
+    val verdict = (ran.verdict match {
       case Verdict.Correct =>
         s"**Correct.** Nothing is wrong, and it showed all it was to show, in $took."
       case Verdict.Incorrect =>
@@ -116,15 +133,18 @@ object DemoReport {
         s"**Inconclusive.** Nothing is wrong, but in $took it did not show " +
           ran.notShown.map(said).mkString(", ") +
           ". What it did not show was not tried, and is no failure."
-    }
+    }) + killedSaid
     val about =
       """Two sources of files, one of CSV and one of JSON, write one table of Bronze and one of
         |Silver between them, each run the command line in a process of its own, as a scheduler
         |starts them: each source runs into Bronze and then into Silver, again and again, while
         |a third process compacts both tables and the quarantines of Bronze, and deliveries keep
-        |coming. Nothing makes one process meet another at any moment. It ran until it had shown
-        |what it was to show, or until its time was up:""".stripMargin +
-        s" ${ran.stopped}. " +
+        |coming. Nothing makes one process meet another at any moment.""".stripMargin +
+        ran.plan.fold("")(_ =>
+          " Now and then one of them is killed with -9, as its seed has it, and started again."
+        ) +
+        " It ran until it had shown what it was to show, or until its time was up: " +
+        s"${ran.stopped}. " +
         """Then each source was drained, and what the processes left was read and held to the
           |verifier of the demo, the ledger of each source, and what the generator says each
           |table is to have.""".stripMargin
@@ -142,6 +162,7 @@ object DemoReport {
         |  JSON among what its command printed for whoever runs it.
         |- `invocations.tsv`: each process, when it started and ended, and how.
         |- `runs.tsv`: each run, as the control plane has it.
+        |- `kills.tsv`: each process that its plan of kills was to kill, and what came of it.
         |- `tables/`: the commits of each table of the demo, as its log has them.""".stripMargin
     document(
       Title,
@@ -158,6 +179,8 @@ object DemoReport {
       timesOf(ran.said),
       "## What is wrong",
       wrong(ran.wrong),
+      "## The processes it killed",
+      killsSaid(ran),
       "## The load",
       table(ran.load ++ left),
       "## What it was run with",
@@ -221,12 +244,64 @@ object DemoReport {
     val Codes = Seq(Main.Exit.Ok, Main.Exit.SkippedLocked, Main.Exit.Transient)
     val rows = ran.facts.invocations.groupBy(_.role).toSeq.sortBy(_._1).map { case (role, all) =>
       def ended(code: Int) = all.count(_.ending == Ending.Exited(code))
-      val others = all.count(i => !Codes.map(Ending.Exited).contains(i.ending))
+      val killed = all.count(_.ending == Ending.Killed)
+      val others = all.count(i => !(Ending.Killed +: Codes.map(Ending.Exited)).contains(i.ending))
       val longest = all.map(i => Duration.between(i.launched, i.ended)).max
-      s"| $role | ${all.size} | ${Codes.map(ended).mkString(" | ")} | $others | ${minutes(longest)} |"
+      s"| $role | ${all.size} | ${Codes.map(ended).mkString(" | ")} | $killed | $others | " +
+        s"${minutes(longest)} |"
     }
-    ("| Role | Processes | Ended in 0 | In 2 | In 3 | Otherwise | Longest |" +:
-      "|---|---|---|---|---|---|---|" +: rows).mkString("\n")
+    ("| Role | Processes | Ended in 0 | In 2 | In 3 | Killed | Otherwise | Longest |" +:
+      "|---|---|---|---|---|---|---|---|" +: rows).mkString("\n")
+  }
+
+  /** What may be in a cell of a table of Markdown: no bar that ends it, and no line feed. */
+  private def cell(text: String): String = text.replace("|", "\\|").replaceAll("\\s+", " ")
+
+  /** The last run that a process of the plan of kills made, as the control plane has it. */
+  private def lastRunOf(ran: Ran, kill: Kill): Option[Run] =
+    ran.facts.invocations
+      .find(i => i.pid == kill.pid && i.launched == kill.launched)
+      .flatMap(MultiInstanceVerifier.madeBy(ran.facts, _).lastOption)
+
+  private def killsSaid(ran: Ran): String = ran.plan.fold("None: it was given no plan of kills.") {
+    plan =>
+      val about =
+        s"Each process of a role is killed with -9 as the seed has it (`KillPlan`): one in " +
+          s"${plan.oneIn} on average, ${plan.from.toSeconds} to ${plan.to.toSeconds} s after it " +
+          "was started, where it has not ended by then; and it is started again at once, as a " +
+          "scheduler retries a job that died. The same seed kills the same processes: the same " +
+          "try of the same step of the same round of each role, as long after its start. Where " +
+          "in the engine that falls is of the speed of the machine, and is said here: the last " +
+          "line that the engine logged before it was killed, and its last run, as the control " +
+          "plane has it " +
+          "once the demo is over. A process killed at a point of the engine that a test " +
+          "chooses is `KilledRunSpec`'s, `KilledSilverRunSpec`'s and `KilledCompactionSpec`'s " +
+          "(the workflow *Kill at every point*)."
+      val again =
+        s"To kill the same again, with the same deliveries: `DEMO_SEED=${plan.seed} " +
+          s"scripts/demo-engine.sh`, or the workflow with the seed ${plan.seed}."
+      val rows = ran.kills.map { kill =>
+        val at = kill.killed.fold(s"no: it had ended, in ${kill.endedFirst.fold("?")(_.toString)}")(
+          killed => s"${minutes(Duration.between(ran.started, killed))} into the demo"
+        )
+        val doing = kill.killed.fold("")(_ => kill.doing.getOrElse("nothing yet"))
+        val run = kill.killed.fold("") { _ =>
+          lastRunOf(ran, kill).fold("none: it had made no run") { run =>
+            s"`${run.id}`, ${run.kind.name} into ${run.layer.name}" +
+              run.batch.fold("")(batch => s", batch $batch") + s": ${run.status.name}"
+          }
+        }
+        val planned = kill.planned
+        s"| `${kill.name}` (${kill.pid}) | ${cell(kill.role)} | ${planned.round}, " +
+          s"${planned.step}, ${planned.attempt} | ${kill.after.toSeconds} s | $at | " +
+          s"${cell(doing)} | ${cell(run)} |"
+      }
+      val table =
+        if (rows.isEmpty) "No process that the plan kills was started in the time that it ran."
+        else
+          (("| Process | Role | Round, step, try | After | Killed | The engine's last line | " +
+            "Its last run |") +: "|---|---|---|---|---|---|---|" +: rows).mkString("\n")
+      Seq(about, again, table).mkString("\n\n")
   }
 
   private def runsTable(ran: Ran): String = {
@@ -277,6 +352,25 @@ object DemoReport {
           offset(ran, i.ended),
           endingOf(i.ending),
           i.args.mkString(" ")
+        ).mkString("\t")
+      }).mkString("", "\n", "\n")
+
+  private def killsTsv(ran: Ran): String =
+    (("role\tround\tstep\ttry\tafter_s\tprocess\tpid\tstarted_s\tkilled_s\tended_first\t" +
+      "last_log_line") +:
+      ran.kills.map { kill =>
+        Seq(
+          kill.planned.role,
+          kill.planned.round.toString,
+          kill.planned.step.toString,
+          kill.planned.attempt.toString,
+          kill.after.toSeconds.toString,
+          kill.name,
+          kill.pid.toString,
+          offset(ran, kill.launched),
+          kill.killed.fold("")(offset(ran, _)),
+          kill.endedFirst.fold("")(_.toString),
+          kill.doing.fold("")(_.replaceAll("\\s+", " "))
         ).mkString("\t")
       }).mkString("", "\n", "\n")
 
