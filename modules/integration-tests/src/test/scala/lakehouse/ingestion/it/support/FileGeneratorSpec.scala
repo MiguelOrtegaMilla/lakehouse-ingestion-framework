@@ -199,6 +199,48 @@ final class FileGeneratorSpec extends AnyFunSuite with Matchers {
     }
   }
 
+  test("a delivery that changes an earlier one has its ids, from the first, and its own values") {
+    for (format <- formats; seed <- 1L to 10L) withClue(s"$format, seed $seed: ") {
+      val mix = Mix(files = 3, added = 1, missing = 1, corrupt = 2, empty = 1, repeated = 1)
+      def ids(delivery: Delivery): Seq[String] =
+        delivery.files.filterNot(_.kind.isInstanceOf[Kind.Again]).flatMap(_.records).map(_("id"))
+      val earlier = deliver(seed, format, mix, number = 2)
+      val own = deliver(seed, format, mix, number = 5)
+      val changing = deliver(seed, format, mix, number = 5, changing = Some(2))
+
+      // The files of its own number, with what its own would have, but the ids of the earlier
+      // one, in the same order, from the first.
+      changing.files.map(file => (file.name, file.kind, file.columns)) shouldBe
+        own.files.map(file => (file.name, file.kind, file.columns))
+      changing.files.zip(own.files).foreach { case (changed, mine) =>
+        changed.records.map(_ - "id") shouldBe mine.records.map(_ - "id")
+        changed.corrupt.size shouldBe mine.corrupt.size
+      }
+      ids(changing) shouldBe ids(own).map(_.replace("d05-", "d02-"))
+      // So it changes records of the earlier one: a broken record takes an id too, and the two
+      // have them elsewhere.
+      ids(changing).toSet.intersect(ids(earlier).toSet) should not be empty
+
+      // A record of each id is new, and its region is that of the earlier record of its id.
+      val regions = Seq("north", "south")
+      def regionsOf(delivery: Delivery): Map[String, String] =
+        delivery.files.flatMap(_.records).map(record => record("id") -> record(Region)).toMap
+      val before = regionsOf(deliver(seed, format, mix, number = 2, regions = regions))
+      val after = regionsOf(
+        deliver(seed, format, mix, number = 5, regions = regions, changing = Some(2))
+      )
+      after.keySet.intersect(before.keySet) should not be empty
+      after.keySet.intersect(before.keySet).foreach(id => after(id) shouldBe before(id))
+    }
+    an[IllegalArgumentException] should be thrownBy deliver(
+      1,
+      Format.Csv,
+      Mix(files = 1),
+      number = 2,
+      changing = Some(2)
+    )
+  }
+
   test("a file of CSV in a dialect of its own is written in it, and holds what it says") {
     val dialects = Seq(
       Dialect(';', '"', '\\', Charset.forName("windows-1252")),
