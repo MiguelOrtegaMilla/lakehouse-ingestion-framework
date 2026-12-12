@@ -148,6 +148,13 @@ jobs:
       # those times no part has more than some 1,000 seconds of suites, and the eighth some
       # 860: each under 1,200 with what it costs besides. What the views say of a compaction
       # (P11.8 h) is in the fourth, beside the matrix of its faults.
+      #
+      # The demo of several processes at its least, and what its verifier reads of a real lake
+      # (P11.9 b), are in the third: of the times of the runners of four builds of P11.8 i and
+      # P11.9 a (ecd7279, ca4b585, 1f1778d, 94bccae), it had the most room, 974 seconds of
+      # suites and 1,085 of step at the most. The demo is three processes at one time and some
+      # two minutes on a machine of six cores; what its verifier reads, some 15 seconds on a
+      # runner.
       PART_1: >-
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
@@ -187,6 +194,8 @@ jobs:
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
+        lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
+        lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec

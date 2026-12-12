@@ -43,6 +43,17 @@ final class CommandProcess private (process: Process, log: Path) {
 
   def isAlive: Boolean = process.isAlive
 
+  /** The id of the process, as the instance of each of its runs has it (`InstanceId`). */
+  def pid: Long = process.pid()
+
+  /**
+   * Waits for the process to end, for `within` at most: its code, or none if it is still running,
+   * with nothing done to it. For a launcher that decides itself what a process that does not end
+   * means.
+   */
+  def endedWithin(within: FiniteDuration): Option[Int] =
+    Option.when(process.waitFor(within.toMillis, TimeUnit.MILLISECONDS))(process.exitValue())
+
   /** What the process printed so far. */
   def printed: String = new String(Files.readAllBytes(log), UTF_8)
 
