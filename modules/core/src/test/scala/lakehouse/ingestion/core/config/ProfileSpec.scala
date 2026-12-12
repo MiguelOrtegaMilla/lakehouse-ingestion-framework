@@ -439,6 +439,13 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "would compact it at almost every run, in the time of its batch. The command compact " +
         "puts the files of a table together (ADR-0031)"
     )
+    // Said by no session of the engine: a compaction is one commit (P11.10 c).
+    settings("spark.databricks.delta.optimize.batchSize") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.optimize.batchSize is not a profile's to " +
+        "set: with it Delta commits a compaction as it goes, in several commits, and a " +
+        "compaction of the engine is one commit, which its run names, counts and holds to the " +
+        "epochs of its leases (ADR-0033)"
+    )
     // On in every session of the engine, as by default; and under another case, as every key.
     Seq(
       "spark.databricks.delta.retentionDurationCheck.enabled",

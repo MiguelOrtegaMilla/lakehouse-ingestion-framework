@@ -487,6 +487,16 @@ object Profile {
     val RetentionCheck = "spark.databricks.delta.retentionDurationCheck.enabled"
 
     /**
+     * How much an `OPTIMIZE` puts together before it commits, and goes on
+     * (`DeltaSQLConf.DELTA_OPTIMIZE_BATCH_SIZE`): said, Delta commits a compaction as it goes, in
+     * several commits. No session of the engine says it, and a profile may not: a compaction of
+     * the engine is one commit, which its run names, whose files and bytes it says, and which is
+     * held to the epoch of every lease that the run holds (ADR-0033 §3, and its alternatives).
+     * Of several, what a run said that it did would be that of the last of them.
+     */
+    val OptimizeBatchSize = "spark.databricks.delta.optimize.batchSize"
+
+    /**
      * How a session reads a text as a date or a moment by a format: as Spark 3 and later do
      * (`CORRECTED`) in every session of the engine, which is what it is by default. A value of
      * Silver is given its type by a format that is read so, and what each format reads is
@@ -591,6 +601,12 @@ object Profile {
         "is set by the engine: a VACUUM that keeps the files of a table for less than the " +
           "table says deletes those of a write that has not committed, and those of a version " +
           "that a batch of Silver reads (ADR-0031)"
+      )
+    else if (is(EngineSpark.OptimizeBatchSize))
+      Some(
+        "is not a profile's to set: with it Delta commits a compaction as it goes, in several " +
+          "commits, and a compaction of the engine is one commit, which its run names, counts " +
+          "and holds to the epochs of its leases (ADR-0033)"
       )
     else if (is(EngineSpark.TimeParserPolicy))
       Some(
