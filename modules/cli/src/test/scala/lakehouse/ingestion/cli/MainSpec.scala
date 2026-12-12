@@ -224,6 +224,33 @@ final class MainSpec
     usage should include("64 the command line is not one")
   }
 
+  test("the warning of the first signal says what the command does with it") {
+    // The commands that ask before each run of a chain (P6.10), as they said before.
+    Seq("run", "backfill", "reconcile-deletes").foreach { command =>
+      Main.onASignal(Seq(command, "--profile", "p.yaml")) shouldBe
+        "the batch in course finishes, and no other starts"
+    }
+    // A compaction asks before it starts and while it waits for the leases of its writers,
+    // and nowhere else (ADR-0033 §2): it has no batch.
+    Main.onASignal(Seq("compact", "--layer", "silver")) shouldBe
+      "a compaction that has not started, or that waits for the leases of the sources that " +
+      "write its table, stops, and gives up what it holds; one that compacts goes on to its commit"
+    // No other command asks.
+    Seq(
+      "validate",
+      "migrate",
+      "abandon-batch",
+      "reprocess",
+      "reset-state",
+      "quarantine",
+      "maintain-table",
+      "ingest"
+    ).foreach { command =>
+      Main.onASignal(Seq(command)) shouldBe "the command goes on to its end"
+    }
+    Main.onASignal(Nil) shouldBe "the command goes on to its end"
+  }
+
   test("a command line that is not one ends in 64, with what is wrong and how it is written") {
     val wrong = Seq(
       Seq.empty[String] -> "error: no command",
