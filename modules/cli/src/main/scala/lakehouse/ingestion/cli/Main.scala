@@ -323,7 +323,32 @@ object Main {
        |              compacted, and it holds none of them""".stripMargin
 
   def main(args: Array[String]): Unit =
-    sys.exit(run(args.toSeq, System.out, System.err, sys.env.get, Stop.onSignals(System.err)))
+    sys.exit(
+      run(
+        args.toSeq,
+        System.out,
+        System.err,
+        sys.env.get,
+        Stop.onSignals(System.err, onASignal(args.toSeq))
+      )
+    )
+
+  /**
+   * What the command of a command line does when the process is asked to stop, as the warning
+   * of the first signal says it (`Stop.onSignals`). `run`, `backfill` and `reconcile-deletes`
+   * ask before each run of their chain (P6.10); `compact` asks before it starts and while it
+   * waits for the leases of the sources that write its table, and nowhere else (ADR-0033 §2);
+   * no other command asks.
+   */
+  def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
+    case Some("run" | "backfill" | "reconcile-deletes") =>
+      "the batch in course finishes, and no other starts"
+    case Some("compact") =>
+      "a compaction that has not started, or that waits for the leases of the sources that " +
+        "write its table, stops, and gives up what it holds; one that compacts goes on to its " +
+        "commit"
+    case _ => "the command goes on to its end"
+  }
 
   /**
    * Runs a command line, and gives the exit code of the process.

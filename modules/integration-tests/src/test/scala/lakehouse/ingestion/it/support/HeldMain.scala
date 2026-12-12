@@ -74,7 +74,7 @@ object HeldMain {
           System.out,
           System.err,
           sys.env.get,
-          Stop.onSignals(System.err),
+          Stop.onSignals(System.err, Main.onASignal(command)),
           waits = Some(RunSession.WaitsIn(table, Map(point -> WaitInside)))
         )
       )
@@ -95,7 +95,7 @@ object HeldMain {
           System.out,
           System.err,
           sys.env.get,
-          Stop.onSignals(System.err),
+          Stop.onSignals(System.err, Main.onASignal(command)),
           hooks = hooks
         )
       )
@@ -106,7 +106,7 @@ object HeldMain {
           System.out,
           System.err,
           sys.env.get,
-          Stop.onSignals(System.err),
+          Stop.onSignals(System.err, Main.onASignal(command)),
           hooks = heldOnceShaped
         )
       )
