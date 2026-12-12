@@ -1476,14 +1476,17 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     val silver = "layer" -> text(Layer.Silver)
     val commit = """{"whole": false, "under_leases": true, "commit": {"version": 12, """ +
       """"files_removed": 40, "bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""
-    def found(c: Connection, dead: RunId, by: RunId, compacted: String): Int = update(
-      c,
-      "INSERT INTO control.compaction_found (run_id, found_by_run, compacted) " +
-        "VALUES (?, ?, ?::jsonb)",
-      dead.uuid,
-      by.uuid,
-      compacted
-    )
+    // Each died having looked at its table at version 7: a look that is whole starts at 8.
+    def found(c: Connection, dead: RunId, by: RunId, compacted: String, from: Long = 8): Int =
+      update(
+        c,
+        "INSERT INTO control.compaction_found (run_id, found_by_run, compacted, " +
+          "looked_from_version) VALUES (?, ?, ?::jsonb, ?)",
+        dead.uuid,
+        by.uuid,
+        compacted,
+        Long.box(from)
+      )
     as(Engine) { c =>
       snapshot(c)
       // Two compactions of a table that died having looked at it, and the one that came after.
@@ -1538,6 +1541,25 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       }
       withClue("said by itself: ") {
         violated(found(c, another, another, commit)) shouldBe "compaction_found_check"
+      }
+      // P11.10 c: with the first version of the log that was read, which a commit that was
+      // found is not before.
+      withClue("found before what was read: ") {
+        violated(found(c, another, next, commit, from = 13)) shouldBe "found_in_what_was_read"
+      }
+      withClue("read from before the first version: ") {
+        violated(found(c, another, next, commit, from = -1)) shouldBe
+          "compaction_found_looked_from_version_check"
+      }
+      withClue("read from no version: ") {
+        sqlState(
+          update(
+            c,
+            "INSERT INTO control.compaction_found (run_id, found_by_run) VALUES (?, ?)",
+            another.uuid,
+            next.uuid
+          )
+        ) shouldBe NotNullViolation
       }
       withClue("said by a run that is none: ") {
         sqlState(found(c, another, RunId.generate(), commit)) shouldBe ForeignKeyViolation

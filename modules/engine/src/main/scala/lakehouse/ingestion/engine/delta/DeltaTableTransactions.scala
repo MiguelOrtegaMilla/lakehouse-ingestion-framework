@@ -225,13 +225,25 @@ final class DeltaTableTransactions(
    * @throws IllegalStateException for a commit of a compaction that does not count one of the
    *   four: Delta counts them all (`DeltaOptimizeContractSpec`)
    */
-  def compactionBy(table: TableLocation, run: RunId, after: Long): Option[Compaction] = {
+  def compactionBy(table: TableLocation, run: RunId, after: Long): Option[Compaction] =
+    lookedFor(table, run, after).compaction
+
+  /**
+   * `compactionBy`, with how far back the log was read for it: by whoever looks for the commit
+   * of a run that ended with none said, long after it may be. A log keeps its commits for a
+   * time and lets them go at a checkpoint, so the commits after `after` may not all be there:
+   * what is found among those that are is found, and where none is, whether the run made one
+   * among those that are gone is not known (`Looked.whole`).
+   */
+  def lookedFor(table: TableLocation, run: RunId, after: Long): Looked = {
     val log = DeltaLog.forTable(spark, new Path(table.uri))
     val last = log.update().version
-    if (last <= after) None
-    else
-      log.history
-        .getHistory(after + 1, Some(last))
+    if (last <= after) Looked(None, from = after + 1, after)
+    else {
+      // From the first commit that the log keeps at that version or after it.
+      val commits = log.history.getHistory(after + 1, Some(last))
+      val from = commits.flatMap(_.version.map(_.toLong)).minOption.getOrElse(last + 1)
+      val found = commits
         .flatMap { commit =>
           for {
             version <- commit.version
@@ -260,6 +272,8 @@ final class DeltaTableTransactions(
             )
           )
         }
+      Looked(found, from, after)
+    }
   }
 
   /**
@@ -388,6 +402,25 @@ object DeltaTableTransactions {
   private def holds(actions: Seq[Action], batch: BatchId): Boolean = actions.exists {
     case SetTransaction(app, version, _) => app == batch.app.value && version == batch.seq.value
     case _ => false
+  }
+
+  /**
+   * What a look in the log of a table found of the commit of a compaction
+   * (`DeltaTableTransactions.lookedFor`).
+   *
+   * @param compaction what its commit says; none, if the commits that were read have none of it
+   * @param from the first version whose commit was read: the one after `after`, where the log
+   *   keeps it, and a later one where it has let commits go
+   * @param after the version that the commit was looked for after
+   */
+  final case class Looked(compaction: Option[Compaction], from: Long, after: Long) {
+
+    /**
+     * Whether every commit after `after` was read: no commit found then says that the run made
+     * none. Where it is not, a run of which none was found may have made one in a commit that
+     * the log no longer keeps.
+     */
+    def whole: Boolean = from <= after + 1
   }
 
   /** The metric of a write that counts the rows it put in the table. */

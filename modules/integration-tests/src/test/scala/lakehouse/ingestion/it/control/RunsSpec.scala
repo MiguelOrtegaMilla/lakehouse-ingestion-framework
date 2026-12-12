@@ -266,19 +266,21 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     )
 
     val next = opened(under = 8, from = None)
-    database.run(CompactionsFound.found(_, first.id, next.id, Some(committedAt(8)))) shouldBe true
+    database.run(
+      CompactionsFound.found(_, first.id, next.id, Some(committedAt(8)), 8)
+    ) shouldBe true
     unsaid.map(_.run) shouldBe Seq(second.id, failed.id)
     // One that committed nothing is said too, and is looked for no more.
-    database.run(CompactionsFound.found(_, second.id, next.id, None)) shouldBe true
+    database.run(CompactionsFound.found(_, second.id, next.id, None, 10)) shouldBe true
     // And one that failed after its commit, as one that died after it.
-    database.run(CompactionsFound.found(_, failed.id, next.id, Some(committedAt(10)))) shouldBe
+    database.run(CompactionsFound.found(_, failed.id, next.id, Some(committedAt(10)), 10)) shouldBe
       true
     unsaid shouldBe Nil
     def foundOf(run: RunStart) = database.run { c =>
       query(
         c,
-        "SELECT found_by_run::text, coalesce(compacted::text, 'none') " +
-          "FROM control.compaction_found WHERE run_id = ?",
+        "SELECT found_by_run::text, coalesce(compacted::text, 'none'), " +
+          "looked_from_version::text FROM control.compaction_found WHERE run_id = ?",
         run.id.uuid
       )
     }
@@ -286,15 +288,17 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
       Seq(
         next.id.toString,
         """{"whole": false, "commit": {"version": 8, "bytes_added": 4000, "files_added": 1, """ +
-          """"bytes_removed": 4096, "files_removed": 40}, "under_leases": true}"""
+          """"bytes_removed": 4096, "files_removed": 40}, "under_leases": true}""",
+        "8"
       )
     )
-    foundOf(second) shouldBe Seq(Seq(next.id.toString, "none"))
+    // With the first version of the log that was read for it.
+    foundOf(second) shouldBe Seq(Seq(next.id.toString, "none", "10"))
     foundOf(failed).map(_.head) shouldBe Seq(next.id.toString)
 
     // Once: said again, by whoever, nothing is written.
-    database.run(CompactionsFound.found(_, first.id, next.id, None)) shouldBe false
-    database.run(CompactionsFound.found(_, second.id, next.id, Some(committedAt(10)))) shouldBe
+    database.run(CompactionsFound.found(_, first.id, next.id, None, 8)) shouldBe false
+    database.run(CompactionsFound.found(_, second.id, next.id, Some(committedAt(10)), 10)) shouldBe
       false
     // And of a compaction that looked at its table and said no commit alone: not of one that
     // had not looked, that ended well, that runs, or that is no compaction.
@@ -303,7 +307,9 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     database.run(Runs.abandon(_, regular.id)) shouldBe true
     Seq(blind, failedBlind, nothing, compacted, next, regular).foreach { other =>
       withClue(s"${other.id}: ") {
-        database.run(CompactionsFound.found(_, other.id, next.id, Some(committedAt(12)))) shouldBe
+        database.run(
+          CompactionsFound.found(_, other.id, next.id, Some(committedAt(12)), 0)
+        ) shouldBe
           false
       }
     }
@@ -311,7 +317,7 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     val third = opened(under = 9, from = Some(12))
     database.run(Runs.abandon(_, third.id)) shouldBe true
     intercept[IllegalArgumentException] {
-      database.run(CompactionsFound.found(_, third.id, next.id, Some(tried)))
+      database.run(CompactionsFound.found(_, third.id, next.id, Some(tried), 13))
     }
     unsaid shouldBe Seq(CompactionsFound.Unsaid(third.id, RunStatus.Abandoned, 12))
     // The rows of the runs say nothing of it, as they ended.
