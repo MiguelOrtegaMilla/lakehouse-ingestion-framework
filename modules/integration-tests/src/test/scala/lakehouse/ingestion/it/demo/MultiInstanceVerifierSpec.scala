@@ -689,4 +689,23 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     }
     MultiInstanceVerifier.shown(skipped).keySet should not contain Shown.CompactedBesideAWriter(B)
   }
+
+  test("what a demo has shown so far is what the control plane says, with no log read") {
+    def soFar(facts: Facts) = MultiInstanceVerifier.shownSoFar(
+      facts.tables.map(table => table.name -> table.writers).toMap,
+      facts.runs
+    )
+    // Where each compaction says the commit that the log has, the same.
+    soFar(clean) shouldBe MultiInstanceVerifier.shown(clean)
+
+    // A compaction whose row says no commit has committed nothing so far, and one whose row says
+    // a commit has, whatever the log says: the log is read once every process has ended.
+    soFar(ofCompaction(clean, c2)(_.copy(said = None))) shouldBe
+      MultiInstanceVerifier.shown(clean) - Shown.CompactedUnderLeases(S) +
+      (Shown.CompactedBesideAWriter(S) -> 1)
+    val writer = run(RunId.generate(), Shop, Layer.Silver, 104, 61, 62)
+    val saidByC4 = ofCompaction(clean.copy(runs = runs :+ writer), c4)(_.copy(said = Some(4)))
+    soFar(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 3
+    MultiInstanceVerifier.shown(saidByC4)(Shown.CompactedBesideAWriter(S)) shouldBe 2
+  }
 }

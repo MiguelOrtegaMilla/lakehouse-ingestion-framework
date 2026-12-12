@@ -167,6 +167,9 @@ object FileGenerator {
    *   order: `Added` alone unless it says others. Each has values of its own.
    * @param regions the regions of its records: none, unless it says them, and then every file
    *   has the column `Region` after `id`, with one of them in each record, by its id
+   * @param changing an earlier delivery of the producer, by its number, whose records this one
+   *   changes: its records have the ids that that one's have, from the first, with values of
+   *   their own, and as many more as it has; its own ids, unless it says one
    */
   def deliver(
       seed: Long,
@@ -175,9 +178,11 @@ object FileGenerator {
       number: Int = 1,
       dialect: Dialect = Dialect.Rfc4180,
       adds: Seq[String] = Seq(Added),
-      regions: Seq[String] = Nil
+      regions: Seq[String] = Nil,
+      changing: Option[Int] = None
   ): Delivery = {
     require(number >= 1 && number <= 99, "a delivery from 1 to 99")
+    require(changing.forall(earlier => earlier >= 1 && earlier < number), "an earlier delivery")
     require(format == Format.Csv || dialect == Dialect.Rfc4180, "a dialect is of CSV")
     require(format == Format.Json || mix.retyped == 0, "an amount of another type is of JSON")
     require(
@@ -208,7 +213,8 @@ object FileGenerator {
     )
     // The file that each record that cannot be parsed is in: one of those that have records.
     val corruptIn = Vector.fill(mix.corrupt)(random.nextInt(mix.withRecords))
-    val ids = Iterator.from(1).map(n => f"d$number%02d-$n%06d")
+    val idsOf = changing.getOrElse(number)
+    val ids = Iterator.from(1).map(n => f"d$idsOf%02d-$n%06d")
     def name(position: Int, suffix: String = ""): String =
       f"orders-d$number%02d-${position + 1}%04d$suffix.${format.name}"
 

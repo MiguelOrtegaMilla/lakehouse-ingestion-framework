@@ -27,9 +27,11 @@ import lakehouse.ingestion.it.support.FileGenerator.Delivery
  *  - '''A source''' runs into Bronze, then into Silver, and again: `run`, then
  *    `run --layer silver`.
  *  - '''The compactor''' compacts the table of Bronze, then that of Silver, and again, for as
- *    long as the sources run.
+ *    long as the sources run; and, where it is asked to, the quarantine of Bronze of a source
+ *    after each, of one source and then of the other.
  *  - '''The feeder''' leaves the deliveries of the sources: the first of each before the roles
- *    start, and the others while they run, one of each source at a time.
+ *    start, and the others while they run, one of each source at a time, until it has no more
+ *    or is asked to stop.
  *
  * '''The journal''' has each invocation: its role and its command line, its process, when it was
  * started and seen to end, how it ended, and its error output, which has its log.
@@ -160,7 +162,7 @@ final class DemoLauncher(
 
   /**
    * When the last round of each source began, where it ran into Bronze and then into Silver and
-   * both ended in 0: everything left before it is in Silver.
+   * each run ended in 0: everything left before it is in Silver.
    */
   private val drainedSince = new java.util.concurrent.ConcurrentHashMap[SourceId, Instant]
 
@@ -178,17 +180,26 @@ final class DemoLauncher(
     )
   }
 
-  /** The compactor: for as long as it is not asked to stop. */
-  private def compactor(): Role =
-    new Role(
-      "compactor",
-      Seq(
-        compactionOf(Layer.Bronze) -> deployment.compact(deployment.shop, Layer.Bronze),
-        compactionOf(Layer.Silver) -> deployment.compact(deployment.web, Layer.Silver)
-      ),
-      rounds = None,
-      after = (_, _) => ()
+  /**
+   * The compactor: for as long as it is not asked to stop.
+   *
+   * @param quarantines whether it compacts the quarantine of Bronze of each source as well
+   */
+  private def compactor(quarantines: Boolean): Role = {
+    val tables = Seq(
+      compactionOf(Layer.Bronze) -> deployment.compact(deployment.shop, Layer.Bronze),
+      compactionOf(Layer.Silver) -> deployment.compact(deployment.web, Layer.Silver)
     )
+    val steps =
+      if (!quarantines) tables
+      else
+        deployment.sources.flatMap { of =>
+          tables :+
+            (quarantineCompactionOf(of, Layer.Bronze) ->
+              deployment.compact(of, Layer.Bronze, quarantine = true))
+        }
+    new Role("compactor", steps, rounds = None, after = (_, _) => ())
+  }
 
   // -----------------------------------------------------------------------------------------------
   // The feeder
@@ -205,23 +216,27 @@ final class DemoLauncher(
    * the feeder leaving the others meanwhile, `every` apart.
    *
    * @param deliveries the deliveries of each source, from the first: the `n`th of a source is
-   *   left with the `n`th of the other, as far as each has one
+   *   left with the `n`th of the other, as far as each has one. Each is made as it is left,
+   *   where they are lazy
    * @param rounds how many rounds each source makes before it stops by itself; until it is
    *   asked to stop, if none. The compactor compacts until the sources have stopped
+   * @param quarantines whether the compactor compacts the quarantines of Bronze as well
    */
   def start(
       deliveries: Map[SourceId, Seq[Delivery]],
       every: FiniteDuration,
-      rounds: Option[Int]
+      rounds: Option[Int],
+      quarantines: Boolean = false
   ): Unit = {
     val ofEach = deployment.sources.map(of => of -> deliveries.getOrElse(of.id, Nil))
     ofEach.foreach { case (of, all) => all.headOption.foreach(leave(of, _)) }
-    val later = ofEach.map(_._2.size).maxOption.getOrElse(0)
-    if (later > 1) {
+    if (ofEach.exists(_._2.lengthCompare(1) > 0)) {
       val feeder = new Thread(
         () =>
           try
-            (1 until later).iterator
+            Iterator
+              .from(1)
+              .takeWhile(n => ofEach.exists(_._2.lengthCompare(n) > 0))
               .takeWhile(_ => !stopping.await(every.toMillis, TimeUnit.MILLISECONDS))
               .foreach(n => ofEach.foreach { case (of, all) => all.lift(n).foreach(leave(of, _)) })
           catch {
@@ -238,7 +253,7 @@ final class DemoLauncher(
       sourceRoles.add(role)
       role.start()
     }
-    val compacting = compactor()
+    val compacting = compactor(quarantines)
     compactors.add(compacting)
     compacting.start()
   }
@@ -306,6 +321,8 @@ object DemoLauncher {
   /** What a role is called in the journal: the runs of a source into a layer, a compaction. */
   def roleOf(of: Source, layer: Layer): String = s"${of.id} into ${layer.name}"
   def compactionOf(layer: Layer): String = s"compaction of ${layer.name}"
+  def quarantineCompactionOf(of: Source, layer: Layer): String =
+    s"compaction of the quarantine of ${of.id} in ${layer.name}"
 
   /** How many rounds of a run into Bronze and one into Silver a source is drained in, at most. */
   val DrainTries = 3

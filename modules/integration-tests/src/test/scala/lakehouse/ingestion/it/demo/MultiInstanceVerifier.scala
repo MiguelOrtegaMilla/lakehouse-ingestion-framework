@@ -768,31 +768,53 @@ object MultiInstanceVerifier {
       other.started.isBefore(one.finished.getOrElse(Instant.MAX))
 
   /** How many times the demo showed each thing, of each table; a thing not shown is not there. */
-  def shown(facts: Facts): Map[Shown, Int] = {
-    val byId = facts.runs.map(run => run.id -> run).toMap
-    val counted = facts.tables.flatMap { table =>
-      val writes = facts.runs.filter { run =>
+  def shown(facts: Facts): Map[Shown, Int] =
+    shownBy(
+      facts.tables.map(table => table.name -> table.writers),
+      facts.runs,
+      (compaction, table) => commitsOf(facts, table, compaction.id).nonEmpty
+    )
+
+  /**
+   * What the demo has shown so far, as the control plane says it while the demo runs, with no
+   * log read: a compaction committed where its row says a commit, or what the next compaction
+   * of its table found of it. It is what the demo is run until; `shown` is what it showed, once
+   * every process has ended.
+   *
+   * @param writers the sequences that write each table, by its name
+   */
+  def shownSoFar(writers: Map[String, Set[Writer]], runs: Seq[Run]): Map[Shown, Int] =
+    shownBy(writers.toSeq, runs, (compaction, _) => compaction.compaction.exists(_.said.nonEmpty))
+
+  private def shownBy(
+      tables: Seq[(String, Set[Writer])],
+      runs: Seq[Run],
+      committed: (Run, String) => Boolean
+  ): Map[Shown, Int] = {
+    val byId = runs.map(run => run.id -> run).toMap
+    val counted = tables.flatMap { case (table, writers) =>
+      val writes = runs.filter { run =>
         run.kind != RunKind.Compact && run.status != RunStatus.SkippedLocked &&
-        table.writers(Writer(run.source, run.layer))
+        writers(Writer(run.source, run.layer))
       }
-      val compactions = facts.runs.filter(_.compaction.exists(_.table == table.name))
-      val committed = compactions.filter(run => commitsOf(facts, table.name, run.id).nonEmpty)
+      val compactions = runs.filter(_.compaction.exists(_.table == table))
+      val made = compactions.filter(committed(_, table))
       val together = for {
         (one, i) <- writes.zipWithIndex
         other <- writes.drop(i + 1)
         if one.source != other.source && atOnce(one, other)
       } yield ()
-      val skipped = facts.runs.filter { run =>
-        run.status == RunStatus.SkippedLocked && table.writers(Writer(run.source, run.layer)) &&
+      val skipped = runs.filter { run =>
+        run.status == RunStatus.SkippedLocked && writers(Writer(run.source, run.layer)) &&
         run.skippedFor.flatMap(byId.get).exists(compactions.contains)
       }
       Seq(
-        Shown.TwoSourcesAtOnce(table.name) -> together.size,
-        Shown.CompactedBesideAWriter(table.name) ->
-          committed.count(compaction => writes.exists(atOnce(_, compaction))),
-        Shown.CompactedUnderLeases(table.name) ->
-          committed.count(_.compaction.exists(_.underLeases.contains(true))),
-        Shown.SkippedForACompaction(table.name) -> skipped.size
+        Shown.TwoSourcesAtOnce(table) -> together.size,
+        Shown.CompactedBesideAWriter(table) ->
+          made.count(compaction => writes.exists(atOnce(_, compaction))),
+        Shown.CompactedUnderLeases(table) ->
+          made.count(_.compaction.exists(_.underLeases.contains(true))),
+        Shown.SkippedForACompaction(table) -> skipped.size
       )
     }
     counted.filter(_._2 > 0).toMap

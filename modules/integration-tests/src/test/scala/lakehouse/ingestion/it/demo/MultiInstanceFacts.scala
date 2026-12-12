@@ -72,7 +72,7 @@ object MultiInstanceFacts {
   ): Facts = {
     val runs = runsOf(control, sources.map(_.id))
     val compactions = runs.filter(_.kind == RunKind.Compact).map(_.id).toSet
-    val writing = writers(sources)
+    val writing = writersOf(sources)
     val read = directoriesOf(lake)
       .filter { case (name, _) => whole || writing.contains(name) }
       .map { case (name, directory) =>
@@ -97,7 +97,7 @@ object MultiInstanceFacts {
       .mkString("; caused by ")
 
   /** The sequences that write each table, by its name: as the configuration of each source says. */
-  private def writers(sources: Seq[Source]): Map[String, Set[Writer]] =
+  def writersOf(sources: Seq[Source]): Map[String, Set[Writer]] =
     sources
       .flatMap { source =>
         Layer.All.flatMap { layer =>
@@ -232,7 +232,11 @@ object MultiInstanceFacts {
   private def known[T](what: String, parsed: Either[String, T]): T =
     parsed.fold(reason => throw new IllegalStateException(s"$what $reason"), identity)
 
-  private def runsOf(control: Connection, sources: Seq[SourceId]): Seq[Run] =
+  /**
+   * The runs of the sources, as the control plane has them, by when each started: what a demo
+   * that is still running has shown so far is read of them (`MultiInstanceVerifier.shownSoFar`).
+   */
+  def runsOf(control: Connection, sources: Seq[SourceId]): Seq[Run] =
     Using.resource(control.prepareStatement(Runs)) { statement =>
       statement.setArray(1, control.createArrayOf("text", sources.map(_.value).toArray[AnyRef]))
       Using.resource(statement.executeQuery()) { rows =>
