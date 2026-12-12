@@ -220,6 +220,32 @@ final class MultiInstanceDemoSpec
     facts.tables.map(_.name) should contain allOf (demo.bronzeTable, demo.silverTable)
     facts.runs.map(_.source).toSet shouldBe demo.sources.map(_.id).toSet
     demo.sources.foreach(of => launcher.deliveries(of) should have size 1)
+    // And what the demo is of, held and not only said (P11.10 c): each table was written by
+    // runs of both sources, each in a process of its own, with commits of data that the log
+    // has; a compaction of each was run; and the three processes were alive at one time. What
+    // they did to each other at that time is of the machine, and is said below.
+    val sourceOf = facts.runs.map(run => run.id -> run).toMap
+    Seq(demo.bronzeTable, demo.silverTable).foreach { name =>
+      val table = facts.tables.find(_.name == name).value
+      val wrote = table.commits.filter(_.changesData).flatMap(_.run).flatMap(sourceOf.get)
+      withClue(s"the sources whose runs wrote to $name: ") {
+        wrote.map(_.source).toSet shouldBe demo.sources.map(_.id).toSet
+      }
+      withClue(s"the processes that wrote to $name: ") {
+        wrote.map(_.instance).toSet.size should be >= 2
+      }
+      withClue(s"the compactions of $name: ") {
+        facts.runs.flatMap(_.compaction).map(_.table) should contain(name)
+      }
+    }
+    val atOneTime = launcher.invocations.map { one =>
+      launcher.invocations.count { other =>
+        !other.launched.isAfter(one.launched) && other.ended.isAfter(one.launched)
+      }
+    }.max
+    withClue("the processes that were alive at one time, at the most: ") {
+      atOneTime should be >= 3
+    }
 
     // Said, and not asked.
     val compactions = facts.runs.flatMap(_.compaction)
