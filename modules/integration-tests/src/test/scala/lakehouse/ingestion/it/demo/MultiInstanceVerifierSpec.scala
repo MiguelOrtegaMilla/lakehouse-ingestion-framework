@@ -2,6 +2,7 @@ package lakehouse.ingestion.it.demo
 
 import java.time.Instant
 
+import io.circe.Json
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{FailureClass, Layer, RunId, RunKind, RunStatus}
@@ -50,7 +51,8 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       kind: RunKind = RunKind.Regular,
       failure: Option[FailureClass] = None,
       compaction: Option[Compaction] = None,
-      skippedFor: Option[RunId] = None
+      skippedFor: Option[RunId] = None,
+      batch: Option[Long] = None
   ): Run =
     Run(
       id,
@@ -63,7 +65,8 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       Some(at(to)),
       failure,
       compaction,
-      skippedFor
+      skippedFor,
+      batch = batch
     )
 
   private def compaction(
@@ -98,12 +101,12 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     )
 
   private val runs = Seq(
-    run(a1, Shop, Layer.Bronze, 101, 0, 10),
+    run(a1, Shop, Layer.Bronze, 101, 0, 10, batch = Some(1)),
     run(a2, Shop, Layer.Bronze, 101, 11, 12),
-    run(b1, Web, Layer.Bronze, 102, 2, 12),
+    run(b1, Web, Layer.Bronze, 102, 2, 12, batch = Some(1)),
     compaction(c1, Shop, Layer.Bronze, B, 103, 5, 14, Some(3), underLeases = false),
-    run(a3, Shop, Layer.Silver, 104, 20, 30),
-    run(b2, Web, Layer.Silver, 105, 22, 32),
+    run(a3, Shop, Layer.Silver, 104, 20, 30, batch = Some(1)),
+    run(b2, Web, Layer.Silver, 105, 22, 32, batch = Some(1)),
     compaction(c2, Web, Layer.Silver, S, 106, 25, 40, Some(2), underLeases = true),
     run(b3, Web, Layer.Silver, 107, 35, 35, RunStatus.SkippedLocked, skippedFor = Some(c2)),
     compaction(c3, Shop, Layer.Silver, S, 108, 41, 60, Some(3), false, RunStatus.Abandoned),
@@ -116,7 +119,8 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       45,
       50,
       RunStatus.Failed,
-      failure = Some(FailureClass.Transient)
+      failure = Some(FailureClass.Transient),
+      batch = Some(2)
     )
   )
 
@@ -158,9 +162,12 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     )
   )
 
-  private val Rows = Map("""{"id":1,"amount":10}""" -> 1L, """{"id":2,"amount":20}""" -> 2L)
+  private val Same = Map("""{"id":1,"amount":10}""" -> 1L, """{"id":2,"amount":20}""" -> 2L)
 
-  private val kept = Seq(Kept(B, 3, Rows, Rows), Kept(S, 2, Rows, Rows), Kept(S, 3, Rows, Rows))
+  private def keptAt(table: String, version: Long): Kept =
+    Kept(table, version, Right(Rows(Same, Same)))
+
+  private val kept = Seq(keptAt(B, 3), keptAt(S, 2), keptAt(S, 3))
 
   private def invocation(
       role: String,
@@ -168,11 +175,50 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       from: Int,
       to: Int,
       ending: Ending,
-      lines: String*
+      errors: String*
   ): Invocation =
-    Invocation(role, Seq("run"), pid, at(from - 1), at(to + 1), ending, lines)
+    Invocation(role, Seq("run"), pid, at(from - 1), at(to + 1), ending, errors)
 
   private def ok = Ending.Exited(Main.Exit.Ok)
+
+  /**
+   * A line of the log of a process, as its layout writes it (`log-layout.json`), of a run of a
+   * source into a layer, and of a batch where one is given: every value a text.
+   */
+  private def logged(
+      run: RunId,
+      source: SourceId,
+      layer: Layer,
+      batch: Option[Long] = None,
+      message: String = "a line of the run"
+  ): String =
+    Json
+      .obj(
+        Seq(
+          "@timestamp" -> Json.fromString("2026-12-11T10:00:00.000Z"),
+          "log" -> Json.obj(
+            "level" -> Json.fromString("INFO"),
+            "logger" -> Json.fromString("lakehouse.ingestion.engine.IngestionService")
+          ),
+          "process" -> Json.obj("thread" -> Json.obj("name" -> Json.fromString("main"))),
+          "message" -> Json.fromString(message),
+          "error" -> Json.obj("stack_trace" -> Json.fromString("")),
+          "run_id" -> Json.fromString(run.toString),
+          "source_id" -> Json.fromString(source.value),
+          "layer" -> Json.fromString(layer.name)
+        ) ++ batch.map(seq => "batch_seq" -> Json.fromString(seq.toString)): _*
+      )
+      .noSpaces
+
+  /** A line of the log of the command, before it knows its run. */
+  private def ofTheCommand(source: SourceId): String =
+    Json
+      .obj(
+        "log" -> Json.obj("level" -> Json.fromString("INFO")),
+        "message" -> Json.fromString("the configuration is valid"),
+        "source_id" -> Json.fromString(source.value)
+      )
+      .noSpaces
 
   private val invocations = Seq(
     invocation(
@@ -181,12 +227,16 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       0,
       12,
       ok,
-      s"The run $a1 of demo.shop committed the batch demo.shop/bronze#1: 4 rows read, 3 " +
-        s"written, 1 rejected, into $B at version 0.",
-      // A line of the log, which names the run as well, and is no line of the command.
-      s"""{"level":"INFO","run_id":"$a1","message":"the run $a1 of demo.shop committed"}""",
-      s"The run $a2 of demo.shop found nothing new, and ended well with no batch.",
-      "The invocation of demo.shop made 2 runs and committed 1 batch."
+      ofTheCommand(Shop),
+      // Before the run plans its batch, its lines are of none.
+      logged(a1, Shop, Layer.Bronze, message = "the run takes the lease"),
+      logged(a1, Shop, Layer.Bronze, Some(1), "the batch is planned"),
+      // What the command prints for whoever runs it is not a line of its log.
+      s"warning: The run $a1 of demo.shop read a file of no bytes.",
+      logged(a1, Shop, Layer.Bronze, Some(1), "the batch is committed"),
+      logged(a2, Shop, Layer.Bronze),
+      // A line that Spark logs on a thread of its own is of no run.
+      """{"log":{"level":"WARN"},"message":"Lost task 0.0 in stage 3.0"}"""
     ),
     invocation(
       "demo.web into bronze",
@@ -194,80 +244,47 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       2,
       12,
       ok,
-      s"The run $b1 of demo.web committed the batch demo.web/bronze#1: 2 rows read, 2 " +
-        s"written, 0 rejected, into $B at version 2. Change data was turned on for the table."
+      logged(b1, Web, Layer.Bronze),
+      logged(b1, Web, Layer.Bronze, Some(1))
     ),
-    invocation(
-      "compactions of bronze",
-      103,
-      5,
-      14,
-      ok,
-      s"The run $c1 compacted the table $B, at file:/lake/$B: 2 files (2048 bytes) written " +
-        "again as 1 file (1500 bytes), at version 3."
-    ),
+    invocation("compactions of bronze", 103, 5, 14, ok, logged(c1, Shop, Layer.Bronze)),
     invocation(
       "demo.shop into silver",
       104,
       20,
       30,
       ok,
-      s"The run $a3 of demo.shop committed the batch demo.shop/silver#1: 3 rows read, 3 " +
-        s"written, 0 rejected, into $S at version 0."
+      logged(a3, Shop, Layer.Silver, Some(1))
     ),
-    invocation(
-      "demo.web into silver",
-      105,
-      22,
-      32,
-      ok,
-      s"The run $b2 of demo.web committed the batch demo.web/silver#1: 2 rows read, 2 " +
-        s"written, 0 rejected, into $S at version 1."
-    ),
-    invocation(
-      "compactions of silver",
-      106,
-      25,
-      40,
-      ok,
-      s"The run $c2 compacted the table $S, at file:/lake/$S: 2 files (2048 bytes) written " +
-        "again as 1 file (1500 bytes), at version 2."
-    ),
+    invocation("demo.web into silver", 105, 22, 32, ok, logged(b2, Web, Layer.Silver, Some(1))),
+    invocation("compactions of silver", 106, 25, 40, ok, logged(c2, Web, Layer.Silver)),
     invocation(
       "demo.web into silver",
       107,
       35,
       35,
       Ending.Exited(Main.Exit.SkippedLocked),
-      s"The run $b3 of demo.web was skipped: a compaction, the run $c2, waits for the lease " +
-        "of the source, until 2026-12-11T10:01:00Z at the latest. Nothing was read or written."
+      logged(b3, Web, Layer.Silver, message = "the run is skipped")
     ),
-    // Killed with -9 before it said its run.
+    // Killed with -9 while it compacted, with a line of its log half written.
     invocation(
       "compactions of silver",
       108,
       41,
       50,
       Ending.Killed,
-      s"""{"level":"INFO","run_id":"$c3","message":"the run $c3 compacts $S"}"""
+      logged(c3, Shop, Layer.Silver),
+      logged(c3, Shop, Layer.Silver).take(40)
     ),
-    invocation(
-      "compactions of silver",
-      109,
-      61,
-      62,
-      ok,
-      s"The run $c4 found nothing to put together in the table $S, at file:/lake/$S: nothing " +
-        "was committed."
-    ),
+    invocation("compactions of silver", 109, 61, 62, ok, logged(c4, Shop, Layer.Silver)),
     invocation(
       "demo.shop into silver",
       110,
       45,
       50,
       Ending.Exited(Main.Exit.Transient),
-      s"error: The run $d1 of demo.shop failed (transient): a commit of another writer took " +
-        "a file that the merge read, and the retries are spent."
+      logged(d1, Shop, Layer.Silver, Some(2)),
+      s"error: The run $d1 of demo.shop failed (transient): the retries are spent."
     )
   )
 
@@ -340,9 +357,13 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     MultiInstanceVerifier.check(missing).map(_.message).mkString should include("versions 1")
   }
 
-  test("a commit file that is no commit") {
-    rules(ofTable(clean, S)(t => t.copy(commits = t.commits.filterNot(_.version == 1)))) shouldBe
-      Set(Rule.UnreadableCommit)
+  test("a commit file that is no commit, with why") {
+    val torn = ofTable(clean, S)(t => t.copy(commits = t.commits.filterNot(_.version == 1)))
+    rules(torn) shouldBe Set(Rule.UnreadableCommit)
+    val why = "its line 3 is no JSON: exhausted input"
+    MultiInstanceVerifier
+      .check(ofTable(torn, S)(_.copy(unreadable = Map(1L -> why))))
+      .map(_.message) shouldBe Seq(s"the file of version 1 of $S is no commit: $why")
   }
 
   test("a version that the registry has no entry of") {
@@ -363,10 +384,16 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       Set(Rule.EntryWithoutCommit)
   }
 
-  test("an entry that is not complete") {
+  test("an entry that is not complete, and why no reader published it") {
     val entry = Entry(4, complete = false, Some(c4))
-    rules(ofTable(clean, S)(t => t.copy(entries = t.entries :+ entry))) shouldBe
-      Set(Rule.UnfinishedEntry)
+    val unfinished = ofTable(clean, S)(t => t.copy(entries = t.entries :+ entry))
+    rules(unfinished) shouldBe Set(Rule.UnfinishedEntry)
+
+    val why = "java.io.IOException: the coordination database does not answer"
+    MultiInstanceVerifier
+      .check(ofTable(unfinished, S)(_.copy(notPublished = Some(why))))
+      .map(_.message) shouldBe
+      Seq(s"the entry of version 4 of $S is not complete: Delta could not read $S, $why")
   }
 
   test("a commit that says no run, or one that the control plane does not have") {
@@ -386,7 +413,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     // The quarantine of shop, written by the run of web into Bronze.
     rules(ofVersion(clean, Q, 0)(_.copy(run = Some(b1)))) shouldBe Set(Rule.NotAWriterOfTheTable)
     // The compaction of Bronze, in the quarantine of shop.
-    val elsewhere = adding(clean, Q, optimize(1, c1)).copy(kept = kept :+ Kept(Q, 1, Rows, Rows))
+    val elsewhere = adding(clean, Q, optimize(1, c1)).copy(kept = kept :+ keptAt(Q, 1))
     rules(elsewhere) shouldBe Set(Rule.NotAWriterOfTheTable)
   }
 
@@ -406,7 +433,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   // -----------------------------------------------------------------------------------------------
 
   test("a compaction with two commits") {
-    val twice = adding(clean, B, optimize(4, c1)).copy(kept = kept :+ Kept(B, 4, Rows, Rows))
+    val twice = adding(clean, B, optimize(4, c1)).copy(kept = kept :+ keptAt(B, 4))
     rules(twice) shouldBe Set(Rule.CompactedTwice)
   }
 
@@ -436,19 +463,21 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   test("a compaction that loses a row, or writes one twice, or changes one") {
     def changed(after: Map[String, Long]) =
       clean.copy(kept =
-        kept.map(k => if (k.table == S && k.version == 2) k.copy(after = after) else k)
+        kept.map(k =>
+          if (k.table == S && k.version == 2) k.copy(rows = Right(Rows(Same, after))) else k
+        )
       )
 
-    val lost = changed(Rows.updated("""{"id":2,"amount":20}""", 1L))
+    val lost = changed(Same.updated("""{"id":2,"amount":20}""", 1L))
     rules(lost) shouldBe Set(Rule.RowsChangedByCompaction)
     MultiInstanceVerifier.check(lost).head.message should include(
       "1 of version 1 are not at 2, and 0 at 2 were not at 1"
     )
 
-    rules(changed(Rows.updated("""{"id":1,"amount":10}""", 2L))) shouldBe
+    rules(changed(Same.updated("""{"id":1,"amount":10}""", 2L))) shouldBe
       Set(Rule.RowsChangedByCompaction)
 
-    val other = changed(Rows - """{"id":1,"amount":10}""" + ("""{"id":1,"amount":11}""" -> 1L))
+    val other = changed(Same - """{"id":1,"amount":10}""" + ("""{"id":1,"amount":11}""" -> 1L))
     MultiInstanceVerifier.check(other).map(_.message) shouldBe Seq(
       s"the compaction at version 2 of $S changed its rows: 1 of version 1 are not at 2, and 1 " +
         """at 2 were not at 1; one that is gone: {"id":1,"amount":10}; one that is new: """ +
@@ -456,9 +485,18 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     )
   }
 
-  test("a commit of a compaction whose rows were not compared") {
+  test("a commit of a compaction whose rows were not compared, with why") {
     val notCompared = clean.copy(kept = kept.filterNot(k => k.table == S && k.version == 3))
     rules(notCompared) shouldBe Set(Rule.RowsNotCompared)
+
+    val why = "Delta could not read version 2: java.io.FileNotFoundException: part-00000.parquet"
+    val unread = clean.copy(kept =
+      kept.map(k => if (k.table == S && k.version == 3) k.copy(rows = Left(why)) else k)
+    )
+    MultiInstanceVerifier.check(unread).map(_.message) shouldBe Seq(
+      s"version 3 of $S is of a compaction, and its rows were not compared with those of the " +
+        s"version before it: $why"
+    )
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -473,47 +511,89 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
       Set(Rule.RunOfNoInvocation)
   }
 
-  test("a run that its process made and did not say") {
-    val unsaid =
-      ofProcess(clean, 101)(i => i.copy(lines = i.lines.filterNot(_.contains(s"$a2 of"))))
-    rules(unsaid) shouldBe Set(Rule.MadeNotSaid)
+  test("a run that its process made and logged no line of") {
+    val unlogged =
+      ofProcess(clean, 101)(i => i.copy(errors = i.errors.filterNot(_.contains(a2.toString))))
+    rules(unlogged) shouldBe Set(Rule.MadeNotLogged)
   }
 
-  test("a process killed with -9 may not have said its last run, and no run before it") {
-    // c3 is the last run of the process that was killed, and is not said: as it should be.
-    rules(clean) shouldBe empty
+  test("a process killed with -9 may have logged nothing of its last run, and no run before it") {
+    // c3 is the last run of the process that was killed: with no line of it, as it may be.
+    rules(ofProcess(clean, 108)(_.copy(errors = Nil))) shouldBe empty
 
-    // A run before it, in the same process, that it did not say.
+    // A run before it, in the same process, that it logged nothing of.
     val c0 = RunId.generate()
     val before = compaction(c0, Shop, Layer.Silver, S, 108, 41, 41, None, underLeases = false)
     val earlier =
       clean.copy(runs = runs.map(r => if (r.id == c3) r.copy(started = at(42)) else r) :+ before)
-    rules(earlier) shouldBe Set(Rule.MadeNotSaid)
+    rules(earlier) shouldBe Set(Rule.MadeNotLogged)
     MultiInstanceVerifier.check(earlier).head.message should include(c0.toString)
   }
 
-  test("a process that said a run that is not its own") {
-    val other = ofProcess(clean, 102)(i => i.copy(lines = i.lines :+ s"The run $c2 compacted it."))
-    rules(other) shouldBe Set(Rule.SaidNotMade)
+  test("a process that logged lines of a run that is not its own") {
+    val other =
+      ofProcess(clean, 102)(i => i.copy(errors = i.errors :+ logged(c2, Web, Layer.Silver)))
+    rules(other) shouldBe Set(Rule.LoggedNotMade)
+    MultiInstanceVerifier.check(other).head.message should include("it is of the instance")
+
+    val e1 = RunId.generate()
+    val none =
+      ofProcess(clean, 102)(i => i.copy(errors = i.errors :+ logged(e1, Web, Layer.Bronze)))
+    rules(none) shouldBe Set(Rule.LoggedNotMade)
+    MultiInstanceVerifier.check(none).head.message should include(
+      "the control plane has no row of it"
+    )
   }
 
-  test("a process that said that a run ended otherwise than the control plane has it") {
-    val failed = ofProcess(clean, 102)(
-      _.copy(lines = Seq(s"error: The run $b1 of demo.web failed (conflict): it met another."))
-    )
-    rules(failed) shouldBe Set(Rule.SaidNotAsEnded)
+  test("a line of a run that says another source, layer or batch than the run has") {
+    def withLine(line: String) = ofProcess(clean, 102)(i => i.copy(errors = i.errors :+ line))
 
-    // The process ended in 0, the code of the run as the control plane has it.
-    val skipped = ofProcess(clean, 105)(
-      _.copy(lines = Seq(s"The run $b2 of demo.web was skipped: the run $a3 holds the lease."))
+    rules(withLine(logged(b1, Shop, Layer.Bronze, Some(1)))) shouldBe
+      Set(Rule.LoggedNotAsItsRun)
+    rules(withLine(logged(b1, Web, Layer.Silver, Some(1)))) shouldBe
+      Set(Rule.LoggedNotAsItsRun)
+    val another = withLine(logged(b1, Web, Layer.Bronze, Some(2)))
+    MultiInstanceVerifier.check(another).map(_.toString) shouldBe Seq(
+      s"LoggedNotAsItsRun: the process 102 (demo.web into bronze) logged lines of the run $b1 " +
+        "with the batch 2, and the control plane has it a run of demo.web into bronze, with the " +
+        "batch 1"
     )
-    rules(skipped) shouldBe Set(Rule.SaidNotAsEnded)
+    // A line of a run with no batch: one that a run logs before it plans its batch.
+    rules(withLine(logged(b1, Web, Layer.Bronze))) shouldBe empty
 
-    val anotherClass = ofRun(clean, d1)(_.copy(failure = Some(FailureClass.Conflict)))
-    rules(anotherClass) shouldBe Set(Rule.SaidNotAsEnded)
+    // A line with a batch, of a run that has none.
+    rules(
+      ofProcess(clean, 103)(i =>
+        i.copy(errors = i.errors :+ logged(c1, Shop, Layer.Bronze, Some(1)))
+      )
+    ) shouldBe Set(Rule.LoggedNotAsItsRun)
   }
 
-  test("a run that lost its lease says that it failed, and the run that took it abandoned it") {
+  test("a chain of runs that went on after a run that did not end in 0") {
+    val failed =
+      ofRun(clean, a1)(_.copy(status = RunStatus.Failed, failure = Some(FailureClass.Conflict)))
+    rules(failed) shouldBe Set(Rule.ChainNotStopped)
+    MultiInstanceVerifier.check(failed).head.message should include(
+      s"made the run $a2 after the run $a1, which is FAILED (conflict)"
+    )
+  }
+
+  test("a line that starts as a line of the log and cannot be read as one") {
+    def withLine(line: String) = ofProcess(clean, 104)(i => i.copy(errors = i.errors :+ line))
+
+    rules(withLine(s"""{"run_id":"$a3","layer":""")) shouldBe Set(Rule.UnreadableLogLine)
+    rules(withLine("""{"run_id":"a run"}""")) shouldBe Set(Rule.UnreadableLogLine)
+    rules(withLine(s"""{"run_id":"$a3","batch_seq":1}""")) shouldBe Set(Rule.UnreadableLogLine)
+    MultiInstanceVerifier.check(withLine("""{"run_id":"a run"}""")).head.message should include(
+      "line 2 of its error output"
+    )
+
+    // Half written, and not the last line of a process that was killed.
+    val torn = ofProcess(clean, 108)(i => i.copy(errors = i.errors.reverse))
+    rules(torn) shouldBe Set(Rule.UnreadableLogLine)
+  }
+
+  test("a run that lost its lease, which the run that took it abandoned, ends its process in 3") {
     val lost = ofRun(clean, d1)(_.copy(status = RunStatus.Abandoned, failure = None))
     rules(lost) shouldBe empty
   }
@@ -529,12 +609,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     val permanent = ofProcess(
       ofRun(clean, d1)(_.copy(failure = Some(FailureClass.Permanent))),
       110
-    )(
-      _.copy(
-        ending = Ending.Exited(Main.Exit.Permanent),
-        lines = Seq(s"error: The run $d1 of demo.shop failed (permanent): no such table.")
-      )
-    )
+    )(_.copy(ending = Ending.Exited(Main.Exit.Permanent)))
     rules(permanent) shouldBe Set(Rule.ExitNotAdmitted)
   }
 
@@ -546,14 +621,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   test("a pid that two processes had, one after the other, is told apart by when each started") {
     val f1, f2 = RunId.generate()
     def chain(id: RunId, from: Int) =
-      invocation(
-        "demo.shop into bronze",
-        120,
-        from,
-        from + 10,
-        ok,
-        s"The run $id of demo.shop found nothing new, and ended well with no batch."
-      )
+      invocation("demo.shop into bronze", 120, from, from + 10, ok, logged(id, Shop, Layer.Bronze))
     val reused = clean.copy(
       runs = runs ++ Seq(
         run(f1, Shop, Layer.Bronze, 120, 100, 110),
@@ -564,10 +632,10 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     rules(reused) shouldBe empty
 
     // The JVM of a run that started when neither process was alive is of neither: the second
-    // process then said a run that it did not make, and made none.
+    // process then logged a run that it did not make, and made none.
     val neither = ofRun(reused, f2)(_.copy(instance = instance(120, at(150))))
     rules(neither) shouldBe
-      Set(Rule.RunOfNoInvocation, Rule.SaidNotMade, Rule.ExitNotOfItsLastRun)
+      Set(Rule.RunOfNoInvocation, Rule.LoggedNotMade, Rule.ExitNotOfItsLastRun)
   }
 
   // -----------------------------------------------------------------------------------------------

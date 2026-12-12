@@ -35,16 +35,17 @@ import org.apache.spark.sql.delta.DeltaLog
  *
  *  - '''The log of each table''' is read as files, line by line, with nothing of Delta's replay:
  *    what a commit says of its run is the field `run_id` of its `userMetadata`, read here, and
- *    not by what the engine reads a commit with (`CommitMetadata`). Each table is read through Delta first, on the LogStore of the deployment, so that a
- *    commit that a writer took and did not publish is published, as the next reader of a
- *    deployment would; a table that Delta cannot read is read as files all the same.
+ *    not by what the engine reads a commit with (`CommitMetadata`). Each table is read through
+ *    Delta first, on the LogStore of the deployment, so that a commit that a writer took and
+ *    did not publish is published, as the next reader of a deployment would; a table that Delta
+ *    cannot read is read as files all the same, and why Delta could not is kept.
  *  - '''The registry''' is read with plain SQL (`RegistryReader`), as the stress runs read it.
  *  - '''The runs''' are read of `control.ingestion_run`, with what the next compaction of a table
  *    found of one that did not say its commit (`control.compaction_found`), and what the view of
  *    the compactions says of each (`observability.compactions`).
  *  - '''The rows on each side of the commit of a compaction''' are read through Delta, at the
  *    version before it and at its own, each row as JSON with every column. A version that Delta
- *    cannot read leaves the commit with no rows compared, which the verifier names.
+ *    cannot read leaves the commit with no rows compared, which the verifier names, with why.
  *
  * Who writes each table is what the configuration of the sources says: the table of a source in
  * each layer, its quarantine and its staging.
@@ -82,10 +83,18 @@ object MultiInstanceFacts {
       (table, uri) <- read
       commit <- table.commits.sortBy(_.version)
       if commit.run.exists(compactions) && commit.version > 0
-      kept <- keptAt(session, table.name, uri, commit.version)
-    } yield kept
+    } yield keptAt(session, table.name, uri, commit.version)
     Facts(read.map(_._1), runs, kept, invocations)
   }
+
+  /** Why something could not be read: what was thrown, and each cause of it. */
+  def why(failure: Throwable): String =
+    Iterator
+      .iterate(failure)(_.getCause)
+      .takeWhile(_ != null)
+      .take(5)
+      .map(thrown => s"${thrown.getClass.getName}: ${thrown.getMessage}")
+      .mkString("; caused by ")
 
   /** The sequences that write each table, by its name: as the configuration of each source says. */
   private def writers(sources: Seq[Source]): Map[String, Set[Writer]] =
@@ -126,7 +135,7 @@ object MultiInstanceFacts {
       writers: Set[Writer]
   ): Table = {
     // A commit that a writer took and did not publish is published by the next reader.
-    Try(DeltaLog.forTable(session, uri).update()): Unit
+    val notPublished = Try(DeltaLog.forTable(session, uri).update()).failed.toOption.map(why)
     val files = Using
       .resource(Files.list(directory.resolve("_delta_log")))(_.iterator.asScala.toList)
       .flatMap { file =>
@@ -139,52 +148,56 @@ object MultiInstanceFacts {
     val path = new HadoopPath(uri)
     val key = TableIdentity.of(path, path.getFileSystem(session.sparkContext.hadoopConfiguration))
     val registry = RegistryReader.view(control, key.value)
+    val commits = files.map { case (version, file) =>
+      version -> Try(Files.readAllLines(file, UTF_8).asScala.toSeq).toEither.left
+        .map(failure => s"its file could not be read: ${why(failure)}")
+        .flatMap(commitOf(version, _))
+    }
     Table(
       name,
       files.map(_._1),
-      files.flatMap { case (version, file) =>
-        commitOf(version, Files.readAllLines(file, UTF_8).asScala.toSeq)
-      },
+      commits.collect { case (_, Right(commit)) => commit },
       registry.registeredVersion,
       registry.entries.map { entry =>
         Entry(entry.version, entry.complete, entry.runId.flatMap(RunId.parse(_).toOption))
       },
       writers,
-      registry.taint
+      registry.taint,
+      commits.collect { case (version, Left(why)) => version -> why }.toMap,
+      notPublished
     )
   }
 
-  /** A commit, of the lines of its file; none, for a file that is no commit. */
-  private def commitOf(version: Long, lines: Seq[String]): Option[Commit] = {
-    val actions = lines.filter(_.trim.nonEmpty).map(StoredJson.parse(_).toOption)
-    if (actions.isEmpty || actions.exists(_.isEmpty)) None
-    else {
-      val all = actions.flatten
-      val info = all.flatMap(_.hcursor.downField("commitInfo").focus).headOption
-      def said(field: String): Option[String] =
-        info.flatMap(_.hcursor.get[String](field).toOption)
-      val run = said("userMetadata")
-        .flatMap(StoredJson.parse(_).toOption)
-        .flatMap(_.hcursor.get[String]("run_id").toOption)
-        .flatMap(RunId.parse(_).toOption)
-      val changesData = all.exists { action =>
-        Seq("add", "remove").exists { kind =>
-          action.hcursor.downField(kind).get[Boolean]("dataChange").contains(true)
+  /** A commit, of the lines of its file; or why the file is no commit. */
+  private def commitOf(version: Long, lines: Seq[String]): Either[String, Commit] = {
+    val actions = lines.zipWithIndex.filter(_._1.trim.nonEmpty).map { case (line, at) =>
+      StoredJson.parse(line).left.map(reason => s"its line ${at + 1} is no JSON: $reason")
+    }
+    actions.collectFirst { case Left(reason) => reason } match {
+      case Some(reason) => Left(reason)
+      case None if actions.isEmpty => Left("it has no action")
+      case None =>
+        val all = actions.collect { case Right(action) => action }
+        val info = all.flatMap(_.hcursor.downField("commitInfo").focus).headOption
+        def said(field: String): Option[String] =
+          info.flatMap(_.hcursor.get[String](field).toOption)
+        val run = said("userMetadata")
+          .flatMap(StoredJson.parse(_).toOption)
+          .flatMap(_.hcursor.get[String]("run_id").toOption)
+          .flatMap(RunId.parse(_).toOption)
+        val changesData = all.exists { action =>
+          Seq("add", "remove").exists { kind =>
+            action.hcursor.downField(kind).get[Boolean]("dataChange").contains(true)
+          }
         }
-      }
-      Some(Commit(version, run, said("operation"), changesData))
+        Right(Commit(version, run, said("operation"), changesData))
     }
   }
 
-  /** The rows of a table on each side of a commit; none, where Delta cannot read a side. */
-  private def keptAt(
-      session: SparkSession,
-      name: String,
-      uri: String,
-      version: Long
-  ): Option[Kept] =
-    Try {
-      def rowsAt(at: Long): Map[String, Long] =
+  /** The rows of a table on each side of a commit; or why Delta could not read a side. */
+  private def keptAt(session: SparkSession, name: String, uri: String, version: Long): Kept = {
+    def rowsAt(at: Long): Either[String, Map[String, Long]] =
+      Try(
         session.read
           .format("delta")
           .option("versionAsOf", at)
@@ -193,8 +206,13 @@ object MultiInstanceFacts {
           .collect()
           .toSeq
           .groupMapReduce(identity)(_ => 1L)(_ + _)
-      Kept(name, version, rowsAt(version - 1), rowsAt(version))
-    }.toOption
+      ).toEither.left.map(failure => s"Delta could not read version $at: ${why(failure)}")
+    Kept(
+      name,
+      version,
+      for (before <- rowsAt(version - 1); after <- rowsAt(version)) yield Rows(before, after)
+    )
+  }
 
   private val Runs =
     """SELECT r.run_id::text, r.source_id, r.layer, r.run_kind, r.status, r.error_class,
@@ -203,7 +221,8 @@ object MultiInstanceFacts {
       |       CASE WHEN r.compacted -> 'commit' IS NOT NULL THEN r.compacted ->> 'under_leases'
       |            ELSE coalesce(f.compacted ->> 'under_leases', r.compacted ->> 'under_leases')
       |       END,
-      |       v.committed, v.version, r.skipped_for_run::text, coalesce(r.write_conflicts, 0)
+      |       v.committed, v.version, r.skipped_for_run::text, coalesce(r.write_conflicts, 0),
+      |       r.batch_seq
       |  FROM control.ingestion_run r
       |  LEFT JOIN control.compaction_found f ON f.run_id = r.run_id
       |  LEFT JOIN observability.compactions v ON v.run_id = r.run_id
@@ -245,7 +264,8 @@ object MultiInstanceFacts {
         Compaction(table, text(11).map(_.toLong), text(12).map(_.toBoolean), viewed)
       },
       text(15).map(run => known(s"the run that $id was skipped for", RunId.parse(run))),
-      row.getInt(16)
+      row.getInt(16),
+      text(17).map(_.toLong)
     )
   }
 }
