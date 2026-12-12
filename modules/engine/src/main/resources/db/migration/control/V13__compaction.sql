@@ -37,7 +37,10 @@ ALTER TABLE control.ingestion_run
     ADD CONSTRAINT compaction_says_its_table_and_its_lease CHECK (
         (run_kind = 'compact') = (compaction_table IS NOT NULL)
         AND (run_kind = 'compact') = (compaction_lease_key IS NOT NULL)
-    );
+    ),
+    -- For what names a compaction with the table that it is of (control.compaction_found), as
+    -- V7 has a run named with its sequence.
+    ADD CONSTRAINT ingestion_run_of_its_compaction UNIQUE (run_id, compaction_lease_key);
 
 -- What a compaction did, as a document:
 --
@@ -162,12 +165,69 @@ CREATE TABLE control.compaction_found (
                control.is_what_a_compaction_did(compacted)
                AND coalesce(jsonb_typeof(compacted -> 'commit') = 'object', false))),
     looked_from_version bigint NOT NULL CHECK (looked_from_version >= 0),
+    -- The table that both compact, by the lease of its compaction: the run that ended with no
+    -- commit said and the one that looked are compactions of one table, as the table itself
+    -- holds them, and not only the statement that writes the row (P11.10 c).
+    compaction_lease_key text NOT NULL,
     CHECK (found_by_run <> run_id),
+    CONSTRAINT found_of_a_compaction_of_the_table
+        FOREIGN KEY (run_id, compaction_lease_key)
+        REFERENCES control.ingestion_run (run_id, compaction_lease_key),
+    CONSTRAINT found_by_a_compaction_of_the_table
+        FOREIGN KEY (found_by_run, compaction_lease_key)
+        REFERENCES control.ingestion_run (run_id, compaction_lease_key),
     -- A commit that was found is one of the log that was read.
     CONSTRAINT found_in_what_was_read CHECK (
         compacted IS NULL OR compacted #> '{commit,version}' >= to_jsonb(looked_from_version)
     )
 );
+
+-- Of a compaction that ended with no commit said, having looked at its table, and of no other
+-- run: one that runs has not ended, one that ended well said what it did, and one that did not
+-- get as far as its table committed nothing. A run that ended does not change (V1), so what
+-- is true of it when the row is written stays true.
+CREATE FUNCTION control.refuse_what_is_found_of_no_such_compaction() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM control.ingestion_run run
+         WHERE run.run_id = NEW.run_id
+           AND run.status IN ('ABANDONED', 'FAILED')
+           AND run.compaction_from_version IS NOT NULL
+           AND (run.compacted -> 'commit') IS NULL) THEN
+        RAISE EXCEPTION 'the run % is no compaction that ended with no commit said, having looked at its table: nothing is found of it', NEW.run_id
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- Nobody calls it: it runs as the trigger of the table, whoever writes to it.
+REVOKE ALL ON FUNCTION control.refuse_what_is_found_of_no_such_compaction() FROM PUBLIC;
+
+CREATE TRIGGER compaction_found_of_one_that_said_no_commit
+    BEFORE INSERT ON control.compaction_found
+    FOR EACH ROW EXECUTE FUNCTION control.refuse_what_is_found_of_no_such_compaction();
+
+-- The version that a compaction looked at its table from is written once, whoever asks
+-- (P11.10 c): it is where the commit of a run that died is looked for from, and one that moved
+-- forward would leave a commit behind it. A run that is told the same again keeps it.
+CREATE FUNCTION control.refuse_change_of_where_a_compaction_looked_from() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'the run % looked at its table from version %, which is written once', OLD.run_id, OLD.compaction_from_version
+        USING ERRCODE = 'check_violation';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION control.refuse_change_of_where_a_compaction_looked_from() FROM PUBLIC;
+
+CREATE TRIGGER ingestion_run_looked_from_once
+    BEFORE UPDATE OF compaction_from_version ON control.ingestion_run
+    FOR EACH ROW
+    WHEN (OLD.compaction_from_version IS NOT NULL
+          AND NEW.compaction_from_version IS DISTINCT FROM OLD.compaction_from_version)
+    EXECUTE FUNCTION control.refuse_change_of_where_a_compaction_looked_from();
 
 -- The compactions of a table that ended with no commit said, having looked at it: what the next
 -- one asks for.
@@ -209,6 +269,13 @@ ALTER TABLE control.source_lease
     ),
     ADD CONSTRAINT marked_while_it_is_waited_for_or_held CHECK (
         marked_at IS NULL OR waiting_run_id IS NOT NULL OR holder_run_id IS NOT NULL
+    ),
+    -- Only the lease of the runs of a source into Silver is waited for (ADR-0033 §1): no run
+    -- into Bronze and no backfill fails a compaction, and the lease of the compaction of a
+    -- table is asked for and never waited for. Held by the table, and not only by what marks
+    -- (P11.10 c). No id of a source has a `/` or a `:`.
+    ADD CONSTRAINT waited_for_of_the_runs_of_a_source_into_silver CHECK (
+        (waiting_run_id IS NULL AND marked_at IS NULL) OR lease_key ~ '^[^/:]+/silver$'
     );
 
 -- The run that a run was skipped for, written with a run that is (P11.8 h): the run that held

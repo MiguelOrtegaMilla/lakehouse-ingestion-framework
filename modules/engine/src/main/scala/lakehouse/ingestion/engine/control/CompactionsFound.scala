@@ -107,6 +107,8 @@ object CompactionsFound {
    *   found says that what it committed is not known, and not that it committed nothing
    * @return false if nothing was written: it is said already, or `of` is no compaction that
    *   ended so
+   * @throws java.sql.SQLException with state 23503 if `by` is no compaction of the table of
+   *   `of`: the table holds both to one (`found_by_a_compaction_of_the_table`)
    * @throws IllegalArgumentException for what is said to be a commit and has none
    */
   @throws[SQLException]
@@ -124,8 +126,8 @@ object CompactionsFound {
     Using.resource(
       connection.prepareStatement(
         s"""INSERT INTO control.compaction_found
-           |  (run_id, found_by_run, compacted, looked_from_version)
-           |SELECT run.run_id, ?, ?::jsonb, ?
+           |  (run_id, found_by_run, compacted, looked_from_version, compaction_lease_key)
+           |SELECT run.run_id, ?, ?::jsonb, ?, run.compaction_lease_key
            |  FROM control.ingestion_run run
            | WHERE run.run_id = ?
            |   AND $MayHaveCommitted
