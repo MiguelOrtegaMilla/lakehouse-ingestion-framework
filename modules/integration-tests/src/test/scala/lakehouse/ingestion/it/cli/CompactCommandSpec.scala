@@ -474,11 +474,13 @@ final class CompactCommandSpec
     asSuperuser { c =>
       query(
         c,
-        "SELECT status, error_class, compacted ->> 'under_leases' FROM control.ingestion_run " +
+        "SELECT status, error_class, compacted ->> 'under_leases', " +
+          "compacted ->> 'waited_for_leases' FROM control.ingestion_run " +
           "WHERE source_id = ? AND run_kind = 'compact'",
         of.id.value
       )
-    } shouldBe Seq(Seq("FAILED", "transient", "true"))
+      // It waited for the leases, and did not come to hold them (P11.10 c).
+    } shouldBe Seq(Seq("FAILED", "transient", "false", "true"))
 
     // Once that run has given its lease up, the same command compacts.
     asSuperuser { c =>

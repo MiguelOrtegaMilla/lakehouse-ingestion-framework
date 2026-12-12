@@ -38,6 +38,9 @@ SELECT r.run_id,
             ELSE 'no' END                        AS committed,
        (did.document ->> 'whole')::boolean       AS whole,
        (did.document ->> 'under_leases')::boolean AS under_leases,
+       CASE WHEN did.document IS NOT NULL
+            THEN coalesce((did.document ->> 'waited_for_leases')::boolean, false)
+       END                                       AS waited_for_leases,
        (did.document #>> '{commit,version}')::bigint       AS version,
        (did.document #>> '{commit,files_removed}')::bigint AS files_removed,
        (did.document #>> '{commit,bytes_removed}')::bigint AS bytes_removed,

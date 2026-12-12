@@ -46,8 +46,12 @@ ALTER TABLE control.ingestion_run
 --
 --  - whole: whether it compacted its table whole, or the partition of its source alone, which it
 --    does where the table is partitioned by its source when it is compacted;
---  - under_leases: whether the attempt that ended it held the leases of what writes what it
---    compacted (ADR-0033);
+--  - under_leases: whether its last attempt held the lease of every sequence that writes what
+--    it compacted (ADR-0033): it held them, whatever became of the attempt after;
+--  - waited_for_leases: said, and true, of one whose last attempt asked for those leases and did
+--    not come to hold them all: its wait ran out, it was asked to stop while it waited, or it
+--    lost one of them meanwhile. It compacted nothing under them, and says no commit. Apart
+--    from under_leases, which it is not (P11.10 c);
 --  - commit: what its commit says, where it made one: the version of the table that it made,
 --    and the files and the bytes that it took away and added. None where there was nothing to
 --    put together, or it failed.
@@ -79,7 +83,13 @@ CREATE FUNCTION control.is_what_a_compaction_did(document jsonb) RETURNS boolean
                AND coalesce(jsonb_typeof(document -> 'under_leases') = 'boolean', false)
                AND NOT EXISTS (
                    SELECT FROM jsonb_object_keys(document) AS said
-                    WHERE said NOT IN ('whole', 'under_leases', 'commit'))
+                    WHERE said NOT IN ('whole', 'under_leases', 'waited_for_leases', 'commit'))
+               AND (NOT document ? 'waited_for_leases'
+                    OR jsonb_typeof(document -> 'waited_for_leases') = 'boolean')
+               -- One that waited for the leases and did not hold them all held none of them
+               -- as one that compacts under them does, and committed nothing.
+               AND NOT (coalesce(document -> 'waited_for_leases' = 'true'::jsonb, false)
+                        AND (document -> 'under_leases' = 'true'::jsonb OR document ? 'commit'))
                AND (NOT document ? 'commit'
                     OR CASE WHEN jsonb_typeof(document -> 'commit') = 'object' THEN
                            NOT EXISTS (

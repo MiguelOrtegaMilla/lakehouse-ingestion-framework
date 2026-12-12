@@ -1337,6 +1337,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       ended(c, "SUCCEEDED", s"""{"whole": false, "under_leases": false, $commit}""") shouldBe 1
       ended(c, "SUCCEEDED", """{"whole": true, "under_leases": false}""") shouldBe 1
       ended(c, "FAILED", """{"whole": true, "under_leases": true}""") shouldBe 1
+      // And one that waited for those leases and did not come to hold them all (P11.10 c).
+      ended(
+        c,
+        "FAILED",
+        """{"whole": true, "under_leases": false, "waited_for_leases": true}"""
+      ) shouldBe 1
       // And one whose table is not there yet says none of it.
       val nothing = runOn(c, source, sequence, RunKind.Compact)()
       update(
@@ -1353,6 +1359,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "a table whole that is no yes or no" -> """{"whole": "yes", "under_leases": false}""",
         "leases that are a number" -> """{"whole": true, "under_leases": 1}""",
         "a field more" -> """{"whole": true, "under_leases": false, "attempts": 2}""",
+        "a wait for the leases that is no yes or no" ->
+          """{"whole": true, "under_leases": false, "waited_for_leases": "yes"}""",
+        "leases that it held, and did not come to hold" ->
+          """{"whole": true, "under_leases": true, "waited_for_leases": true}""",
+        "a commit of one that did not come to hold the leases" ->
+          s"""{"whole": true, "under_leases": false, "waited_for_leases": true, $commit}""",
         "a commit that is a number" -> """{"whole": true, "under_leases": false, "commit": 12}""",
         "a commit with no version" ->
           ("""{"whole": true, "under_leases": false, "commit": {"files_removed": 40, """ +
