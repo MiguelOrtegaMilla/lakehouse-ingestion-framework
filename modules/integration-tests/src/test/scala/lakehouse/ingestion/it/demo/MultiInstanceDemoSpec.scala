@@ -11,7 +11,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 import scala.util.control.NonFatal
 
-import lakehouse.ingestion.core.config.{EngineColumns, RootUri, Source}
+import lakehouse.ingestion.core.config.{EngineColumns, Profile, RootUri, Source}
 import lakehouse.ingestion.it.demo.DemoLauncher.MemorySampler
 import lakehouse.ingestion.it.demo.DemoReport.{Ran, Verdict, Wrong}
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier.{Facts, Shown}
@@ -240,7 +240,7 @@ final class MultiInstanceDemoSpec
     val home = Files.createDirectories(
       DemoHome.resolve(s"${Stamp.format(started)}-seed-$seed")
     )
-    val demo = newDemo(compaction = Some(WholeCompaction))
+    val demo = newDemo()
     val launcher = new DemoLauncher(
       demo,
       Files.createDirectories(home.resolve("processes")),
@@ -254,28 +254,26 @@ final class MultiInstanceDemoSpec
         s"of the deliveries, `$SeedVariable`; what the processes do at one time is not of it"
       ),
       Setting("time", s"$cap minutes at most", s"until it has shown all, `$MinutesVariable`"),
-      Setting(
-        "deliveries",
-        s"one of each source every ${Every.toSeconds} s, up to $MaxDeliveries",
-        "of new records, and between two of them a small one that changes records of an " +
-          "earlier one: a `MERGE` of new records adds a file to each partition of Silver, which " +
-          "a compaction then has to put together, and one that changes a record takes the file " +
-          "of its record away, which a compaction of its partition at that time loses to. Were " +
-          "every batch to change records in every partition, each `MERGE` would write each " +
-          "partition again in one file, and a compaction would find nothing to put together"
-      ),
-      Setting("a delivery of CSV", said(WholeCsvMix)),
-      Setting("a delivery of JSON", said(WholeJsonMix)),
-      Setting("a delivery that changes records", said(ChangingMix), changingSaid),
       Setting("heap of each process", Heap),
       Setting(
         "compaction",
-        WholeCompaction,
-        "one loss and a compaction of Silver takes the leases of its writers, which the demo is " +
-          "to show; the default is 3, rarer on one machine. A shorter wait and hold, so that " +
-          s"no compaction takes longer than a process may (${WholeWithin.toMinutes} minutes)"
+        s"the defaults: `attempts_without_lease` ${Compacting.attemptsWithoutLease}, " +
+          s"`lease_wait` ${Compacting.leaseWait.toMinutes} minutes, `lease_hold` " +
+          s"${Compacting.leaseHold.toMinutes} minutes",
+        "as a deployment has them: nothing is set to make a compaction lose, or pause the sources"
       ),
       Setting("retries of a run", "1 minute", "longer than two writers of one table meet for")
+    )
+    val load = Seq(
+      Setting(
+        "deliveries",
+        s"one of each source every ${Every.toSeconds} s, up to $MaxDeliveries",
+        "many of new records, and between two of them a small one that changes records of an " +
+          "earlier one, as orders come in and a few earlier ones change"
+      ),
+      Setting("a delivery of CSV", said(WholeCsvMix)),
+      Setting("a delivery of JSON", said(WholeJsonMix)),
+      Setting("a delivery that changes records", said(ChangingMix), changingSaid)
     )
 
     // The processes are stopped once, and only where they were started.
@@ -336,9 +334,11 @@ final class MultiInstanceDemoSpec
         started,
         Instant.now(),
         settings,
+        load,
         why,
         asked,
         saidOf(demo),
+        coveredOf(demo),
         MultiInstanceVerifier.shown(facts),
         wrong,
         facts,
@@ -360,7 +360,12 @@ final class MultiInstanceDemoSpec
     } catch {
       case NonFatal(failure) if !Files.exists(home.resolve("report.md")) =>
         scala.util.Try(stop()): Unit
-        DemoReport.writeUnfinished(home, started, settings, MultiInstanceFacts.why(failure))
+        DemoReport.writeUnfinished(
+          home,
+          started,
+          settings ++ load,
+          MultiInstanceFacts.why(failure)
+        )
         throw failure
     }
   }
@@ -432,6 +437,19 @@ object MultiInstanceDemoSpec {
     Shown.SkippedForACompaction(demo.silverTable)
   )
 
+  /**
+   * The test that shows each thing at a moment that it chooses, where the demo shows what came
+   * of the processes as they ran: what the demo did not show in a run is that test's.
+   */
+  def coveredOf(demo: DemoDeployment): Map[Shown, String] = Map(
+    Shown.TwoSourcesAtOnce(demo.bronzeTable) -> "`FanInSpec`",
+    Shown.TwoSourcesAtOnce(demo.silverTable) -> "`SilverFanInSpec`",
+    Shown.CompactedBesideAWriter(demo.bronzeTable) -> "`CompactionSpec`",
+    Shown.CompactedBesideAWriter(demo.silverTable) -> "`CompactionSpec`",
+    Shown.CompactedUnderLeases(demo.silverTable) -> "`CompactionUnderLeasesSpec`",
+    Shown.SkippedForACompaction(demo.silverTable) -> "`CompactionUnderLeasesSpec`"
+  )
+
   /** Deliveries: one of each source this often, as many as the generator numbers. */
   val Every: FiniteDuration = 20.seconds
   val MaxDeliveries = 99
@@ -463,8 +481,12 @@ object MultiInstanceDemoSpec {
   /** A delivery that changes a few records: a file of up to six, the first of their delivery. */
   val ChangingMix: Mix = Mix(files = 1, records = 6)
 
-  val WholeCompaction = "{ attempts_without_lease: 1, lease_wait: 2m, lease_hold: 5m }"
+  /** What the profile of the demo says of a compaction: nothing, so the defaults. */
+  val Compacting: Profile.Compaction = Profile.Compaction.Default
 
-  /** How long a process of the demo whole may take before it is killed, as gone wrong. */
-  val WholeWithin: FiniteDuration = 10.minutes
+  /**
+   * How long a process of the demo whole may take before it is killed, as gone wrong: longer
+   * than a compaction may wait for the leases of its writers and hold them.
+   */
+  val WholeWithin: FiniteDuration = Compacting.leaseWait + Compacting.leaseHold + 5.minutes
 }
