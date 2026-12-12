@@ -22,13 +22,16 @@ import lakehouse.ingestion.core.control.{Epoch, LeaseKey, LeaseTiming, RunId, Ru
  * its lease, as its own would, and which it was is kept (`lost`).
  *
  * '''Given up together''' (`giveUp`), the leases and the marks, each on condition that it is
- * still the run's: right after the commit of the compaction, or as soon as it gives the attempt
- * up. A compaction that dies gives up nothing, and they run out by themselves.
+ * the run's: right after the commit of the compaction, or as soon as it gives the attempt up,
+ * and again with the end of the run, for what could not be given up then. By what the control
+ * plane has of the run, and not by what this knows of. A compaction that dies gives up
+ * nothing, and they run out by themselves.
  *
  * It is used on the thread of the run and on that of its heartbeat. What it has is read and
  * changed under its lock, and so is every transaction that changes a lease or a mark made, so
  * that no renewal looks for a mark that a taking has just turned into a lease, nor for a lease
- * that has just been given up.
+ * that has just been given up. The lock is taken before any row is: by `ask`, and by the
+ * heartbeat (`unchanged`), which both lock the row of the lease of the run first.
  *
  * @param start the run that compacts
  * @param epoch the epoch of the lease of that run, of its table: what its marks are set under
@@ -39,7 +42,8 @@ final class WriterLeases private[control] (
     start: RunStart,
     epoch: Epoch,
     timing: LeaseTiming,
-    val keys: Seq[LeaseKey]
+    val keys: Seq[LeaseKey],
+    lostItsOwn: () => Nothing
 ) {
   import WriterLeases._
 
@@ -59,10 +63,17 @@ final class WriterLeases private[control] (
    * Sets the marks that are not set, as far as the first lease that another compaction keeps a
    * mark on, and takes every marked lease that is free.
    *
+   * Each transaction asks first whether the lease of the run is still its own, of the table
+   * that it compacts, with its row locked (ADR-0006): a run whose lease was taken over, and
+   * that does not know it yet, marks and takes nothing, and is told.
+   *
    * @throws java.sql.SQLException if the control plane could not be asked. What was marked and
-   *   taken before stays so, and is asked for no more
+   *   taken before stays so, and is asked for no more; and so does what a transaction marked or
+   *   took with its answer lost, which `giveUp` gives up all the same
+   * @throws LeaseLostException if the lease of the run is another's by now
    */
   @throws[SQLException]
+  @throws[LeaseLostException]
   def ask(): Progress = synchronized {
     var waiting = Vector.empty[Waiting]
     var kept = Option.empty[Leases.Mark]
@@ -70,7 +81,7 @@ final class WriterLeases private[control] (
       kept match {
         case Some(_) => waiting :+= Waiting.NotMarked(key)
         case None =>
-          database.transaction(Leases.mark(_, key, start.id, epoch, timing.ttl)) match {
+          holding(Leases.mark(_, key, start.id, epoch, timing.ttl)) match {
             case None => marked :+= key
             case other @ Some(mark) =>
               kept = other
@@ -81,7 +92,7 @@ final class WriterLeases private[control] (
 
     var taken = Vector.empty[Held]
     marked.foreach { key =>
-      val asked = database.transaction { connection =>
+      val asked = holding { connection =>
         Leases.acquire(connection, key, start.id, start.instance, timing.ttl) match {
           case acquired: Leases.Acquisition.Acquired =>
             // It held the lease and let it expire: it ended halfway, and said nothing.
@@ -103,32 +114,51 @@ final class WriterLeases private[control] (
     Progress(taken, held, waiting.sortBy(_.key.value))
   }
 
+  /**
+   * `body`, in a transaction that has the lease of the run locked, and found it to be the
+   * run's: of its table first, and then of a writer, as its renewal locks them.
+   */
+  private def holding[T](body: Connection => T): T =
+    database
+      .transaction { connection =>
+        Option.when(Leases.holds(connection, start.leaseKey, start.id, epoch))(body(connection))
+      }
+      .getOrElse(lostItsOwn())
+
   /** The lease, or the mark, that a renewal found to be no longer the run's, if one did. */
   def lost: Option[LeaseKey] = synchronized(gone)
 
   /**
-   * Gives up every lease that the run holds and takes away every mark that it set, in one
-   * transaction, each on condition that it is still the run's. Whatever the control plane
-   * answers, none of them is renewed from here on: what could not be given up runs out.
+   * Gives up every lease of a writer that the run holds and takes away every mark that it set,
+   * in one transaction: by what the control plane has of the run on each of its keys, and not
+   * by what this knows of, since a lease may have been taken, or a mark set, by a transaction
+   * whose answer was lost (''found in review, P11.10 c''). Whatever the control plane answers,
+   * none of them is renewed from here on: what could not be given up is given up with the end
+   * of the run (`LeasedRun.finish`), or runs out.
    *
    * @throws java.sql.SQLException if the control plane could not be told
    */
   @throws[SQLException]
   def giveUp(): Unit = synchronized {
-    val (leases, marks) = (held, marked)
     held = Vector.empty
     marked = Vector.empty
-    if (leases.nonEmpty || marks.nonEmpty)
-      database.transaction { connection =>
-        // In the order of the keys, as every transaction that locks more than one of them.
-        keys.foreach { key =>
-          leases.find(_.key == key).foreach { one =>
-            Leases.release(connection, key, start.id, one.epoch): Unit
-          }
-          if (marks.contains(key)) Leases.unmark(connection, key, start.id, epoch): Unit
-        }
-      }
+    database.transaction(letGo)
   }
+
+  /**
+   * Gives up and unmarks, on a connection of whoever ends the run: every key, in their order,
+   * as every transaction that locks more than one of them.
+   */
+  @throws[SQLException]
+  private[control] def letGo(connection: Connection): Unit =
+    keys.foreach(key => Leases.letGoOf(connection, key, start.id): Unit)
+
+  /**
+   * `body`, with nothing of this changed meanwhile: what the heartbeat renews the leases in,
+   * so that it takes this before the row of the lease of the run, as `ask` does, and neither
+   * waits for the other with what the other waits for in its hands.
+   */
+  private[control] def unchanged[T](body: => T): T = synchronized(body)
 
   /**
    * Renews what the run holds and waits with, in the transaction of the renewal of its own

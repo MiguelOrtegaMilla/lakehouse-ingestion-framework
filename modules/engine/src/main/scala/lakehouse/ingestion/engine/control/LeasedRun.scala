@@ -38,7 +38,7 @@ final class LeasedRun private (
     heartbeat: LeaseHeartbeat,
     settling: Settling,
     timing: LeaseTiming,
-    renewedWith: AtomicReference[Option[Connection => Boolean]]
+    renewedWith: AtomicReference[Option[WriterLeases]]
 ) extends AutoCloseable
     with FileRegistry {
 
@@ -63,8 +63,18 @@ final class LeasedRun private (
    *   leases of its writers once
    */
   def writers(keys: Seq[LeaseKey]): WriterLeases = {
-    val leases = new WriterLeases(database, start, epoch, timing, keys.sortBy(_.value))
-    if (!renewedWith.compareAndSet(None, Some(leases.renew(_))))
+    val leases = new WriterLeases(
+      database,
+      start,
+      epoch,
+      timing,
+      keys.sortBy(_.value),
+      () => {
+        heartbeat.taken()
+        throw new LeaseLostException(start.leaseKey.value, LeaseLoss.TakenOver)
+      }
+    )
+    if (!renewedWith.compareAndSet(None, Some(leases)))
       throw new IllegalStateException(s"the run ${start.id} has the leases of its writers already")
     leases
   }
@@ -593,6 +603,11 @@ final class LeasedRun private (
               "not committed. A run succeeds past a batch by committing it"
           )
         }
+      // What the control plane has of the run on the leases of its writers, where it took
+      // any: given up as its attempt ended, and here for what could not be then, or was taken
+      // with its answer lost. Before its row, as the run that takes one of them over locks the
+      // lease and then ends this run.
+      renewedWith.get().foreach(_.letGo(connection))
       val done = Runs.end(connection, start.id, end)
       if (held) Leases.release(connection, start.leaseKey, start.id, epoch): Unit
       done
@@ -808,7 +823,7 @@ object LeasedRun {
       def renew(connection: Connection): Boolean =
         Leases.renew(connection, start.leaseKey, start.id, acquired.epoch, timing.ttl)
       // Nothing more than the lease, for every run but a compaction at its last attempt.
-      val renewedWith = new AtomicReference(Option.empty[Connection => Boolean])
+      val renewedWith = new AtomicReference(Option.empty[WriterLeases])
       val heartbeat = new LeaseHeartbeat(
         start.leaseKey.value,
         timing,
@@ -817,8 +832,10 @@ object LeasedRun {
           renewedWith.get() match {
             case None => database.run(renew)
             // All of them or none seen renewed: what the run counts its lease good by is one.
-            case Some(more) =>
-              database.transaction(connection => renew(connection) && more(connection))
+            case Some(writers) =>
+              writers.unchanged {
+                database.transaction(connection => renew(connection) && writers.renew(connection))
+              }
           }
       )
       new LeasedRun(
