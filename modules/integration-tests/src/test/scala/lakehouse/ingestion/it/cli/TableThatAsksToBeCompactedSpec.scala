@@ -199,7 +199,9 @@ final class TableThatAsksToBeCompactedSpec
           "<layer> --quarantine)"
       )
     }
-    said.logged.map(_.message).foreach(_ should include("--layer <layer> --quarantine"))
+    // And in the log of its run, once: with nothing logged, nothing was held to it.
+    said.logged should have size 1
+    said.logged.head.message should include("--layer <layer> --quarantine")
   }
 
   test("an invocation that makes several runs warns of its table once, and each run in its log") {

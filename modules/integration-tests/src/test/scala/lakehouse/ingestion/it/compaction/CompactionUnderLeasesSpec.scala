@@ -500,6 +500,29 @@ final class CompactionUnderLeasesSpec
     silverLease(ours).holder shouldBe None
   }
 
+  test("a compaction that is asked to stop the moment it holds the leases goes on to its commit") {
+    // The edge of the one before (P11.10 c): the signal comes once it holds every lease, and
+    // before anything of its attempt under them has started. It is asked no more from there.
+    val ours = twoFilesInSilver()
+    val asked = new AtomicBoolean(false)
+    val withTheLeases = new AtomicInteger
+    val atTheLeases = compactingAt(CompactionPoint.WithTheLeasesOfItsWriters) { _ =>
+      withTheLeases.incrementAndGet()
+      asked.set(true)
+    }
+
+    val done = compacted(
+      compactionsOn(attempts = 0, hooks = atTheLeases)
+        .compact(ours, versionOf(ours), Layer.Silver, stopAsked = () => asked.get)
+    )
+
+    withTheLeases.get shouldBe 1
+    done.compaction.value.underLeases shouldBe true
+    done.compaction.value.commit.value.filesRemoved shouldBe 2L
+    filesOf(silver(ours), Some(ours)) shouldBe 1
+    silverLease(ours).holder shouldBe None
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Epochs: who lost a lease commits nothing
   // ---------------------------------------------------------------------------------------------
