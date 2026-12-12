@@ -155,6 +155,50 @@ final class FileGeneratorSpec extends AnyFunSuite with Matchers {
     }
   }
 
+  test("a delivery with regions has the region of each record after its id, in every file") {
+    val regions = Seq("north", "south", "east")
+    def regionOf(record: Map[String, String]): String =
+      regions((record("id").split('-')(1).toInt - 1) % regions.size)
+    for (format <- formats; seed <- 1L to 10L) withClue(s"$format, seed $seed: ") {
+      val retyped = if (format == Format.Json) 1 else 0
+      val mix = Mix(files = 3, added = 1, missing = 2, empty = 2, repeated = 1, retyped = retyped)
+      val plain = deliver(seed, format, mix)
+      val regional = deliver(seed, format, mix, regions = regions)
+
+      // With no broken record, the same files, each with the region after the id, and the same
+      // values besides.
+      regional.files.map(file => (file.name, file.kind)) shouldBe
+        plain.files.map(file => (file.name, file.kind))
+      regional.files.zip(plain.files).foreach { case (withRegion, without) =>
+        withRegion.columns shouldBe
+          (if (without.columns.isEmpty) Nil
+           else without.columns.head +: Region +: without.columns.tail)
+        withRegion.records.map(_ - Region) shouldBe without.records
+        withRegion.records.foreach(record => record(Region) shouldBe regionOf(record))
+      }
+      regional.files.flatMap(_.records).map(_(Region)).toSet shouldBe regions.toSet
+
+      // And with broken records, each file holds what it says.
+      deliver(seed, format, mix.copy(corrupt = 4), regions = regions).files.foreach { file =>
+        file.records.foreach(record => record(Region) shouldBe regionOf(record))
+        if (format == Format.Csv && file.columns.nonEmpty) {
+          val records = csv(file.text)
+          records.head shouldBe file.columns
+          val (whole, broken) = records.tail.partition(_.size == file.columns.size)
+          whole.map(values => file.columns.zip(values).toMap) shouldBe file.records
+          broken.map(_.mkString(",")) shouldBe file.corrupt
+        }
+        if (format == Format.Json) {
+          val lines = file.text.linesIterator.toVector.map(line => line -> json(line))
+          lines.collect { case (line, None) => line } shouldBe file.corrupt
+          lines.collect { case (_, Some(node)) =>
+            node.properties().asScala.map(field => field.getKey -> field.getValue.asText()).toMap
+          } shouldBe file.records
+        }
+      }
+    }
+  }
+
   test("a file of CSV in a dialect of its own is written in it, and holds what it says") {
     val dialects = Seq(
       Dialect(';', '"', '\\', Charset.forName("windows-1252")),
