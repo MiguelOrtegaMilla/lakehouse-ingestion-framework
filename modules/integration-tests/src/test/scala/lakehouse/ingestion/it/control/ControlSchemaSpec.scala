@@ -1407,11 +1407,18 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // P11.8 f: written by the run while it runs, before it compacts anything, so that the
       // commit of one that then dies is looked for from there.
       val run = runOn(c, source, sequence, RunKind.Compact)()
-      update(
+      def lookedFrom(version: Int): Int = update(
         c,
-        "UPDATE control.ingestion_run SET compaction_from_version = 7 WHERE run_id = ?",
+        s"UPDATE control.ingestion_run SET compaction_from_version = $version WHERE run_id = ?",
         run.uuid
-      ) shouldBe 1
+      )
+      lookedFrom(7) shouldBe 1
+      // Once, whoever asks (P11.10 c): told the same again, it keeps it, and it takes no other,
+      // which would move where the commit of a run that died is looked for from.
+      lookedFrom(7) shouldBe 1
+      val moved = intercept[SQLException](lookedFrom(9))
+      moved.getSQLState shouldBe CheckViolation
+      moved.getMessage should include("looked at its table from version 7, which is written once")
       // A table has a version from its first commit, which is 0.
       runOn(c, source, sequence, RunKind.Compact)("compaction_from_version" -> "0")
 
@@ -1477,15 +1484,24 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     val commit = """{"whole": false, "under_leases": true, "commit": {"version": 12, """ +
       """"files_removed": 40, "bytes_removed": 4096, "files_added": 1, "bytes_added": 4000}}"""
     // Each died having looked at its table at version 7: a look that is whole starts at 8.
-    def found(c: Connection, dead: RunId, by: RunId, compacted: String, from: Long = 8): Int =
+    val ofItsTable = "compaction:file:/srv/lake/silver/sales/orders"
+    def found(
+        c: Connection,
+        dead: RunId,
+        by: RunId,
+        compacted: String,
+        from: Long = 8,
+        table: String = ofItsTable
+    ): Int =
       update(
         c,
         "INSERT INTO control.compaction_found (run_id, found_by_run, compacted, " +
-          "looked_from_version) VALUES (?, ?, ?::jsonb, ?)",
+          "looked_from_version, compaction_lease_key) VALUES (?, ?, ?::jsonb, ?, ?)",
         dead.uuid,
         by.uuid,
         compacted,
-        Long.box(from)
+        Long.box(from),
+        table
       )
     as(Engine) { c =>
       snapshot(c)
@@ -1564,9 +1580,73 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       withClue("said by a run that is none: ") {
         sqlState(found(c, another, RunId.generate(), commit)) shouldBe ForeignKeyViolation
       }
+      val noSuch = "is no compaction that ended with no commit said, having looked at its table"
       withClue("of a run that is none: ") {
-        sqlState(found(c, RunId.generate(), next, commit)) shouldBe ForeignKeyViolation
+        val refused = intercept[SQLException](found(c, RunId.generate(), next, commit))
+        refused.getSQLState shouldBe CheckViolation
+        refused.getMessage should include(noSuch)
       }
+
+      // P11.10 c: of a compaction of the table, by a compaction of the same table, as the
+      // table itself holds them; and of one that ended with no commit said, having looked.
+      def ended(status: String, columns: (String, String)*): RunId = {
+        val run = runOn(c, source, sequence, RunKind.Compact)((silver +: columns): _*)
+        val failure = if (status == "FAILED") ", error_class = 'transient'" else ""
+        if (status != "RUNNING")
+          update(
+            c,
+            s"UPDATE control.ingestion_run SET status = '$status', finished_at = now()$failure " +
+              "WHERE run_id = ?",
+            run.uuid
+          ) shouldBe 1
+        run
+      }
+      val looked = "compaction_from_version" -> "7"
+      val elsewhere = "compaction:file:/srv/lake/silver/sales/returns"
+      val ofAnother = ended(
+        "ABANDONED",
+        looked,
+        "compaction_table" -> "'silver/sales/returns'",
+        "compaction_lease_key" -> s"'$elsewhere'"
+      )
+      val byAnother = ended(
+        "RUNNING",
+        "compaction_table" -> "'silver/sales/returns'",
+        "compaction_lease_key" -> s"'$elsewhere'"
+      )
+      val regular = runOn(c, source, sequence, RunKind.Regular)(silver)
+      update(
+        c,
+        "UPDATE control.ingestion_run SET status = 'ABANDONED', finished_at = now() " +
+          "WHERE run_id = ?",
+        regular.uuid
+      ) shouldBe 1
+      withClue("of a compaction of another table: ") {
+        violated(found(c, ofAnother, next, commit)) shouldBe
+          "found_of_a_compaction_of_the_table"
+      }
+      withClue("by a compaction of another table: ") {
+        violated(found(c, another, byAnother, commit)) shouldBe
+          "found_by_a_compaction_of_the_table"
+        violated(found(c, ofAnother, next, commit, table = elsewhere)) shouldBe
+          "found_by_a_compaction_of_the_table"
+      }
+      val notUnsaid = Seq(
+        "a run that is no compaction" -> regular,
+        "one that runs" -> ended("RUNNING", looked),
+        "one that ended well" -> ended("SUCCEEDED", looked),
+        "one that was abandoned before it looked at its table" -> ended("ABANDONED"),
+        "one that failed before it looked at its table" -> ended("FAILED")
+      )
+      notUnsaid.foreach { case (what, run) =>
+        withClue(s"of $what: ") {
+          val refused = intercept[SQLException](found(c, run, next, commit))
+          refused.getSQLState shouldBe CheckViolation
+          refused.getMessage should include(noSuch)
+        }
+      }
+      // And of one that failed, having looked, as of one that was abandoned.
+      found(c, ended("FAILED", looked), next, null) shouldBe 1
 
       // The row of the run that died says nothing of it, and stays as it ended (V1): it is
       // why what was found has a row of its own.
@@ -1947,6 +2027,25 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // Set whole, it says nothing of who holds the lease, nor of its epoch.
       val whole =
         "waiting_epoch = 7, waiting_until = now() + interval '2 minutes', marked_at = now()"
+      // Only the lease of the runs of a source into Silver is waited for (ADR-0033 §1; P11.10
+      // c): not that of its runs into Bronze, of a backfill, or of the compaction of a table.
+      Seq(
+        s"$source/bronze",
+        s"$source/bronze/backfill/history-2024",
+        "compaction:file:/srv/lake/silver/sales/orders"
+      ).foreach { other =>
+        update(c, "INSERT INTO control.source_lease (lease_key) VALUES (?)", other) shouldBe 1
+        withClue(s"a mark on the lease of $other: ") {
+          violated(
+            update(
+              c,
+              s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
+              waiting.uuid,
+              other
+            )
+          ) shouldBe "waited_for_of_the_runs_of_a_source_into_silver"
+        }
+      }
       update(
         c,
         s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
