@@ -303,6 +303,50 @@ final class CompactionUnderLeasesSpec
   }
 
   test(
+    "a compaction whose mark on the lease of a writer ran out says in its row which lease " +
+      "it lost, and why"
+  ) {
+    // Found in review (P11.10 c): the row of a compaction that lost a lease said the bare
+    // reason of the loss, with no lease, and, of a mark that ran out, that another run held
+    // it, which none did.
+    val ours = twoFilesInSilver()
+    val running = inFlight(ours)
+    // Leases of a few seconds: a mark that is not renewed is found so within one of them.
+    val waiting = meanwhile { session =>
+      compactionsOn(session, attempts = 0, leases = LeaseTiming(4.seconds))
+        .compact(ours, versionOf(ours), Layer.Silver)
+    }
+    eventually("the compaction waits for the lease of its source, with its mark on it") {
+      silverLease(ours).awaited.nonEmpty
+    }
+    // Its mark runs out, as that of a compaction whose renewals did not get through in time.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        silverKey(ours).value
+      ) shouldBe 1
+    }
+
+    val failed = notCompacted(Await.result(waiting, 60.seconds))
+    failed.failure shouldBe FailureClass.Transient
+    val record = runOf(failed.run)
+    record.status shouldBe RunStatus.Failed
+    val said = record.failure.value
+    said.failure shouldBe FailureClass.Transient
+    said.message shouldBe failed.message
+    said.message should include(s"lost the lease of ${silverKey(ours)}")
+    said.message should include("its mark on it ran out before it was renewed")
+    said.message should not include "another run holds it"
+    record.compaction.value.waitedForLeases shouldBe true
+    // The lease of its table is given up, and the run in flight was never touched.
+    holderOf(silver(ours)) shouldBe None
+    silverLease(ours).holder.value.run shouldBe running.start.id
+    running.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test(
     "a compaction takes the lease of a run that died once it has run out, and the batch " +
       "that it left is finished by the next run"
   ) {
