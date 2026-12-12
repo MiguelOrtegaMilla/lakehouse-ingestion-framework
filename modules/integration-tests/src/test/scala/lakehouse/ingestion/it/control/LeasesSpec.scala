@@ -3,6 +3,7 @@ package lakehouse.ingestion.it.control
 import scala.concurrent.duration._
 import scala.util.Using
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{RelativePath, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{
@@ -317,6 +318,40 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     // What ended stays as it ended.
     run(first.start.id).status shouldBe RunStatus.Failed
     next.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a run learns how its row ended from the transaction that ends it, and only so") {
+    import LeasedRun.Learned
+    // As it asked: the row is ended so.
+    val orders = newSource()
+    val failed = open(orders).value
+    failed.learned shouldBe Learned.NoneMade
+    failed.finish(RunEnd.Failed(FailureClass.Permanent, "the table is not there")) shouldBe true
+    failed.learned shouldBe Learned.Ended(RunStatus.Failed)
+
+    // Refused, with nothing changed: a run does not end as succeeded past a planned batch.
+    val planning = open(orders).value
+    planning.plan(Json.obj("file" -> Json.fromString("a.csv")))
+    an[IllegalStateException] should be thrownBy planning.finish(RunEnd.Succeeded())
+    planning.learned shouldBe Learned.NotEnded
+    run(planning.start.id).status shouldBe RunStatus.Running
+    planning.finish(RunEnd.Failed(FailureClass.Internal, "a mistake")) shouldBe true
+    planning.learned shouldBe Learned.Ended(RunStatus.Failed)
+
+    // A zombie: its commit is refused for the lease, which ends nothing of its row; and what it
+    // then says of its end is refused, its row ended by the run that took its lease.
+    val returns = newSource()
+    val zombie = open(returns, timing = Short).value
+    zombie.close()
+    awaitExpiry(zombie.start.leaseKey)
+    val next = open(returns).value
+    zombie.commit(BatchId(zombie.start.txnAppId, BatchSeq.First), None, Nil) shouldBe false
+    zombie.learned shouldBe Learned.NotEnded
+    zombie.finish(RunEnd.Failed(FailureClass.Transient, "it lost its lease")) shouldBe false
+    zombie.learned shouldBe Learned.Ended(RunStatus.Abandoned)
+    run(zombie.start.id).status shouldBe RunStatus.Abandoned
+    next.finish(RunEnd.Succeeded()) shouldBe true
+    next.learned shouldBe Learned.Ended(RunStatus.Succeeded)
   }
 
   test("a run that ends while another takes its lease over waits for it, and does not deadlock") {

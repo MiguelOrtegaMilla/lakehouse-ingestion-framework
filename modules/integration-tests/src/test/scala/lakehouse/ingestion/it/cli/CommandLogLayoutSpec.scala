@@ -6,6 +6,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import lakehouse.ingestion.engine.RunEnded
 import lakehouse.ingestion.it.support.CommandProcess
 import lakehouse.ingestion.it.support.CommandProcess.LogLine
 import org.apache.logging.log4j.Level
@@ -33,7 +34,8 @@ import org.scalatest.matchers.should.Matchers
  * A line is a JSON object, on one line, whatever its message and its stack hold, with the
  * moment, the level, the logger, the thread, the message, the stack, and the run, the source,
  * the layer and the batch where its context has them, by the engine's names or by those of the
- * local properties of Spark's tasks; and nothing else of its context. What univocity parsed of a
+ * local properties of Spark's tasks; how its run ended, on the line that ends the log of a run
+ * (`RunEnded`); and nothing else of its context. What univocity parsed of a
  * value too long is taken out of its message and of its stack, as the pattern of the log did
  * before (P8.11), and a stack longer than what the layout writes by default is written whole.
  * What a process logs as it is deployed is in `RunCommandLogsSpec`, `SilverRunCommandLogsSpec`
@@ -110,6 +112,46 @@ final class CommandLogLayoutSpec extends AnyFunSuite with Matchers {
       fieldsOf(written) shouldBe Set("@timestamp", "log", "process", "message", "error") ++
         CommandProcess.ContextFields
     }
+  }
+
+  test(
+    "the line that ends a run says how it ended: event.outcome of ECS, the status of its row " +
+      "and the class of its failure, where its context has them"
+  ) {
+    val ofTheRun = Map("run_id" -> "r-1", "source_id" -> "sales.orders", "layer" -> "bronze")
+    val failed = ofTheRun ++ Map(
+      RunEnded.Outcome -> "failure",
+      RunEnded.Status -> "FAILED",
+      RunEnded.ErrorClass -> "permanent"
+    )
+    val (written, read) = line(event("the run r-1 ended: failure", None, failed))
+
+    val json = mapper.readTree(written)
+    json.at("/event/outcome").asText shouldBe "failure"
+    fieldsOf(json.get("event").toString) shouldBe Set("outcome")
+    (json.get("run_status").asText, json.get("error_class").asText) shouldBe ((
+      "FAILED",
+      "permanent"
+    ))
+    fieldsOf(written) shouldBe Set("@timestamp", "log", "process", "message", "error") ++
+      ofTheRun.keySet ++ Set("event", "run_status", "error_class")
+    read.context shouldBe ofTheRun
+    read.ended shouldBe Map(
+      "event.outcome" -> "failure",
+      "run_status" -> "FAILED",
+      "error_class" -> "permanent"
+    )
+
+    // A run that was skipped failed with nothing; one that does not know its row has none.
+    val skipped =
+      ofTheRun ++ Map(RunEnded.Outcome -> "unknown", RunEnded.Status -> "SKIPPED_LOCKED")
+    line(event("x", None, skipped))._2.ended shouldBe
+      Map("event.outcome" -> "unknown", "run_status" -> "SKIPPED_LOCKED")
+    val unknown = ofTheRun ++ Map(RunEnded.Outcome -> "unknown", RunEnded.ErrorClass -> "transient")
+    line(event("x", None, unknown))._2.ended shouldBe
+      Map("event.outcome" -> "unknown", "error_class" -> "transient")
+    // Any other line has none of them.
+    line(event("x", None, ofTheRun))._2.ended shouldBe Map.empty
   }
 
   test(
