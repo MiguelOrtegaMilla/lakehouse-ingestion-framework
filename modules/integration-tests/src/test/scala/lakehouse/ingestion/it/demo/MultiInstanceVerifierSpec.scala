@@ -690,6 +690,23 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     MultiInstanceVerifier.shown(skipped).keySet should not contain Shown.CompactedBesideAWriter(B)
   }
 
+  test("a compaction skipped for a compaction is no run of a writer skipped for it") {
+    // Two compactions of Silver, of the source of each writer, that asked for the lease of the
+    // table while c3 held it: skipped for a compaction, and neither of them a run of a writer.
+    val waited = Seq(Shop -> 111L, Web -> 112L).map { case (source, pid) =>
+      compaction(RunId.generate(), source, Layer.Silver, S, pid, 42, 42, None, false)
+        .copy(status = RunStatus.SkippedLocked, skippedFor = Some(c3))
+    }
+    val facts = clean.copy(runs = runs ++ waited)
+    // b3 alone, skipped for c2.
+    MultiInstanceVerifier.shown(facts)(Shown.SkippedForACompaction(S)) shouldBe 1
+    MultiInstanceVerifier.shown(facts) shouldBe MultiInstanceVerifier.shown(clean)
+    MultiInstanceVerifier.shownSoFar(
+      facts.tables.map(table => table.name -> table.writers).toMap,
+      facts.runs
+    ) shouldBe MultiInstanceVerifier.shown(clean)
+  }
+
   test("what a demo has shown so far is what the control plane says, with no log read") {
     def soFar(facts: Facts) = MultiInstanceVerifier.shownSoFar(
       facts.tables.map(table => table.name -> table.writers).toMap,

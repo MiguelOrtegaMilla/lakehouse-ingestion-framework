@@ -797,10 +797,10 @@ object MultiInstanceVerifier {
   ): Map[Shown, Int] = {
     val byId = runs.map(run => run.id -> run).toMap
     val counted = tables.flatMap { case (table, writers) =>
-      val writes = runs.filter { run =>
-        run.kind != RunKind.Compact && run.status != RunStatus.SkippedLocked &&
-        writers(Writer(run.source, run.layer))
-      }
+      // A compaction has the source and the layer of a writer, and is none.
+      def ofAWriter(run: Run) =
+        run.kind != RunKind.Compact && writers(Writer(run.source, run.layer))
+      val writes = runs.filter(run => ofAWriter(run) && run.status != RunStatus.SkippedLocked)
       val compactions = runs.filter(_.compaction.exists(_.table == table))
       val made = compactions.filter(committed(_, table))
       val together = for {
@@ -809,7 +809,7 @@ object MultiInstanceVerifier {
         if one.source != other.source && atOnce(one, other)
       } yield ()
       val skipped = runs.filter { run =>
-        run.status == RunStatus.SkippedLocked && writers(Writer(run.source, run.layer)) &&
+        ofAWriter(run) && run.status == RunStatus.SkippedLocked &&
         run.skippedFor.flatMap(byId.get).exists(compactions.contains)
       }
       Seq(
