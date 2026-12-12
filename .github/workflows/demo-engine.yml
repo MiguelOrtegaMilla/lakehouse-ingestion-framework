@@ -50,9 +50,12 @@ on:
 permissions:
   contents: read
 
+# A push to the pull request cancels the demo of the push before it: the head of the pull request
+# is what is merged, and has its demo whole. A run on demand or of the week is never cancelled by
+# another: each is evidence of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   demo:
