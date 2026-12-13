@@ -68,4 +68,19 @@ private[logstore] object CommitCounts {
         }
     }
   }
+
+  /**
+   * The count named `metric` less the one named `less`, where the first line of a commit says
+   * both: what an overwrite of the rows of a source wrote, which counts as rows that it wrote
+   * those of other sources that it copies (`DeltaCommitMetricsContractSpec`). Unsaid where the
+   * line says neither, as Delta says neither of such an overwrite that adds no file; where it
+   * says one of them alone, it is no count that is read.
+   */
+  def difference(firstLine: Option[String], metric: String, less: String): Either[NoCount, Long] =
+    (of(firstLine, metric), of(firstLine, less)) match {
+      case (Right(all), Right(other)) => Right(all - other)
+      case (Left(unsaid: Unsaid), Left(_: Unsaid)) => Left(unsaid)
+      case (Left(none), _) => Left(Unread(none.why))
+      case (_, Left(none)) => Left(Unread(none.why))
+    }
 }

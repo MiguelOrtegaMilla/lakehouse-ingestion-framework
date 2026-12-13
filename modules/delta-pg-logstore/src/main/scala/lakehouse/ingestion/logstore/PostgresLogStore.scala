@@ -200,9 +200,10 @@ object PostgresLogStore {
   }
 
   /**
-   * Holds a commit to the count that its writer expects of it, by its first line; but a count of
-   * the rows in the files that the commit adds, which the line does not say, by its other lines:
-   * the commit is then held as one that says 0, where none of them adds a file (ADR-0032 §2).
+   * Holds a commit to the count that its writer expects of it, by its first line, or to one
+   * count less another; but a count of the rows in the files that the commit adds, which the line
+   * does not say, by its other lines: the commit is then held as one that says 0, where none of
+   * them adds a file (ADR-0032 §2).
    *
    * @return the refusal of the commit where a line of it adds a file, for a count that its first
    *   line does not say and that is held as 0; none, for a commit that its first line holds
@@ -218,13 +219,11 @@ object PostgresLogStore {
     val count = expected.count
     def holds(said: Long): Boolean = if (expected.atLeast) said >= count else said == count
     def refused(said: Either[String, Long]) =
-      new CountNotExpectedException(
-        log.table,
-        version,
-        s"${expected.metric} ${if (expected.atLeast) "at least " else ""}$count",
-        said
-      )
-    CommitCounts.of(firstLine, expected.metric) match {
+      new CountNotExpectedException(log.table, version, expected.withCount(count), said)
+    val said = expected.lessOf.fold(CommitCounts.of(firstLine, expected.metric)) { less =>
+      CommitCounts.difference(firstLine, expected.metric, less)
+    }
+    said match {
       case Right(said) if holds(said) => None
       case Right(said) => throw refused(Right(said))
       case Left(unsaid: CommitCounts.Unsaid) if expected.inFilesAdded && holds(0L) =>

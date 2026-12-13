@@ -64,7 +64,8 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * none (`CountNotExpectedException`); a version that it loses to another writer does not spend
  * the expectation, and the next is held to it too. A count of the rows in the files that the
  * commit adds may be left unsaid by a commit that adds none, which is then held as one that says
- * 0 (`Expected.inTheFilesAdded`). A commit of the table after the one written
+ * 0 (`Expected.inTheFilesAdded`); and a count may be expected less another that the commit says
+ * (`Expected.less`). A commit of the table after the one written
  * is held to nothing, as it names no base. A block that expects a count may name a base inside
  * it, or the other way round: each holds the first commit of its table.
  *
@@ -175,17 +176,38 @@ object CommitContext {
    *   it writes is whole by then, and not before (ADR-0032 §3)
    * @param inFilesAdded whether the count is of the rows in the files that the commit adds, as
    *   the writer says (`inTheFilesAdded`)
+   * @param lessOf the count that the count named `metric` is taken less of, if any (`less`)
    */
   final class Expected private (
       val metric: String,
       number: () => Long,
       val atLeast: Boolean,
-      val inFilesAdded: Boolean = false
+      val inFilesAdded: Boolean = false,
+      val lessOf: Option[String] = None
   ) {
     require(CommitCounts.isName(metric), s"no count of a commit is named $metric")
+    lessOf.foreach { other =>
+      require(CommitCounts.isName(other), s"no count of a commit is named $other")
+      require(other != metric, s"a count is not taken less of itself: $metric")
+    }
 
     /** The number, as it is when it is asked for. */
     def count: Long = number()
+
+    /**
+     * The same, of the count named `metric` less the one named `other`, which the commit is to
+     * say both of: an overwrite of the rows of a source counts as rows that it wrote those of
+     * other sources that it copies, and says them apart, as `numCopiedRows`
+     * (`DeltaCommitMetricsContractSpec`). One that says neither is a commit that says no count;
+     * one that says one alone is refused.
+     */
+    def less(other: String): Expected =
+      new Expected(metric, number, atLeast, inFilesAdded, Some(other))
+
+    /** What is expected, with `count` as its number: as a refusal says it. */
+    def withCount(count: Long): String =
+      s"$metric${lessOf.fold("")(other => s" less $other")} " +
+        s"${if (atLeast) "at least " else ""}$count"
 
     /**
      * The same, of a count of the rows in the files that the commit adds, which Delta does not
@@ -197,9 +219,10 @@ object CommitContext {
      * line. A count of the rows that a `MERGE` was given is no such count: a `MERGE` that adds
      * no file may have been given rows.
      */
-    def inTheFilesAdded: Expected = new Expected(metric, number, atLeast, inFilesAdded = true)
+    def inTheFilesAdded: Expected =
+      new Expected(metric, number, atLeast, inFilesAdded = true, lessOf)
 
-    override def toString: String = s"$metric ${if (atLeast) "at least " else ""}$count"
+    override def toString: String = withCount(count)
   }
 
   object Expected {

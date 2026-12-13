@@ -48,9 +48,29 @@ final class CommitCountsSpec extends AnyFunSuite with Matchers {
     CommitCounts.of(Some(Info), "numCopiedRows") shouldBe Left(Unsaid("numCopiedRows"))
   }
 
+  test("a count less another is read where the commitInfo says both, and unsaid where neither") {
+    val copied =
+      """{"commitInfo":{"operationMetrics":{"numCopiedRows":"1","numOutputRows":"3"}}}"""
+    CommitCounts.difference(Some(copied), "numOutputRows", "numCopiedRows") shouldBe Right(2L)
+    // Neither: as Delta says of an overwrite of the rows of a source that adds no file.
+    CommitCounts.difference(Some(Info), "numCopiedRows", "numDeletedRows") shouldBe
+      Left(Unsaid("numCopiedRows"))
+    // One alone is no count that is read, whichever it is.
+    CommitCounts.difference(Some(Info), "numOutputRows", "numCopiedRows") shouldBe
+      Left(Unread("its commitInfo says no count numCopiedRows"))
+    CommitCounts.difference(Some(Info), "numCopiedRows", "numOutputRows") shouldBe
+      Left(Unread("its commitInfo says no count numCopiedRows"))
+    CommitCounts.difference(None, "numOutputRows", "numCopiedRows") shouldBe
+      Left(Unread("the commit has no line"))
+  }
+
   test("a name that no count has is no expectation") {
     an[IllegalArgumentException] should be thrownBy CommitCounts.of(Some(Info), "num.*")
     an[IllegalArgumentException] should be thrownBy
       CommitContext.Expected.exactly("num Rows", 1L)
+    an[IllegalArgumentException] should be thrownBy
+      CommitContext.Expected.exactly("numOutputRows", 1L).less("num Rows")
+    an[IllegalArgumentException] should be thrownBy
+      CommitContext.Expected.exactly("numOutputRows", 1L).less("numOutputRows")
   }
 }

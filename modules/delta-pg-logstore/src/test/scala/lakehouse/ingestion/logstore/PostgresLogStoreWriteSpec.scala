@@ -589,6 +589,54 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(1) shouldBe None
   }
 
+  test("a count less another is what the commit says of the first less what it says of the other") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    def ofItsSource(rows: Long) = Expected.exactly(Written, rows).inTheFilesAdded.less(Copied)
+    // Two rows of the source, and one of another that the overwrite wrote again.
+    val withACopy = copying(1, written = 3, copied = 1)
+
+    val refused = the[CountNotExpectedException] thrownBy
+      run.expecting(lake.location, ofItsSource(3L))(lake.commit(1)(withACopy))
+    (refused.expected, refused.said) shouldBe ((s"$Written less $Copied 3", Right(2L)))
+    refused.getMessage should include(s"expected the count $Written less $Copied 3, and it says 2")
+
+    run.expecting(lake.location, ofItsSource(2L))(lake.commit(1)(withACopy))
+    lake.committed(1) shouldBe withACopy
+    // No row of the source: the rows copied alone, in a file that the commit adds.
+    run.expecting(lake.location, ofItsSource(0L))(
+      lake.commit(2)(copying(2, written = 1, copied = 1))
+    )
+    lake.committed(2) shouldBe copying(2, written = 1, copied = 1)
+    // Neither count, and no file: none.
+    val removing = unsaid(s"""{"remove":{"path":"part-1.parquet","dataChange":true}}""")
+    run.expecting(lake.location, ofItsSource(0L))(lake.commit(3)(removing))
+    lake.committed(3) shouldBe removing
+    // Neither, and a file: refused after its lines.
+    the[CountNotExpectedException]
+      .thrownBy(
+        run.expecting(lake.location, ofItsSource(0L))(
+          lake.commit(4)(unsaid(LakeFixture.append(4).head))
+        )
+      )
+      .said shouldBe Left(s"its commitInfo says no count $Written, and a line of it adds a file")
+  }
+
+  test("a count less another that the commit says one of alone is refused by its first line") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val expected = Expected.exactly(Written, 2L).inTheFilesAdded.less(Copied)
+    val callsBefore = lake.store.calls.size
+
+    // An overwrite of every row says no copies; nor does an append.
+    val refused = the[CountNotExpectedException] thrownBy
+      run.expecting(lake.location, expected)(lake.commit(1)(counted(1, 2)))
+
+    refused.said shouldBe Left(s"its commitInfo says no count $Copied")
+    lake.store.calls.size shouldBe callsBefore
+    lake.entry(1) shouldBe None
+  }
+
   test(
     "a count is of its table, held by its first commit in the block, and not by a lost version"
   ) {
@@ -1091,6 +1139,21 @@ object PostgresLogStoreWriteSpec {
   private val Given = "numSourceRows"
 
   /** A commit of an append whose commitInfo says how many rows it wrote, as Delta says it. */
+  private val Copied = "numCopiedRows"
+
+  /**
+   * A commit of an overwrite of the rows of a source that wrote again rows of another source,
+   * from a file with one of its own: its rows, with those copied, and those copied apart.
+   */
+  private def copying(version: Long, written: Long, copied: Long): Seq[String] =
+    LakeFixture
+      .append(version)
+      .prepended(
+        s"""{"commitInfo":{"timestamp":1763200000000,"operation":"WRITE",""" +
+          s""""operationMetrics":{"numFiles":"1","numCopiedRows":"$copied",""" +
+          s""""numOutputRows":"$written","numOutputBytes":"512"}}}"""
+      )
+
   /** What the rows of a source in the files that a write adds are expected to be: none. */
   private val NoneInFilesAdded = Expected.exactly(Written, 0L).inTheFilesAdded
 
