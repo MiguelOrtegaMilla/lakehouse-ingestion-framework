@@ -5,7 +5,13 @@ import java.sql.{DriverManager, SQLException}
 import scala.util.Using
 
 import lakehouse.ingestion.cli.Main
-import lakehouse.ingestion.core.config.{DatabaseConnection, PostgresUrl, SecretResolver, Tls}
+import lakehouse.ingestion.core.config.{
+  DatabaseConnection,
+  PostgresUrl,
+  Profile,
+  SecretResolver,
+  Tls
+}
 import lakehouse.ingestion.engine.control.{
   ControlDatabase,
   ControlSchema,
@@ -67,7 +73,9 @@ final class TlsOnlyPostgresSpec
     }
 
   private def logStore(connection: DatabaseConnection): PostgresCoordinationStore = {
-    val settings = CoordinationSettings.from(LogStoreSettings.hadoop(connection).get _).value
+    val settings = CoordinationSettings
+      .from(LogStoreSettings.hadoop(connection, Profile.LogStore.Default.claimIdle).get _)
+      .value
     new PostgresCoordinationStore(settings, environment(pg).get)
   }
 

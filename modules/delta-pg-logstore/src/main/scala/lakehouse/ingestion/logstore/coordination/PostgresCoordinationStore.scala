@@ -78,9 +78,24 @@ object CoordinationSchemaException {
  * change of that registration that is in flight, and fails if the change commits: no statement
  * here locks a registration, and the role of the commit path could not.
  *
- * '''Fail closed.''' Every SQL error becomes an `IOException`. Waiting is bounded three times
- * over: for a connection, for a lock or a slow statement (by the server), and for a server or
- * a network that stops answering (by the socket).
+ * '''A claim that is a transaction bounds how long its process may keep it waiting.''' Between
+ * two of its statements its session is idle in the transaction, holding what it locked and
+ * inserted: the epochs of its keys, which every announcement of them waits for, and its version,
+ * which every other claim of it waits for. No statement bounds that, and a process that stops
+ * there (`SIGSTOP`, a JVM that the machine suspends, a network cut with no reset) would keep
+ * them for as long as its session lasts. So the transaction says, as its first statement and
+ * for itself alone, how long the server lets it be idle (`claimIdleTimeout`): past that the
+ * server ends the session, and the transaction is rolled back. Nothing of the claim is left: a
+ * claim is its INSERT, and the INSERT is undone with the rest. The process that comes back
+ * finds its connection gone and the claim failed, and makes it again, with its epochs asked
+ * again (`RetryPolicy`). It is bound by `SET LOCAL` and not for the session: a connection of
+ * the pool goes back to it unbounded, and the transactions of maintenance, which are of this
+ * class too, have no such bound.
+ *
+ * '''Fail closed.''' Every SQL error becomes an `IOException`. Waiting is bounded four times
+ * over: for a connection, for a lock or a slow statement (by the server), for a server or a
+ * network that stops answering (by the socket), and for a process that stops in the middle of a
+ * claim (by the server).
  *
  * '''Nothing is opened until the first operation.''' Delta creates LogStores freely, and in
  * tasks that never touch a `_delta_log` (ADR-0004 §3.9). The first operation opens the pool,
@@ -155,6 +170,10 @@ final class PostgresCoordinationStore(
       // there; one that got to the row first is waited for, and what it announced is what the
       // lock reads.
       val attempt = transactionUnless[Attempt](action) { connection =>
+        // First, for this transaction alone: the server ends it if its process stops in it.
+        query(connection, BoundIdleClaim)(
+          _.setString(1, settings.claimIdleTimeout.toMillis.toString)
+        )(_ => ()): Unit
         // Every epoch that the claim is held to, in the order of the keys. The first that is
         // not in force ends the claim: no row after it is locked for a claim that takes nothing.
         val outOfTurn = (claim.epoch.toSeq ++ claim.alsoHeldTo)
@@ -491,6 +510,11 @@ object PostgresCoordinationStore {
     """SELECT min(v) FROM generate_series(?::bigint, ?::bigint) AS between_them(v)
       |LEFT JOIN delta_coordination.commit_entry e ON e.table_uri = ? AND e.version = v
       |WHERE e.changes_metadata IS DISTINCT FROM false""".stripMargin
+
+  // `SET LOCAL`, with the value as a parameter: it lasts until the transaction ends, however it
+  // ends. In milliseconds.
+  private val BoundIdleClaim =
+    "SELECT set_config('idle_in_transaction_session_timeout', ?, true)"
 
   // Shared: claims of one key do not wait for each other, and an announcement, which updates
   // the row, waits for every one of them and is waited for by the ones that come after it.

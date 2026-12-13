@@ -24,6 +24,12 @@ final class LogStoreNumbersAgreementSpec extends AnyFunSuite with Matchers {
     Timeouts.Default.statement shouldBe CoordinationSettings.DefaultStatementTimeout
   }
 
+  test(
+    "how long a claim may wait for its process, where a profile does not say, is the LogStore's"
+  ) {
+    Profile.LogStore.Default.claimIdle shouldBe CoordinationSettings.DefaultClaimIdleTimeout
+  }
+
   test("the shortest connect timeout of a profile is the shortest the LogStore takes") {
     val file = "conf/app/test.yaml"
     def profile(connect: String): String =

@@ -161,6 +161,10 @@ jobs:
       # 1,020 seconds of suites, and the eighth some 870, which with what a part costs besides
       # is some 1,140 seconds of step at the most, so that the warning of a part over its budget
       # says something when it comes.
+      #
+      # The seventh, the lightest in the builds of P11.10 c (776 seconds of job), takes the run
+      # that is frozen for real inside the claim of its commit (P11.10 c): some 95 seconds on a
+      # machine of two cores, three processes one after the other.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -231,6 +235,7 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
+        lakehouse.ingestion.it.ingestion.FrozenClaimSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec

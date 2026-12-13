@@ -488,13 +488,14 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     Seq(
       "spark.hadoop.lakehouse.logstore.jdbc.url",
       "spark.hadoop.lakehouse.logstore.jdbc.passwordRef",
+      "spark.hadoop.lakehouse.logstore.timeout.claimIdleMs",
       "spark.hadoop.lakehouse.logstore.fault.afterInsert.delayMs"
     ).foreach { key =>
       withClue(key)(
         settings(key) shouldBe Seq(
-          s"$File: spark.settings.$key is set by the engine, from databases.coordination: how " +
-            "the LogStore reaches its database is said there, and its fault hooks are for " +
-            "tests alone (ADR-0004)"
+          s"$File: spark.settings.$key is set by the engine, from databases.coordination and " +
+            "logstore: how the LogStore reaches its database, and how long a claim may wait, " +
+            "are said there, and its fault hooks are for tests alone (ADR-0004)"
         )
       )
     }
@@ -613,6 +614,28 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     }
     errorsOf(compacting("{ attempts: 5 }")).head should
       startWith(s"$File: compaction.attempts is not a field that is known here")
+  }
+
+  test("how long a claim of the LogStore may wait for its process is five minutes unless said") {
+    def logStore(section: String): String = Valid + s"logstore: $section\n"
+    def of(text: String): Profile.LogStore = Profile.load(File, text).value.value.logStore
+
+    // Provisional, a judgment that E2 is to set where the database is reached over a network.
+    Profile.LogStore.Default shouldBe Profile.LogStore(claimIdle = 5.minutes)
+    of(Valid) shouldBe Profile.LogStore.Default
+    of(logStore("{}")) shouldBe Profile.LogStore.Default
+    of(logStore("{ claim_idle: 30s }")) shouldBe Profile.LogStore(30.seconds)
+    of(logStore("{ claim_idle: 1s }")) shouldBe Profile.LogStore(1.second)
+    of(logStore("{ claim_idle: 1d }")) shouldBe Profile.LogStore(1.day)
+
+    errorsOf(logStore("{ claim_idle: 500ms }")).head shouldBe
+      s"$File: logstore.claim_idle is 500ms, and the shortest it may be is 1s"
+    errorsOf(logStore("{ claim_idle: 2d }")).head shouldBe
+      s"$File: logstore.claim_idle is 2d, and the longest it may be is 1d"
+    errorsOf(logStore("{ claim_idle: 300 }")).head shouldBe
+      s"$File: logstore.claim_idle has no unit: write it as 500ms, 30s, 10m, 2h or 7d"
+    errorsOf(logStore("{ idle: 30s }")).head should
+      startWith(s"$File: logstore.idle is not a field that is known here")
   }
 
   test("a profile whose databases cannot be reached is validated all the same, and at once") {

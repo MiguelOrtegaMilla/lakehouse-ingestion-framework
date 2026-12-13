@@ -109,6 +109,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
       |silver: { staging: { from_rows: 250000 } }
       |compaction: { attempts_without_lease: 5, lease_wait: 10m, lease_hold: 30m }
+      |logstore: { claim_idle: 1m }
       |""".stripMargin
 
   private val FullJdbcSource =
@@ -207,6 +208,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
     profileFields should contain("databases.control.tls.root_certificate")
     profileFields should contain("masks.hmac_key.secretRef")
     profileFields should contain("silver.staging.from_rows")
+    profileFields should contain("logstore.claim_idle")
     sourceFields should contain allOf (
       "owner",
       "load.max_batch_range",

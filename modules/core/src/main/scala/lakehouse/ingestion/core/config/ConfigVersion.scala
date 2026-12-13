@@ -126,6 +126,11 @@ object ConfigVersion {
           "lease_wait" -> duration(compaction.leaseWait),
           "lease_hold" -> duration(compaction.leaseHold)
         )
+    ),
+    // The same: said only where it is not the default. It says how the coordination database
+    // bounds a claim, and nothing of what is written.
+    "logstore" -> some(Option(profile.logStore).filter(_ != Profile.LogStore.Default))(logStore =>
+      Json.obj("claim_idle" -> duration(logStore.claimIdle))
     )
   )
 
