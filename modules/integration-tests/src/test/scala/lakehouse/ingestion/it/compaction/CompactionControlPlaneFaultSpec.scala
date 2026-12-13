@@ -9,13 +9,18 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{ControlDatabase, Leases, Runs}
 import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, RunEnded, RunJobs}
-import lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec.{Kind, Left}
+import lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec.{leftAt, leftInside, Kind, Left}
 import lakehouse.ingestion.it.ingestion.ProxiedIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs.Logged
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CapturedLogs, CoordinationSchema, HeldTasks}
+import lakehouse.ingestion.it.support.{CapturedLogs, CoordinationSchema, Died, HeldTasks}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.WriterEpochs
+import lakehouse.ingestion.logstore.{
+  FaultPoint => LogPoint,
+  HookedLogStore,
+  SimulatedCrash,
+  WriterEpochs
+}
 import org.apache.logging.log4j.Level
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -24,7 +29,9 @@ import org.scalatest.matchers.should.Matchers
 /**
  * A compaction whose control plane does not answer (P11.10 d). The review of P11.10 c found
  * that no suite of the compaction failed its control plane, so that what a compaction does when
- * it cannot tell it anything had no test.
+ * it cannot tell it anything had no test; and that a compaction that dies in the JVM of a test
+ * under the leases of its writers gives them up on its way out, which a process that dies does
+ * not, so that the matrix of faults has none that dies there as a process does.
  *
  * The control plane is cut for real: the compaction reaches it through a proxy, which the test
  * cuts (`ProxiedIngestionSuite`); the suite, and every run that a test makes besides the
@@ -37,6 +44,14 @@ import org.scalatest.matchers.should.Matchers
  * that ends it well was committed; and that it gives up the leases of its writers, or that of
  * its table. Each ends as its class says, and what it could not give up runs out, for the next
  * run to take over and say what it did.
+ *
+ * '''A compaction that dies under the leases of its writers''', cut off from its control plane
+ * the moment it dies, gives up nothing, as a process that is killed: the lease of its table and
+ * that of its source run out, a run of the source takes its lease over and ends the compaction
+ * as abandoned, and the next compaction of the table says what it committed. The matrix of
+ * faults (`CompactionFaultMatrixSpec`) has the same deaths with the control plane whole, where
+ * the leases of the writers are given up, as they are for a fatal error of the JVM; and
+ * `KilledCompactionSpec` has them in processes of their own, two of them in every build.
  */
 final class CompactionControlPlaneFaultSpec
     extends AnyFunSuite
@@ -465,5 +480,66 @@ final class CompactionControlPlaneFaultSpec
     val next = compacted(cell.compact())
     next.compaction.value.commit.value.filesRemoved shouldBe cell.files.toLong
     settled(cell, Seq("1", "2", "3"))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A compaction that dies under the leases of its writers
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * What a compaction of a cell that died under the leases of its writers, cut off from its
+   * control plane, leaves: its run running, the lease of its table held, and the lease of its
+   * source held too, which it could not give up; and what comes after it.
+   */
+  private def diedUnderTheLeases(cell: Cell, logged: Seq[Logged], left: Left): Unit = {
+    val dead = holderOf(cell.table).value
+    runOf(dead).status shouldBe RunStatus.Running
+    holderOfSilver(cell.source) shouldBe Some(dead)
+    warnedOf(logged, s"the run $dead could not give up the leases of ${silverKey(cell.source)}")
+    filesOf(cell.table) shouldBe (if (left == Left.Committed) 1 else cell.files)
+
+    recovers(cell, dead, left, withItsSource = true)
+  }
+
+  // At a point of its own, with the leases of its writers held, and once it has committed.
+  Seq(CompactionPoint.WithTheLeasesOfItsWriters, CompactionPoint.AfterItsCommit).foreach { point =>
+    val left = leftAt(point)
+    test(
+      s"a compaction that dies at $point as it is cut off from its control plane gives up " +
+        s"nothing, as a process that is killed, and ${left.said}"
+    ) {
+      val cell = new Cell(Kind.UnderLeases)
+
+      val (_, logged) =
+        CapturedLogs.under(CompactionsLog, Level.WARN)(throughTheProxy() { control =>
+          val dies = compactingAt(point) { _ =>
+            cut()
+            throw new Died
+          }
+          intercept[Died](cell.compact(control, dies))
+        })
+
+      diedUnderTheLeases(cell, logged, left)
+    }
+  }
+
+  // Inside its commit, with its commit durable and not published.
+  test(
+    s"a compaction that dies at ${LogPoint.AfterInsert} of its commit as it is cut off from its " +
+      s"control plane gives up nothing, and ${leftInside(LogPoint.AfterInsert).said}"
+  ) {
+    val cell = new Cell(Kind.UnderLeases)
+    val point = LogPoint.AfterInsert
+
+    val (_, logged) = CapturedLogs.under(CompactionsLog, Level.WARN)(throughTheProxy() { control =>
+      HookedLogStore.runAt(point, times = 1)(inTheLogOf(cell.table.uri)) { _ =>
+        cut()
+        throw new SimulatedCrash(point)
+      }
+      try intercept[SimulatedCrash](cell.compact(control)).point shouldBe point
+      finally HookedLogStore.disarm()
+    })
+
+    diedUnderTheLeases(cell, logged, leftInside(point))
   }
 }
