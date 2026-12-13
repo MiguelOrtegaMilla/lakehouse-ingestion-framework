@@ -96,6 +96,42 @@ final class CompactionFoundSpec extends AnyFunSuite with Matchers with Compactio
   }
 
   test(
+    "a compaction of a table says nothing of one of another table that ended halfway, which " +
+      "the next compaction of that table says"
+  ) {
+    // Found by the mutants of P11.10 d: a compaction asks the control plane for those of its
+    // own table alone, and no test held it to it.
+    val ours = threeFilesInBronze()
+    val theirs = threeFilesInBronze()
+    val before = versionAt(bronze(theirs))
+
+    // A compaction of their table dies once its commit is published, having looked at it; the
+    // next takes its lease over and ends it as abandoned, and dies before it looks for it.
+    val dead =
+      diesAtItsCommit(LogPoint.AfterPublish, bronze(theirs))(compact(theirs, Layer.Bronze))
+    diesBeforeItLooks(theirs, Layer.Bronze, bronze(theirs))
+    runOf(dead).status shouldBe RunStatus.Abandoned
+    foundOf(dead) shouldBe None
+
+    // A compaction of our table compacts it, and says nothing of that one.
+    val done = compacted(compact(ours, Layer.Bronze))
+    done.compaction.value.commit.value.filesRemoved shouldBe 3L
+    foundOf(dead) shouldBe None
+    foundOfThoseOf(bronze(ours)) shouldBe 0
+
+    // The next compaction of their table says it.
+    val next = compacted(compact(theirs, Layer.Bronze))
+    foundOf(dead).value shouldBe Found(
+      next.run.toString,
+      Some(Compaction(whole = true, underLeases = false, None) -> ((before + 1, 3L, 1L)))
+    )
+    rowsOf(ours).map(_._1) shouldBe Seq("1", "2", "3")
+    rowsOf(theirs).map(_._1) shouldBe Seq("1", "2", "3")
+    assertLedger(ours)
+    assertLedger(theirs)
+  }
+
+  test(
     "a compaction whose commit the log no longer keeps is said to be not known, and not to " +
       "have committed nothing"
   ) {
