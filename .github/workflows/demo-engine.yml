@@ -17,10 +17,11 @@
 # everything that the pull request changes, and not against each push: while it has the demo, the
 # demo runs on every push to it.
 #
-# Its verdict is the first line of its report, which is the summary of the job: correct;
-# incorrect, which fails the job; or inconclusive, nothing wrong but not all shown in its time,
-# which leaves the job green with a warning. The report, a line for each process and for each
-# run, what each process wrote and the commits of both tables are kept as an artifact.
+# Its verdict is the third line of its report, under its title, and the report is the summary
+# of the job: correct; incorrect, which fails the job; or inconclusive, nothing wrong but not all
+# shown in its time, which leaves the job green with a warning. The report, a line for each
+# process and for each run, what each process wrote and the commits of both tables are kept as
+# an artifact.
 #
 # Three processes of the engine with 512 MB of heap each, the test JVM and PostgreSQL: some 4 GB.
 #

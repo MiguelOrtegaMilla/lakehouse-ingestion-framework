@@ -6,8 +6,9 @@
 # it is held to its verifier, the ledger of each source and what the generator says.
 #
 # Each run keeps its report, what each process wrote, a line for each process and for each run,
-# and the commits of both tables in target/demo/<run>/. Its verdict is the first line of the
-# report: correct, incorrect, or inconclusive (nothing wrong, but not all shown in its time).
+# and the commits of both tables in target/demo/<run>/. Its verdict is the third line of the
+# report, under its title: correct, incorrect, or inconclusive (nothing wrong, but not all
+# shown in its time).
 #
 # Needs Docker (PostgreSQL with Testcontainers) and about 4 GB of free memory: the test JVM and
 # three processes of the engine at one time, 512 MB of heap each. DEMO_MINUTES sets its time (30)
