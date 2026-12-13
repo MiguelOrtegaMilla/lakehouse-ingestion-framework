@@ -121,16 +121,6 @@ final class CompactionControlPlaneFaultSpec
   private def silverLease(of: Source): Leases.Lease =
     database.run(Leases.find(_, silverKey(of))).value
 
-  /** The mark that a compaction waits with on the lease of `key` runs out, as one not renewed. */
-  private def markRunsOut(key: LeaseKey): Unit = asSuperuser { c =>
-    update(
-      c,
-      "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
-        "WHERE lease_key = ? AND waiting_run_id IS NOT NULL",
-      key.value
-    ) shouldBe 1: Unit
-  }
-
   /** The compaction warned of `what`, among the lines that it logged. */
   private def warnedOf(logged: Seq[Logged], what: String): Unit =
     withClue(s"what the compaction warned of: ${logged.map(_.message).mkString(" | ")}: ") {
