@@ -42,6 +42,8 @@ The LogStore knows a name and a number, and nothing of the engine: a library tha
 
 *As built (P11.10 c, 2026-12-13):* a count of the rows in the files that a commit adds may be left unsaid by a commit that adds none, which is then held as one that says 0. That is decided once its lines are written, before its version is taken. And a count may be expected less another count of the commit (below, in the As built of P11.10 c).
 
+*As built (P11.10 f, 2026-12-13):* a count is expected exactly, or asked for at the commit. The count expected at least is gone, with the one write that had it (below, in the As built of P11.10 f).
+
 ### 3. What each class of batch is held to
 
 | Class | Before the write | At the commit |
@@ -53,6 +55,8 @@ The LogStore knows a name and a number, and nothing of the engine: a library tha
 | Reconciliation, operator, a snapshot of no rows | — | — |
 
 *As built (P11.10 c, 2026-12-13):* the overwrite of a rebuild of a source of a table of several is held to `numOutputRows` less `numCopiedRows` = changes, exactly: the rows of other sources that it copies are not of it. A rebuild with no change adds no file, and says neither (below, in the As built of P11.10 c).
+
+*As built (P11.10 f, 2026-12-13):* the `MERGE` of a range with snapshots of a full load is held to `numSourceRows` = changes + the rows that it marks, exactly. The rows that it marks are counted before it (below, in the As built of P11.10 f).
 
 **The count of a read of a database** is the engine's own: an accumulator of Spark over the rows that the read gives the write, as they come of the source, in the stage of the write. The write of such a read is one stage, its scan and its writer together, with nothing between them that a stage before could be run again for; Spark applies the updates of an accumulator of a task that failed to none, and those of an action once for each of its parts, whatever ran twice; and the driver has them all when the job of the write ends, before Delta commits. The expectation of such a write is a number asked for at the commit, not before it: the context holds a function, and the LogStore asks it as it reads the commit. The probe of a first row is a job of its own (P6.5), and is not counted.
 
@@ -124,3 +128,22 @@ Found with it: a rebuild of a source into a table of several that is not partiti
     - a rebuild whose every row Silver sets apart;
     - the rebuild of a source after a reset, in a table not partitioned by the source that the compaction of the engine made into one file of both sources.
   - `PostgresLogStoreWriteSpec`, `CommitLinesSpec` and `CommitCountsSpec`: the guard alone.
+
+## As built (P11.10 f, 2026-12-13): the marks of a range of a full load are counted
+
+Found by the closing documentation of P11, as the row of §3 was written for discovery §22. The `MERGE` of a range with snapshots of a full load is given its changes, and the rows that the last snapshot does not have, which it marks (ADR-0028 §8). The `MERGE` reads those rows from the table itself. Its commit was held to at least the changes, since the rows that it marks were not counted. So a row lost of what the `MERGE` was given was taken, as long as no fewer than the changes were left. A seam of tests that drops the mark of a key had the batch committed, the key left there in Silver, and no error.
+
+- **What a range marks is counted before its write**, by the definition by which the `MERGE` reads it (`SilverWriter.marking`, over `againstTheSnapshot`): the rows of the source there, against the keys of the snapshots and those of the changes.
+  - It is one read of the table, of the columns of the key alone.
+  - The run already read the table so, to warn of a snapshot that marks more than half of the rows of the source. The count is of that same read, which now reads the keys of the changes besides. No read of the table is added.
+- **The commit is held to `numSourceRows` = changes + marks, exactly.**
+  - The `MERGE` still reads the rows that it marks in its transaction, as ADR-0028 §8 has it: a write to them meanwhile fails it.
+  - Between the count and the `MERGE`, no other writer writes the rows of the source, under its lease (ADR-0019). Were the two to differ, the commit is refused, and the next run writes the batch again. Such a false refusal is an alarm, as §3 says of the count of a read of a database.
+- **The count expected at least is gone** (`CommitContext.Expected.atLeast`): it had no other use.
+- **Not chosen, for now** (decided 2026-12-13): to keep the marks once, where the changes of their batch are kept, on the disks of the run or in the staging (ADR-0029), and to give that copy to the `MERGE`.
+  - It reads the table once for the marks, where a staged batch reads it twice today, once at each read of the `MERGE`. It is a candidate of E3, to be measured before and after (discovery §20).
+  - It reads the marks before the transaction of the `MERGE`, and in a staged batch maybe in another run. A row deleted meanwhile, as by a `DELETE` by hand for the erasure of P12, would be inserted again by its mark. So a mark is first to update alone, and never insert.
+- **Tests.**
+  - `SilverCountsHeldSpec`: a range of a full load whose `MERGE` loses a mark. Red before this, with the batch committed and its key not marked; refused now, and written whole by the next run.
+  - `PostgresLogStoreDeltaSpec` holds a `MERGE` to an exact count.
+  - The sources of a full load of the specs of Silver are in one place (`FullLoadSources`).

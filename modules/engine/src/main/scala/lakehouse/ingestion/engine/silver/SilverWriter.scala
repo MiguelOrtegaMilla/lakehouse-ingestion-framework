@@ -17,7 +17,7 @@ import lakehouse.ingestion.engine.delta.{
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.functions.{coalesce, col, lit, when}
+import org.apache.spark.sql.functions.{coalesce, col, count, lit, when}
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 
@@ -234,6 +234,8 @@ final class SilverWriter(
    * read from the table by what the merge is given: the merge reads them, in its transaction and
    * from the partition of its source alone, and a write to that partition fails it
    * (`DeltaMergeContractSpec`). No clause of the merge is for the rows that it was not given.
+   * They are counted before it by the same definition (`SilverWriter.marking`), and its commit is
+   * held to them and to the changes, exactly (ADR-0032 §3).
    *
    * @param changes as for `rebuild`: one change for each key of the source, and no two of one
    * @param keys the columns of the key of the source, as Silver names them: with the source,
@@ -291,7 +293,8 @@ final class SilverWriter(
    * neither among `changes` nor among those that the last snapshot has: each marked as the batch
    * marks a row, as of the first snapshot after the last that had its key, with its values and no
    * order of the source, which a full load has none of. A key that no snapshot of the batch has
-   * is deleted as of the first of them. They are read when the merge reads what it is given.
+   * is deleted as of the first of them. They are read when the merge reads what it is given, by
+   * the definition by which they were counted before it (`SilverWriter.marking`).
    */
   private def marked(
       table: TableLocation,
@@ -300,34 +303,27 @@ final class SilverWriter(
       missing: SilverWriter.Missing,
       changes: DataFrame
   ): DataFrame = {
-    val ofTheKeys = keys.map(quoted)
-    val changed = changes.select(ofTheKeys.map(col): _*)
-    val ofTheSource = changes.sparkSession.read
-      .format("delta")
-      .load(table.uri)
-      .where(
-        col(EngineColumns.SourceId) === lit(batch.source.value) && !col(EngineColumns.IsDeleted)
-      )
-    val seen = missing.seen
+    val there = SilverWriter.againstTheSnapshot(
+      changes.sparkSession,
+      table,
+      batch.source,
+      keys,
+      missing.seen,
+      Some(changes)
+    )
     val marks = Map(
       EngineColumns.SourceOrder -> lit(null).cast(TimestampType),
       EngineColumns.BronzeVersion ->
-        coalesce(seen(quoted(SilverChanges.Seen.GoneAt)), lit(missing.first)),
+        coalesce(col(quoted(SilverChanges.Seen.GoneAt)), lit(missing.first)),
       EngineColumns.IsDeleted -> lit(true),
       EngineColumns.DeletedAt -> lit(Timestamp.from(batch.writtenAt)),
       EngineColumns.RunId -> lit(batch.run.toString),
       EngineColumns.BatchSeq -> lit(batch.id.seq.value)
     )
-    ofTheSource
-      .join(
-        changed,
-        ofTheKeys.map(key => ofTheSource(key) === changed(key)).reduce(_ && _),
-        "left_anti"
-      )
-      .join(seen, ofTheKeys.map(key => ofTheSource(key) === seen(key)).reduce(_ && _), "left")
-      .where(!coalesce(seen(quoted(SilverChanges.Seen.InTheLast)), lit(false)))
-      .select(ofTheSource.columns.toSeq.map { name =>
-        marks.getOrElse(name, ofTheSource(quoted(name))).as(name)
+    there
+      .where(SilverWriter.Marked)
+      .select(SilverWriter.ofTheTable(there).map { name =>
+        marks.getOrElse(name, col(quoted(name))).as(name)
       }: _*)
   }
 
@@ -524,6 +520,104 @@ object SilverWriter {
    * @param first the version of the first of them: as of which a key that none has is deleted
    */
   final case class Missing(seen: DataFrame, first: Long)
+
+  /**
+   * What the rows that a table has of a source as there are to a batch with snapshots of a full
+   * load (`marking`).
+   *
+   * @param there how many rows the table has of the source that are not marked
+   * @param gone how many of them the last snapshot does not have
+   * @param marked how many of those the merge of a range marks: those whose key is not among its
+   *   changes either
+   */
+  final case class Marking(there: Long, gone: Long, marked: Long)
+
+  /** Whether the key of a row is among the changes of a batch (`againstTheSnapshot`). */
+  private val Changed = "__changed"
+
+  /** What a merge marks, of the rows of `againstTheSnapshot`. */
+  private val Marked: Column =
+    !col(quoted(SilverChanges.Seen.InTheLast)) && !col(quoted(Changed))
+
+  /** The columns of the table, of the rows of `againstTheSnapshot`. */
+  private def ofTheTable(rows: DataFrame): Seq[String] =
+    rows.columns.toSeq.filterNot(
+      Set(SilverChanges.Seen.InTheLast, SilverChanges.Seen.GoneAt, Changed)
+    )
+
+  /**
+   * '''What a batch with snapshots of a full load finds of the rows that a table has of its
+   * source as there''', before it is written, in one read of the table, of the columns of the key
+   * alone. What a range marks is counted by the definition by which its merge reads them
+   * (`merge`): its commit is held to its changes and to them, exactly (ADR-0032 §3), and a row
+   * lost of either is refused, where a count of the changes alone, taken as the least, would let
+   * it by.
+   *
+   * @param seen the keys of the snapshots, with what the last says of each (`Missing.seen`)
+   * @param changes the changes of a range, whose keys are not marked; none, for a rebuild, which
+   *   marks by the snapshots alone, and of which `marked` is the rows that are `gone`
+   */
+  def marking(
+      spark: SparkSession,
+      table: TableLocation,
+      source: SourceId,
+      keys: Seq[String],
+      seen: DataFrame,
+      changes: Option[DataFrame]
+  ): Marking = {
+    val counted = againstTheSnapshot(spark, table, source, keys, seen, changes)
+      .agg(
+        count(lit(1)).as("there"),
+        count(when(!col(quoted(SilverChanges.Seen.InTheLast)), lit(1))).as("gone"),
+        count(when(Marked, lit(1))).as("marked")
+      )
+      .head()
+    Marking(
+      counted.getAs[Long]("there"),
+      counted.getAs[Long]("gone"),
+      counted.getAs[Long]("marked")
+    )
+  }
+
+  /**
+   * The rows that `table` has of `source` and that are not marked, each with what the last
+   * snapshot of a full load says of its key (`SilverChanges.Seen`: whether it has it, and as of
+   * which version it is gone where it does not), and with whether its key is among `changes`.
+   * Those whose key is in neither are what the merge of a range marks (`merge`), and what is
+   * counted of them before it (`marking`): one definition for both.
+   */
+  private def againstTheSnapshot(
+      spark: SparkSession,
+      table: TableLocation,
+      source: SourceId,
+      keys: Seq[String],
+      seen: DataFrame,
+      changes: Option[DataFrame]
+  ): DataFrame = {
+    val ofTheKeys = keys.map(quoted)
+    val there = spark.read
+      .format("delta")
+      .load(table.uri)
+      .where(col(EngineColumns.SourceId) === lit(source.value) && !col(EngineColumns.IsDeleted))
+    val withSeen = there
+      .join(seen, ofTheKeys.map(key => there(key) === seen(key)).reduce(_ && _), "left")
+      .select(
+        there.columns.toSeq.map(name => there(quoted(name))) ++ Seq(
+          coalesce(seen(quoted(SilverChanges.Seen.InTheLast)), lit(false))
+            .as(SilverChanges.Seen.InTheLast),
+          seen(quoted(SilverChanges.Seen.GoneAt)).as(SilverChanges.Seen.GoneAt)
+        ): _*
+      )
+    changes.fold(withSeen.withColumn(Changed, lit(false))) { rows =>
+      val changed = rows.select(ofTheKeys.map(col) :+ lit(true).as(Changed): _*)
+      withSeen
+        .join(changed, ofTheKeys.map(key => withSeen(key) === changed(key)).reduce(_ && _), "left")
+        .select(
+          withSeen.columns.toSeq.map(name => withSeen(quoted(name))) :+
+            coalesce(changed(quoted(Changed)), lit(false)).as(Changed): _*
+        )
+    }
+  }
 
   /** The columns of a row that is marked, as a rebuild that keeps its mark reads them. */
   private object Kept {

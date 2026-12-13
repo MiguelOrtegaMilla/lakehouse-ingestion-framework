@@ -269,9 +269,9 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
         .execute(): Unit
 
     an[Exception] should be thrownBy
-      run.expecting(path, Expected.atLeast("numSourceRows", 8L))(merge())
+      run.expecting(path, Expected.exactly("numSourceRows", 8L))(merge())
     versionOf(path) shouldBe 0L
-    run.expecting(path, Expected.atLeast("numSourceRows", 7L))(merge())
+    run.expecting(path, Expected.exactly("numSourceRows", 7L))(merge())
     versionOf(path) shouldBe 1L
     countOf(path) shouldBe 12L
 

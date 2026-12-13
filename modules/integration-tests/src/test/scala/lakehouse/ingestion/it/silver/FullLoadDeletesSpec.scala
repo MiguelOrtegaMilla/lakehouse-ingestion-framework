@@ -14,7 +14,6 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverCursor, SilverPlan, SilverSequence}
-import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.{CapturedLogs, JobsRun}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
@@ -44,90 +43,7 @@ import org.scalatest.matchers.should.Matchers
  * for a batch, by its read. A run that finishes a batch whose rows another run staged says which
  * run did, once.
  */
-final class FullLoadDeletesSpec
-    extends AnyFunSuite
-    with Matchers
-    with JdbcIngestionSuite
-    with SilverRunsSuite {
-
-  /** A table of the source, with its rows. */
-  private def table(name: String, rows: (Int, String)*): Unit =
-    asOwner { c =>
-      execute(c, s"CREATE TABLE $name (id int PRIMARY KEY, name text, removed boolean)")
-      rows.foreach { case (id, value) =>
-        execute(c, s"INSERT INTO $name (id, name) VALUES ($id, '$value')")
-      }
-    }
-
-  /**
-   * A source that loads a table of `sales` whole at every batch, with a table of Silver that is
-   * partitioned by source.
-   *
-   * @param more what else the file says, whole lines
-   */
-  private def whole(
-      name: String,
-      bronzeTable: Option[String] = None,
-      silverTable: Option[String] = None,
-      more: String = ""
-  ): Source = {
-    val id = newSourceId().value
-    val path = id.replace('.', '/')
-    Source
-      .load(
-        s"$id.yaml",
-        s"""id: $id
-           |connector:
-           |  type: jdbc
-           |  connection:
-           |    url: "${pg.jdbcUrl("sales")}"
-           |    user: sales_ro
-           |    password: { secretRef: "env:SALES_RO_PASSWORD" }
-           |    tls: { mode: disable }
-           |  table: public.$name
-           |load: { mode: full }
-           |keys: [id]
-           |$more
-           |targets:
-           |  bronze: { table: ${bronzeTable.getOrElse(s"bronze/$path")} }
-           |  silver: { table: ${silverTable.getOrElse(
-            s"silver/$path"
-          )}, partition_by: [_source_id] }
-           |""".stripMargin
-      )
-      .value
-      .value
-  }
-
-  /** One snapshot of the source into Bronze, and the version of its commit. */
-  private def snapshot(of: Source): Long =
-    ingested(launch(of, reading())).outputs
-      .find(_.table == of.targets.bronze.table)
-      .value
-      .version
-      .value
-
-  private def sql(statement: String): Unit = asOwner(execute(_, statement))
-
-  /** The rows of Silver of a source: the key, the name, the version of Bronze, and if deleted. */
-  private def silverOf(of: Source): Seq[(Int, String, Long, Boolean)] = {
-    val rows = spark.read
-      .format("delta")
-      .load(silver(of).uri)
-      .where(col(EngineColumns.SourceId) === of.id.value)
-    // A row that is marked has the moment of its mark, and no other row has one.
-    rows
-      .where(
-        col(EngineColumns.IsDeleted) =!= col(EngineColumns.DeletedAt).isNotNull
-      )
-      .count() shouldBe 0
-    rows
-      .select("id", "name", EngineColumns.BronzeVersion, EngineColumns.IsDeleted)
-      .collect()
-      .toSeq
-      .map(row => (row.getInt(0), row.getString(1), row.getLong(2), row.getBoolean(3)))
-      .sorted
-  }
+final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadSources {
 
   private def deletedAt(of: Source, id: Int): Timestamp =
     spark.read
