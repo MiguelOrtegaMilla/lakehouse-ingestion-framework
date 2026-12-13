@@ -190,9 +190,11 @@ SELECT split_part(k.lease_key, '/', 1) AS source_id,
 --  - plan_kind: what it reads (ADR-0028 §2): the table of Bronze whole ('rebuild'), the
 --    versions after the last batch ('range'), or the keys of the source ('reconcile');
 --  - rebuild_why: of a rebuild, why it did not read the versions after the last batch, as its
---    plan says it ('files_gone', 'log_cleaned', 'type_changed'). None, for a rebuild that has
---    no batch to go on from: the first of a source, and the first after a reset. Where the
---    batch before it was given up, that one says why, in its row.
+--    plan says it, by one of the codes of SilverPlan.Unreadable: 'named_column',
+--    'change_data_off', 'change_data_not_on', 'type_changed', 'log_cleaned', 'beyond_retention'
+--    or 'files_gone'. None, for a rebuild that has no batch to go on from: the first of a
+--    source, and the first after a reset. Where the batch before it was given up, that one says
+--    why, in its row.
 CREATE OR REPLACE VIEW observability.batches AS
 SELECT b.source_id,
        b.layer,
