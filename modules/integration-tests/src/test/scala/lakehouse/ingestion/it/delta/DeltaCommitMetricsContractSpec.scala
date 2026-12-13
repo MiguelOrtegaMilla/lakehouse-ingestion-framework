@@ -23,9 +23,11 @@ import org.scalatest.matchers.should.Matchers
  *
  * These are characterisation tests: they test Delta, and no code of the engine is in them. The
  * writes are those of the engine: an append of a batch under its transaction, as Bronze and a
- * quarantine append, an overwrite of the rows of a source (`replaceWhere`), and a `MERGE` under
- * the transaction of its session, as Silver writes. An upgrade that changes one of these facts
- * fails here, with the name of the assumption that it breaks (ADR-0014, upgrade procedure).
+ * quarantine append, an overwrite of the rows of a source (`replaceWhere`), as Silver rebuilds a
+ * source of a table of several, an overwrite of every row, as it rebuilds the table of one, and
+ * a `MERGE` under the transaction of its session, as Silver writes a range; each of them with
+ * rows and with none. An upgrade that changes one of these facts fails here, with the name of
+ * the assumption that it breaks (ADR-0014, upgrade procedure).
  *
  * The store under Delta is its own for `file://` with a journal (`RecordingLogStore`), which
  * keeps the lines that Delta gave it for each commit.
@@ -223,6 +225,113 @@ final class DeltaCommitMetricsContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A write of no row, and the rows of another source that an overwrite copies
+  // ---------------------------------------------------------------------------------------------
+
+  test("an append and an overwrite of every row, of no row, say that they wrote none") {
+    val cases = for {
+      way <- Seq[Way](Way.Append, Way.Whole)
+      partitioned <- Seq(false, true)
+      there <- Seq(false, true)
+    } yield (way, partitioned, there)
+    cases.zipWithIndex.foreach { case ((way, partitioned, there), at) =>
+      val path = tablePath(s"no-row-$at")
+      if (there) written(path, Way.Append, partitioned, imagesOf(spark, (Returns, 1, "r")))
+      val commit = written(path, way, partitioned, imagesOf(spark), Some(Silver -> 1L))
+      withClue(
+        s"$way, ${partitioning(partitioned)}, ${if (there) "to a table there" else "making it"}: "
+      ) {
+        countsIn(commit.lines.head)("numOutputRows") shouldBe Seq("0")
+        actionsIn(commit, "add") shouldBe 0
+        actionsIn(commit, "txn") shouldBe 1
+      }
+    }
+  }
+
+  test("an overwrite of the rows of a source, of no row, says no count of rows, and adds no file") {
+    // Making the table; to a table with rows of another source alone; and to one with rows of
+    // the source too, whose files it takes away.
+    val cases = for {
+      partitioned <- Seq(false, true)
+      there <- Seq(
+        Seq.empty[Image],
+        Seq((Returns, 1, "r")),
+        Seq((Returns, 1, "r"), (Orders, 1, "a"))
+      )
+    } yield (partitioned, there)
+    cases.zipWithIndex.foreach { case ((partitioned, there), at) =>
+      val path = tablePath(s"no-row-of-orders-$at")
+      // Each row in a file of its own, as the batches of two sources leave them.
+      there.foreach(row => written(path, Way.Append, partitioned, imagesOf(spark, row)))
+      val commit = written(path, Way.OfOrders, partitioned, imagesOf(spark), Some(Silver -> 1L))
+      withClue(s"${partitioning(partitioned)}, over ${there.size} rows: ") {
+        val counts = countsIn(commit.lines.head)
+        counts.keySet should contain noneOf ("numOutputRows", "numCopiedRows", "numDeletedRows")
+        counts("numFiles") shouldBe Seq("0")
+        actionsIn(commit, "add") shouldBe 0
+        actionsIn(commit, "remove") shouldBe there.count(_._1 == Orders)
+        actionsIn(commit, "txn") shouldBe 1
+      }
+    }
+  }
+
+  test("a MERGE given no row says that it was given none") {
+    val path = tablePath("merge-no-row")
+    append(spark, path, Some(Bronze -> 1L), (Returns, 1, "r"), (Orders, 1, "a"))
+    merge(sessionOf(Silver -> 1L), path)
+
+    lastCounts(path)("numSourceRows") shouldBe Seq("0")
+    lastCounts(path)("numOutputRows") shouldBe Seq("0")
+    actionsIn(commitsWritten(path).last, "add") shouldBe 0
+  }
+
+  test(
+    "an overwrite of the rows of a source counts as rows that it wrote those of another that it copies"
+  ) {
+    // A table compacted whole, as one that is not partitioned by the source is (`compact`): one
+    // file with the rows of both sources. The overwrite writes again the rows of the other
+    // source in it.
+    def compacted(name: String, partitioned: Boolean): String = {
+      val path = tablePath(name)
+      written(path, Way.Append, partitioned, imagesOf(spark, (Returns, 1, "r")))
+      written(path, Way.Append, partitioned, imagesOf(spark, (Orders, 1, "a"), (Orders, 2, "b")))
+      DeltaTable.forPath(spark, path).optimize().executeCompaction(): Unit
+      // One file, or one for each source.
+      spark.read.format("delta").load(path).inputFiles should have size (if (partitioned) 2 else 1)
+      path
+    }
+    val given = imagesOf(spark, (Orders, 1, "a1"), (Orders, 3, "c"))
+
+    val mixed = written(compacted("copies", false), Way.OfOrders, false, given, Some(Silver -> 1L))
+    val counts = countsIn(mixed.lines.head)
+    counts("numOutputRows") shouldBe Seq("3")
+    counts("numCopiedRows") shouldBe Seq("1")
+    counts("numDeletedRows") shouldBe Seq("2")
+
+    // Of no row: the rows copied alone, and a file that has them.
+    val none = written(
+      compacted("copies-no-row", false),
+      Way.OfOrders,
+      false,
+      imagesOf(spark),
+      Some(Silver -> 1L)
+    )
+    countsIn(none.lines.head)("numOutputRows") shouldBe Seq("1")
+    countsIn(none.lines.head)("numCopiedRows") shouldBe Seq("1")
+    actionsIn(none, "add") shouldBe 1
+
+    // Partitioned by the source, a file of the source has no row of another, and none is copied.
+    val apart = written(compacted("no-copies", true), Way.OfOrders, true, given, Some(Silver -> 1L))
+    countsIn(apart.lines.head)("numOutputRows") shouldBe Seq("2")
+    countsIn(apart.lines.head)("numCopiedRows") shouldBe Seq("0")
+
+    // Making the table.
+    val made = written(tablePath("copies-made"), Way.OfOrders, false, given, Some(Silver -> 1L))
+    countsIn(made.lines.head)("numOutputRows") shouldBe Seq("2")
+    countsIn(made.lines.head).get("numCopiedRows") shouldBe Some(Seq("0"))
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -239,6 +348,32 @@ final class DeltaCommitMetricsContractSpec
         writer.option("txnAppId", app).option("txnVersion", version)
       }
       .save(path)
+  }
+
+  /**
+   * A write of rows as the engine makes it, under a transaction where it names one, partitioned
+   * by the source or not: the last commit of the table that the store wrote, which is its own.
+   */
+  private def written(
+      path: String,
+      way: Way,
+      partitioned: Boolean,
+      rows: DataFrame,
+      transaction: Option[(String, Long)] = None
+  ): Write = {
+    val writer = rows.write.format("delta")
+    val parted = if (partitioned) writer.partitionBy(Source) else writer
+    val told = way match {
+      case Way.Append => parted.mode("append")
+      case Way.OfOrders => parted.mode("overwrite").option("replaceWhere", s"$Source = '$Orders'")
+      case Way.Whole => parted.mode("overwrite").option("partitionOverwriteMode", "static")
+    }
+    transaction
+      .fold(told) { case (app, version) =>
+        told.option("txnAppId", app).option("txnVersion", version)
+      }
+      .save(path)
+    commitsWritten(path).last
   }
 
   /** The rows of orders in place of those that the table has, as Silver rebuilds a source. */
@@ -325,6 +460,34 @@ object DeltaCommitMetricsContractSpec {
   private val Silver = "shop.orders/silver"
 
   private type Image = (String, Int, String)
+
+  /** How a write of the engine puts its rows in its table. */
+  sealed private trait Way
+
+  private object Way {
+
+    /** After the rows of the table, as Bronze and a quarantine write. */
+    case object Append extends Way {
+      override def toString: String = "an append"
+    }
+
+    /** In place of the rows of orders, as Silver rebuilds a source of a table of several. */
+    case object OfOrders extends Way {
+      override def toString: String = "an overwrite of the rows of orders"
+    }
+
+    /** In place of every row, as Silver rebuilds the table of one source. */
+    case object Whole extends Way {
+      override def toString: String = "an overwrite of every row"
+    }
+  }
+
+  private def partitioning(partitioned: Boolean): String =
+    if (partitioned) s"partitioned by $Source" else "not partitioned"
+
+  /** How many lines of a commit are of an action. */
+  private def actionsIn(write: Write, action: String): Int =
+    write.lines.count(_.startsWith(s"{\"$action\":"))
 
   /** The rows of an append whose count is measured. */
   private val CostRows = 2000000L
