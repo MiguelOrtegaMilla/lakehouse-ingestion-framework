@@ -49,9 +49,10 @@ ALTER TABLE control.ingestion_run
 --  - under_leases: whether its last attempt held the lease of every sequence that writes what
 --    it compacted (ADR-0033): it held them, whatever became of the attempt after;
 --  - waited_for_leases: said, and true, of one whose last attempt asked for those leases and did
---    not come to hold them all: its wait ran out, it was asked to stop while it waited, or it
---    lost one of them meanwhile. It compacted nothing under them, and says no commit. Apart
---    from under_leases, which it is not (P11.10 c);
+--    not come to hold them all: its wait ran out, it was asked to stop while it waited, it lost
+--    one of them meanwhile, or the announcement of the epoch of a writer was refused. It
+--    compacted nothing under them, and says no commit. Apart from under_leases, which it is not
+--    (P11.10 c);
 --  - commit: what its commit says, where it made one: the version of the table that it made,
 --    and the files and the bytes that it took away and added. None where there was nothing to
 --    put together, or it failed.
