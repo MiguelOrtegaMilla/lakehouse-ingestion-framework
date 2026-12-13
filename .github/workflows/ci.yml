@@ -176,9 +176,9 @@ jobs:
       # step at its longest in those builds, some 985.
       #
       # The fifth, at 884 seconds of step at its longest in them, takes the compaction whose
-      # control plane does not answer (P11.10 d): some 210 seconds on a machine of two cores,
-      # most of them the waits of runs that give up within their budget, or whose lease runs
-      # out.
+      # control plane does not answer, and the one that dies under the leases of its writers
+      # cut off from it (P11.10 d): some 230 seconds on a machine of two cores, most of them
+      # the waits of runs that give up within their budget, or whose lease runs out.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
