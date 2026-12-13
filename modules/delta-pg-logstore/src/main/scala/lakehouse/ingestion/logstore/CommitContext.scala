@@ -62,7 +62,9 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * or at least, or a number asked for as the commit is made. The first commit of that table that
  * the block writes is held to it, and is refused where its first line says another count, or
  * none (`CountNotExpectedException`); a version that it loses to another writer does not spend
- * the expectation, and the next is held to it too. A commit of the table after the one written
+ * the expectation, and the next is held to it too. A count of the rows in the files that the
+ * commit adds may be left unsaid by a commit that adds none, which is then held as one that says
+ * 0 (`Expected.inTheFilesAdded`). A commit of the table after the one written
  * is held to nothing, as it names no base. A block that expects a count may name a base inside
  * it, or the other way round: each holds the first commit of its table.
  *
@@ -171,12 +173,31 @@ object CommitContext {
    *
    * @param number the number, asked for as the commit is made: a count that the writer makes as
    *   it writes is whole by then, and not before (ADR-0032 §3)
+   * @param inFilesAdded whether the count is of the rows in the files that the commit adds, as
+   *   the writer says (`inTheFilesAdded`)
    */
-  final class Expected private (val metric: String, number: () => Long, val atLeast: Boolean) {
+  final class Expected private (
+      val metric: String,
+      number: () => Long,
+      val atLeast: Boolean,
+      val inFilesAdded: Boolean = false
+  ) {
     require(CommitCounts.isName(metric), s"no count of a commit is named $metric")
 
     /** The number, as it is when it is asked for. */
     def count: Long = number()
+
+    /**
+     * The same, of a count of the rows in the files that the commit adds, which Delta does not
+     * say of every commit that adds none: an overwrite of the rows of a source that writes none
+     * says no count of them (`DeltaCommitMetricsContractSpec`). A commit that does not say it
+     * is held to it as one that says 0, where no line of it adds a file; one with a line that
+     * does is refused, as a commit that says no count is. That is decided once the lines of the
+     * commit have all gone by, before its version is taken, and every other commit by its first
+     * line. A count of the rows that a `MERGE` was given is no such count: a `MERGE` that adds
+     * no file may have been given rows.
+     */
+    def inTheFilesAdded: Expected = new Expected(metric, number, atLeast, inFilesAdded = true)
 
     override def toString: String = s"$metric ${if (atLeast) "at least " else ""}$count"
   }

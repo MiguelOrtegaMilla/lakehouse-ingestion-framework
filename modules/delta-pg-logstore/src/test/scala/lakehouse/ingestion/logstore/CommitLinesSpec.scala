@@ -90,5 +90,19 @@ final class CommitLinesSpec extends AnyFunSuite with Matchers {
     val marking = new Marking(Iterator(line("add"), line("metaData")))
     marking.next() shouldBe line("add")
     an[IllegalStateException] should be thrownBy marking.changesMetadata
+    an[IllegalStateException] should be thrownBy marking.addsAFile
+  }
+
+  test("a commit adds a file of data by an add line, and by no other") {
+    def adds(lines: String*): Boolean = {
+      val marking = new Marking(lines.iterator)
+      marking.toList shouldBe lines
+      marking.addsAFile
+    }
+    adds(line("commitInfo"), line("txn"), line("remove"), line("add")) shouldBe true
+    adds(line("commitInfo"), line("txn"), line("remove")) shouldBe false
+    // The file of the change data of a commit, and a name that only starts as that of the action.
+    adds(line("commitInfo"), line("cdc"), line("addFile")) shouldBe false
+    adds() shouldBe false
   }
 }

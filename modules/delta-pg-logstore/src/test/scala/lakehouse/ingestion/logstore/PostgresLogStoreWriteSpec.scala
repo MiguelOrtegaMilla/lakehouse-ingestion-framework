@@ -514,6 +514,81 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.committed(1) shouldBe noCount
   }
 
+  test("a count of the rows in the files that a commit adds, unsaid, is 0 where it adds none") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    // An overwrite of the rows of a source that writes none: its transaction, and the file of
+    // the source that it takes away; and one with the file of its change data too, which is no
+    // file of data.
+    val removing = unsaid(s"""{"remove":{"path":"part-0.parquet","dataChange":true}}""")
+    val withChangeData = unsaid(s"""{"cdc":{"path":"_change_data/c.parquet","dataChange":false}}""")
+
+    run.expecting(lake.location, NoneInFilesAdded)(lake.commit(1)(removing))
+    run.expecting(lake.location, NoneInFilesAdded)(lake.commit(2)(withChangeData))
+
+    lake.committed(1) shouldBe removing
+    lake.committed(2) shouldBe withChangeData
+    lake.entry(2).value.runId shouldBe Some(run.runId)
+  }
+
+  test("a count unsaid by a commit with a line that adds a file is refused, and leaves nothing") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val adding = unsaid(LakeFixture.append(1).head)
+    val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
+
+    val refused = the[CountNotExpectedException] thrownBy
+      run.expecting(lake.location, NoneInFilesAdded)(lake.commit(1)(adding))
+
+    (refused.version, refused.expected) shouldBe ((1L, s"$Written 0"))
+    refused.said shouldBe Left(
+      s"its commitInfo says no count $Written, and a line of it adds a file"
+    )
+    refused should not be a[FileAlreadyExistsException]
+    // Decided once its lines were written, before its version was taken: its temporary file is
+    // gone, and nothing was claimed.
+    lake.store.calls.count(_ == Take) shouldBe takesBefore
+    lake.temps shouldBe tempsBefore
+    Files.exists(lake.commitFile(1)) shouldBe false
+    lake.entry(1) shouldBe None
+    // The same commit, with its count, is written.
+    run.expecting(lake.location, NoneInFilesAdded)(lake.commit(1)(counted(1, 0)))
+    lake.committed(1) shouldBe counted(1, 0)
+  }
+
+  test("a count unsaid is refused by the first line where rows are expected, or no file is said") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val removing = unsaid(s"""{"remove":{"path":"part-0.parquet","dataChange":true}}""")
+
+    Seq(
+      // Rows that the run counted, and that no file of the commit has.
+      Expected.exactly(Written, 1L).inTheFilesAdded -> s"$Written 1",
+      // A count that the writer does not say is of the files added: the rows that a MERGE was
+      // given are not.
+      Expected.exactly(Written, 0L) -> s"$Written 0",
+      Expected.exactly(Given, 0L) -> s"$Given 0"
+    ).foreach { case (expected, said) =>
+      withClue(said) {
+        val callsBefore = lake.store.calls.size
+        val refused = the[CountNotExpectedException] thrownBy
+          run.expecting(lake.location, expected)(lake.commit(1)(removing))
+        refused.expected shouldBe said
+        refused.said shouldBe Left(s"its commitInfo says no count ${expected.metric}")
+        lake.store.calls.size shouldBe callsBefore
+      }
+    }
+    // A first line that is no commitInfo is no count, of the files added or not.
+    the[CountNotExpectedException]
+      .thrownBy(
+        run.expecting(lake.location, NoneInFilesAdded)(
+          lake.commit(1)(Seq("""{"txn":{"appId":"a","version":1}}"""))
+        )
+      )
+      .said shouldBe Left("the first line of the commit is not its commitInfo")
+    lake.entry(1) shouldBe None
+  }
+
   test(
     "a count is of its table, held by its first commit in the block, and not by a lost version"
   ) {
@@ -1016,6 +1091,22 @@ object PostgresLogStoreWriteSpec {
   private val Given = "numSourceRows"
 
   /** A commit of an append whose commitInfo says how many rows it wrote, as Delta says it. */
+  /** What the rows of a source in the files that a write adds are expected to be: none. */
+  private val NoneInFilesAdded = Expected.exactly(Written, 0L).inTheFilesAdded
+
+  /**
+   * A commit whose commitInfo says no count of the rows that it wrote, as that of an overwrite of
+   * the rows of a source that writes none (`DeltaCommitMetricsContractSpec`), with its
+   * transaction and a line more.
+   */
+  private def unsaid(line: String): Seq[String] =
+    Seq(
+      """{"commitInfo":{"timestamp":1763200000000,"operation":"WRITE",""" +
+        """"operationMetrics":{"numFiles":"0","numOutputBytes":"0"}}}""",
+      """{"txn":{"appId":"shop.orders/silver","version":1}}""",
+      line
+    )
+
   private def counted(version: Long, rows: Long, metric: String = Written): Seq[String] =
     LakeFixture
       .append(version)

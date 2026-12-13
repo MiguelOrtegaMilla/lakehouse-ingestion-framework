@@ -833,7 +833,7 @@ final class BatchWrite(
   ): Option[Throwable] = {
     val shaped = shapedOfTheAttempt.copy(rows = held.given(shapedOfTheAttempt.rows))
     try {
-      inContext(table, base, held.expected) {
+      inContext(table, base, held.expected.map(way.counted)) {
         way match {
           case writer: Way.ByWriter =>
             val rows = writer match {
@@ -1058,7 +1058,14 @@ object BatchWrite {
   private val SaidByCommits = Profile.EngineSpark.CommitUserMetadata
 
   /** How the rows of a write come to be in its table. */
-  sealed private trait Way
+  sealed private trait Way {
+
+    /**
+     * What the commit of the rows is held to (ADR-0032), as this way has Delta count them: what
+     * the writer expects, unless the way says otherwise.
+     */
+    def counted(expected: CommitContext.Expected): CommitContext.Expected = expected
+  }
 
   private object Way {
 
@@ -1091,6 +1098,11 @@ object BatchWrite {
           .mode("overwrite")
           .partitionBy(partitionBy: _*)
           .option("replaceWhere", s"${EngineColumns.SourceId} = '${source.value}'")
+
+      // Its commit says no count of the rows that it wrote where it adds no file, as one of no
+      // row (`DeltaCommitMetricsContractSpec`): it wrote none.
+      override def counted(expected: CommitContext.Expected): CommitContext.Expected =
+        expected.inTheFilesAdded
     }
 
     /** In place of all that the table has, with the schema of the rows. */

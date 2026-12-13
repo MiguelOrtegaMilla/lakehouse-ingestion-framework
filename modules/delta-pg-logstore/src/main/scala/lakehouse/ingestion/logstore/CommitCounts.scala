@@ -17,7 +17,10 @@ import java.util.regex.Pattern
  * '''A line that is not as the contract says is no count''': a first line that is not a
  * `commitInfo`, a count that it does not say, or says twice. A writer that expects a count of
  * such a commit has it refused (fail closed): a Delta that writes them otherwise has commits
- * refused that need not be, and never lets one through that should not.
+ * refused that need not be, and never lets one through that should not. A count that the
+ * `commitInfo` does not say is told apart from the rest (`Unsaid`): Delta says no count of the
+ * rows that a write adds where it adds no file, and a writer may hold such a commit as one that
+ * says 0 (`CommitContext.Expected.inTheFilesAdded`).
  */
 private[logstore] object CommitCounts {
 
@@ -29,24 +32,39 @@ private[logstore] object CommitCounts {
   /** Whether a name is one that a count could have, which is all that a writer may expect. */
   def isName(metric: String): Boolean = Name.matches(metric)
 
+  /** Why the first line of a commit says no count of a name that can be read. */
+  sealed trait NoCount {
+    def why: String
+  }
+
+  /** The line is the `commitInfo` of the commit, and does not name the count. */
+  final case class Unsaid(metric: String) extends NoCount {
+    override def why: String = s"its commitInfo says no count $metric"
+  }
+
+  /** The line is no `commitInfo`, or says the count in a way that is not read. */
+  final case class Unread(why: String) extends NoCount
+
   /**
    * The count named `metric` in the first line of a commit, where the line is its `commitInfo`
    * and says the count once; why it is no count, where it is not.
    */
-  def of(firstLine: Option[String], metric: String): Either[String, Long] = {
+  def of(firstLine: Option[String], metric: String): Either[NoCount, Long] = {
     require(isName(metric), s"no count of a commit is named $metric")
     firstLine match {
-      case None => Left("the commit has no line")
+      case None => Left(Unread("the commit has no line"))
       case Some(line) if !line.startsWith(CommitInfo) =>
-        Left("the first line of the commit is not its commitInfo")
+        Left(Unread("the first line of the commit is not its commitInfo"))
       case Some(line) =>
         val said = Pattern.compile("(?<!\\\\)\"" + metric + "\":\"(\\d+)\"").matcher(line)
         val values = Iterator.continually(said.find()).takeWhile(identity).map(_ => said.group(1))
         values.toList match {
-          case Nil => Left(s"its commitInfo says no count $metric")
+          case Nil => Left(Unsaid(metric))
           case one :: Nil =>
-            one.toLongOption.toRight(s"its commitInfo says a count $metric that is no number")
-          case _ => Left(s"its commitInfo says the count $metric more than once")
+            one.toLongOption.toRight(
+              Unread(s"its commitInfo says a count $metric that is no number")
+            )
+          case _ => Left(Unread(s"its commitInfo says the count $metric more than once"))
         }
     }
   }
