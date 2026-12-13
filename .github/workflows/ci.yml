@@ -165,7 +165,7 @@ jobs:
       # The seventh, the lightest in the builds of P11.10 c (776 seconds of job), takes the run
       # that is frozen for real inside the claim of its commit (P11.10 c): some 95 seconds on a
       # machine of two cores, three processes one after the other. And the rebuild of a source
-      # in a table of Silver of several (P11.10 c), some 50 seconds there, which the eighth
+      # in a table of Silver of several (P11.10 c), some 110 seconds there, which the eighth
       # would take besides the facts of a write of no row.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec

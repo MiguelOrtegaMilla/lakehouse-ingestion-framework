@@ -1100,9 +1100,11 @@ object BatchWrite {
           .option("replaceWhere", s"${EngineColumns.SourceId} = '${source.value}'")
 
       // Its commit says no count of the rows that it wrote where it adds no file, as one of no
-      // row (`DeltaCommitMetricsContractSpec`): it wrote none.
+      // row: it wrote none. And it counts as rows that it wrote those of other sources that it
+      // copies, from a file with one of its own, which it says apart
+      // (`DeltaCommitMetricsContractSpec`): they are not of the batch.
       override def counted(expected: CommitContext.Expected): CommitContext.Expected =
-        expected.inTheFilesAdded
+        expected.inTheFilesAdded.less(DeltaTableTransactions.RowsCopied)
     }
 
     /** In place of all that the table has, with the schema of the rows. */

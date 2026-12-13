@@ -427,6 +427,13 @@ object DeltaTableTransactions {
   val RowsWritten = "numOutputRows"
 
   /**
+   * The metric of an overwrite of the rows of a source that counts the rows of other sources
+   * that it wrote again as they were, which its `numOutputRows` counts with its own: those of a
+   * file with one of its rows (`DeltaCommitMetricsContractSpec`).
+   */
+  val RowsCopied = "numCopiedRows"
+
+  /**
    * What the commit of an `OPTIMIZE` counts of the files that it took away and of those that it
    * added, and of their bytes (`DeltaOptimizeContractSpec`).
    */
@@ -454,7 +461,8 @@ object DeltaTableTransactions {
    *
    * A write that added no file put no row there, and its commit counts no rows: rows in place
    * of those of a source, where there are none (`BatchWrite.inPlaceOfItsSource`). It says so by
-   * its files.
+   * its files. Such a write counts as rows that it wrote the rows of other sources that it
+   * copied, and says them apart: they are not of it.
    *
    * A commit that counts the rows that it added and those that it changed is that of a `MERGE`,
    * and they are what it put in the table (`BatchWrite.merged`): none, for one that changed
@@ -466,7 +474,7 @@ object DeltaTableTransactions {
       changed <- counted(actions, RowsChanged)
     } yield added + changed
     merged
-      .orElse(counted(actions, RowsWritten))
+      .orElse(counted(actions, RowsWritten).map(_ - counted(actions, RowsCopied).getOrElse(0L)))
       .orElse(counted(actions, FilesWritten).filter(_ == 0L))
   }
 
