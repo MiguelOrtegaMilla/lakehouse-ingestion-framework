@@ -174,6 +174,11 @@ jobs:
       # there, and 365 and 413 in the others. Without the two, some 78 seconds there, the
       # seventh is some 1,013 seconds of suites at its longest, and the first, at 905 seconds of
       # step at its longest in those builds, some 985.
+      #
+      # The fifth, at 884 seconds of step at its longest in them, takes the compaction whose
+      # control plane does not answer (P11.10 d): some 210 seconds on a machine of two cores,
+      # most of them the waits of runs that give up within their budget, or whose lease runs
+      # out.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -233,6 +238,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
+        lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
