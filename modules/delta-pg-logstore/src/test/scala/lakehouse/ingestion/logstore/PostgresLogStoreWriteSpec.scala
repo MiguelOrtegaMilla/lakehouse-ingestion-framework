@@ -189,6 +189,7 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
 
     refused.table shouldBe lake.table
     (refused.version, refused.epoch, refused.inForce) shouldBe ((2L, lost, Some(5L)))
+    refused.ofAnotherKey shouldBe false
     refused.getMessage should include("commits under epoch 4 of sales.orders/bronze")
     refused.getMessage should include("the epoch in force is 5")
     // Not the exception that Delta answers by trying the next version, nor a refusal of the
@@ -242,9 +243,13 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     val refused =
       the[EpochNotInForceException] thrownBy compaction.attribute(lake.commit(2)(append(2)))
 
-    // For the epoch of the source, and not for its own, which is in force.
+    // For the epoch of the source, and not for its own, which is in force: the message says
+    // that the commit was held to it, and not that the compaction commits under it.
     (refused.version, refused.epoch, refused.inForce) shouldBe ((2L, source, Some(7L)))
-    refused.getMessage should include("commits under epoch 6 of sales.orders/silver")
+    refused.ofAnotherKey shouldBe true
+    refused.getMessage should include("held it to epoch 6 of sales.orders/silver as well")
+    refused.getMessage should include("the epoch in force is 7")
+    refused.getMessage should not include "commits under epoch 6"
     refused should not be a[FileAlreadyExistsException]
     lake.store.calls.count(_ == Take) - takesBefore shouldBe 1
     lake.entry(2) shouldBe None
