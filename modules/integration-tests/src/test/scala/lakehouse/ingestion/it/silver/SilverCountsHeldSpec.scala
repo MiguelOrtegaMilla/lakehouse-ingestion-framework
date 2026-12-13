@@ -13,11 +13,12 @@ import org.scalatest.matchers.should.Matchers
 /**
  * A batch of Silver whose counts do not agree (ADR-0032): a read of Bronze that has other rows
  * than the log of the table said when the batch was planned is stopped before anything is
- * written; and a commit that says other rows than the batch made of Bronze is refused by the
+ * written; and a commit that says other rows than the batch made of Bronze, with those that the
+ * last snapshot of a full load does not have where its MERGE marks them, is refused by the
  * LogStore. Either way nothing of the batch reaches Silver, the run ends as a mistake of the
  * application, and the batch stays planned.
  */
-final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
+final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoadSources {
 
   test("a rebuild whose commit says fewer rows than its changes reaches no table, and stays") {
     val source = orders()
@@ -51,6 +52,29 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with SilverRu
 
     ingested(toSilver(source))
     silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")
+  }
+
+  test("a range of a full load whose MERGE is given fewer rows than it marks reaches no table") {
+    // What the MERGE is given is the changes, and the rows that the last snapshot does not have,
+    // which it marks: counted before it, as it reads them, and its commit is held to both,
+    // exactly. A row lost of either is refused, here the mark of the key 2.
+    table("counted_marks", (1, "a"), (2, "b"), (3, "c"))
+    val source = whole("counted_marks")
+    snapshot(source)
+    ingested(toSilver(source))
+    sql("DELETE FROM counted_marks WHERE id = 2")
+    snapshot(source)
+    val before = versionAt(silver(source))
+
+    val failed = this.failed(toSilver(source, hooks = LosesARow))
+
+    failed.failure shouldBe FailureClass.Internal
+    failed.message should include("expected the count numSourceRows 3, and it says 2")
+    statuses(source) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
+    versionAt(silver(source)) shouldBe before
+
+    ingested(toSilver(source))
+    silverOf(source).map(row => row._1 -> row._4) shouldBe Seq(1 -> false, 2 -> true, 3 -> false)
   }
 
   test("a batch of Silver rolled forward says what its commits, and the plan of a range, say") {

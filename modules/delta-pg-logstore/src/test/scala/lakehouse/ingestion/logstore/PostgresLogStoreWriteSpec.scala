@@ -469,18 +469,6 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(1) shouldBe None
   }
 
-  test("a count of at least a number takes any count from it on, and none below it") {
-    val lake = new Lake().withCommits(last = 0)
-    val run = CommitContext.forRun(UUID.randomUUID())
-
-    an[CountNotExpectedException] should be thrownBy
-      run.expecting(lake.location, Expected.atLeast(Given, 3L))(
-        lake.commit(1)(counted(1, 2, Given))
-      )
-    run.expecting(lake.location, Expected.atLeast(Given, 3L))(lake.commit(1)(counted(1, 5, Given)))
-    lake.committed(1) shouldBe counted(1, 5, Given)
-  }
-
   test("a count asked for as the commit is made is what it is then") {
     val lake = new Lake().withCommits(last = 0)
     val run = CommitContext.forRun(UUID.randomUUID())

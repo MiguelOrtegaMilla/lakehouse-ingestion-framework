@@ -58,8 +58,8 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  *
  * '''Nor is the count''' (ADR-0032). A write that knows how many rows its commit is to say it
  * wrote enters the context with the table and what it expects, `expecting(table, count)`, on the
- * thread that writes: the name of a count of the operation of the commit and a number, exactly
- * or at least, or a number asked for as the commit is made. The first commit of that table that
+ * thread that writes: the name of a count of the operation of the commit and a number, or a
+ * number asked for as the commit is made. The first commit of that table that
  * the block writes is held to it, and is refused where its first line says another count, or
  * none (`CountNotExpectedException`); a version that it loses to another writer does not spend
  * the expectation, and the next is held to it too. A count of the rows in the files that the
@@ -170,7 +170,7 @@ object CommitContext {
 
   /**
    * What a writer expects a count of the operation of a commit to be (ADR-0032 §2): its name, as
-   * Delta names the counts of a commit, and a number, exactly or at least.
+   * Delta names the counts of a commit, and a number, exactly.
    *
    * @param number the number, asked for as the commit is made: a count that the writer makes as
    *   it writes is whole by then, and not before (ADR-0032 §3)
@@ -181,7 +181,6 @@ object CommitContext {
   final class Expected private (
       val metric: String,
       number: () => Long,
-      val atLeast: Boolean,
       val inFilesAdded: Boolean = false,
       val lessOf: Option[String] = None
   ) {
@@ -202,12 +201,11 @@ object CommitContext {
      * one that says one alone is refused.
      */
     def less(other: String): Expected =
-      new Expected(metric, number, atLeast, inFilesAdded, Some(other))
+      new Expected(metric, number, inFilesAdded, Some(other))
 
     /** What is expected, with `count` as its number: as a refusal says it. */
     def withCount(count: Long): String =
-      s"$metric${lessOf.fold("")(other => s" less $other")} " +
-        s"${if (atLeast) "at least " else ""}$count"
+      s"$metric${lessOf.fold("")(other => s" less $other")} $count"
 
     /**
      * The same, of a count of the rows in the files that the commit adds, which Delta does not
@@ -220,7 +218,7 @@ object CommitContext {
      * no file may have been given rows.
      */
     def inTheFilesAdded: Expected =
-      new Expected(metric, number, atLeast, inFilesAdded = true, lessOf)
+      new Expected(metric, number, inFilesAdded = true, lessOf)
 
     override def toString: String = withCount(count)
   }
@@ -228,14 +226,11 @@ object CommitContext {
   object Expected {
 
     /** The count is `number`. */
-    def exactly(metric: String, number: Long): Expected = new Expected(metric, () => number, false)
-
-    /** The count is `number` or more. */
-    def atLeast(metric: String, number: Long): Expected = new Expected(metric, () => number, true)
+    def exactly(metric: String, number: Long): Expected = new Expected(metric, () => number)
 
     /** The count is what `number` says as the commit is made. */
     def askedAtCommit(metric: String, number: () => Long): Expected =
-      new Expected(metric, number, false)
+      new Expected(metric, number)
   }
 
   /**

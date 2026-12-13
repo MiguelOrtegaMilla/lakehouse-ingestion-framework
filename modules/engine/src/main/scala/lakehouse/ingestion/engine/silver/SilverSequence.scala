@@ -7,7 +7,6 @@ import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
 import lakehouse.ingestion.core.config.{
   Deletes,
-  EngineColumns,
   Load,
   PathTableLocator,
   Profile,
@@ -21,8 +20,7 @@ import lakehouse.ingestion.engine.control.ControlDatabase
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.{FaultPoint, LayerSequence}
 import lakehouse.ingestion.logstore.CommitContext
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.{col, count, lit, when}
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.slf4j.LoggerFactory
 
 /**
@@ -116,9 +114,10 @@ final class SilverSequence private (
   /**
    * What the commit of the rows of a batch of Silver says of them is what the run counted of
    * their changes (ADR-0032 §3): the rows that a rebuild writes, one for each key; and the rows
-   * that a `MERGE` is given, exactly those changes, or at least them where it is given besides
-   * the rows that the last snapshot of a full load does not have. A reconciliation is held to
-   * nothing: what it counts is keys, and what it writes is not of them.
+   * that a `MERGE` is given, exactly those changes, and the rows that the last snapshot of a
+   * full load does not have where it is given them besides, counted before it (`marking`). A
+   * reconciliation is held to nothing: what it counts is keys, and what it writes is not of
+   * them.
    */
   private def heldTo(
       rows: LayerSequence.Rows,
@@ -148,7 +147,7 @@ final class SilverSequence private (
     SilverPlan.of(rows.batch.plan) match {
       case Right(rebuild: SilverPlan.Rebuild) =>
         bronze.lastSnapshot(rows.batch.plan, session, ofTheBatch(rows)).foreach { last =>
-          warnedOf(rows, bronze.keys(rows.batch.plan, session), last)
+          marking(rows, bronze.keys(rows.batch.plan, session), last, None): Unit
         }
         // What a reconciliation marked is not in Bronze. A rebuild from a cursor keeps it:
         // nobody asked for it, and nothing of the configuration by which Silver is made has
@@ -191,15 +190,13 @@ final class SilverSequence private (
       case Right(_: SilverPlan.Range) =>
         val keys = bronze.keys(rows.batch.plan, session)
         val last = bronze.lastSnapshot(rows.batch.plan, session, ofTheBatch(rows))
-        last.foreach(warnedOf(rows, keys, _))
-        val given = DeltaTableTransactions.RowsGiven
+        val marks = last.fold(0L)(marking(rows, keys, _, Some(rows.read.rows)))
         writerHeldTo(
           rows,
           heldTo(
             rows,
             changes =>
-              if (last.nonEmpty) CommitContext.Expected.atLeast(given, changes)
-              else CommitContext.Expected.exactly(given, changes)
+              CommitContext.Expected.exactly(DeltaTableTransactions.RowsGiven, changes + marks)
           )
         ).merge(
           rows.to,
@@ -279,52 +276,49 @@ final class SilverSequence private (
   }
 
   /**
-   * Warns where the last snapshot of a full load does not have more than half of the rows that
-   * the table has of the source and as there, before the batch is written: the batch marks them
-   * deleted, and a table that was emptied by mistake looks so. Only the keys that the snapshot
-   * does not have are counted, and not those that a column marks. A table with no such row, as
-   * before the first batch of a source, is warned of nothing. The rows are counted again at each
-   * attempt of the write, and are those that it marks: no other writer writes the rows of a
-   * source, under its lease.
+   * What a batch with snapshots of a full load marks of the rows that the table has of the
+   * source as there, counted before it is written, in one read of the table (`SilverWriter.marking`):
+   * the merge of a range is held to it (ADR-0032 §3). The rows are counted again at each write of
+   * the batch, and are those that it marks: no other writer writes the rows of a source, under
+   * its lease.
    *
-   * There is no bound that keeps such a batch from being written (discovery §20): every delete is
-   * soft, and the next snapshot that has the rows brings them back.
+   * Warns, of the same read, where the last snapshot does not have more than half of those rows:
+   * the batch marks them deleted, and a table that was emptied by mistake looks so. Only the keys
+   * that the snapshot does not have are counted, and not those that a column marks. A table with
+   * no such row, as before the first batch of a source, is warned of nothing. There is no bound
+   * that keeps such a batch from being written (discovery §20): every delete is soft, and the
+   * next snapshot that has the rows brings them back.
    *
    * @param keys the columns of the key of the source, as Silver names them
+   * @param changes the changes of a range, which it does not mark; none, for a rebuild
+   * @return how many rows the merge of a range marks: none, in a table that is not there
    */
-  private def warnedOf(
+  private def marking(
       rows: LayerSequence.Rows,
       keys: Seq[String],
-      last: BronzeAsSource.LastSnapshot
-  ): Unit =
-    if (rows.tables.shapeOf(rows.to).nonEmpty) {
-      val ofTheKeys = keys.map(name => s"`${name.replace("`", "``")}`")
-      val there = last.seen.sparkSession.read
-        .format("delta")
-        .load(rows.to.uri)
-        .where(
-          col(EngineColumns.SourceId) === lit(source.id.value) && !col(EngineColumns.IsDeleted)
-        )
-      val inIt = last.seen
-        .where(col(SilverChanges.Seen.InTheLast))
-        .select(ofTheKeys.map(col) :+ lit(true).as(InTheSnapshot): _*)
-      val counted = there
-        .join(inIt, ofTheKeys.map(key => there(key) === inIt(key)).reduce(_ && _), "left")
-        .agg(
-          count(lit(1)).as("there"),
-          count(when(inIt(InTheSnapshot).isNull, lit(1))).as("gone")
-        )
-        .head()
-      val (live, gone) = (counted.getAs[Long]("there"), counted.getAs[Long]("gone"))
-      if (2 * gone > live)
+      last: BronzeAsSource.LastSnapshot,
+      changes: Option[DataFrame]
+  ): Long =
+    if (rows.tables.shapeOf(rows.to).isEmpty) 0L
+    else {
+      val found = SilverWriter.marking(
+        last.seen.sparkSession,
+        rows.to,
+        source.id,
+        keys,
+        last.seen,
+        changes
+      )
+      if (2 * found.gone > found.there)
         log.warn(
           s"the last snapshot of ${source.id} in its table of Bronze, its batch " +
-            s"${last.of.batch} at version ${last.of.version}, does not have $gone of the $live " +
-            s"rows that ${rows.to.uri} has of the source as there, and ${rows.batch.id} marks " +
-            "them deleted: more than half, as a table of the source that was emptied by mistake " +
-            "leaves them. The batch is written. Every delete of Silver is soft: the next " +
-            "snapshot of the source that has a row brings it back"
+            s"${last.of.batch} at version ${last.of.version}, does not have ${found.gone} of the " +
+            s"${found.there} rows that ${rows.to.uri} has of the source as there, and " +
+            s"${rows.batch.id} marks them deleted: more than half, as a table of the source " +
+            "that was emptied by mistake leaves them. The batch is written. Every delete of " +
+            "Silver is soft: the next snapshot of the source that has a row brings it back"
         )
+      found.marked
     }
 }
 
@@ -334,9 +328,6 @@ object SilverSequence {
 
   private def counted(count: Long, one: String, many: String): String =
     s"$count ${if (count == 1) one else many}"
-
-  /** The column that says that the last snapshot has a key, beside the columns of the key. */
-  private val InTheSnapshot = "__in_the_snapshot"
 
   /**
    * The sequences of `source` in Silver, in a lake.

@@ -217,7 +217,7 @@ object PostgresLogStore {
   ): Option[CountNotExpectedException] = {
     // Asked for once, here: a count that the writer makes as it writes is whole by now.
     val count = expected.count
-    def holds(said: Long): Boolean = if (expected.atLeast) said >= count else said == count
+    def holds(said: Long): Boolean = said == count
     def refused(said: Either[String, Long]) =
       new CountNotExpectedException(log.table, version, expected.withCount(count), said)
     val said = expected.lessOf.fold(CommitCounts.of(firstLine, expected.metric)) { less =>
