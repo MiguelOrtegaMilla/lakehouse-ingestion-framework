@@ -24,7 +24,9 @@ object CoordinationStores {
     s"spark.hadoop.${CoordinationSettings.ConnectTimeoutMs}" ->
       settings.connectTimeout.toMillis.toString,
     s"spark.hadoop.${CoordinationSettings.StatementTimeoutMs}" ->
-      settings.statementTimeout.toMillis.toString
+      settings.statementTimeout.toMillis.toString,
+    s"spark.hadoop.${CoordinationSettings.ClaimIdleTimeoutMs}" ->
+      settings.claimIdleTimeout.toMillis.toString
   )
 
   /**
@@ -37,7 +39,8 @@ object CoordinationStores {
       poolMaxSize: Int = CoordinationSettings.DefaultPoolMaxSize,
       connectTimeout: FiniteDuration = CoordinationSettings.DefaultConnectTimeout,
       statementTimeout: FiniteDuration = CoordinationSettings.DefaultStatementTimeout,
-      role: String = CoordinationSchema.CommitPathRole
+      role: String = CoordinationSchema.CommitPathRole,
+      claimIdleTimeout: FiniteDuration = CoordinationSettings.DefaultClaimIdleTimeout
   ): CoordinationSettings = {
     val secret = Files.createTempFile("coordination-secret-", ".txt")
     secret.toFile.deleteOnExit()
@@ -48,7 +51,8 @@ object CoordinationStores {
       SecretRef.File(secret),
       poolMaxSize,
       connectTimeout,
-      statementTimeout
+      statementTimeout,
+      claimIdleTimeout
     )
   }
 }

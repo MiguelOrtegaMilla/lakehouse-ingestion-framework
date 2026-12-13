@@ -17,6 +17,10 @@ import org.scalatest.matchers.should.Matchers
  * PostgreSQL is cut while the transaction is open. What broke the transaction is what the store
  * reports, and what its rollback and its return to auto-commit then said is under it.
  *
+ * And the bound of a claim (`claimIdleTimeout`), which is of the transaction of the claim alone:
+ * a transaction after it on the same connection, as maintenance runs, has none. That the bound
+ * holds inside a claim, against a process that is frozen there, is `FrozenClaimSpec`'s.
+ *
  * It is in the package of the store, whose transactions are its own (`transaction` is not part
  * of `CoordinationStore`), and beside the integration tests, where the proxy is.
  */
@@ -66,6 +70,39 @@ final class TransactionFaultSpec extends AnyFunSuite with Matchers with BeforeAn
       val suppressed = first.getSuppressed.toSeq
       suppressed should have size 2
       all(suppressed.map(_.getMessage)) should include("closed")
+    }
+  }
+
+  test("a claim bounds how long its process may keep it waiting, and no transaction after it") {
+    val settings = CoordinationStores.settings(
+      pg.postgres.jdbcUrl(CoordinationSchema.Database),
+      pg.postgres,
+      // One connection: the transaction after the claim is on the connection that it had.
+      poolMaxSize = 1,
+      claimIdleTimeout = 1.second
+    )
+    Using.resource(new PostgresCoordinationStore(settings)) { store =>
+      val table = CoordinationStoreContract.newTable()
+      store.register(table, Registration.NotYetCreated, deltaTableId = None): Unit
+      val epoch = WriterEpoch(CoordinationStoreContract.newKey(), 1)
+      store.announce(epoch) shouldBe 1
+      // Under an epoch: the claim that is a transaction of its own.
+      val claim = CoordinationStoreContract.claim(store, table, 0).copy(epoch = Some(epoch))
+      store.take(claim) shouldBe TakeResult.Taken
+
+      // A transaction that waits for its process for longer than a claim may, as one of
+      // maintenance may while it looks at the storage, is let wait: the bound went with the
+      // claim, and the connection went back to the pool as it came.
+      store.transaction("wait for longer than a claim may") { connection =>
+        def first(sql: String) =
+          PostgresCoordinationStore.query(connection, sql)(_ => ())(_.getString(1))
+        // The driver begins the transaction with its first statement.
+        val bound = first("SHOW idle_in_transaction_session_timeout")
+        // Idle in the transaction, between two of its statements.
+        Thread.sleep(3.seconds.toMillis)
+        first("SELECT 'still here'") shouldBe Some("still here")
+        bound
+      } shouldBe Some("0")
     }
   }
 }

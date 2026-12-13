@@ -67,6 +67,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   written; nothing, unless it is given
    * @param compaction what it says of a compaction, as its section `compaction` is written;
    *   nothing, unless it is given
+   * @param logStore what it says of how the LogStore commits, as its section `logstore` is
+   *   written; nothing, unless it is given
    */
   def profileFile(
       control: String = connection(Engine, pg.password(Engine)),
@@ -75,7 +77,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
       retries: Option[String] = None,
       leases: Option[String] = None,
       silver: Option[String] = None,
-      compaction: Option[String] = None
+      compaction: Option[String] = None,
+      logStore: Option[String] = None
   ): Path = {
     val file = Files.createTempFile(work, "profile-", ".yaml")
     Files.write(
@@ -92,6 +95,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
          |${leases.fold("")(ttl => s"leases: { ttl: $ttl }")}
          |${silver.fold("")(section => s"silver: $section")}
          |${compaction.fold("")(section => s"compaction: $section")}
+         |${logStore.fold("")(section => s"logstore: $section")}
          |masks: { hmac_key: { secretRef: "env:INGEST_HMAC_KEY" } }
          |spark:
          |  master: "local[2]"

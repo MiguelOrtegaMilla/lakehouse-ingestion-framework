@@ -520,6 +520,25 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     breaking(version(), last = version(profile = slower)) shouldBe empty
   }
 
+  test(
+    "how long a claim of the LogStore may wait for its process changes the hash, and breaks nothing"
+  ) {
+    def logStore(section: String): String = ProfileText + s"logstore: $section\n"
+
+    // The profiles of before the field, and one that says its default, keep their hash.
+    version().text should not include "logstore"
+    version(profile = logStore("{}")).hash shouldBe version().hash
+    version(profile = logStore("{ claim_idle: 5m }")).hash shouldBe version().hash
+
+    // Another value is another configuration, which a run records.
+    val shorter = version(profile = logStore("{ claim_idle: 30s }"))
+    shorter.hash should not be version().hash
+    shorter.text should include(""""logstore":{"claim_idle":"30s"}""")
+    // It says how the database bounds a claim, and nothing of what is written.
+    breaking(shorter) shouldBe empty
+    breaking(version(), last = shorter) shouldBe empty
+  }
+
   test("from how many rows a batch of Silver stages them changes the hash, and breaks nothing") {
     def staging(fromRows: Long): String =
       ProfileText + s"silver: { staging: { from_rows: $fromRows } }\n"

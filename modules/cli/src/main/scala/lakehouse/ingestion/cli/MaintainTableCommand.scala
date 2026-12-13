@@ -3,6 +3,7 @@ package lakehouse.ingestion.cli
 import java.io.PrintStream
 import java.nio.file.Path
 
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 import lakehouse.ingestion.core.config._
@@ -109,58 +110,58 @@ private[cli] object MaintainTableCommand {
     val asked = MaintenanceRequest(request.requestedBy, request.reason)
     try {
       new Lake(profile.lake.uri, hadoop).confine(table)
-      Using.resource(new PostgresRegistryMaintenance(settingsOf(coordination), environment)) {
-        registry =>
-          val maintenance = new TableMaintenance(registry)
-          val path = new HadoopPath(table.uri)
-          val fs = path.getFileSystem(hadoop)
-          operation match {
-            case Operation.Adopt =>
-              val id = maintenance.firstCommitId(path, fs)
-              val adopted = maintenance.adopt(path, fs, id, asked)
-              out.println(
-                s"${adopted.table} was adopted at version ${adopted.version}, " +
-                  id.fold("with no id: its first commit is not in its log, or says none")(id =>
-                    s"with the id $id"
-                  ) + ". It is written through the LogStore from the next version on."
-              )
-            case Operation.Readopt =>
-              val readopted = maintenance.readopt(path, fs, None, asked)
-              val removed = readopted.removed.removedEntries.map(_.version)
-              out.println(
-                s"${readopted.table} was adopted again at version ${readopted.version}" +
-                  readopted.removed.clearedTaint.fold("; it was not tainted")(why =>
-                    s"; its taint was cleared: $why"
-                  ) +
-                  (if (removed.isEmpty) "; its registry and its log agreed"
-                   else
-                     s"; the entries that its log contradicts were removed: " +
-                       (if (removed.size == 1) "version " else "versions ") +
-                       removed.mkString(", ")) +
-                  ". It is written from the next version on."
-              )
-            case Operation.Reset =>
-              maintenance.reset(path, fs, asked)
-              out.println(
-                s"The registry of the table at ${table.uri} was reset: a table can be created " +
-                  "at its path again."
-              )
-            case Operation.CollectTemps =>
-              val fates = maintenance.collectTemps(path, fs, asked)
-              val (removed, kept) = fates.partition(_._2.removed)
-              out.println(
-                s"${removed.size} temporary files of the table at ${table.uri} were removed, " +
-                  s"and ${kept.size} kept."
-              )
-              kept.toSeq.sortBy(_._1).foreach { case (name, fate) =>
-                err.println(s"warning: $name was kept: ${keptBecause(fate)}.")
-              }
-          }
-          out.println(
-            s"It is recorded in the maintenance log, as asked by ${request.requestedBy}: " +
-              s"${request.reason}"
-          )
-          Main.Exit.Ok
+      val settings = settingsOf(coordination, profile.logStore.claimIdle)
+      Using.resource(new PostgresRegistryMaintenance(settings, environment)) { registry =>
+        val maintenance = new TableMaintenance(registry)
+        val path = new HadoopPath(table.uri)
+        val fs = path.getFileSystem(hadoop)
+        operation match {
+          case Operation.Adopt =>
+            val id = maintenance.firstCommitId(path, fs)
+            val adopted = maintenance.adopt(path, fs, id, asked)
+            out.println(
+              s"${adopted.table} was adopted at version ${adopted.version}, " +
+                id.fold("with no id: its first commit is not in its log, or says none")(id =>
+                  s"with the id $id"
+                ) + ". It is written through the LogStore from the next version on."
+            )
+          case Operation.Readopt =>
+            val readopted = maintenance.readopt(path, fs, None, asked)
+            val removed = readopted.removed.removedEntries.map(_.version)
+            out.println(
+              s"${readopted.table} was adopted again at version ${readopted.version}" +
+                readopted.removed.clearedTaint.fold("; it was not tainted")(why =>
+                  s"; its taint was cleared: $why"
+                ) +
+                (if (removed.isEmpty) "; its registry and its log agreed"
+                 else
+                   s"; the entries that its log contradicts were removed: " +
+                     (if (removed.size == 1) "version " else "versions ") +
+                     removed.mkString(", ")) +
+                ". It is written from the next version on."
+            )
+          case Operation.Reset =>
+            maintenance.reset(path, fs, asked)
+            out.println(
+              s"The registry of the table at ${table.uri} was reset: a table can be created " +
+                "at its path again."
+            )
+          case Operation.CollectTemps =>
+            val fates = maintenance.collectTemps(path, fs, asked)
+            val (removed, kept) = fates.partition(_._2.removed)
+            out.println(
+              s"${removed.size} temporary files of the table at ${table.uri} were removed, " +
+                s"and ${kept.size} kept."
+            )
+            kept.toSeq.sortBy(_._1).foreach { case (name, fate) =>
+              err.println(s"warning: $name was kept: ${keptBecause(fate)}.")
+            }
+        }
+        out.println(
+          s"It is recorded in the maintenance log, as asked by ${request.requestedBy}: " +
+            s"${request.reason}"
+        )
+        Main.Exit.Ok
       }
     } catch {
       case writing: TableBeingWrittenException =>
@@ -200,9 +201,15 @@ private[cli] object MaintainTableCommand {
     case removed => removed.name
   }
 
-  /** How the LogStore reaches the coordination database: as its own settings say it. */
-  private def settingsOf(coordination: DatabaseConnection): CoordinationSettings = {
-    val written = LogStoreSettings.hadoop(coordination)
+  /**
+   * How the LogStore reaches the coordination database: as its own settings say it. Maintenance
+   * claims no version: what `claimIdle` bounds is never one of its transactions.
+   */
+  private def settingsOf(
+      coordination: DatabaseConnection,
+      claimIdle: FiniteDuration
+  ): CoordinationSettings = {
+    val written = LogStoreSettings.hadoop(coordination, claimIdle)
     CoordinationSettings
       .from((key: String) => written.get(key))
       .fold(

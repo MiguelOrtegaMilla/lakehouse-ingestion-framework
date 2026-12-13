@@ -26,7 +26,8 @@ final case class Profile(
     spark: Profile.Spark,
     masks: Profile.Masks,
     silver: Profile.Silver,
-    compaction: Profile.Compaction
+    compaction: Profile.Compaction,
+    logStore: Profile.LogStore
 )
 
 object Profile {
@@ -207,6 +208,33 @@ object Profile {
     val LongestBound: FiniteDuration = 1.day
   }
 
+  /**
+   * How the LogStore commits, besides how it reaches its database (`databases.coordination`, a
+   * connection of the one shape that every connection has).
+   *
+   * @param claimIdle for how long the claim of a version may wait for its process inside its
+   *   transaction, before the coordination database ends its session and rolls it back
+   */
+  final case class LogStore(claimIdle: FiniteDuration)
+
+  object LogStore {
+
+    /**
+     * Provisional: five minutes is a judgment, and no measurement, to be set in E2, where the
+     * coordination database is reached over a network and from more than one machine. What a
+     * claim waits for between two of its statements is its own process: for milliseconds, or
+     * for seconds where its JVM stops for its garbage collector. Nothing is written to the
+     * storage inside it. Five minutes is far above that, and bounds how long a process that is
+     * frozen in a claim keeps out the sources whose epochs it holds. The LogStore's own default
+     * (`CoordinationSettings`), which a test holds the two to each other.
+     */
+    val Default: LogStore = LogStore(claimIdle = 5.minutes)
+
+    /** The shortest and the longest that a profile may say. */
+    val ShortestClaimIdle: FiniteDuration = 1.second
+    val LongestClaimIdle: FiniteDuration = 1.day
+  }
+
   final case class Leases(ttl: FiniteDuration)
 
   object Leases {
@@ -292,7 +320,14 @@ object Profile {
             _.duration(Compaction.ShortestBound, Compaction.LongestBound)
           )
         ).mapN(Compaction.apply)
-      })
+      }),
+      top.orElse("logstore", LogStore.Default)(
+        _.obj(
+          _.orElse("claim_idle", LogStore.Default.claimIdle)(
+            _.duration(LogStore.ShortestClaimIdle, LogStore.LongestClaimIdle)
+          ).map(LogStore.apply)
+        )
+      )
     ).mapN(Profile.apply)
   }
 
@@ -554,8 +589,9 @@ object Profile {
       )
     else if (under(EngineSpark.LogStoreSettingsPrefix))
       Some(
-        "is set by the engine, from databases.coordination: how the LogStore reaches its " +
-          "database is said there, and its fault hooks are for tests alone (ADR-0004)"
+        "is set by the engine, from databases.coordination and logstore: how the LogStore " +
+          "reaches its database, and how long a claim may wait, are said there, and its fault " +
+          "hooks are for tests alone (ADR-0004)"
       )
     else if (is(EngineSpark.Extensions) || is(EngineSpark.Catalog))
       Some(
@@ -661,7 +697,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark, _, _, _) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _, _, _, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

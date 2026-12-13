@@ -26,6 +26,7 @@ final class CoordinationSettingsSpec extends AnyFunSuite with Matchers {
     settings.map(_.poolMaxSize) shouldBe Right(4)
     settings.map(_.connectTimeout) shouldBe Right(5.seconds)
     settings.map(_.statementTimeout) shouldBe Right(10.seconds)
+    settings.map(_.claimIdleTimeout) shouldBe Right(5.minutes)
   }
 
   test("the pool size and the timeouts can be set") {
@@ -33,13 +34,32 @@ final class CoordinationSettingsSpec extends AnyFunSuite with Matchers {
       (required ++ Map(
         PoolMaxSize -> "2",
         ConnectTimeoutMs -> "750",
-        StatementTimeoutMs -> "1500"
+        StatementTimeoutMs -> "1500",
+        ClaimIdleTimeoutMs -> "3000"
       )).get _
     )
 
     settings.map(_.poolMaxSize) shouldBe Right(2)
     settings.map(_.connectTimeout) shouldBe Right(750.millis)
     settings.map(_.statementTimeout) shouldBe Right(1500.millis)
+    settings.map(_.claimIdleTimeout) shouldBe Right(3.seconds)
+  }
+
+  test(
+    "a claim waits for its process at least a millisecond, and no longer than the server takes"
+  ) {
+    def claimIdle(value: String) =
+      CoordinationSettings.from((required + (ClaimIdleTimeoutMs -> value)).get _)
+
+    // Zero would be no bound at all, for PostgreSQL.
+    claimIdle("0").left.map(_.mkString) shouldBe Left(
+      s"$ClaimIdleTimeoutMs must be an integer of at least 1"
+    )
+    // PostgreSQL takes it as an int of milliseconds.
+    claimIdle(Int.MaxValue.toString).map(_.claimIdleTimeout) shouldBe Right(Int.MaxValue.millis)
+    claimIdle((Int.MaxValue.toLong + 1).toString).left.map(_.mkString) shouldBe Left(
+      s"$ClaimIdleTimeoutMs must be at most ${Int.MaxValue}"
+    )
   }
 
   test("every problem is reported at once, by the name of its setting") {

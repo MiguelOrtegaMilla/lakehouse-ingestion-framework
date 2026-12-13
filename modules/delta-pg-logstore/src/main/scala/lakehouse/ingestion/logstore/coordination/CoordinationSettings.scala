@@ -16,6 +16,9 @@ import org.apache.hadoop.conf.Configuration
  * @param poolMaxSize connections this JVM may hold at once
  * @param connectTimeout how long to wait for a connection, new or from the pool
  * @param statementTimeout how long one statement may take, including waiting for a lock
+ * @param claimIdleTimeout how long the claim of a version under an epoch or a base, which is a
+ *   transaction of several statements, may wait for its process between two of them: past it
+ *   the database ends the session, and what the claim had locked and inserted with it
  */
 final case class CoordinationSettings(
     jdbcUrl: String,
@@ -23,7 +26,8 @@ final case class CoordinationSettings(
     password: SecretRef,
     poolMaxSize: Int,
     connectTimeout: FiniteDuration,
-    statementTimeout: FiniteDuration
+    statementTimeout: FiniteDuration,
+    claimIdleTimeout: FiniteDuration = CoordinationSettings.DefaultClaimIdleTimeout
 )
 
 object CoordinationSettings {
@@ -34,6 +38,7 @@ object CoordinationSettings {
   val PoolMaxSize = "lakehouse.logstore.pool.maxSize"
   val ConnectTimeoutMs = "lakehouse.logstore.timeout.connectMs"
   val StatementTimeoutMs = "lakehouse.logstore.timeout.statementMs"
+  val ClaimIdleTimeoutMs = "lakehouse.logstore.timeout.claimIdleMs"
 
   /**
    * A thread holds a connection for one short statement, so a JVM needs as many as the tables it
@@ -42,6 +47,16 @@ object CoordinationSettings {
   val DefaultPoolMaxSize = 4
   val DefaultConnectTimeout: FiniteDuration = 5.seconds
   val DefaultStatementTimeout: FiniteDuration = 10.seconds
+
+  /**
+   * Provisional: a judgment, and no measurement, to be set where the LogStore is deployed on more
+   * than one machine (E2). What a claim legitimately waits for between two of its statements is
+   * its own process, for milliseconds, or seconds where the JVM stops for its garbage collector:
+   * the temporary file of the commit is written before the claim, and published after it. Five
+   * minutes is far above that, and still bounds how long a process that is frozen in a claim
+   * keeps the epochs of its keys and its version locked.
+   */
+  val DefaultClaimIdleTimeout: FiniteDuration = 5.minutes
 
   /** The connection pool does not accept a shorter wait. */
   val MinConnectTimeout: FiniteDuration = 250.millis
@@ -88,8 +103,12 @@ object CoordinationSettings {
     val connect =
       positive(ConnectTimeoutMs, DefaultConnectTimeout.toMillis, min = MinConnectTimeout.toMillis)
     val statement = positive(StatementTimeoutMs, DefaultStatementTimeout.toMillis)
+    // PostgreSQL takes the bound in milliseconds, as an int.
+    val claimIdle = positive(ClaimIdleTimeoutMs, DefaultClaimIdleTimeout.toMillis).flatMap { ms =>
+      Either.cond(ms <= Int.MaxValue, ms, s"$ClaimIdleTimeoutMs must be at most ${Int.MaxValue}")
+    }
 
-    val problems = Seq(url, user, password, poolMaxSize, connect, statement).collect {
+    val problems = Seq(url, user, password, poolMaxSize, connect, statement, claimIdle).collect {
       case Left(problem) => problem
     }
     if (problems.nonEmpty) Left(problems)
@@ -101,6 +120,7 @@ object CoordinationSettings {
         size <- poolMaxSize.left.map(Seq(_))
         c <- connect.left.map(Seq(_))
         s <- statement.left.map(Seq(_))
-      } yield CoordinationSettings(u, usr, pw, size, c.millis, s.millis)
+        idle <- claimIdle.left.map(Seq(_))
+      } yield CoordinationSettings(u, usr, pw, size, c.millis, s.millis, idle.millis)
   }
 }

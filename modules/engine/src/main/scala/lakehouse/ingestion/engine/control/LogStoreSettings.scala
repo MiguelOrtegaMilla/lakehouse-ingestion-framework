@@ -3,6 +3,8 @@ package lakehouse.ingestion.engine.control
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets.UTF_8
 
+import scala.concurrent.duration.FiniteDuration
+
 import lakehouse.ingestion.core.config.{DatabaseConnection, Tls}
 import lakehouse.ingestion.logstore.coordination.CoordinationSettings
 
@@ -20,8 +22,11 @@ object LogStoreSettings {
   /**
    * The settings, by the names the LogStore reads them under. A Spark application is given
    * them with `spark.hadoop.` before each name.
+   *
+   * @param claimIdle for how long the claim of a version may wait for its process inside its
+   *   transaction (`logstore.claim_idle`)
    */
-  def hadoop(coordination: DatabaseConnection): Map[String, String] = {
+  def hadoop(coordination: DatabaseConnection, claimIdle: FiniteDuration): Map[String, String] = {
     // The LogStore takes TLS in its URL. The mode is always said: the driver's own default
     // tries TLS and goes on without it, which is neither of the two modes of a profile.
     val tls = coordination.tls match {
@@ -34,7 +39,8 @@ object LogStoreSettings {
       CoordinationSettings.User -> coordination.user.value,
       CoordinationSettings.PasswordRef -> coordination.password.toString,
       CoordinationSettings.ConnectTimeoutMs -> coordination.timeouts.connect.toMillis.toString,
-      CoordinationSettings.StatementTimeoutMs -> coordination.timeouts.statement.toMillis.toString
+      CoordinationSettings.StatementTimeoutMs -> coordination.timeouts.statement.toMillis.toString,
+      CoordinationSettings.ClaimIdleTimeoutMs -> claimIdle.toMillis.toString
     )
   }
 }

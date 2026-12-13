@@ -116,9 +116,9 @@ object RunSession {
       Profile.EngineSpark.AutoCompact -> "false",
       Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
-    ) ++ LogStoreSettings.hadoop(profile.databases.coordination).map { case (key, value) =>
-      s"spark.hadoop.$key" -> value
-    } ++ waits.toSeq.flatMap { in =>
+    ) ++ LogStoreSettings
+      .hadoop(profile.databases.coordination, profile.logStore.claimIdle)
+      .map { case (key, value) => s"spark.hadoop.$key" -> value } ++ waits.toSeq.flatMap { in =>
       (s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) +:
         in.at.toSeq.map { case (point, wait) =>
           s"spark.hadoop.${FaultHooks.delayKey(point)}" -> wait.toMillis.toString
