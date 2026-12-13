@@ -167,6 +167,13 @@ jobs:
       # machine of two cores, three processes one after the other. And the rebuild of a source
       # in a table of Silver of several (P11.10 c), some 110 seconds there, which the eighth
       # would take besides the facts of a write of no row.
+      #
+      # Those two are in the first since P11.10 d: the seventh of eb84316 took 1,209.9 seconds
+      # of step on a slower runner, 1,091.0 of them its suites, where it had taken 868 and 962
+      # in the two builds before it; the generated commands of Silver alone took 523 seconds
+      # there, and 365 and 413 in the others. Without the two, some 78 seconds there, the
+      # seventh is some 1,013 seconds of suites at its longest, and the first, at 905 seconds of
+      # step at its longest in those builds, some 985.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -186,6 +193,8 @@ jobs:
         lakehouse.ingestion.it.compaction.KilledCompactionSpec
         lakehouse.ingestion.it.silver.SilverReadsOfBronzeSpec
         lakehouse.ingestion.it.delta.DeltaVacuumContractSpec
+        lakehouse.ingestion.it.ingestion.FrozenClaimSpec
+        lakehouse.ingestion.it.silver.SilverSharedRebuildSpec
       PART_2: >-
         lakehouse.ingestion.it.ingestion.FaultMatrixSpec
         lakehouse.ingestion.it.cli.QuarantineCommandSpec
@@ -237,8 +246,6 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
-        lakehouse.ingestion.it.ingestion.FrozenClaimSpec
-        lakehouse.ingestion.it.silver.SilverSharedRebuildSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
