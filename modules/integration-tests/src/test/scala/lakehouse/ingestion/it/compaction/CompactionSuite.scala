@@ -12,7 +12,7 @@ import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
+import lakehouse.ingestion.engine.control.{ControlDatabase, LeasedRun, Leases}
 import lakehouse.ingestion.engine.delta.Lake
 import lakehouse.ingestion.engine.silver.SilverSequence
 import lakehouse.ingestion.it.silver.SilverRunsSuite
@@ -59,17 +59,23 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
   // A compaction, and another writer at a commit
   // ---------------------------------------------------------------------------------------------
 
-  /** The compactions of a process: those of the suite, unless a session of another is given. */
+  /**
+   * The compactions of a process: those of the suite, unless a session of another is given.
+   *
+   * @param control how the process reaches the control plane: as the suite does, unless the
+   *   test gives it another way, one that it breaks
+   */
   protected def compactionsOn(
       session: SparkSession = spark,
       attempts: Int = Profile.Compaction.Default.attemptsWithoutLease,
       wait: FiniteDuration = Profile.Compaction.Default.leaseWait,
       hold: FiniteDuration = Profile.Compaction.Default.leaseHold,
       hooks: FaultHooks = FaultHooks.Off,
-      leases: LeaseTiming = timing
+      leases: LeaseTiming = timing,
+      control: ControlDatabase = database
   ): Compactions =
     new Compactions(
-      database,
+      control,
       session,
       lakeRoot,
       leases,
