@@ -9,6 +9,8 @@ import org.scalatest.matchers.should.Matchers
  */
 final class CommitCountsSpec extends AnyFunSuite with Matchers {
 
+  import CommitCounts.{Unread, Unsaid}
+
   private val Info =
     """{"commitInfo":{"timestamp":1,"operation":"MERGE","operationMetrics":{"numSourceRows":"3",""" +
       """"numTargetRowsInserted":"1","numOutputRows":"4"},"engineInfo":"Delta-Lake/4.4.1"}}"""
@@ -26,19 +28,24 @@ final class CommitCountsSpec extends AnyFunSuite with Matchers {
     CommitCounts.of(
       Some("""{"commitInfo":{"userMetadata":"{\"numOutputRows\":\"9\"}"}}"""),
       "numOutputRows"
-    ) shouldBe Left("its commitInfo says no count numOutputRows")
+    ) shouldBe Left(Unsaid("numOutputRows"))
   }
 
   test("a line that is not as Delta writes a count is none: it is held to nothing that passes") {
-    CommitCounts.of(None, "numOutputRows") shouldBe Left("the commit has no line")
+    CommitCounts.of(None, "numOutputRows") shouldBe Left(Unread("the commit has no line"))
     CommitCounts.of(Some("""{"add":{"path":"p"}}"""), "numOutputRows") shouldBe
-      Left("the first line of the commit is not its commitInfo")
+      Left(Unread("the first line of the commit is not its commitInfo"))
     CommitCounts.of(
       Some("""{"commitInfo":{"a":{"numOutputRows":"1"},"b":{"numOutputRows":"2"}}}"""),
       "numOutputRows"
-    ) shouldBe Left("its commitInfo says the count numOutputRows more than once")
+    ) shouldBe Left(Unread("its commitInfo says the count numOutputRows more than once"))
     CommitCounts.of(Some("""{"commitInfo":{"numOutputRows":1}}"""), "numOutputRows") shouldBe
-      Left("its commitInfo says no count numOutputRows")
+      Left(Unsaid("numOutputRows"))
+  }
+
+  test("a count that the commitInfo does not name is told apart from one that is not read") {
+    Unsaid("numOutputRows").why shouldBe "its commitInfo says no count numOutputRows"
+    CommitCounts.of(Some(Info), "numCopiedRows") shouldBe Left(Unsaid("numCopiedRows"))
   }
 
   test("a name that no count has is no expectation") {

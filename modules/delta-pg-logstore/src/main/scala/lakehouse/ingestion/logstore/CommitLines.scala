@@ -3,7 +3,9 @@ package lakehouse.ingestion.logstore
 /**
  * What the lines of a commit say it may change of its table (ADR-0026 §2): whether it may
  * change the metadata or the protocol, which is what a writer that shaped its rows against an
- * earlier version is held to.
+ * earlier version is held to. And whether it adds a file of data, an `add` (ADR-0032 §2): a
+ * commit that does not say the count of the rows in the files that it adds is held as one that
+ * says 0 where it adds none.
  *
  * Delta gives a LogStore one line for each action of a commit: a JSON object of one field,
  * named after the action, whose value is an object, written as `{"<name>":{` with nothing
@@ -45,12 +47,14 @@ private[logstore] object CommitLines {
   final class Marking(lines: Iterator[String]) extends Iterator[String] {
 
     private var changing = false
+    private var adding = false
 
     override def hasNext: Boolean = lines.hasNext
 
     override def next(): String = {
       val line = lines.next()
       if (!changing && mayChange(line)) changing = true
+      if (!adding && actionOf(line).contains(Add)) adding = true
       line
     }
 
@@ -59,10 +63,23 @@ private[logstore] object CommitLines {
      *
      * @throws IllegalStateException not every line has gone by: what they say is not known yet
      */
-    def changesMetadata: Boolean = {
+    def changesMetadata: Boolean = whenAllWentBy(changing)
+
+    /**
+     * Whether a line of the commit adds a file of data to the table: an `add`, and not the file
+     * of its change data, a `cdc`.
+     *
+     * @throws IllegalStateException not every line has gone by: what they say is not known yet
+     */
+    def addsAFile: Boolean = whenAllWentBy(adding)
+
+    private def whenAllWentBy(said: Boolean): Boolean = {
       if (lines.hasNext)
         throw new IllegalStateException("what a commit may change is asked before all its lines")
-      changing
+      said
     }
   }
+
+  /** The action that adds a file of data to a table. */
+  private val Add = "add"
 }

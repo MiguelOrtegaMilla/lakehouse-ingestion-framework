@@ -110,13 +110,24 @@ final class PostgresLogStore private[logstore] (
         val base =
           CommitContext.currentBase.filter(base => !base.spent && isOf(base.table, log, hadoopConf))
         // And the count that the commit is to say (ADR-0032), held before anything is asked or
-        // written: its first line, which is its commitInfo, is read and kept for the commit.
+        // written: its first line, which is its commitInfo, is read and kept for the commit. A
+        // count of the rows in the files that it adds, which the line does not say, is held by
+        // its files, once its lines are written and before its version is taken.
         val expectation = CommitContext.currentExpectation.filter { expected =>
           !expected.spent && isOf(expected.table, log, hadoopConf)
         }
         val lines = actions.asScala.buffered
-        expectation.foreach(expected => held(log, version, lines.headOption, expected.expected))
-        protocol.commit(log, version, file, lines, CommitContext.current, base.map(_.version))
+        val refusedIfItAddsAFile =
+          expectation.flatMap(expected => held(log, version, lines.headOption, expected.expected))
+        protocol.commit(
+          log,
+          version,
+          file,
+          lines,
+          CommitContext.current,
+          base.map(_.version),
+          refusedIfItAddsAFile
+        )
         base.foreach(_.spend())
         expectation.foreach(_.spend())
       case None =>
@@ -189,8 +200,12 @@ object PostgresLogStore {
   }
 
   /**
-   * Holds a commit to the count that its writer expects of it.
+   * Holds a commit to the count that its writer expects of it, by its first line; but a count of
+   * the rows in the files that the commit adds, which the line does not say, by its other lines:
+   * the commit is then held as one that says 0, where none of them adds a file (ADR-0032 §2).
    *
+   * @return the refusal of the commit where a line of it adds a file, for a count that its first
+   *   line does not say and that is held as 0; none, for a commit that its first line holds
    * @throws CountNotExpectedException where its first line says another count, or none
    */
   private def held(
@@ -198,17 +213,24 @@ object PostgresLogStore {
       version: Long,
       firstLine: Option[String],
       expected: CommitContext.Expected
-  ): Unit = {
+  ): Option[CountNotExpectedException] = {
     // Asked for once, here: a count that the writer makes as it writes is whole by now.
     val count = expected.count
-    val said = CommitCounts.of(firstLine, expected.metric)
-    if (!said.exists(n => if (expected.atLeast) n >= count else n == count))
-      throw new CountNotExpectedException(
+    def holds(said: Long): Boolean = if (expected.atLeast) said >= count else said == count
+    def refused(said: Either[String, Long]) =
+      new CountNotExpectedException(
         log.table,
         version,
         s"${expected.metric} ${if (expected.atLeast) "at least " else ""}$count",
         said
       )
+    CommitCounts.of(firstLine, expected.metric) match {
+      case Right(said) if holds(said) => None
+      case Right(said) => throw refused(Right(said))
+      case Left(unsaid: CommitCounts.Unsaid) if expected.inFilesAdded && holds(0L) =>
+        Some(refused(Left(s"${unsaid.why}, and a line of it adds a file")))
+      case Left(none) => throw refused(Left(none.why))
+    }
   }
 
   /**

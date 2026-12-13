@@ -75,6 +75,10 @@ final private[logstore] class CommitProtocol(
    * @param base the version that what is committed was shaped against, if the thread named one
    *   (ADR-0026): the claim takes its version only where no commit after it may have changed
    *   the metadata or the protocol of the table
+   * @param refusedIfItAddsAFile what the commit is refused with where a line of it adds a file
+   *   of data, if anything: a commit held to a count of the rows in the files that it adds,
+   *   which it does not say (ADR-0032 §2). It is decided once its lines are written, before the
+   *   version is taken
    * @throws java.nio.file.FileAlreadyExistsException the version belongs to another writer.
    *   It is the one exception Delta answers by checking for conflicts and trying the next
    *   version (ADR-0004 §8, item 2).
@@ -86,6 +90,8 @@ final private[logstore] class CommitProtocol(
    *   has lost its turn (ADR-0019, ADR-0033 §3). Nothing was committed
    * @throws TableChangedSinceBaseException a commit after `base` may have changed the table:
    *   what is committed is to be shaped again. Nothing was committed
+   * @throws CountNotExpectedException as `refusedIfItAddsAFile` says. Nothing was committed, and
+   *   no version was taken
    * @throws CommitMissingException the commit before this one is recorded as published, and
    *   its file is not in the log
    * @throws CommitPublicationPendingException the version is this writer's, and its file
@@ -100,7 +106,8 @@ final private[logstore] class CommitProtocol(
       target: Path,
       actions: Iterator[String],
       context: Option[CommitContext],
-      base: Option[Long]
+      base: Option[Long],
+      refusedIfItAddsAFile: Option[CountNotExpectedException] = None
   ): Unit = {
     // Not the mutual exclusion, which is the entry. It spares a temporary file and an INSERT
     // when the version is plainly gone.
@@ -114,6 +121,11 @@ final private[logstore] class CommitProtocol(
     // a writer that names a base is held to the commits of those that name none too.
     val marking = new CommitLines.Marking(lines)
     log.storage.writeTemp(temp, marking)
+    // And the count that its first line does not say, by its files, now that they are known.
+    if (marking.addsAFile) refusedIfItAddsAFile.foreach { refusal =>
+      discard(log, temp)
+      throw refusal
+    }
     val claim = Claim(
       log.table,
       version,

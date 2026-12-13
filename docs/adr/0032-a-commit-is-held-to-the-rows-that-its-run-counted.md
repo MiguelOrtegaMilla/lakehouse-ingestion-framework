@@ -40,6 +40,8 @@ The LogStore reads the count in the first line of the commit, which is its `comm
 
 The LogStore knows a name and a number, and nothing of the engine: a library that another writer could use as it is.
 
+*As built (P11.10 c, 2026-12-13):* a count of the rows in the files that a commit adds may be left unsaid by a commit that adds none, which is then held as one that says 0. That is decided once its lines are written, before its version is taken (below, in the As built of P11.10 c).
+
 ### 3. What each class of batch is held to
 
 | Class | Before the write | At the commit |
@@ -49,6 +51,8 @@ The LogStore knows a name and a number, and nothing of the engine: a library tha
 | Silver, a range | images = rows of the range by the log, where the log says it | the quarantine as Bronze's; the `MERGE`: `numSourceRows` = changes exactly, with no snapshot, and at least the changes with one |
 | Silver, a rebuild | images = rows by the log, or at most them where that count is a bound | the quarantine; the overwrite: `numOutputRows` = changes |
 | Reconciliation, operator, a snapshot of no rows | — | — |
+
+*As built (P11.10 c, 2026-12-13):* the overwrite of a rebuild of a source of a table of several is held to the changes in the files that it adds, and a rebuild with no change adds none (below, in the As built of P11.10 c).
 
 **The count of a read of a database** is the engine's own: an accumulator of Spark over the rows that the read gives the write, as they come of the source, in the stage of the write. The write of such a read is one stage, its scan and its writer together, with nothing between them that a stage before could be run again for; Spark applies the updates of an accumulator of a task that failed to none, and those of an action once for each of its parts, whatever ran twice; and the driver has them all when the job of the write ends, before Delta commits. The expectation of such a write is a number asked for at the commit, not before it: the context holds a function, and the LogStore asks it as it reads the commit. The probe of a first row is a job of its own (P6.5), and is not counted.
 
@@ -95,3 +99,20 @@ Two counts more of a run into Silver, which are what an audit asks for between w
 - **§6, in migration V11 of `control`** (the schema is at version 11), with `LayerSequence.supersededOf` and `lateOf`. What a run that rolls a batch forward does not know is not recorded: what its pass took the place of, which it does not make. The same migration has two columns that this record does not decide, decided with the plan of P11.3: the records set apart by type (`rejected_by_type`) and what the plan of a run that planned nothing saw (`nothing_planned`), discovery §15 and §17.
 - **Three rules of P6.5 are superseded**, decided: two counts that differ, which went on with a warning; a commit with no count, which was committed with the counts of its run not known; and a batch that another writer of its sequence wrote, which its run counted nothing of. Each test of them is renamed and says which rule it replaces (`OnePassIngestionSpec`), and discovery §22 has it in D-072.
 - **Tests.** `CommitCountsSpec`, `PostgresLogStoreWriteSpec` and `PostgresLogStoreDeltaSpec`, the guard with Delta itself; `CountsHeldSpec`, `SilverCountsHeldSpec`, `JdbcIngestionSpec` and `QuarantineWriterSpec`, each class of batch refused, again at the next run, and written whole once mended, by a seam of tests that loses a row between the count and the write (`FaultHooks.given`); and the facts that it stands on, `DeltaCommitMetricsContractSpec` and `SparkJdbcContractSpec`.
+
+## As built (P11.10 c, 2026-12-13): the count of an overwrite of the rows of a source
+
+Found by the demo of several processes (P11.9). A source that shared its table of Bronze had its first batch of Silver run before its rows reached Bronze: a rebuild with no change into a table of Silver of several sources. Its commit was refused for saying no count, at every run, and the batch stayed planned.
+
+- **What Delta writes.** An overwrite of the rows of a source (`replaceWhere`), of no row, says no `numOutputRows` and adds no file. That holds making the table and to one that is there, partitioned or not. An append, an overwrite of every row and a `MERGE` of no row say 0. `DeltaCommitMetricsContractSpec` pins it now; the facts of P11.1 had that overwrite with rows alone.
+- **§2, the guard.** A writer may say that the count that it expects is of the rows in the files that the commit adds (`CommitContext.Expected.inTheFilesAdded`).
+  - A commit that does not say such a count is held as one that says 0, where no line of it is an `add` (a `cdc` is no file of data). One with an `add` is refused, as a commit with no count is.
+  - That is decided once the lines of the commit are written to its temporary file, before its version is taken, as what it may change is (ADR-0026 §2). A refused commit has its temporary file discarded, and takes nothing. Every other commit is still held by its first line, before anything is asked.
+  - A count of the rows that a `MERGE` was given is never such a count: a `MERGE` that adds no file may have been given rows.
+- **§3, Silver.** The overwrite of the rebuild of a source of a table of several is held so (`BatchWrite`, the way `InPlaceOfItsSource`). A rebuild of the table of one source overwrites every row, and its commit says its count.
+- **A rebuild with no change is still planned and written** (ADR-0028 §6; decided 2026-12-13):
+  - Not planning it would not spare the guard: a rebuild after a reset whose every row Silver sets apart takes the rows of the source away, and adds no file.
+  - The batch moves the cursor, so the batch after it is a range and not another rebuild.
+- **Tests.**
+  - `SilverSharedRebuildSpec`, red before it: the first batch of a source whose rows are not in its table of Bronze yet, making the table of Silver and in one that another source made; and a rebuild whose every row Silver sets apart.
+  - `PostgresLogStoreWriteSpec`, `CommitLinesSpec` and `CommitCountsSpec`: the guard alone.
