@@ -20,7 +20,7 @@ Each line is something the framework is to guarantee, with the test that fails i
 | **One run at a time on a source**, and a run that lost its turn writes nothing | A lease in PostgreSQL with an expiry and a heartbeat; its epoch is named by every commit, and the commit is refused once a later run has announced its own ([ADR-0006](docs/adr/0006-source-leases-with-epoch-fencing.md), [ADR-0019](docs/adr/0019-a-commit-names-the-epoch-of-its-lease.md)) | `LeaseFencingSpec`, `LeaseLossSpec`, and the column of the matrix where a lease is taken over |
 | **Several processes write one Delta table and no commit is lost**, on a local file system, where Delta by itself does lose them | A Delta `LogStore` that takes each version of a table in PostgreSQL before the commit exists ([ADR-0004](docs/adr/0004-postgresql-coordinated-delta-logstore.md)) | With Delta's own LogStore a commit was lost in 7 runs of 7 when the race was forced; with this one, none of 10,954 commits in 33 runs, writers and PostgreSQL killed among them ([results](docs/testing/tests-and-ci.md#results-deltas-default-logstore-and-postgreslogstore)) |
 | **An incremental load loses no change** that is committed within a margin | A batch reads a window of the clock of the source, fixed when the batch is planned, and never the highest value that it happened to read ([ADR-0020](docs/adr/0020-the-watermark-of-an-incremental-load.md)) | `WatermarkPlanSpec`, `GeneratedTableSpec`: a table changed from a seed, with ties and transactions left open, read after each round |
-| **Every run can be asked about**: who ran what, with which configuration, how many rows, how it ended | Tables of the control plane that the engine can add to and cannot rewrite | `ControlSchemaSpec`; the query at the end of the demo below |
+| **Every run can be asked about**: who ran what, with which configuration, how many rows, how it ended | Tables of the control plane that the engine can add to and cannot rewrite | `ControlSchemaSpec`; the views at the end of the demo below |
 | **An operator has a way out, and it is audited** | Giving a batch up, resetting the state of a source, reading files again and loading a history are each a run under a lease, with who asked and why ([ADR-0021](docs/adr/0021-operator-actions-and-backfills.md)); a table that the LogStore refuses is mended by a command that records what it did | `AbandonBatchSpec`, `ResetStateSpec`, `ReprocessSpec`, `BackfillBesideRunSpec`: a backfill beside the incremental load of the same table, in two processes, one of them killed; `MaintainTableCommandSpec` |
 | **A failure ends in a code that says what to do** (3 again later, 4 not until something is changed, 5 the data, 70 a bug) | One classifier where a run ends; what passes is tried again where the run is durable, within a budget of time; a run whose last answer was lost reads its own row before it says how it ended ([ADR-0022](docs/adr/0022-the-classification-of-failures-and-the-retries-of-a-run.md), [the codes](docs/architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator)) | `FailureClassesSpec`, `RetriesSpec` and `LostAnswerSpec`, with the control plane, the source and the coordination database cut for real by a proxy |
 | **A file that cannot be read stops its source, or is skipped and recorded**, as the source says | Each file of a batch that fails is read alone; a file cut short, one that may not be opened, one not of its encoding, and one with a value or a line too long for memory are named, and never what they hold ([ADR-0023](docs/adr/0023-a-file-that-cannot-be-read.md)) | `UnreadableFilesSpec`, with files broken for real; `SparkUnreadableFileContractSpec`, what Spark raises for each |
@@ -129,16 +129,16 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-public.orders was made, with 2208 rows changed in 49 rounds of a week, from 2026-01-01T00:00:00Z to 2026-12-07T12:01:54Z.
+public.orders was made, with 2253 rows changed in 50 rounds of a week, from 2026-01-01T00:00:00Z to 2026-12-13T17:34:27Z.
 
-The run 01a25063-de8b-… of sales.orders committed the batch sales.orders/bronze#1: 76 rows read, 76 written, 0 rejected, into bronze/sales/orders at version 0.
-The run 01a25064-375e-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
+The run 01a2707a-a5f1-… of sales.orders committed the batch sales.orders/bronze#1: 76 rows read, 76 written, 0 rejected, into bronze/sales/orders at version 0.
+The run 01a2707a-ecfa-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
 …
-The run 01a25064-df66-… of sales.orders committed the batch sales.orders/bronze#13: 60 rows read, 60 written, 0 rejected, into bronze/sales/orders at version 12.
+The run 01a2707b-b88b-… of sales.orders committed the batch sales.orders/bronze#13: 120 rows read, 120 written, 0 rejected, into bronze/sales/orders at version 12.
 The invocation of sales.orders made 13 runs and committed 13 batches.
 ```
 
-The numbers are of a table made on 2026-12-07: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
+The numbers are of a table made on 2026-12-13: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
 
 Each command says what it did on the standard output, as above. Its log goes to the error output, a JSON object a line with the run, the source, the layer and the batch that the line is of ([Running it](docs/operations/running-a-source.md#where-a-command-logs), with how to read it with `jq`): the application's at `INFO`, and Spark's, Delta's, Parquet's and Hadoop's at `WARN`. `INGEST_SPARK_LOG_LEVEL=info` gives theirs back, with the values of the columns that partition a table of Silver in the paths of the files that they read ([Running it](docs/operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)).
 
@@ -149,7 +149,7 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-The run 01a25065-47bf-… of sales.orders committed the batch sales.orders/silver#1: 2208 rows read, 2208 written, 0 rejected, into silver/sales/orders at version 0.
+The run 01a2707c-4ab3-… of sales.orders committed the batch sales.orders/silver#1: 2253 rows read, 2253 written, 0 rejected, into silver/sales/orders at version 0.
 ```
 
 The first batch of a source is a rebuild of all that Bronze has of it; each after it reads the versions of Bronze that are new since, as change data.
@@ -164,14 +164,14 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-public.orders was changed at moments after 2026-12-07T12:05:34Z and up to 2026-12-07T12:06:34Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-07T12:06:34Z.
+public.orders was changed at moments after 2026-12-13T17:38:54Z and up to 2026-12-13T17:39:54Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-13T17:39:54Z.
 
-The run 01a25067-4430-… of sales.orders committed the batch sales.orders/bronze#14: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 13.
+The run 01a2707e-d8ce-… of sales.orders committed the batch sales.orders/bronze#14: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 13.
 
-The run 01a25067-dae6-… of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
+The run 01a2707f-be2a-… of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
 ```
 
-The 14 rows are the 9 orders that are new, one of them updated again before it was read, and the 5 that were there and changed. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice.
+The 14 rows are the orders that the minute changed and that are there to be read, each once, as the minute left it: an order changed twice is one row, and one that was deleted is not read. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice.
 
 **What the source deleted.** A deleted order is not seen by a load by a column. `reconcile-deletes` reads the keys that the table of the source has, and nothing else, and marks deleted in Silver the orders that it no longer has; they stay in Silver, marked, and in Bronze as they were ([Running it](docs/operations/running-a-source.md#deletes-found-by-the-keys-of-a-source-reconcile-deletes)):
 
@@ -180,7 +180,7 @@ sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sour
 ```
 
 ```text
-The run 01a25068-8b3b-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 2215 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
+The run 01a27080-51cf-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 2260 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
 ```
 
 **A stretch of history, beside the regular load.** A backfill reads a range of the same column on a sequence of its own, with its own lease, so the regular runs of the source neither wait for it nor are moved by it. What it reads again is in Bronze twice, and in Silver once:
@@ -191,35 +191,126 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-The run 01a25069-24b0-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
+The run 01a27081-0236-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
 warning: the regular sequence of sales.orders reads the rows whose updated_at is after 2026-01-01T00:00:00Z, its load.watermark.start: all of (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] is read by both, and is in Bronze twice, each copy with its run, unless a reset of the state took the watermark of the source past it.
-The run 01a25069-24b0-… of sales.orders committed the chunk 1 of the backfill march-again: 41 rows read, 41 written, 0 rejected, into bronze/sales/orders at version 14.
-The run 01a25069-6f9c-… of sales.orders committed the chunk 2 of the backfill march-again: 29 rows read, 29 written, 0 rejected, into bronze/sales/orders at version 15.
+The run 01a27081-0236-… of sales.orders committed the chunk 1 of the backfill march-again: 41 rows read, 41 written, 0 rejected, into bronze/sales/orders at version 14.
+The run 01a27081-5407-… of sales.orders committed the chunk 2 of the backfill march-again: 30 rows read, 30 written, 0 rejected, into bronze/sales/orders at version 15.
 The backfill march-again of sales.orders is complete: it has read (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z].
 The invocation of the backfill march-again of sales.orders made 2 runs and committed 2 chunks.
 
-The run 01a25069-c3a7-… of sales.orders committed the batch sales.orders/silver#4: 70 rows read, 70 written, 0 rejected, into silver/sales/orders at version 3.
+The run 01a27081-9e79-… of sales.orders committed the batch sales.orders/silver#4: 71 rows read, 71 written, 0 rejected, into silver/sales/orders at version 3.
 ```
 
-Each of the 70 images that the backfill read again has the order of the row that Silver has of its key, and a later version of Bronze: the batch writes it again, with the same values. Silver still has one row for each order, 2215 there and 2 marked deleted, with the values of `public.orders`; an image older than the row of its key would have changed nothing.
+Each of the 71 images that the backfill read again has the order of the row that Silver has of its key, and a later version of Bronze: the batch writes it again, with the same values. Silver still has one row for each order, 2260 there and 2 marked deleted, with the values of `public.orders`; an image older than the row of its key would have changed nothing.
 
-**What happened, asked of the control plane:**
+**Its tables compacted.** Each batch of Bronze appends a file, and the backfill one for each chunk: 16 small files by now. `compact` puts them together beside the runs that write the table, which go on, and changes no row: Delta writes the same rows again, in a commit that says the run of the compaction ([Running it](docs/operations/running-a-source.md#compacting-a-table-compact)). The partition of the source in Silver has one file already, since each `MERGE` writes again the file that it changes, and there the compaction ends well with nothing committed:
 
 ```bash
-docker compose -f docker/docker-compose.yml exec postgres psql -U ingest_control -d ingestion_control -c \
-  "SELECT run_kind, txn_app_id AS sequence, status, count(*) AS runs,
-          sum(rows_read) AS rows_read, sum(rows_written) AS rows_written, sum(rows_rejected) AS rejected
-     FROM control.ingestion_run WHERE source_id = 'sales.orders' GROUP BY 1, 2, 3 ORDER BY 2, 1"
+sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
+sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+```
+
+```text
+The run 01a27085-6fd4-… compacted the table bronze/sales/orders, at file:///…/lake/bronze/sales/orders: 16 files (100539 bytes) written again as 1 file (50644 bytes), at version 16.
+
+The run 01a27086-0a83-… found nothing to put together in the partition of sales.orders in silver/sales/orders, at file:///…/lake/silver/sales/orders: nothing was committed.
+```
+
+The runs go on over the compacted tables. The next batch of Silver reads the versions of Bronze that are new, the compaction's among them, which changes no row and gives it none:
+
+```bash
+sbt "integration-tests/Test/runMain lakehouse.ingestion.it.demo.SalesOrders --changes"
+sleep 61
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
+sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sources --source sales.orders"
+```
+
+```text
+public.orders was changed at moments after 2026-12-13T17:50:28Z and up to 2026-12-13T17:51:28Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-13T17:51:28Z.
+
+The run 01a27089-49ab-… of sales.orders committed the batch sales.orders/bronze#15: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 17.
+
+The run 01a2708a-1401-… of sales.orders committed the batch sales.orders/silver#5: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 4.
+
+The run 01a2708a-ecb0-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#6: 2267 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 5.
+```
+
+**What happened, asked of the views.** The views of the schema `observability` are the lineage and the observability of the lake ([Running it](docs/operations/running-a-source.md#lineage-and-observability-the-views)), and the role `ingest_reader` reads them and nothing else: the tables of the control plane are refused to it.
+
+```bash
+views() { docker compose -f docker/docker-compose.yml exec postgres psql -U ingest_reader -d ingestion_control -c "$1"; }
+views "SELECT run_kind, txn_app_id AS sequence, status, count(*) AS runs,
+              sum(rows_read) AS rows_read, sum(rows_written) AS rows_written, sum(rows_rejected) AS rejected
+         FROM observability.runs WHERE source_id = 'sales.orders' GROUP BY 1, 2, 3 ORDER BY 2, 1"
 ```
 
 ```text
  run_kind  |                 sequence                 |  status   | runs | rows_read | rows_written | rejected
 -----------+------------------------------------------+-----------+------+-----------+--------------+----------
- regular   | sales.orders/bronze                      | SUCCEEDED |   14 |      2222 |         2222 |        0
- backfill  | sales.orders/bronze/backfill/march-again | SUCCEEDED |    2 |        70 |           70 |        0
- reconcile | sales.orders/silver                      | SUCCEEDED |    1 |      2215 |            2 |        0
- regular   | sales.orders/silver                      | SUCCEEDED |    3 |      2292 |         2292 |        0
+ compact   | sales.orders/bronze                      | SUCCEEDED |    1 |           |              |
+ regular   | sales.orders/bronze                      | SUCCEEDED |   15 |      2281 |         2281 |        0
+ backfill  | sales.orders/bronze/backfill/march-again | SUCCEEDED |    2 |        71 |           71 |        0
+ compact   | sales.orders/silver                      | SUCCEEDED |    1 |           |              |
+ reconcile | sales.orders/silver                      | SUCCEEDED |    2 |      4527 |            4 |        0
+ regular   | sales.orders/silver                      | SUCCEEDED |    4 |      2352 |         2352 |        0
 ```
+
+Each batch of Silver, with the versions of Bronze that it read and the version of Silver that it made; and each version of Bronze, with the batch that made it. Version 16 is the compaction's, which is no batch: `compactions` has it.
+
+```bash
+views "SELECT batch_seq, run_kind, status, plan_kind, bronze_versions_read, outputs
+         FROM observability.batches WHERE source_id = 'sales.orders' AND layer = 'silver' ORDER BY batch_seq"
+views "SELECT version, made_by, run_kind, batch_seq FROM observability.table_versions
+        WHERE table_path = 'bronze/sales/orders' AND version >= 12 ORDER BY version"
+```
+
+```text
+ batch_seq | run_kind  |  status   | plan_kind |  bronze_versions_read  |                     outputs
+-----------+-----------+-----------+-----------+------------------------+--------------------------------------------------
+         1 | regular   | COMMITTED | rebuild   | {"to": 12, "from": 0}  | [{"table": "silver/sales/orders", "version": 0}]
+         2 | regular   | COMMITTED | range     | {"to": 13, "from": 13} | [{"table": "silver/sales/orders", "version": 1}]
+         3 | reconcile | COMMITTED | reconcile |                        | [{"table": "silver/sales/orders", "version": 2}]
+         4 | regular   | COMMITTED | range     | {"to": 15, "from": 14} | [{"table": "silver/sales/orders", "version": 3}]
+         5 | regular   | COMMITTED | range     | {"to": 17, "from": 16} | [{"table": "silver/sales/orders", "version": 4}]
+         6 | reconcile | COMMITTED | reconcile |                        | [{"table": "silver/sales/orders", "version": 5}]
+
+ version | made_by | run_kind | batch_seq
+---------+---------+----------+-----------
+      12 | rows    | regular  |        13
+      13 | rows    | regular  |        14
+      14 | rows    | backfill |         1
+      15 | rows    | backfill |         2
+      17 | rows    | regular  |        15
+```
+
+What each compaction did, how fresh each layer of the source is, and which sources a compaction keeps out now:
+
+```bash
+views "SELECT layer, status, committed, version, files_removed, files_added, bytes_removed, bytes_added
+         FROM observability.compactions WHERE source_id = 'sales.orders' ORDER BY started_at"
+views "SELECT layer, last_batch, last_run_status, bronze_version_read, bronze_versions_behind
+         FROM observability.freshness WHERE source_id = 'sales.orders' ORDER BY layer"
+views "SELECT count(*) AS paused FROM observability.paused_sources"
+```
+
+```text
+ layer  |  status   | committed | version | files_removed | files_added | bytes_removed | bytes_added
+--------+-----------+-----------+---------+---------------+-------------+---------------+-------------
+ bronze | SUCCEEDED | yes       |      16 |            16 |           1 |        100539 |       50644
+ silver | SUCCEEDED | no        |         |               |             |               |
+
+ layer  | last_batch | last_run_status | bronze_version_read | bronze_versions_behind
+--------+------------+-----------------+---------------------+------------------------
+ bronze |         15 | SUCCEEDED       |                     |
+ silver |          6 | SUCCEEDED       |                  17 |                      0
+
+ paused
+--------
+      0
+```
+
+Silver was checked against `public.orders` before the compaction, after it and at the end, by Spark and SQL: one row for each key, 2267 there and 4 marked deleted, which are the keys that the source no longer has; the values of the source, and the email as the token of the key of the masks, never in clear. And every row of both tables, by a hash of all its columns, the same before and after the compaction.
 
 Files work the same way, with the source [`sales.returns`](conf/sources/sales.returns.yaml): drop a CSV in `~/lakehouse-data/landing/sales/returns`, and `run --source sales.returns` takes it once it is a minute old. That, the exit codes, and the commands of an operator (`abandon-batch`, `reset-state`, `reprocess`) are in [Running it](docs/operations/running-a-source.md). `docker compose -f docker/docker-compose.yml down -v` removes the demo's database.
 
