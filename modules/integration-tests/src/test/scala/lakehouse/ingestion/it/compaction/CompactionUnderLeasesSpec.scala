@@ -764,7 +764,7 @@ final class CompactionUnderLeasesSpec
     val failed = notCompacted(outcome)
     failed.failure shouldBe FailureClass.Transient
     failed.message should include(s"lost the lease of ${silverKey(ours)}")
-    failed.message should include(s"the writer commits under epoch")
+    failed.message should include(s"the writer held it to epoch")
     failed.message should include("Nothing of it was committed")
     failed.message should include("the run of the source that holds the lease goes on")
     // The run of the source that took the lease ended the compaction, as abandoned; and the

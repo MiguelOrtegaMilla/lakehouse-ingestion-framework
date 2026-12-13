@@ -193,12 +193,12 @@ final private[logstore] class CommitProtocol(
             s"a claim that names no epoch was refused for one: $claim"
           )
         }
-        throw new EpochNotInForceException(log.table, version, epoch, inForce)
+        throw new EpochNotInForceException(log.table, version, epoch, inForce, ofAnotherKey = false)
 
       // As the one before, for an epoch of another key that the context holds its commits to.
       case TakeResult.OtherEpochNotInForce(epoch, inForce) =>
         discard(log, temp)
-        throw new EpochNotInForceException(log.table, version, epoch, inForce)
+        throw new EpochNotInForceException(log.table, version, epoch, inForce, ofAnotherKey = true)
 
       // An answer too. The next version would be refused for the same commit, so it is not
       // the exception that has Delta try it, and nothing is lost to another writer.

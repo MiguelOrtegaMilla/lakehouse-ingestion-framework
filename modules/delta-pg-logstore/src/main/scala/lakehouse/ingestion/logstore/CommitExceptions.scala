@@ -61,21 +61,31 @@ final class RegistrationChangedException(val table: TableUri)
  * work of whoever holds the turn now.
  *
  * The epoch is the writer's own, or one of another key that it held its commit to as well
- * (ADR-0033 §3): work of others that it held for the commit, and has lost.
+ * (ADR-0033 §3): work of others that it held for the commit, and has lost. The message says
+ * which: a writer commits under its own epoch, and holds its commit to the others.
  *
  * @param epoch the epoch that the commit named, and is not in force
  * @param inForce the epoch in force under its key; none, if none was ever announced
+ * @param ofAnotherKey whether `epoch` is of another key than the writer's own
  */
 final class EpochNotInForceException(
     val table: TableUri,
     val version: Long,
     val epoch: WriterEpoch,
-    val inForce: Option[Long]
+    val inForce: Option[Long],
+    val ofAnotherKey: Boolean
 ) extends IOException(
-      s"version $version of $table was not committed: the writer commits under $epoch, and " +
-        inForce.fold("no epoch of that key was announced")(now =>
+      s"version $version of $table was not committed: the writer " +
+        (if (ofAnotherKey)
+           s"held it to $epoch as well, the epoch of a key that is not the one that it " +
+             "commits under"
+         else s"commits under $epoch") +
+        ", and " + inForce.fold("no epoch of that key was announced")(now =>
           s"the epoch in force is $now"
-        ) + ". The writer has lost its turn, and no commit of it will be taken"
+        ) + (if (ofAnotherKey)
+               ". The writer has lost what it held of that key, and no commit of it held to " +
+                 "that epoch will be taken"
+             else ". The writer has lost its turn, and no commit of it will be taken")
     )
 
 /**

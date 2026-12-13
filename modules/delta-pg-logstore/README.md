@@ -63,6 +63,14 @@ commits.attribute { rows.write.format("delta").mode("append").save(path) }
 
 A commit made in such a context takes its version only while its epoch is the one in force under its key. Otherwise it is refused with `EpochNotInForceException`, which is not retried, by the LogStore or by Delta: the writer has lost its turn. A claim and an announcement of one key exclude each other in the database, so once an announcement has returned, a commit under an earlier epoch is either recorded, where the next reader of the table finds it, or will never be. A commit that names no epoch is held to none.
 
+A context may hold its commits to the epochs of other keys as well, one of each key, as a writer that does the work of others for a while does, a compaction under the leases of the sources that write its table (ADR-0033 §3):
+
+```scala
+val commits = CommitContext.forRun(runId, turn, Seq(WriterEpoch("sales.orders/silver", sourceEpoch)))
+```
+
+Such a commit takes its version only while each epoch is the one in force under its key: the rows of the keys are locked together in the transaction of the claim, in the order of the keys, and a claim refused for one of them locks none after it. A commit refused for the epoch of another key is refused with `EpochNotInForceException` too, which names that key: the writer has lost what it held of that key. The entry of the commit names the epoch of the writer's own key alone.
+
 **Tables.** A table created through the LogStore is registered by its first commit. A table that exists already is adopted (below). Commits to any other table are refused. `CoordinatedTables.registered(conf, path)` says whether a table is registered: one that is not has no commit made through the LogStore, which a directory that is not there cannot say, since it may be on a disk that is not mounted.
 
 ## What an operator does

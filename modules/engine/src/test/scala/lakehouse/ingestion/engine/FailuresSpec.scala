@@ -277,7 +277,8 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       table,
       7L,
       WriterEpoch(s"compaction:${table.value}", 3L),
-      Some(4L)
+      Some(4L),
+      ofAnotherKey = false
     )
     Failures.outOfTurn(refused) shouldBe Some(refused)
     Failures.outOfTurn(inAJob(refused)) shouldBe Some(refused)
