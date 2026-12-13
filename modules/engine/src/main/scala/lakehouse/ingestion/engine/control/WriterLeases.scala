@@ -146,8 +146,10 @@ final class WriterLeases private[control] (
   }
 
   /**
-   * Gives up and unmarks, on a connection of whoever ends the run: every key, in their order,
-   * as every transaction that locks more than one of them.
+   * Gives up and unmarks, on a connection of whoever ends the run: every key, in their order.
+   * A renewal locks those that the run holds in the order in which it took them, and then those
+   * that it marks (`renew`): no other compaction of the table runs meanwhile, which its lease
+   * keeps out (ADR-0033, As built P11.10).
    */
   @throws[SQLException]
   private[control] def letGo(connection: Connection): Unit =
