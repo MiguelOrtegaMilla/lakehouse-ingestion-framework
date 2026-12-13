@@ -397,4 +397,42 @@ final class CompactionViewsSpec
     paused(orders) shouldBe empty
     runsOut(leaseOf(table))
   }
+
+  test(
+    "a source whose lease a compaction waits for is seen waiting for the run that holds it " +
+      "only while the lease of that run is in force"
+  ) {
+    // Found by the mutants of P11.10 d: no test held the view to it.
+    val orders = twoFilesInSilver()
+    val table: TableLocation = silver(orders)
+    val start = starting(orders, Layer.Silver).copy(
+      kind = RunKind.Compact,
+      compacts = Some(CompactedTable(orders.targets.silver.value.table, leaseOf(table)))
+    )
+    val compaction =
+      LeasedRun.open(database, start, versionOf(orders), timing, TakenAtItsWord).value
+    val running = inFlight(orders)
+    compaction.writers(Seq(silverKey(orders))).ask().waiting should not be empty
+    paused(orders).map(row => Seq(row(2), row(4), row(5))) shouldBe
+      Seq(Seq("waiting", start.id.toString, running.start.id.toString))
+
+    // The run that holds the lease dies, and its lease runs out, with the mark of the compaction
+    // in force: the compaction waits for no run, and takes the lease at its next look.
+    running.close()
+    runsOut(silverKey(orders))
+    paused(orders).map(row => Seq(row(2), row(4), row(5))) shouldBe
+      Seq(Seq("waiting", start.id.toString, "-"))
+
+    // The compaction dies too. Once its mark runs out nobody is paused; the next run of the
+    // source takes its lease over, and the next compaction of the table its own, each ending
+    // the run that died as abandoned.
+    compaction.close()
+    markRunsOut(silverKey(orders))
+    paused(orders) shouldBe empty
+    toSilver(orders) shouldBe a[Outcome.NothingNew]
+    runOf(running.start.id).status shouldBe RunStatus.Abandoned
+    runsOut(leaseOf(table))
+    compacted(compactionsOn(attempts = 0).compact(orders, versionOf(orders), Layer.Silver))
+    runOf(start.id).status shouldBe RunStatus.Abandoned
+  }
 }

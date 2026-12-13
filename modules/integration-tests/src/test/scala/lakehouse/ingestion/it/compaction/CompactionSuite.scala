@@ -246,6 +246,16 @@ trait CompactionSuite extends SilverRunsSuite with TimeLimitedCells {
     ) shouldBe 1: Unit
   }
 
+  /** The mark that a compaction waits with on the lease of `key` runs out, as one not renewed. */
+  protected def markRunsOut(key: LeaseKey): Unit = asSuperuser { c =>
+    update(
+      c,
+      "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
+        "WHERE lease_key = ? AND waiting_run_id IS NOT NULL",
+      key.value
+    ) shouldBe 1: Unit
+  }
+
   /**
    * A compaction of `table`, the table of `of` in `layer`, that takes its lease and dies before
    * it looks at the table: its run stays running, and its lease runs out. It takes over the
