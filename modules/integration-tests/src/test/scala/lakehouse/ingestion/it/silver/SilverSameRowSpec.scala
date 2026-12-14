@@ -205,8 +205,11 @@ final class SilverSameRowSpec
     (marked.deleted, marked.deletedAt) shouldBe ((true, Some(Timestamp.from(third.writtenAt))))
 
     // The same image read again leaves the mark as it was, with the moment of its batch.
-    merge(target, batch(4, mergedAt.plusSeconds(120)), changes(Change(2, "20", Some(At), 8, true)))
-      .rows shouldBe Some(0L)
+    merge(
+      target,
+      batch(4, mergedAt.plusSeconds(120)),
+      changes(Change(2, "20", Some(At), 8, true))
+    ).rows shouldBe Some(0L)
     keptOf(target, 2) shouldBe marked
   }
 
@@ -241,7 +244,11 @@ final class SilverSameRowSpec
         "'2026-12-01 10:00:00.000001'" -> "'2026-12-01 10:00:00.000002'"
       )
     ) shouldBe Seq(1L)
-    appliedOf("days", "DATE", Seq("'2026-12-01'" -> "'2026-12-01'", "NULL" -> "'2026-12-01'")) shouldBe
+    appliedOf(
+      "days",
+      "DATE",
+      Seq("'2026-12-01'" -> "'2026-12-01'", "NULL" -> "'2026-12-01'")
+    ) shouldBe
       Seq(1L)
     appliedOf("flags", "BOOLEAN", Seq("true" -> "true", "true" -> "false")) shouldBe Seq(1L)
     appliedOf("wholes", "BIGINT", Seq("1" -> "1", "1" -> "2")) shouldBe Seq(1L)
