@@ -119,14 +119,14 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long]
 
   /**
-   * The rows that the write of a batch was given and did not write, as its commit says them:
-   * those that were not after the row of their key (ADR-0032 §6). None, for a sequence whose
-   * write writes every row that it is given.
+   * The rows that the write of a batch was given and did not apply, as its commit says them:
+   * those whose key had a row after them, or one that was them already (ADR-0032 §6). None, for
+   * a sequence whose write writes every row that it is given.
    *
    * @param written the rows that the commit says that it wrote
    * @param rowsGiven the rows that the commit says that it was given, where it says it
    */
-  def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long]
+  def notAppliedOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long]
 
   /**
    * What a sequence does once the rows of a batch are in its table, before the batch is
@@ -261,7 +261,11 @@ object LayerSequence {
     // A row that Bronze reads is written, or set apart.
     override def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long] = None
 
-    override def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long] =
+    override def notAppliedOf(
+        plan: Json,
+        written: Option[Long],
+        rowsGiven: Option[Long]
+    ): Option[Long] =
       None
 
     /**

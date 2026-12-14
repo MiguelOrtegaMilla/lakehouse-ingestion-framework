@@ -1204,7 +1204,7 @@ final class IngestionService(
         // Of its records set apart, its commit says how many, and not why: that is in the
         // records, which it does not read.
         bytesRead = progress.bytes,
-        rowsLate = sequence.lateOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
+        rowsNotApplied = sequence.notAppliedOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
       )
       // And what the run that wrote it kept of its rows in the lake, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
@@ -1575,7 +1575,7 @@ final class IngestionService(
           // there once, and this run wrote none of them.
           counted.copy(
             rowsWritten = data.fold(Option(0L))(_.rows),
-            rowsLate = sequence.lateOf(
+            rowsNotApplied = sequence.notAppliedOf(
               batch.plan,
               data.fold(Option(0L))(_.rows),
               data.fold(Option(0L))(_.rowsGiven)
