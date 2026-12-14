@@ -1124,7 +1124,12 @@ final class DeltaMergeContractSpec
     none.metric("numTargetRowsUpdated") shouldBe Some(0L)
     none.metric("numTargetRowsCopied") shouldBe Some(4L)
     none.removed shouldBe same
-    rowsOf(path) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 3, "c"), (Orders, 4, "d"))
+    rowsOf(path) shouldBe Seq(
+      (Orders, 1, "a"),
+      (Orders, 2, "b2"),
+      (Orders, 3, "c"),
+      (Orders, 4, "d")
+    )
   }
 
   test("`<=>` in the clause of a MERGE takes NaN as NaN, and -0.0 as 0.0, of a number") {
