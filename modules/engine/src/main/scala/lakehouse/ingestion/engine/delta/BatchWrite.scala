@@ -934,6 +934,11 @@ final class BatchWrite(
    * `MERGE` is run, and taken off when it returns: committed, skipped because the table had it,
    * or failed (ADR-0028 §5).
    *
+   * '''A row given whose values are those of its row is not written''' (`Merge.unlessTheSame`,
+   * P12.0), where the merge says so: it is given, and its commit counts it as neither added nor
+   * changed. It is told by the shape of the rows, which has every column of the table, each of
+   * the type that the table has, but where the shape changes it.
+   *
    * '''Rows that are fixed are not copied by Delta''' (`Merge.fixed`): what the session says of
    * copies is set for the `MERGE` alone, in the same way, and given back as it was when it
    * returns, whatever a profile set it to. A copy would be of a copy: the same rows, once more on
@@ -951,11 +956,25 @@ final class BatchWrite(
       (condition, key) => condition && ofTheTable(key) === ofTheRows(key)
     }
     val values = shaped.rows.columns.toSeq.map(name => quoted(name) -> ofTheRows(name)).toMap
+    // Of the shape of this attempt, which a table changed under it makes again.
+    val matched = how.unlessTheSame.fold(how.after) { same =>
+      val apart = same.apartFrom ++ how.keys + EngineColumns.SourceId
+      val change = shaped.change
+      val other = change.within.added.map(_.at.column) ++ change.within.widened.map(_.at.column) ++
+        change.widened.map(_.column) ++ change.retyped.map(_.column)
+      how.after && !SameValues.of(
+        shaped.rows.schema.fields.toSeq.filterNot(field => apart.contains(field.name)),
+        added = change.added.map(_.name).toSet,
+        other = other.toSet,
+        ofTheTable,
+        ofTheRows
+      )
+    }
     val clauses = DeltaTable
       .forPath(session, table.uri)
       .as(Merge.Table)
       .merge(shaped.rows.as(Merge.Given), on)
-      .whenMatched(how.after)
+      .whenMatched(matched)
       .update(values)
       .whenNotMatched()
       .insert(values)
@@ -1024,8 +1043,15 @@ object BatchWrite {
    *   files that it changes and once to write them, and Delta copies it first, to the local disks
    *   of the executors, wherever it reads anything but tables of Delta: rows that are fixed are
    *   merged with no such copy (`Merge.Copies`)
+   * @param unlessTheSame where given, a row given takes the place of the row of its key only
+   *   where it is after it and its values are not those of the row (`SameValues`, P12.0)
    */
-  final case class Merge(keys: Seq[String], after: Column, fixed: Boolean = false) {
+  final case class Merge(
+      keys: Seq[String],
+      after: Column,
+      fixed: Boolean = false,
+      unlessTheSame: Option[Merge.Same] = None
+  ) {
     require(keys.nonEmpty, "rows are merged by a key")
   }
 
@@ -1046,6 +1072,14 @@ object BatchWrite {
 
     /** What it says for rows that are fixed: no copy. */
     private[delta] val NoCopy = "none"
+
+    /**
+     * What a row given is compared with the row of its key by: every column of the rows given,
+     * but the keys, the source, and these.
+     *
+     * @param apartFrom the columns that say what the writer of a row did, and not what it is
+     */
+    final case class Same(apartFrom: Set[String])
   }
 
   /**

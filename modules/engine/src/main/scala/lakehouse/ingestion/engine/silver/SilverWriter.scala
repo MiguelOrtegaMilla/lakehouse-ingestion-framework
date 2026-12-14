@@ -52,7 +52,11 @@ final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenA
  * key the table does not have is a row more. One that is after the row of its key takes its
  * place, whole: by the order of its source, where none is before any, and then by the version
  * of Bronze that brought it. One that is not changes nothing, so that what came late leaves
- * what is newer as it is, and a change is applied once. A change that says that its row is
+ * what is newer as it is, and a change is applied once. '''Nor does one whose values are those
+ * of its row''' (P12.0), so that an image that a `lookback` or a backfill reads again writes
+ * nothing, and the row says the batch that last changed it: every column is compared but the
+ * key, the source and those that say what its writer did, the version of Bronze, the moment of
+ * a mark, the run and the batch (`SameRow`). A change that says that its row is
  * deleted is the row, marked. It is a commit whatever the changes are, none among them, and
  * none that is applied (§6). It makes no table: the changes of a range are for a table that a
  * rebuild made, and one that is not there has lost the rows of every batch before.
@@ -275,7 +279,12 @@ final class SilverWriter(
     writes.merged(
       table,
       BatchWrite.Batch(batch.run, batch.source, batch.id),
-      BatchWrite.Merge(keys, After, fixed = missing.isEmpty && KeptRows.fixed(changes))
+      BatchWrite.Merge(
+        keys,
+        After,
+        fixed = missing.isEmpty && KeptRows.fixed(changes),
+        unlessTheSame = Some(SameRow)
+      )
     ) {
       case None => throw notThere(table, batch)
       case Some(schema) =>
@@ -644,6 +653,23 @@ object SilverWriter {
     EngineColumns.SourceOrder,
     EngineColumns.BronzeVersion,
     EngineColumns.IsDeleted
+  )
+
+  /**
+   * What a change is compared with the row of its key by, where it is after it (P12.0): every
+   * column but those that say what the writer of the row did. The order of the source is
+   * compared: a change of a later order with the same values is the row from then on, so that an
+   * image of an order between the two, which comes late, is not after it. So is the mark of a
+   * row: a change that marks it, or brings it back, is another. The moment of a mark is not: an
+   * image read again of a row that is marked leaves the mark with the moment that it was made.
+   */
+  private val SameRow = BatchWrite.Merge.Same(
+    Set(
+      EngineColumns.BronzeVersion,
+      EngineColumns.DeletedAt,
+      EngineColumns.RunId,
+      EngineColumns.BatchSeq
+    )
   )
 
   /**
