@@ -65,9 +65,14 @@ final class SilverSequence private (
     ofImages(plan).map(_ => read.read - read.unparsed - read.rows)
 
   // The guard of a `MERGE` leaves out a change that is not after the row of its key, which is
-  // given and not written (ADR-0028 §4); a rebuild writes every change that it is given. What a
+  // given and not applied (ADR-0028 §4): one count, which Delta does not tell apart from a change
+  // that is its row (P12.0). A rebuild writes every change that it is given. What a
   // reconciliation marks is not of changes.
-  override def lateOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long] =
+  override def notAppliedOf(
+      plan: Json,
+      written: Option[Long],
+      rowsGiven: Option[Long]
+  ): Option[Long] =
     ofImages(plan).flatMap {
       case _: SilverPlan.Range => for (in <- written; all <- rowsGiven) yield all - in
       case _ => Some(0L)

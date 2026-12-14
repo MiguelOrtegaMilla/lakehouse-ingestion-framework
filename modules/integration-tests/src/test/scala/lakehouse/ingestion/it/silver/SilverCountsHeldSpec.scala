@@ -82,21 +82,26 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
     toBronze(source, "a.csv", "id,amount\n1,10\n")
     dies(source, FaultPoint.AfterSilverCommit)
     // A rebuild: what it read is not known of its commits, nor of its plan, which is a bound.
-    // What it took the place of is of a pass that the run does not make; and none came late to
-    // a rebuild, which writes every change.
+    // What it took the place of is of a pass that the run does not make; and a rebuild, which
+    // writes every change, applies them all.
     rolledForward(toSilver(source)).counts shouldBe
-      RunCounts(rowsRead = None, rowsWritten = Some(1), rowsRejected = Some(0), rowsLate = Some(0))
+      RunCounts(
+        rowsRead = None,
+        rowsWritten = Some(1),
+        rowsRejected = Some(0),
+        rowsNotApplied = Some(0)
+      )
 
     toBronze(source, "b.csv", "id,amount\n2,20\n3,30\n", anHourAgo.plusSeconds(60))
     dies(source, FaultPoint.AfterSilverCommit)
     // A range read what the log of Bronze said of it, which its read was held to.
-    // What came late to its MERGE is what its commit was given and did not write.
+    // What its MERGE did not apply is what its commit was given and did not write.
     rolledForward(toSilver(source)).counts shouldBe
       RunCounts(
         rowsRead = Some(2),
         rowsWritten = Some(2),
         rowsRejected = Some(0),
-        rowsLate = Some(0)
+        rowsNotApplied = Some(0)
       )
   }
 
@@ -112,7 +117,7 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
     // Set apart for a key with nothing in it, as its quarantine has it.
     rebuilt.counts.rejectedByType shouldBe Some(Map(Quarantine.ErrorType.MissingKey -> 1L))
     rebuilt.counts.rowsSuperseded shouldBe Some(1)
-    rebuilt.counts.rowsLate shouldBe Some(0)
+    rebuilt.counts.rowsNotApplied shouldBe Some(0)
     rebuilt.counts.rowsWritten shouldBe Some(2)
     runOf(rebuilt.run).counts shouldBe rebuilt.counts
 
@@ -127,7 +132,7 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
     ranged.counts.rowsRead shouldBe Some(4)
     ranged.counts.rowsRejected shouldBe Some(0)
     ranged.counts.rowsSuperseded shouldBe Some(2)
-    ranged.counts.rowsLate shouldBe Some(0)
+    ranged.counts.rowsNotApplied shouldBe Some(0)
     ranged.counts.rowsWritten shouldBe Some(2)
     runOf(ranged.run).counts shouldBe ranged.counts
     silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")

@@ -147,3 +147,11 @@ Found by the closing documentation of P11, as the row of §3 was written for dis
   - `SilverCountsHeldSpec`: a range of a full load whose `MERGE` loses a mark. Red before this, with the batch committed and its key not marked; refused now, and written whole by the next run.
   - `PostgresLogStoreDeltaSpec` holds a `MERGE` to an exact count.
   - The sources of a full load of the specs of Silver are in one place (`FullLoadSources`).
+
+## As built (P12.0, 2026-12-14): what the `MERGE` does not apply
+
+- **The second count of §6 counts what the `MERGE` of a range did not apply, for either reason.** From P12.0, a change whose values are those of its row is given and not applied (discovery §17, P12.0), and its commit counts it neither as added nor as changed, as one that came late. `numSourceRows` less what the `MERGE` added and changed counts both, and no metric of Delta tells them apart (`DeltaMergeContractSpec`). A count of each would take a read of Silver before the `MERGE`, which E3 measures with leaving such changes out before it (discovery §20, *The file of a change that is its row*).
+- **Its name, where it is read, is `rows_not_applied`:** in the engine (`RunCounts.rowsNotApplied`, `LayerSequence.notAppliedOf`) and in the view of the runs (observability V5). Not "not written": the records set apart and the images that a later one took the place of are not written either.
+- **The column of `control` keeps `rows_late`, with a comment that says what it counts** (control V14, decided 2026-12-14). The views of observability V3 and V4 read it by that name, and the migrations of observability are applied after every migration of `control`: a column renamed there would fail them on a database that has none of them yet (`MigrateCommandSpec`), and a migration that is merged is not edited. The schema of `control` is the engine's, and whoever reads the runs reads the view.
+- **With it, of a range of Silver:** read = rejected + written + superseded + not applied − marked.
+- **Tests.** `ControlSchemaUpgradeSpec`: a run into Silver of version 13 is read with what its column counted, by the new name, in the engine and in the view. `SilverSameRowSpec`: a change that is its row is given and not written.

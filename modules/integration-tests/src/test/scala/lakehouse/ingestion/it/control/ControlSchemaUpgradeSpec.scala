@@ -175,6 +175,28 @@ final class ControlSchemaUpgradeSpec
     )
   }
 
+  /**
+   * A run into Silver of version 13 that ended with changes that its MERGE was given and did not
+   * apply, in the column that V11 named for those that came late.
+   */
+  private def silverRunOfVersion13(c: Connection): RunId = {
+    val source = newSource()
+    val run = RunId.generate()
+    update(
+      c,
+      """INSERT INTO control.ingestion_run
+        |  (run_id, source_id, layer, run_kind, txn_app_id, instance_id, app_version, config_hash,
+        |   status, lease_epoch, finished_at, rows_superseded, rows_late)
+        |VALUES (?, ?, 'silver', 'regular', ?, 'host:1:0', '0.1.0', ?, 'SUCCEEDED', 1, now(), 0,
+        |        2)""".stripMargin,
+      run.uuid,
+      source,
+      s"$source/silver",
+      Hash
+    ) shouldBe 1
+    run
+  }
+
   private def newSource(): String = s"test.s${UUID.randomUUID().toString.take(8)}"
 
   test("V3 leaves the batches of version 2 as they were, and each can end as V3 has it") {
@@ -218,12 +240,17 @@ final class ControlSchemaUpgradeSpec
     ControlPlaneSchema.migrateUpTo(pg, "12") shouldBe 6
     val (heldLease, holder, skippedFor12, itsBatch) = as(Engine)(c => rowsOfVersion12(c))
 
+    // V13, and a run into Silver with changes that its MERGE did not apply, which V14 and the
+    // view of the runs say as such (P12.0).
+    ControlPlaneSchema.migrateUpTo(pg, "13") shouldBe 1
+    val notApplied = as(Engine)(c => silverRunOfVersion13(c))
+
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // And what comes after V12 on top of them: the engine works on the schema that it was
+    // And what comes after V13 on top of them: the engine works on the schema that it was
     // built for.
-    val after = ControlSchema.Version - 12
+    val after = ControlSchema.Version - 13
     ran.lines.head shouldBe
       s"control: version ${ControlSchema.Version}, $after migration${if (after == 1) "" else "s"} " +
       s"applied (${pg.jdbcUrl(Database)})"
@@ -261,17 +288,29 @@ final class ControlSchemaUpgradeSpec
         "SELECT count(*)::text FROM control.ingestion_run " +
           "WHERE (run_kind = 'regular') <> (reason IS NULL)"
       ) shouldBe Seq(Seq("0"))
-      // V11: a run of before says nothing of what its batch took the place of, of what came late
-      // to it, of its records set apart by type, nor of what its plan saw.
-      // But for the run that was written under version 12, which set records apart by type.
+      // V11: a run of before says nothing of what its batch took the place of, of what it did
+      // not apply (rows_late), of its records set apart by type, nor of what its plan saw.
+      // But for the run that was written under version 12, which set records apart by type,
+      // and the run into Silver that was written under version 13.
       query(
         c,
-        "SELECT count(*)::text FROM control.ingestion_run WHERE run_id <> ? AND (" +
+        "SELECT count(*)::text FROM control.ingestion_run WHERE run_id NOT IN (?, ?) AND (" +
           "rows_superseded IS NOT NULL OR rows_late IS NOT NULL " +
           "OR rejected_by_type IS NOT NULL OR nothing_planned IS NOT NULL)",
-        holder.uuid
+        holder.uuid,
+        notApplied.uuid
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.counts.rowsSuperseded shouldBe None
+      // V14: what a run of before did not apply is read as it was written, by its new name.
+      Runs.find(c, notApplied).value.counts.rowsNotApplied shouldBe Some(2L)
+      // And the view of the runs names it so, for whoever reads it (observability V5).
+      as("ingest_reader")(reader =>
+        query(
+          reader,
+          "SELECT rows_not_applied::text FROM observability.runs WHERE run_id = ?",
+          notApplied.uuid
+        )
+      ) shouldBe Seq(Seq("2"))
       // V12: a batch of before says nothing of the commits that changed its table, nor of the
       // version that its table had when it was planned: the run that finishes it looks for them
       // from the first commit of the log.

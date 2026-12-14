@@ -311,16 +311,16 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         Seq("status" -> "'FAILED'", "finished_at" -> "now()", "error_class" -> "'fatal'"),
       "an epoch before the first" -> Seq("lease_epoch" -> "0"),
       "rows that are fewer than none" -> Seq("rows_read" -> "-1"),
-      // ADR-0032 §6: what a batch of Silver took the place of, and what came late to it.
+      // ADR-0032 §6: what a batch of Silver took the place of, and what it did not apply.
       "rows taken the place of, of Bronze" -> Seq("rows_superseded" -> "0"),
-      "rows that came late, of Bronze" -> Seq("rows_late" -> "0"),
+      "rows not applied, of Bronze" -> Seq("rows_late" -> "0"),
       "rows taken the place of that are fewer than none" ->
         Seq(
           "layer" -> "'silver'",
           "txn_app_id" -> text(s"$source/silver"),
           "rows_superseded" -> "-1"
         ),
-      "rows that came late that are fewer than none" ->
+      "rows not applied that are fewer than none" ->
         Seq("layer" -> "'silver'", "txn_app_id" -> text(s"$source/silver"), "rows_late" -> "-1"),
       "rejected records that are no object" -> rejected("'[1]'"),
       "rejected records of no type" -> rejected("'{}'"),

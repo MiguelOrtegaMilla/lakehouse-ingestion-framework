@@ -138,7 +138,7 @@ object Runs {
       statement.setString(9, failure.map(_.failure.name).orNull)
       statement.setString(10, failure.map(f => stored(f.message)).orNull)
       setLong(statement, 11, end.counts.rowsSuperseded)
-      setLong(statement, 12, end.counts.rowsLate)
+      setLong(statement, 12, end.counts.rowsNotApplied)
       statement.setString(13, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
       statement.setString(14, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
       statement.setString(15, end.compaction.map(compacted(_).noSpaces).orNull)
@@ -287,7 +287,9 @@ object Runs {
         writeConflicts = long("write_conflicts").map(_.toInt),
         commitContention = long("commit_contention").map(_.toInt),
         rowsSuperseded = long("rows_superseded"),
-        rowsLate = long("rows_late"),
+        // Of a column named before P12.0, which counts the changes that the MERGE did not apply,
+        // by any reason (control V14).
+        rowsNotApplied = long("rows_late"),
         rejectedByType = optional("rejected_by_type", byTypeOf)
       ),
       failure = optional("error_class", FailureClass.parse).map { failure =>
