@@ -47,9 +47,11 @@ import org.scalatest.matchers.should.Matchers
  * it reads tables of Delta alone or its session says otherwise, which is a setting too.
  *
  * A clause that compares a change with the row of its key, column by column with `<=>`, is what
- * P12.0 builds on: what `<=>` takes as the same value of each type, what a clause may say of a
- * column that its `MERGE` adds, what change data a `MERGE` that writes rows again as they were
- * has, and what deletion vectors spare it.
+ * P12.0 builds on: what `<=>` takes as the same value of each type, that the text of a double
+ * or a float tells -0.0 from 0.0 where `<=>` does not, the forms of a struct, an array and a map
+ * that a clause can compare, what a clause may say of a column that its `MERGE` adds, what
+ * change data a `MERGE` that writes rows again as they were has, and what deletion vectors
+ * spare it.
  *
  * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are: they test
  * Delta, and no code of the engine is in them. Each table is one of rows of two sources, by
@@ -1171,6 +1173,69 @@ final class DeltaMergeContractSpec
     conditionOf(refusal) shouldBe Some("DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
   }
 
+  test("the text of a double or a float tells -0.0 from 0.0, and any two values apart") {
+    def text(column: String): String = s"CAST($column AS STRING)"
+    val doubles = Seq(
+      "0.0" -> floating("-0.0"),
+      floating("NaN") -> floating("NaN"),
+      "1.0" -> "1.0000000000000002",
+      "0.0" -> floating("4.9E-324"),
+      floating("1.7976931348623157E308") -> floating("1.7976931348623155E308"),
+      "0.3" -> "CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)",
+      "100.0" -> "1E2",
+      "NULL" -> "NULL",
+      "NULL" -> "0.0"
+    )
+    unequalOf("double-texts", "DOUBLE", doubles, text) shouldBe Seq(0, 2, 3, 4, 5, 8)
+
+    val floats = Seq(
+      "0.0" -> "'-0.0'",
+      "'1.0'" -> "'1.0000001'",
+      "'NaN'" -> "'NaN'",
+      "'3.4028235E38'" -> "'3.4028233E38'"
+    )
+    unequalOf("float-texts", "FLOAT", floats, text) shouldBe Seq(0, 1, 3)
+  }
+
+  test("a clause can compare a struct, an array and a map by forms of them, with their texts") {
+    // The fields of a struct that is not there are there, with nothing in them: a form of a
+    // struct is none where the struct is none.
+    spark
+      .sql("SELECT named_struct('a', s.a) IS NULL FROM (SELECT CAST(NULL AS STRUCT<a: INT>) AS s)")
+      .head()
+      .getBoolean(0) shouldBe false
+
+    def struct(column: String): String =
+      s"if($column IS NULL, NULL, named_struct('a', $column.a, 'b', CAST($column.b AS STRING)))"
+    def named(a: String, b: String): String = s"named_struct('a', $a, 'b', $b)"
+    val structs = Seq(
+      named("1", "0.0") -> named("1", floating("-0.0")),
+      named("1", "1.0") -> named("1", "1.0"),
+      "NULL" -> named("NULL", "NULL")
+    )
+    unequalOf("struct-forms", "STRUCT<a: INT, b: DOUBLE>", structs, struct) shouldBe Seq(0, 2)
+
+    def array(column: String): String = s"transform($column, x -> CAST(x AS STRING))"
+    val arrays = Seq(
+      "array(0.0)" -> s"array(${floating("-0.0")})",
+      "array(1.0, NULL)" -> "array(1.0, NULL)",
+      "array()" -> "NULL"
+    )
+    unequalOf("array-forms", "ARRAY<DOUBLE>", arrays, array) shouldBe Seq(0, 2)
+
+    // A map, by its entries in their order.
+    def map(column: String): String =
+      s"transform(map_entries($column), e -> named_struct('k', e.key, 'v', CAST(e.value AS STRING)))"
+    val maps = Seq(
+      "map('a', 1.0, 'b', 2.0)" -> "map('a', 1.0, 'b', 2.0)",
+      "map('a', 1.0, 'b', 2.0)" -> "map('b', 2.0, 'a', 1.0)",
+      "map('a', 0.0)" -> s"map('a', ${floating("-0.0")})",
+      "map()" -> "NULL",
+      "map('a', NULL)" -> "map('a', NULL)"
+    )
+    unequalOf("map-forms", "MAP<STRING, DOUBLE>", maps, map) shouldBe Seq(1, 2, 3)
+  }
+
   test("a clause can say nothing of a column that its MERGE adds, but of the change") {
     val path = made("added-unequal", (Orders, 1, "a"), (Orders, 2, "b"))
     val session = spark.newSession()
@@ -1277,8 +1342,16 @@ final class DeltaMergeContractSpec
    * by `<=>`, the row of its key, of a table of one column `c` of a type: each key with the
    * value of its row and that of its change, as text of SQL. A row that the clause lets through
    * is told by `w`, which the clause sets, and not by its value.
+   *
+   * @param form what is compared of the column, of the row and of the change: the column itself,
+   *   unless it says otherwise
    */
-  private def unequalOf(name: String, kind: String, pairs: Seq[(String, String)]): Seq[Int] = {
+  private def unequalOf(
+      name: String,
+      kind: String,
+      pairs: Seq[(String, String)],
+      form: String => String = identity
+  ): Seq[Int] = {
     def rows(values: Seq[String], w: String): DataFrame =
       spark.sql(
         values.zipWithIndex
@@ -1294,7 +1367,7 @@ final class DeltaMergeContractSpec
       .forPath(spark, path)
       .as("t")
       .merge(rows(pairs.map(_._2), "change").as("s"), OfOrders)
-      .whenMatched("NOT (t.c <=> s.c)")
+      .whenMatched(s"NOT (${form("t.c")} <=> ${form("s.c")})")
       .updateExpr(Map("c" -> "s.c", "w" -> "s.w"))
       .execute(): Unit
     spark.read
