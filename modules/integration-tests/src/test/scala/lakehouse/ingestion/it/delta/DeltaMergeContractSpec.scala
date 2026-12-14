@@ -46,6 +46,11 @@ import org.scalatest.matchers.should.Matchers
  * rows that the table does not have. And it copies what it is given before it reads it, unless
  * it reads tables of Delta alone or its session says otherwise, which is a setting too.
  *
+ * A clause that compares a change with the row of its key, column by column with `<=>`, is what
+ * P12.0 builds on: what `<=>` takes as the same value of each type, what a clause may say of a
+ * column that its `MERGE` adds, what change data a `MERGE` that writes rows again as they were
+ * has, and what deletion vectors spare it.
+ *
  * These are characterisation tests, as those of `DeltaSetTransactionContractSpec` are: they test
  * Delta, and no code of the engine is in them. Each table is one of rows of two sources, by
  * `_source_id`, which it is partitioned by, as a table of Silver that several sources write
@@ -1086,6 +1091,242 @@ final class DeltaMergeContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A change whose values are those of its row (discovery §17, P12.0)
+  // ---------------------------------------------------------------------------------------------
+
+  test("a change that the clause does not let through as its row is given, and not written") {
+    val path = madeInOneFile("the-same", (Orders, 1, "a"), (Orders, 2, "b"), (Orders, 3, "c"))
+    val before = filesOf(path, Orders)
+
+    // One change that is its row, one that is not, and one that the table does not have.
+    guarded(
+      sessionOf(OrdersSilver -> 1L),
+      path,
+      Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 4, "d")),
+      Unequal
+    )
+    val commit = lastCommit(path)
+    commit.metric("numSourceRows") shouldBe Some(3L)
+    commit.metric("numTargetRowsInserted") shouldBe Some(1L)
+    commit.metric("numTargetRowsUpdated") shouldBe Some(1L)
+    commit.metric("numTargetRowsCopied") shouldBe Some(2L)
+    commit.removed shouldBe before
+
+    // Every change its row: given, none written, and the file of them written again all the same.
+    val same = filesOf(path, Orders)
+    guarded(sessionOf(OrdersSilver -> 2L), path, Seq((Orders, 1, "a"), (Orders, 2, "b2")), Unequal)
+    val none = lastCommit(path)
+    none.transactions shouldBe Seq(OrdersSilver -> 2L)
+    none.metric("numSourceRows") shouldBe Some(2L)
+    none.metric("numTargetRowsInserted") shouldBe Some(0L)
+    none.metric("numTargetRowsUpdated") shouldBe Some(0L)
+    none.metric("numTargetRowsCopied") shouldBe Some(4L)
+    none.removed shouldBe same
+    rowsOf(path) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 3, "c"), (Orders, 4, "d"))
+  }
+
+  test("`<=>` in the clause of a MERGE takes NaN as NaN, and -0.0 as 0.0, of a number") {
+    val pairs = Seq(
+      "1.0" -> "1.0",
+      floating("NaN") -> floating("NaN"),
+      "0.0" -> floating("-0.0"),
+      "NULL" -> "NULL",
+      "NULL" -> "1.0",
+      "1.0" -> "1.0000000000000002"
+    )
+    // 0.0 and -0.0 are another value, which a change from one to the other leaves as it was.
+    unequalOf("doubles", "DOUBLE", pairs) shouldBe Seq(4, 5)
+    unequalOf("floats", "FLOAT", Seq("0.0" -> "'-0.0'", "'NaN'" -> "'NaN'")) shouldBe Nil
+    unequalOf("decimals", "DECIMAL(10, 2)", Seq("1.00" -> "1.00", "1.00" -> "1.01")) shouldBe
+      Seq(1)
+    unequalOf("bytes", "BINARY", Seq("X'01'" -> "X'01'", "X'01'" -> "X'0100'")) shouldBe Seq(1)
+  }
+
+  test("`<=>` in the clause of a MERGE looks within a struct and an array, as within a number") {
+    def struct(a: String, b: String): String = s"named_struct('a', $a, 'b', $b)"
+    val structs = Seq(
+      struct("1", "1.0") -> struct("1", "1.0"),
+      struct("1", "0.0") -> struct("1", floating("-0.0")),
+      "NULL" -> struct("NULL", "NULL"),
+      struct("NULL", floating("NaN")) -> struct("NULL", floating("NaN")),
+      struct("1", "1.0") -> struct("2", "1.0")
+    )
+    unequalOf("structs", "STRUCT<a: INT, b: DOUBLE>", structs) shouldBe Seq(2, 4)
+
+    val arrays = Seq(
+      "array(1.0)" -> "array(1.0)",
+      "array(0.0)" -> s"array(${floating("-0.0")})",
+      "array(1.0)" -> "array(1.0, NULL)",
+      "array(NULL)" -> "array(NULL)",
+      "array()" -> "NULL",
+      "array(1.0, 2.0)" -> "array(2.0, 1.0)"
+    )
+    unequalOf("arrays", "ARRAY<DOUBLE>", arrays) shouldBe Seq(2, 4, 5)
+  }
+
+  test("`<=>` in the clause of a MERGE is refused of a map") {
+    val refusal = intercept[Exception] {
+      unequalOf("maps", "MAP<STRING, INT>", Seq("map('k', 1)" -> "map('k', 1)"))
+    }
+    conditionOf(refusal) shouldBe Some("DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
+  }
+
+  test("a clause can say nothing of a column that its MERGE adds, but of the change") {
+    val path = made("added-unequal", (Orders, 1, "a"), (Orders, 2, "b"))
+    val session = spark.newSession()
+    def evolving(rows: DataFrame, clause: String): Unit =
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(rows.as("s"), OfOrders)
+        .withSchemaEvolution()
+        .whenMatched(clause)
+        .updateExpr(Map("v" -> "s.v", "extra" -> "s.extra"))
+        .execute(): Unit
+
+    // Named of the table, the column is refused, and nothing written.
+    val refusal = intercept[Exception] {
+      evolving(withExtra(session, (1, "a", null)), "NOT (t.v <=> s.v AND t.extra <=> s.extra)")
+    }
+    conditionOf(refusal) shouldBe Some("DELTA_MERGE_UNRESOLVED_EXPRESSION")
+    snapshot(path).version shouldBe 0L
+
+    // Of the change alone: what has nothing in it is the row, as the row will have nothing.
+    evolving(
+      withExtra(session, (1, "a", null), (2, "b", "x")),
+      s"NOT (t.v <=> s.v) OR s.extra IS NOT NULL"
+    )
+    val commit = lastCommit(path)
+    commit.metadata should have size 1
+    commit.metric("numTargetRowsUpdated") shouldBe Some(1L)
+    extrasOf(path) shouldBe Seq((Orders, 1, "a", None), (Orders, 2, "b", Some("x")))
+
+    // A MERGE that writes no row adds the column all the same, in its commit.
+    val other = made("added-unwritten", (Orders, 1, "a"))
+    DeltaTable
+      .forPath(session, other)
+      .as("t")
+      .merge(withExtra(session, (1, "a", null)).as("s"), OfOrders)
+      .withSchemaEvolution()
+      .whenMatched("NOT (t.v <=> s.v) OR s.extra IS NOT NULL")
+      .updateExpr(Map("v" -> "s.v", "extra" -> "s.extra"))
+      .execute(): Unit
+    lastCommit(other).metadata should have size 1
+    lastCommit(other).metric("numTargetRowsUpdated") shouldBe Some(0L)
+    columnsOf(other) shouldBe Columns :+ "extra"
+  }
+
+  test("the change data of a MERGE has the rows that it added and changed, and not its copies") {
+    val path = madeInOneFile("change-data", (Orders, 1, "a"), (Orders, 2, "b"), (Orders, 3, "c"))
+    turnedOn(path, "delta.enableChangeDataFeed")
+
+    guarded(spark, path, Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 4, "d")), Unequal)
+    val mixed = snapshot(path).version
+    lastCommit(path).metric("numTargetRowsCopied") shouldBe Some(2L)
+    changesAt(path, mixed) shouldBe Seq(
+      ("insert", 4, "d"),
+      ("update_postimage", 2, "b2"),
+      ("update_preimage", 2, "b")
+    )
+
+    // A MERGE that changes no row, and writes a file again: no change.
+    guarded(spark, path, Seq((Orders, 1, "a"), (Orders, 2, "b2")), Unequal)
+    val none = snapshot(path).version
+    lastCommit(path).removed should not be empty
+    changesAt(path, none) shouldBe Nil
+  }
+
+  test("with deletion vectors, a MERGE writes again no row that it does not change") {
+    val path = madeInOneFile("vectors", (Orders, 1, "a"), (Orders, 2, "b"), (Orders, 3, "c"))
+    turnedOn(path, "delta.enableDeletionVectors")
+    val before = filesOf(path, Orders)
+
+    val rows = Seq((Orders, 1, "a"), (Orders, 2, "b2"))
+    guarded(sessionOf(OrdersSilver -> 1L), path, rows, Unequal)
+    val mixed = lastCommit(path)
+    mixed.metric("numTargetRowsUpdated") shouldBe Some(1L)
+    mixed.metric("numTargetRowsCopied") shouldBe Some(0L)
+    mixed.metric("numOutputRows") shouldBe Some(1L)
+    // The file stays, with the changed row deleted from it by a vector, and the change is in a
+    // file of its own.
+    mixed.removed shouldBe before
+    mixed.added should have size 2
+    mixed.added should contain allElementsOf before
+
+    // A MERGE that changes no row writes no file, and commits its transaction alone.
+    guarded(sessionOf(OrdersSilver -> 2L), path, rows, Unequal)
+    val none = lastCommit(path)
+    none.version shouldBe mixed.version + 1
+    none.transactions shouldBe Seq(OrdersSilver -> 2L)
+    none.metric("numSourceRows") shouldBe Some(2L)
+    none.metric("numTargetRowsUpdated") shouldBe Some(0L)
+    none.metric("numTargetRowsCopied") shouldBe Some(0L)
+    (none.added, none.removed) shouldBe ((Nil, Nil))
+    rowsOf(path) shouldBe Seq((Orders, 1, "a"), (Orders, 2, "b2"), (Orders, 3, "c"))
+
+    // Named by no transaction, it commits nothing at all.
+    guarded(spark.newSession(), path, rows, Unequal)
+    snapshot(path).version shouldBe none.version
+  }
+
+  /** A value of a floating point type, from its text: `-0.0` as a literal is a decimal. */
+  private def floating(text: String): String = s"CAST('$text' AS DOUBLE)"
+
+  /**
+   * The keys of the rows that a `MERGE` changes whose clause lets through a change that is not,
+   * by `<=>`, the row of its key, of a table of one column `c` of a type: each key with the
+   * value of its row and that of its change, as text of SQL. A row that the clause lets through
+   * is told by `w`, which the clause sets, and not by its value.
+   */
+  private def unequalOf(name: String, kind: String, pairs: Seq[(String, String)]): Seq[Int] = {
+    def rows(values: Seq[String], w: String): DataFrame =
+      spark.sql(
+        values.zipWithIndex
+          .map { case (value, id) =>
+            s"SELECT '$Orders' AS $Source, $id AS id, CAST($value AS $kind) AS c, '$w' AS w"
+          }
+          .mkString(" UNION ALL ")
+      )
+    count += 1
+    val path = tablePath(s"$name-$count")
+    rows(pairs.map(_._1), "row").write.format("delta").partitionBy(Source).save(path)
+    DeltaTable
+      .forPath(spark, path)
+      .as("t")
+      .merge(rows(pairs.map(_._2), "change").as("s"), OfOrders)
+      .whenMatched("NOT (t.c <=> s.c)")
+      .updateExpr(Map("c" -> "s.c", "w" -> "s.w"))
+      .execute(): Unit
+    spark.read
+      .format("delta")
+      .load(path)
+      .where(col("w") === "change")
+      .select("id")
+      .collect()
+      .toSeq
+      .map(_.getInt(0))
+      .sorted
+  }
+
+  /** A property of a table set to true, in a commit of its own. */
+  private def turnedOn(path: String, property: String): Unit =
+    spark.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('$property' = 'true')").collect(): Unit
+
+  /** The change data of a version of a table, as the kind of each change and its row. */
+  private def changesAt(path: String, version: Long): Seq[(String, Int, String)] =
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version)
+      .option("endingVersion", version)
+      .load(path)
+      .select("_change_type", "id", "v")
+      .collect()
+      .toSeq
+      .map(row => (row.getString(0), row.getInt(1), row.getString(2)))
+      .sorted
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -1115,15 +1356,20 @@ final class DeltaMergeContractSpec
   /**
    * A `MERGE` of rows of orders into a table, in a session, with a clause for the rows that the
    * table has and one for those that it does not: a row that the table has is the one given
-   * from then on, unless the one given has the value `Kept`.
+   * from then on, unless the one given has the value `Kept`, or the clause says otherwise.
    */
-  private def guarded(session: SparkSession, path: String, rows: Seq[Image]): Unit = {
+  private def guarded(
+      session: SparkSession,
+      path: String,
+      rows: Seq[Image],
+      clause: String = s"s.v <> '$Kept'"
+  ): Unit = {
     import session.implicits._
     DeltaTable
       .forPath(session, path)
       .as("t")
       .merge(rows.toDF(Columns: _*).as("s"), OfOrders)
-      .whenMatched(s"s.v <> '$Kept'")
+      .whenMatched(clause)
       .updateAll()
       .whenNotMatched()
       .insertAll()
@@ -1309,6 +1555,9 @@ object DeltaMergeContractSpec {
 
   /** The value of a row given to a MERGE that its clause does not let through (`guarded`). */
   private val Kept = "kept"
+
+  /** A clause that lets through a change that is not, by `<=>`, the row of its key (P12.0). */
+  private val Unequal = "NOT (t.v <=> s.v)"
 
   private def imagesOf(rows: DataFrame): Seq[Image] =
     rows
