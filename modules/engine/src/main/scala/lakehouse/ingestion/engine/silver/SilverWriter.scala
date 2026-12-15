@@ -246,8 +246,9 @@ final class SilverWriter(
    *   they say which row of the table a change is of
    * @param missing the snapshots of a full load that the batch has
    * @return `BatchWrite.Merged`, for a batch that this write committed: with the rows that it
-   *   added or changed, which are not the changes where one is not after the row of its key, and
-   *   the rows that it was given, those that it read from the table among them
+   *   added or changed, which are not the changes where one is not after the row of its key or
+   *   has its values already (P12.0), and the rows that it was given, those that it read from
+   *   the table among them
    * @throws RunFailedException a permanent failure: as `rebuild`, and a table that is not
    *   there. A conflict: a table that others kept changing
    * @throws IllegalStateException for changes that widen a column of the table, which a range

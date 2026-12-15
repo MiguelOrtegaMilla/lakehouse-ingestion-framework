@@ -1696,10 +1696,11 @@ final class IngestionService(
           )
         // The changes of a batch, merged into the rows that the table has (ADR-0028 §4): what the
         // commit counts is the rows that it added or changed, and a change that is not after the
-        // row of its key is none of them. The run counted the changes, and the commit is not held
-        // to that count. A merge is given, besides the changes, the rows of the table that the
-        // last snapshot of a full load does not have, which it reads and marks (ADR-0028 §8):
-        // they are the rows that the commit says it was given and the run did not count.
+        // row of its key, or that has its values already (P12.0), is none of them. The run
+        // counted the changes, and the commit is not held to that count. A merge is given,
+        // besides the changes, the rows of the table that the last snapshot of a full load does
+        // not have, which it reads and marks (ADR-0028 §8): they are the rows that the commit
+        // says it was given and the run did not count.
         case BatchWrite.Merged(version, conflicts, rows, change, rowsGiven) =>
           recorded(change, version)
           rows match {
@@ -1726,7 +1727,8 @@ final class IngestionService(
                   log.info(
                     s"of the $changes changes of ${batch.id}, the commit at version $version of " +
                       s"${to.uri} added or changed $said rows: the others are not after the " +
-                      "row that the table has of their key, and changed nothing"
+                      "row that the table has of their key, or have its values already, and " +
+                      "changed nothing"
                   )
               }
           }
