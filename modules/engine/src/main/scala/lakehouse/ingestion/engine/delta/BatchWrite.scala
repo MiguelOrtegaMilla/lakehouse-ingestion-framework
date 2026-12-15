@@ -1202,8 +1202,9 @@ object BatchWrite {
    * @param version the version of the table at which the batch is
    * @param conflicts how many times the write was made again because the table had changed
    * @param rows how many rows the commit says that the merge added to the table or changed in
-   *   it: not those given, of which one that is not after the row of its key changes nothing;
-   *   none, if the commit does not say
+   *   it: not those given, of which one that is not after the row of its key, or that has its
+   *   values already where the merge is `unlessTheSame`, changes nothing; none, if the commit
+   *   does not say
    * @param change what the rows of the attempt that committed changed of the table
    * @param rowsGiven how many rows the commit says that the merge was given: those of the shape,
    *   and with them any that the shape read from the table itself; none, if the commit does not
