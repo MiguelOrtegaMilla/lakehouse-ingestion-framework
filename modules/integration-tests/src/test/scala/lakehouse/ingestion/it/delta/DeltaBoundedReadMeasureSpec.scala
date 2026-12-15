@@ -51,10 +51,14 @@ import org.scalatest.matchers.should.Matchers
  * with a local disk and `local[2]`.''' What they say is what a batch pays for the read whatever
  * its table is: its jobs and their time, where the bound leaves no file. What they do not say is
  * what a read that leaves files costs in a table of thousands of millions of rows on a cluster
- * and on object storage, which no table that fits here tells (E3). Each case is a test, so that
- * the ones named in `MEASURE_CASES` are run alone, each by the start of its name
- * (`MEASURE_CASES=B-1M-10,D-1M-10`); they are tagged as a stress run, and are run with
- * `sbt stress`.
+ * and on object storage, which no table that fits here tells (E3).
+ *
+ * '''No case is run unless it is asked for.''' Each case is a test, tagged as a stress run, and
+ * only those that the environment names are there to run, each by the start of its name
+ * (`MEASURE_CASES=B-1M-10,D-1M-10`), or all of them (`MEASURE_CASES=all`): `sbt stress` with
+ * nothing asked runs none, and the stress runs of every week are not made longer by a
+ * measurement that is read once. The first case of a JVM is slower than it is again, so that one
+ * that is not looked at is put before those that are compared.
  */
 final class DeltaBoundedReadMeasureSpec extends AnyFunSuite with Matchers with LocalSparkSuite {
 
@@ -66,7 +70,7 @@ final class DeltaBoundedReadMeasureSpec extends AnyFunSuite with Matchers with L
     (tag, said, rows, files) <- Seq(("10k", "10 000", 10000L, 4), ("1M", "1 000 000", 1000000L, 16))
     changes <- Seq(10, 1000)
     name <- Seq("A", "B", "C", "D", "E")
-    if Only.forall(_.contains(s"$name-$tag-$changes"))
+    if Asked("all") || Asked(s"$name-$tag-$changes")
   } test(
     s"$name-$tag-$changes, a table of $said rows and a batch of $changes changes",
     StressTest
@@ -306,9 +310,9 @@ object DeltaBoundedReadMeasureSpec {
   /** The moment of the row of key 0, in seconds: a row is one second after the one before. */
   private val Epoch = 1767225600L
 
-  /** The cases that are run, where the environment names any: all of them, where it does not. */
-  private val Only: Option[Set[String]] =
-    sys.env.get("MEASURE_CASES").map(_.split(',').map(_.trim).filter(_.nonEmpty).toSet)
+  /** The cases that the environment asks for: none, where it names none. */
+  private val Asked: Set[String] =
+    sys.env.get("MEASURE_CASES").toSeq.flatMap(_.split(',')).map(_.trim).filter(_.nonEmpty).toSet
 
   private val Warm = 2
   private val Repeats = 7
