@@ -18,7 +18,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, CommitInfo, SetTransaction}
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, FileAction, SetTransaction}
 
 /**
  * What a Delta table says of the batches that were written to it, read from its log (ADR-0005
@@ -309,6 +309,41 @@ final class DeltaTableTransactions(
     }
 
   /**
+   * The first commit of a table after version `after` and before version `before` that may have
+   * changed a row that the sequence `app` writes, as the rows of its source in the table: none,
+   * where no commit between the two may have, and where there is none between them, for which
+   * nothing is read. It is read from the log one commit at a time, by what each commit did and
+   * not by what it says of itself, which its writer sets as it likes.
+   *
+   *  - '''A commit that changes no row changes none of them:''' one none of whose files says
+   *    that it changes data, as a compaction, which writes rows again as they were, and one
+   *    with no file, as a change of the table alone.
+   *  - '''Nor does a commit that holds the transaction of another sequence:''' a batch of
+   *    another source of the table, which writes the rows of its source (ADR-0028 §7).
+   *  - '''Any other may have:''' the rows of a writer that names no sequence, as an operator's
+   *    `DELETE`, and a commit under the name of `app` itself, which the lease of its source is
+   *    there to prevent. So may a commit that the log no longer keeps, which says nothing.
+   *
+   * @return the version of the first such commit
+   */
+  def changedBetween(table: TableLocation, app: TxnAppId, after: Long, before: Long): Option[Long] =
+    if (before - after <= 1) None
+    else {
+      // Delta lists the log here, and reads a commit when the iterator is asked for it.
+      val commits = DeltaLog.forTable(spark, new Path(table.uri)).getChanges(after + 1)
+      @tailrec
+      def next(expected: Long): Option[Long] =
+        if (expected >= before) None
+        else if (!commits.hasNext) Some(expected)
+        else {
+          val (version, actions) = commits.next()
+          if (version != expected || mayChangeTheRowsOf(app, actions)) Some(expected)
+          else next(expected + 1)
+        }
+      next(after + 1)
+    }
+
+  /**
    * The log of a table and the table as it is now; none, if there is no table there.
    *
    * @throws RunFailedException a permanent failure, for a table that forgets its transactions
@@ -402,6 +437,28 @@ object DeltaTableTransactions {
   private def holds(actions: Seq[Action], batch: BatchId): Boolean = actions.exists {
     case SetTransaction(app, version, _) => app == batch.app.value && version == batch.seq.value
     case _ => false
+  }
+
+  /**
+   * Whether a commit may have changed a row that the sequence `app` writes
+   * (`DeltaTableTransactions.changedBetween`): one with a file that says that it changes data,
+   * which holds the transaction of no other sequence. An action that this version of Delta does
+   * not know is read as none: such a commit has files too, where it changes rows.
+   */
+  private def mayChangeTheRowsOf(app: TxnAppId, actions: Seq[Action]): Boolean = {
+    val changesRows = actions.exists {
+      case file: FileAction => file.dataChange
+      case _ => false
+    }
+    val ofAnother = actions.exists {
+      case SetTransaction(of, _, _) => of != app.value
+      case _ => false
+    }
+    val ofItself = actions.exists {
+      case SetTransaction(of, _, _) => of == app.value
+      case _ => false
+    }
+    changesRows && (!ofAnother || ofItself)
   }
 
   /**
