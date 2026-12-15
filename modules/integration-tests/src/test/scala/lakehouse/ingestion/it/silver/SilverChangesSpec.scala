@@ -501,6 +501,57 @@ final class SilverChangesSpec
     counted(changes)(SilverChanges.Counts.WithNoOrder) shouldBe 0
   }
 
+  private def oldest(changes: SilverChanges): SilverChanges.Oldest =
+    SilverChanges.Oldest.of(changes.countsWithTheOldest.collect().head)
+
+  test("a pass says with its counts the oldest of its changes: by their order, and by none") {
+    val t0 = moment("2026-03-05T09:00:00Z")
+    val t1 = moment("2026-03-05T10:00:00Z")
+    val t2 = moment("2026-03-05T11:00:00.123456Z")
+    val t3 = moment("2026-03-05T12:00:00Z")
+    val changes = ordered(
+      // Of the changes, and not of the images: the older image of a key is no change of it.
+      at(1L, t2, "shipped")(3),
+      at(1L, t1, "placed")(8),
+      at(2L, t3, "placed")(5),
+      // With no order: the least of their versions, and not that of an image that is no change.
+      at(3L, null, "never updated")(7),
+      at(4L, null, "first snapshot")(2),
+      at(4L, null, "second snapshot")(4),
+      // A row that is set apart is no change: neither its order nor its version is said.
+      at(null, t0, "with no key")(1)
+    )
+
+    // To the microsecond, as the source has it.
+    oldest(changes) shouldBe SilverChanges.Oldest(Some(t2.toInstant), Some(4L))
+    // And the counts beside them are the counts.
+    val both = changes.countsWithTheOldest.collect().head
+    counted(changes).foreach { case (name, count) =>
+      withClue(s"$name: ")(both.getAs[Long](name) shouldBe count)
+    }
+    counted(changes)(SilverChanges.Counts.MissingKey) shouldBe 1
+  }
+
+  test("the oldest of the changes has no order where none has one, and no version where all do") {
+    val t1 = moment("2026-03-05T10:00:00Z")
+    // Every change has an order: none is before a row for having none.
+    oldest(ordered(at(1L, t1, "placed")(3), at(2L, t1, "placed")(2))) shouldBe
+      SilverChanges.Oldest(Some(t1.toInstant), None)
+    // A full load gives none an order: the version of Bronze alone says which is the oldest.
+    val ofAFullLoad = changesOf(
+      source(),
+      bronze("order_id" -> LongType, "updated_at" -> TimestampType, "status" -> StringType)(
+        at(1L, t1, "of the first snapshot")(3),
+        at(1L, t1, "of the second")(8),
+        at(2L, t1, "of the second")(6)
+      )
+    )
+    oldest(ofAFullLoad) shouldBe SilverChanges.Oldest(None, Some(6L))
+    // And a batch with no change has no oldest.
+    oldest(ordered(at(null, t1, "with no key")(1))) shouldBe SilverChanges.Oldest(None, None)
+    oldest(ordered()) shouldBe SilverChanges.Oldest(None, None)
+  }
+
   test("of two changes of a key with one order, one is taken, the same always, and counted") {
     val t1 = moment("2026-03-05T10:00:00Z")
     val images = Seq(
