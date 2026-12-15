@@ -29,7 +29,8 @@ import org.scalatest.matchers.should.Matchers
  *
  * It is the load whose images have an order of the source, so that the guard of the `MERGE`
  * compares two parts of an order (ADR-0028 §3, §4), and whose last stretch every batch reads
- * again, so that an image comes to Silver once more at a later version. The table is changed by
+ * again, so that an image comes to Silver once more at a later version, where it has the values
+ * of its row and is not written again (P12.0). The table is changed by
  * its applications (`TableGenerator`): rows inserted, updated and deleted, rows that share a
  * moment, rows changed twice before they are read, and transactions left open while a batch is
  * read. And by hand, for what the generator does not make: a column that marks a row deleted,
@@ -39,9 +40,12 @@ import org.scalatest.matchers.should.Matchers
  * some of one batch of Bronze and some of two. The table that they leave is compared with what
  * Bronze has, last image by key, and then with what a rebuild of the same Bronze leaves in its
  * place: the rebuild that the engine plans once an operator sets change data off for the table
- * of Bronze, which adds no row to it. Every column is compared but those of the batch that
- * wrote a row (`_run_id`, `_batch_seq`), and of `_deleted_at` whether it has a moment: the
- * moment is that of the batch that marked the row.
+ * of Bronze, which adds no row to it. Every column is compared but those of the write that left
+ * the values of a row (`_run_id`, `_batch_seq`, `_bronze_version`), and of `_deleted_at` whether
+ * it has a moment: the moment is that of the batch that marked the row. A rebuild writes every
+ * row, with the version of the last image of its key; the ranges leave the version of the first
+ * that they wrote, since an image with the values of its row is not written (P12.0). Each case
+ * says the versions of both.
  *
  * The windows are decided by the configuration alone, a `start` and a range that are months
  * behind any clock, as in `GeneratedTableSpec`: nothing here depends on the time.
@@ -133,7 +137,8 @@ final class SilverEquivalenceSpec
 
   /**
    * What Silver has of a source: every column, by its name, and every row, by its key; of the
-   * columns of the batch that wrote a row, none, and of `_deleted_at` whether it has a moment.
+   * columns of the write that left the values of a row, none, and of `_deleted_at` whether it has
+   * a moment.
    */
   private def silverTable(of: Source): SilverTable = {
     val read = spark.read
@@ -141,7 +146,7 @@ final class SilverEquivalenceSpec
       .load(silver(of).uri)
       .where(col(EngineColumns.SourceId) === of.id.value)
     val rows = read
-      .drop(EngineColumns.RunId, EngineColumns.BatchSeq)
+      .drop(EngineColumns.RunId, EngineColumns.BatchSeq, EngineColumns.BronzeVersion)
       .withColumn(EngineColumns.DeletedAt, col(EngineColumns.DeletedAt).isNotNull)
     val columns = rows.columns.toSeq.sorted
     SilverTable(
@@ -277,23 +282,44 @@ final class SilverEquivalenceSpec
               if (!SilverAfter(n)) cursor
               else
                 withClue(s"the run into Silver after the batch $n of Bronze: ") {
+                  // What Silver has of each key before a range.
+                  val had = cursor.map(_ => ordersIn(orders).map(row => row.image.orderId -> row))
                   val done = ingested(toSilver(orders))
                   val seq = done.batch.seq.value
-                  cursor match {
-                    case None => planOf(orders, seq) shouldBe Rebuild(version, None, None)
-                    case Some(from) =>
+                  (cursor, had) match {
+                    case (Some(from), Some(had)) =>
                       planOf(orders, seq) shouldBe Range(from, version, None)
-                      // The images of the batches of Bronze of the range: every key of them is
-                      // written, an image that the lookback read again among them, since it
-                      // came at a later version (ADR-0028 §4).
+                      // The images of the batches of Bronze of the range, and the last of each
+                      // key, by its moment and then by its version: it is after the row of its
+                      // key, an image that the lookback read again among them, since it came at
+                      // a later version (ADR-0028 §4). It is written where it is not what
+                      // Silver has of its key, its version aside: one that the lookback read
+                      // again of a row that did not change is not (P12.0).
                       val read = imagesOf(orders).filter { case (batch, _) =>
                         after(batch) > from
                       }
+                      val changes = read
+                        .groupBy(_._2.orderId)
+                        .values
+                        .map(_.maxBy { case (batch, image) => (image.updatedAt, after(batch)) })
+                        .map { case (batch, image) =>
+                          OrderInSilver(image, image.updatedAt, after(batch), deleted = false)
+                        }
+                      val before = had.toMap
+                      val written = changes.filterNot { is =>
+                        before.get(is.image.orderId).exists(_.copy(version = is.version) == is)
+                      }
+                      info(
+                        s"seed $seed, the range after the batch $n of Bronze: ${changes.size} " +
+                          s"keys, ${written.size} written, ${changes.size - written.size} as " +
+                          "Silver had them"
+                      )
                       (done.counts.rowsRead, done.counts.rowsWritten) shouldBe
-                        ((
-                          Some(read.size.toLong),
-                          Some(read.map(_._2.orderId).distinct.size.toLong)
-                        ))
+                        ((Some(read.size.toLong), Some(written.size.toLong)))
+                      ordersIn(orders) shouldBe
+                        (before ++ written.map(is => is.image.orderId -> is)).values.toVector
+                          .sortBy(_.image.orderId)
+                    case _ => planOf(orders, seq) shouldBe Rebuild(version, None, None)
                   }
                   Some(version)
                 }
@@ -302,7 +328,9 @@ final class SilverEquivalenceSpec
 
       // What Silver has is the last image of each key that Bronze has, by its moment and then
       // by the version that brought it: a row that the source deleted is there as it was last
-      // read, since a load by a watermark sees no delete, and nothing marks it.
+      // read, since a load by a watermark sees no delete, and nothing marks it. Its version is
+      // that of the first such image that a range wrote, which each range said above (P12.0):
+      // a rebuild has that of the last, below.
       val images = imagesOf(orders)
       val last = images
         .groupBy(_._2.orderId)
@@ -313,7 +341,7 @@ final class SilverEquivalenceSpec
         }
         .toVector
         .sortBy(_.image.orderId)
-      ordersIn(orders) shouldBe last
+      ordersIn(orders).map(_.copy(version = 0L)) shouldBe last.map(_.copy(version = 0L))
       // The lookback read images again: the rows that share the last moment of a day among
       // them, which the range of the batches 3 and 4 of Bronze has twice.
       images.size should be > images.map(_._2).distinct.size
@@ -328,6 +356,7 @@ final class SilverEquivalenceSpec
       (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe
         ((Some(images.size.toLong), Some(last.size.toLong)))
       silverTable(orders) shouldBe byRanges
+      ordersIn(orders) shouldBe last
     }
   }
 
@@ -394,9 +423,10 @@ final class SilverEquivalenceSpec
 
   /**
    * What Silver is to have of the snapshots of a full load up to the `k`th, made of its images
-   * alone (ADR-0028 §8): each key as its last snapshot had it; there, as of the `k`th, where the
-   * `k`th has it, and deleted where it does not, as of the first snapshot after the last that had
-   * it.
+   * alone (ADR-0028 §8), as a rebuild has it: each key as its last snapshot had it; there, as of
+   * the `k`th, where the `k`th has it, and deleted where it does not, as of the first snapshot
+   * after the last that had it. A range keeps the version of a row that it does not write
+   * (`keeping`).
    *
    * @param versions the version of Bronze of each snapshot, by its number
    */
@@ -415,6 +445,21 @@ final class SilverEquivalenceSpec
       }
       .toVector
       .sortBy(_._1.orderId)
+
+  /**
+   * What a range leaves where Silver had `had`, and is to have `is` by the snapshots alone: a row
+   * whose image and mark are those that Silver had keeps the version that it had, since its
+   * change has the values of its row and is not written (P12.0).
+   */
+  private def keeping(
+      had: Vector[(Image, Long, Boolean)],
+      is: Vector[(Image, Long, Boolean)]
+  ): Vector[(Image, Long, Boolean)] = {
+    val before = had.map(row => row._1.orderId -> row).toMap
+    is.map { case row @ (image, _, deleted) =>
+      before.get(image.orderId).filter(was => was._1 == image && was._3 == deleted).getOrElse(row)
+    }
+  }
 
   test(
     "a full load: the ranges leave in Silver what a rebuild of Bronze leaves, to an empty table"
@@ -450,25 +495,36 @@ final class SilverEquivalenceSpec
             if (!SilverAfter(n)) read
             else
               withClue(s"the run into Silver after the snapshot $n: ") {
+                // What Silver has of each key before a range.
+                val had = read.map(_ => wholeIn(orders))
                 val done = ingested(toSilver(orders))
                 val images = imagesOf(orders)
-                read match {
-                  case None =>
-                    planOf(orders, done.batch.seq.value) shouldBe Rebuild(version, None, None)
-                  case Some((previous, from)) =>
+                val is = snapshotsUpTo(images, after, n.toLong)
+                (read, had) match {
+                  case (Some((previous, from)), Some(had)) =>
                     planOf(orders, done.batch.seq.value) shouldBe Range(from, version, None)
                     // Every key of the snapshots of the range is a change, and the merge marks
-                    // the rows of the table whose keys none of them has.
+                    // the rows of the table whose keys none of them has. Each is written where
+                    // it is not what Silver has of its key, its version aside: the image of a
+                    // row that did not change since the snapshot that Silver has is not
+                    // (P12.0). The rows that it wrote are those that Silver did not have.
                     val inRange = images.filter(_._1 > previous)
                     val changed = inRange.map(_._2.orderId).toSet
                     val there = images.filter(_._1 == previous).map(_._2.orderId).toSet
+                    val left = keeping(had, is)
+                    val written = left.count(row => !had.contains(row))
+                    val keys = (changed ++ there).size
+                    info(
+                      s"seed $seed, the range after the snapshot $n: $keys keys, $written " +
+                        s"written, ${keys - written} as Silver had them"
+                    )
                     (done.counts.rowsRead, done.counts.rowsWritten) shouldBe
-                      ((
-                        Some(inRange.size.toLong),
-                        Some((changed.size + (there -- changed).size).toLong)
-                      ))
+                      ((Some(inRange.size.toLong), Some(written.toLong)))
+                    wholeIn(orders) shouldBe left
+                  case _ =>
+                    planOf(orders, done.batch.seq.value) shouldBe Rebuild(version, None, None)
+                    wholeIn(orders) shouldBe is
                 }
-                wholeIn(orders) shouldBe snapshotsUpTo(images, after, n.toLong)
                 Some(n.toLong -> version)
               }
           (after, moved, made.afterwards(before))
@@ -566,8 +622,10 @@ final class SilverEquivalenceSpec
     val second = bronzeBatch(marked)
     val two = ingested(toSilver(marked))
     planOf(marked, 2) shouldBe Range(first, second, None)
-    // The order 4, read again, is a later change of the same values, and is written.
-    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(4L)))
+    // The order 4, read again, is a later change of the same values: it is after its row, and
+    // has its values, and is given and not written (P12.0).
+    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(3L)))
+    (two.counts.rowsSuperseded, two.counts.rowsNotApplied) shouldBe ((Some(0L), Some(1L)))
 
     // Day 3: the order 3 is written with a moment before the one that Silver has of it, as a
     // transaction that took its moment and committed hours later leaves it, which the lookback
@@ -602,14 +660,16 @@ final class SilverEquivalenceSpec
 
     // The last change of each key, by its moment and then by its version. The order 3 keeps the
     // image of the second day, which the source no longer has: what came late changes nothing
-    // that is newer (ADR-0028 §4).
-    markedIn(marked) shouldBe Vector(
+    // that is newer (ADR-0028 §4). The order 4 keeps the version that wrote it first: its image
+    // read again was not written (P12.0).
+    val ranged = Vector(
       MarkedInSilver(1, 13, deleted = false, on(5, 3), fifth, isDeleted = false),
       MarkedInSilver(2, 21, deleted = false, on(3, 5), third, isDeleted = false),
       MarkedInSilver(3, 31, deleted = false, on(2, 22), second, isDeleted = false),
-      MarkedInSilver(4, 40, deleted = false, on(1, 20), second, isDeleted = false),
+      MarkedInSilver(4, 40, deleted = false, on(1, 20), first, isDeleted = false),
       MarkedInSilver(5, 50, deleted = true, on(4, 1), fourth, isDeleted = true)
     )
+    markedIn(marked) shouldBe ranged
     // The row that is marked has the moment of the batch that marked it.
     val byRanges = silverTable(marked)
     byRanges.rows.map(_(byRanges.columns.indexOf(EngineColumns.DeletedAt))) shouldBe
@@ -622,6 +682,9 @@ final class SilverEquivalenceSpec
     planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
     (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(14L), Some(5L)))
     silverTable(marked) shouldBe byRanges
+    // It writes every row, with the version of its last image: the order 4 as of the second
+    // batch, which read it again (P12.0).
+    markedIn(marked) shouldBe ranged.updated(3, ranged(3).copy(version = second))
   }
 
   test(
@@ -707,8 +770,9 @@ final class SilverEquivalenceSpec
     val second = bronzeBatch(marked)
     val two = ingested(toSilver(marked))
     planOf(marked, 2) shouldBe Range(first, second, None)
-    // Four images, and the row that the snapshot does not have.
-    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(5L)))
+    // Four images, and the row that the snapshot does not have. The images of the orders 1 and 4
+    // have the values of their rows, and are not written (P12.0).
+    (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(3L)))
 
     // Two snapshots for one range: the order 2 back, the order 5 marked by its column and then
     // gone, and the order 1 changed.
@@ -727,15 +791,18 @@ final class SilverEquivalenceSpec
     val fifth = bronzeBatch(marked)
     ingested(toSilver(marked))
 
-    wholeMarkedIn(marked) shouldBe Vector(
-      (1L, 11, false, fifth, false),
-      (2L, 21, false, fifth, false),
+    // The orders 1 and 2 as of the fourth snapshot: the fifth has them as they are, and does not
+    // write them again (P12.0).
+    val ranged = Vector(
+      (1L, 11, false, fourth, false),
+      (2L, 21, false, fourth, false),
       (3L, 31, false, fifth, false),
       (4L, 40, true, fifth, true),
       // Marked by its column in the third snapshot, and gone from the fourth: its last image, as
       // of the first snapshot that does not have it.
       (5L, 50, true, fourth, true)
     )
+    wholeMarkedIn(marked) shouldBe ranged
     third should be < fourth
 
     // A rebuild of the same Bronze leaves the same table: it reads the nineteen images of the
@@ -746,6 +813,11 @@ final class SilverEquivalenceSpec
     planOf(marked, 5) shouldBe Rebuild(head, Some(fifth), None, Some(Unreadable.ChangeDataOff))
     (rebuilt.counts.rowsRead, rebuilt.counts.rowsWritten) shouldBe ((Some(19L), Some(5L)))
     silverTable(marked) shouldBe byRanges
+    // It writes every row, with the version of its last image: the orders 1 and 2 as of the
+    // fifth snapshot (P12.0).
+    wholeMarkedIn(marked) shouldBe ranged.map { row =>
+      if (row._1 <= 2L) row.copy(_4 = fifth) else row
+    }
   }
 }
 

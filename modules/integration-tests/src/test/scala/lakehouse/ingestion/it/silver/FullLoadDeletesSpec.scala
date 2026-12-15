@@ -245,7 +245,10 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
 
       // A range whose run dies once its rows are staged: the run that finishes it says which
       // run staged them, once, and not again when the keys of its last snapshot are asked for.
+      // The order 1 changes, so that the row that the run staged is seen in Silver: a change
+      // whose values are those of its row would not be written (P12.0).
       sql("DELETE FROM whole_said WHERE id = 3")
+      sql("UPDATE whole_said SET name = 'a3' WHERE id = 1")
       val third = snapshot(source)
       dies(source, FaultPoint.AfterCounts)
       val dead = batch(source, 2).plannedBy
@@ -259,7 +262,7 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
         s"${batch(source, 2).id} is finished with the rows that the run $dead staged at "
       )
       silverOf(source) shouldBe Seq(
-        (1, "a", third, false),
+        (1, "a3", third, false),
         (2, "b", second, true),
         (3, "c", third, true)
       )
@@ -286,31 +289,41 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
 
     planOf(source, 2) shouldBe Range(first, third, None)
     silverOf(source) shouldBe Seq(
-      (1, "a", third, false),
+      // As the row had it: not written again, and of the version that wrote it (P12.0).
+      (1, "a", first, false),
       // In neither snapshot of the range, and in none of its changes: read by the merge from
       // the table, and marked with the values that it had, as of the first snapshot without it.
       (2, "b", second, true),
       (3, "c2", third, false),
-      (4, "d", third, false),
+      (4, "d", first, false),
       // A row more, marked: the last snapshot does not have it.
       (5, "e", third, true)
     )
     deletedAt(source, 2) should not be null
     // Six images, which are four changes; the merge was given one row more, which it marked.
-    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(6L), Some(5L)))
-    // Two images that a later one of their key took the place of, and no change that came
-    // late: a row that the merge marks is no change of the source (ADR-0032 §6). Read is
-    // rejected + written + superseded + late - marked: 0 + 5 + 2 + 0 - 1.
-    (done.counts.rowsSuperseded, done.counts.rowsNotApplied) shouldBe ((Some(2L), Some(0L)))
+    // Two of the changes, of the orders 1 and 4, have the values of their rows, and are given
+    // and not applied (P12.0).
+    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(6L), Some(3L)))
+    // Two images that a later one of their key took the place of, and the two changes not
+    // applied: a row that the merge marks is no change of the source (ADR-0032 §6). Read is
+    // rejected + written + superseded + not applied - marked: 0 + 3 + 2 + 2 - 1.
+    (done.counts.rowsSuperseded, done.counts.rowsNotApplied) shouldBe ((Some(2L), Some(2L)))
     logged.map(_.message).filter(_.contains("marked deleted")) shouldBe Seq(
       s"the merge of ${batch(source, 2).id} into ${silver(source).uri} marked deleted 1 rows " +
         "that the table had of the source as there, and that the last snapshot of the source " +
         "in Bronze does not have"
     )
-    logged.map(_.message).filter(_.contains("changed nothing")) shouldBe empty
+    // And the run says so, of the changes and the row that it marked (P12.0).
+    val unapplied = logged.map(_.message).filter(_.contains("changed nothing"))
+    unapplied should have size 1
+    unapplied.head should startWith(s"of the 5 changes of ${batch(source, 2).id}, ")
+    unapplied.head should include(
+      "added or changed 3 rows: the others are not after the row that the table has of their " +
+        "key, or have its values already"
+    )
 
-    // A rebuild of the same Bronze leaves the same rows, each delete as of the same version.
-    val byRange = silverOf(source)
+    // A rebuild of the same Bronze leaves the same rows, each delete as of the same version. It
+    // writes every row, so that the orders 1 and 4 are of the last snapshot (P12.0).
     spark
       .sql(
         s"ALTER TABLE delta.`${bronze(source).uri}` " +
@@ -319,7 +332,13 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
       .collect(): Unit
     ingested(toSilver(source))
     planOf(source, 3) shouldBe a[Rebuild]
-    silverOf(source) shouldBe byRange
+    silverOf(source) shouldBe Seq(
+      (1, "a", third, false),
+      (2, "b", second, true),
+      (3, "c2", third, false),
+      (4, "d", third, false),
+      (5, "e", third, true)
+    )
     assertLedger(source)
   }
 
@@ -422,10 +441,11 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
     (none.counts.rowsRead, none.counts.rowsWritten) shouldBe ((Some(0L), Some(0L)))
     silverOf(ours) shouldBe Seq((1, "a", first, false), (2, "b", first, false))
 
-    // Its next snapshot says so.
+    // Its next snapshot says so. The key 1 is as its row has it, and is not written again
+    // (P12.0).
     val next = snapshot(ours)
     ingested(toSilver(ours))
-    silverOf(ours) shouldBe Seq((1, "a", next, false), (2, "b", next, true))
+    silverOf(ours) shouldBe Seq((1, "a", first, false), (2, "b", next, true))
     assertLedger(ours)
     assertLedger(theirs)
   }
@@ -436,7 +456,7 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
     val shared = s"silver/shared/${newSourceId().value.replace('.', '_')}"
     val ours = whole("whole_shared_a", silverTable = Some(shared))
     val theirs = whole("whole_shared_b", silverTable = Some(shared))
-    snapshot(ours)
+    val ofOurs = snapshot(ours)
     val ofTheirs = snapshot(theirs)
     // The configuration names the table for both.
     ingested(toSilver(ours, others = Seq(theirs.id)))
@@ -446,7 +466,8 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
 
     ingested(toSilver(ours, others = Seq(theirs.id)))
 
-    silverOf(ours) shouldBe Seq((1, "a", next, false), (2, "b", next, true))
+    // The key 1 is as its row has it, and is not written again (P12.0).
+    silverOf(ours) shouldBe Seq((1, "a", ofOurs, false), (2, "b", next, true))
     // The same keys of the other source are as they were.
     silverOf(theirs) shouldBe Seq((1, "x", ofTheirs, false), (2, "y", ofTheirs, false))
     // And the commit of the merge has files of the partition of its source alone.

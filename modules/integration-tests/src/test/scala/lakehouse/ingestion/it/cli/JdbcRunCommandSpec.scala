@@ -434,9 +434,10 @@ final class JdbcRunCommandSpec
     val ran = toSilver()
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    // The two rows of the snapshot, and the row of the table that the merge read and marked.
+    // The two rows of the snapshot, which are as their rows have them and are not written again
+    // (P12.0), and the row of the table that the merge read and marked.
     ran.out should include(s"committed the batch ${stores.id.value}/silver#2")
-    ran.out should include("2 rows read, 3 written, 0 rejected")
+    ran.out should include("2 rows read, 1 written, 0 rejected")
     silverOf() shouldBe Seq((1, "Lugo", false), (2, "Soria", true), (3, "Teruel", false))
 
     // The table emptied: a snapshot of no rows, which marks every row that is there.
