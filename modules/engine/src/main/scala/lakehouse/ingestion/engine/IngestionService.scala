@@ -1700,8 +1700,11 @@ final class IngestionService(
         // counted the changes, and the commit is not held to that count. A merge is given,
         // besides the changes, the rows of the table that the last snapshot of a full load does
         // not have, which it reads and marks (ADR-0028 §8): they are the rows that the commit
-        // says it was given and the run did not count.
-        case BatchWrite.Merged(version, conflicts, rows, change, rowsGiven) =>
+        // says it was given and the run did not count. Of the changes that it did not apply,
+        // those that came late were counted before it, where they were (`SilverWriter.merge`),
+        // and the others have the values of their row; where what was counted is not known to
+        // be of the table that the merge read, the two are said as one.
+        case BatchWrite.Merged(version, conflicts, rows, change, rowsGiven, notAfter) =>
           recorded(change, version)
           rows match {
             case None =>
@@ -1726,9 +1729,15 @@ final class IngestionService(
                 changes =>
                   log.info(
                     s"of the $changes changes of ${batch.id}, the commit at version $version of " +
-                      s"${to.uri} added or changed $said rows: the others are not after the " +
-                      "row that the table has of their key, or have its values already, and " +
-                      "changed nothing"
+                      s"${to.uri} added or changed $said rows: " +
+                      notAfter.fold(
+                        "the others are not after the row that the table has of their key, " +
+                          "or have its values already, and changed nothing"
+                      ) { late =>
+                        s"${late.rows} came late, and are not after the row that the table " +
+                          s"has of their key, and ${changes - said - late.rows} have its " +
+                          "values already. They changed nothing"
+                      }
                   )
               }
           }

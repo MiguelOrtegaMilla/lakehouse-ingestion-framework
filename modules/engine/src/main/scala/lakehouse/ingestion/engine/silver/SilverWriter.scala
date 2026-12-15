@@ -20,6 +20,7 @@ import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, when}
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.slf4j.LoggerFactory
 
 /**
  * A batch that is to be written to Silver.
@@ -245,10 +246,15 @@ final class SilverWriter(
    * @param keys the columns of the key of the source, as Silver names them: with the source,
    *   they say which row of the table a change is of
    * @param missing the snapshots of a full load that the batch has
+   * @param oldest the oldest of the changes, as the pass that made them said it
+   *   (`SilverChanges.Oldest`): where given, each attempt of the merge counts before it the
+   *   changes that are not after the row of their key, which came late (`lateAmong`), in a read
+   *   of the table that the oldest of them bounds. The rows that the batch marks are none of
+   *   them: each is of a snapshot after the batch that wrote its row
    * @return `BatchWrite.Merged`, for a batch that this write committed: with the rows that it
    *   added or changed, which are not the changes where one is not after the row of its key or
-   *   has its values already (P12.0), and the rows that it was given, those that it read from
-   *   the table among them
+   *   has its values already (P12.0), the rows that it was given, those that it read from the
+   *   table among them, and how many of the changes came late, where it counted them
    * @throws RunFailedException a permanent failure: as `rebuild`, and a table that is not
    *   there. A conflict: a table that others kept changing
    * @throws IllegalStateException for changes that widen a column of the table, which a range
@@ -259,7 +265,8 @@ final class SilverWriter(
       batch: SilverBatch,
       changes: DataFrame,
       keys: Seq[String],
-      missing: Option[SilverWriter.Missing] = None
+      missing: Option[SilverWriter.Missing] = None,
+      oldest: Option[SilverChanges.Oldest] = None
   ): BatchWrite.Result = {
     require(
       context.runId == batch.run.uuid,
@@ -288,13 +295,17 @@ final class SilverWriter(
       )
     ) {
       case None => throw notThere(table, batch)
-      case Some(schema) =>
-        val held = heldTo(schema, table, batch, rows)
-        missing.fold(held) { snapshot =>
-          held.copy(rows =
-            held.rows.unionByName(marked(table, batch, keys, snapshot, held.rows), true)
-          )
-        }
+      case Some(shape) =>
+        val held = heldTo(shape.schema, table, batch, rows)
+        // Of the changes as the merge is given them, against the table as this attempt found it.
+        val late = oldest.map(lateAmong(table, batch, keys, held.rows, shape.version, _))
+        missing
+          .fold(held) { snapshot =>
+            held.copy(rows =
+              held.rows.unionByName(marked(table, batch, keys, snapshot, held.rows), true)
+            )
+          }
+          .copy(notAfter = late)
     }
   }
 
@@ -404,7 +415,7 @@ final class SilverWriter(
       case Some(_) =>
         BatchWrite.Shaped(reconciled(table, batch, keys, names, before), sourceClock = Some(asOf))
     } match {
-      case BatchWrite.Merged(version, conflicts, rows, _, _) =>
+      case BatchWrite.Merged(version, conflicts, rows, _, _, _) =>
         BatchWrite.Reconciled(version, conflicts, rows)
       case other => other
     }
@@ -520,6 +531,8 @@ final class SilverWriter(
 }
 
 object SilverWriter {
+
+  private val log = LoggerFactory.getLogger(classOf[SilverWriter])
 
   /**
    * The snapshots of a full load that a batch has, as a merge marks by them the rows whose keys
@@ -688,6 +701,102 @@ object SilverWriter {
     val sameOrder = ofTheChange(order) <=> ofTheRow(order)
     later || (sameOrder && ofTheChange(version) > ofTheRow(version))
   }
+
+  /**
+   * How many of the changes of a batch are not after the row that the table has of their key
+   * (`After`), at a version of the table: those that came late, which the merge is given and
+   * does not apply (ADR-0028 §4). With them, the changes that the merge did not apply are told
+   * apart: the others have the values of their row already (P12.0).
+   *
+   * '''One read of the table, before the merge:''' of the rows of the source that a change may
+   * not be after, those that are marked among them, by their key, their order and their version
+   * of Bronze alone.
+   *
+   * '''The oldest of the changes bounds it''' (`notBefore`), as literals. Delta leaves out the
+   * files none of whose rows could be such, by what it keeps of the values of each file
+   * (`DeltaDataSkippingContractSpec`), and nothing here reads what it keeps: Delta alone knows
+   * how it wrote them. It is asked first which files are left. Where none is, no change came
+   * late, and nothing is read: the batch of a source whose changes are all newer than its rows,
+   * as most are.
+   *
+   * '''A change came late by the definition by which the merge leaves it out:''' the row of its
+   * key as the merge finds it (`BatchWrite.Merge.sameKey`), and not after it by `After`. What
+   * is not known to be after is not, as for the clause of a merge.
+   *
+   * @param changes the changes as the merge is given them, with the names that the table has
+   * @param version the version of the table that the attempt shaped its rows against, which
+   *   its commit names as its base: the count is of the table as it was then
+   */
+  private def lateAmong(
+      table: TableLocation,
+      batch: SilverBatch,
+      keys: Seq[String],
+      changes: DataFrame,
+      version: Long,
+      oldest: SilverChanges.Oldest
+  ): BatchWrite.NotAfter = {
+    val read = keys ++ Seq(
+      EngineColumns.SourceId,
+      EngineColumns.SourceOrder,
+      EngineColumns.BronzeVersion
+    )
+    val there = changes.sparkSession.read
+      .format("delta")
+      .option("versionAsOf", version)
+      .load(table.uri)
+      .where(col(EngineColumns.SourceId) === lit(batch.source.value) && notBefore(oldest))
+      .select(read.map(name => col(quoted(name))): _*)
+    val files = there.inputFiles.length
+    val late =
+      if (files == 0) 0L
+      else
+        changes
+          .as(BatchWrite.Merge.Given)
+          .join(
+            there.as(BatchWrite.Merge.Table),
+            BatchWrite.Merge.sameKey(batch.source, keys) && !coalesce(After, lit(false)),
+            "left_semi"
+          )
+          .count()
+    log.info(
+      s"$late of the changes of ${batch.id} are not after the row that ${table.uri} has of " +
+        s"their key at its version $version, and came late. " +
+        (if (files == 0)
+           "No file of the table could hold a row that one of them is not after, by what " +
+             "Delta keeps of the values of each file, and none was read"
+         else s"$files files of the table were read for it") +
+        s": those that may hold a row of the source ${bounding(oldest)}"
+    )
+    BatchWrite.NotAfter(late, files)
+  }
+
+  /**
+   * The rows of the table that a change of a batch may not be after (`After`), by the oldest of
+   * its changes:
+   *
+   *  - a change with an order is not after a row of that order or of a later one, so no row of
+   *    an order before the least of the changes is such;
+   *  - a change with no order is not after any row that has one, nor after a row with none of
+   *    its version of Bronze or of a later one.
+   *
+   * A batch with no change is after every row.
+   */
+  private def notBefore(oldest: SilverChanges.Oldest): Column = {
+    val (order, version) = (col(EngineColumns.SourceOrder), col(EngineColumns.BronzeVersion))
+    val ordered = oldest.order.map(least => order >= lit(Timestamp.from(least)))
+    val unordered = oldest.versionWithNoOrder.map(least => order.isNotNull || version >= lit(least))
+    (ordered.toSeq ++ unordered).reduceOption(_ || _).getOrElse(lit(false))
+  }
+
+  /** What `notBefore` bounds a read by, as a line says it: with no value of the source. */
+  private def bounding(oldest: SilverChanges.Oldest): String =
+    (oldest.order, oldest.versionWithNoOrder) match {
+      case (Some(_), None) => "with an order that is not before the least of the changes"
+      case (_, Some(_)) =>
+        "with an order, or with a version of Bronze that is not before the least of the " +
+          "changes that have no order"
+      case (None, None) => "that a change is not after, and the batch has no change"
+    }
 
   /**
    * Whether a row that a reconciliation gives says of the row of its key the contrary of what

@@ -317,9 +317,11 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
     val unapplied = logged.map(_.message).filter(_.contains("changed nothing"))
     unapplied should have size 1
     unapplied.head should startWith(s"of the 5 changes of ${batch(source, 2).id}, ")
+    // None of them came late: counted before the merge, of the changes alone, and not of the
+    // row that it marked.
     unapplied.head should include(
-      "added or changed 3 rows: the others are not after the row that the table has of their " +
-        "key, or have its values already"
+      "added or changed 3 rows: 0 came late, and are not after the row that the table has of " +
+        "their key, and 2 have its values already"
     )
 
     // A rebuild of the same Bronze leaves the same rows, each delete as of the same version. It

@@ -117,6 +117,10 @@ final class BronzeAsSource(
   // those of its last read.
   private val onItsDisks = new AtomicReference[Option[(BatchId, DataFrame)]](None)
 
+  // The oldest of the changes of the batch that this run counted last, as its pass said it.
+  private val oldestOfItsRead =
+    new AtomicReference[Option[(BatchId, SilverChanges.Oldest)]](None)
+
   // The files of Bronze that a read of this run did not find, and that the table has no more:
   // each is told once as a conflict (`failure`).
   private val toldGone = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
@@ -291,7 +295,14 @@ final class BronzeAsSource(
         // engine lets go once the attempt is over (`ReadResult.Kept.letGo`). Rows that are
         // staged, or made of Bronze each time they are gone over, are no copy of Spark's.
         val copy = Option.when(keptOnItsDisks(plan, context.batch))(rows)
-        try kept(SilverChanges.from(rows, of.id), planned, plan, () => copy.foreach(letGoOf))
+        try
+          kept(
+            SilverChanges.from(rows, of.id),
+            planned,
+            plan,
+            context.batch.map(_.id),
+            () => copy.foreach(letGoOf)
+          )
         catch {
           case NonFatal(failed) =>
             copy.foreach(KeptRows.letGoAfterItsReadFailed(_): Unit)
@@ -666,6 +677,27 @@ final class BronzeAsSource(
   }
 
   /**
+   * The oldest of the changes of a batch (`SilverChanges.Oldest`), for the write of a range,
+   * which bounds by it its read of the rows that a change may not be after
+   * (`SilverWriter.merge`): as the pass that counted the changes of the batch said it, where
+   * this run counted them, which a run does before it writes; and of a pass of its own over
+   * what the batch made of its rows (`rowsOf`), where it did not.
+   *
+   * @param batch the batch that is written, as its read was given it
+   */
+  def oldest(
+      plan: Json,
+      spark: SparkSession,
+      batch: Option[ReadContext.Batch]
+  ): SilverChanges.Oldest =
+    oldestOfItsRead.get
+      .collect { case (counted, said) if batch.exists(_.id == counted) => said }
+      .getOrElse {
+        val rows = rowsOf(plan, planOf(plan), spark, batch)
+        SilverChanges.Oldest.of(SilverChanges.from(rows, of.id).countsWithTheOldest.head())
+      }
+
+  /**
    * The snapshots of a full load that a plan reads (ADR-0028 §8), each a batch of the sequence of
    * the source in Bronze with the version of its commit, a batch of no rows among them.
    *
@@ -711,19 +743,21 @@ final class BronzeAsSource(
   /**
    * @param planned the plan of the batch, whose document says how many rows of the source in
    *   Bronze the log of the table has for it (ADR-0032 §1), which its read is held to
+   * @param batch the batch that is read, where its read was given it
    * @param letGo lets go of what the read kept of the batch on the disks of its run (`read`)
    */
   private def kept(
       changes: SilverChanges,
       planned: SilverPlan,
       plan: Json,
+      batch: Option[BatchId],
       letGo: () => Unit
   ): ReadResult.Kept =
     ReadResult.Kept(
       rows = changes.changes,
       unparsed = Some(asRecords(changes.setApart)),
       letGo = letGo,
-      counts = Some(() => heldToItsPlan(counted(changes, planned), planned, plan))
+      counts = Some(() => heldToItsPlan(counted(changes, planned, batch), planned, plan))
     )
 
   /**
@@ -1034,15 +1068,20 @@ final class BronzeAsSource(
    * What the batch counted of itself: a pass over the rows of the source in Bronze. A range,
    * whose changes are merged into the rows that the table has, asks in the same pass for the
    * oldest of them (`SilverChanges.Oldest`); a rebuild writes every change that it is given, and
-   * asks for the counts alone.
+   * asks for the counts alone. The oldest is kept for the write of the batch (`oldest`).
    */
-  private def counted(made: SilverChanges, planned: SilverPlan): ReadResult.Counted = {
+  private def counted(
+      made: SilverChanges,
+      planned: SilverPlan,
+      batch: Option[BatchId]
+  ): ReadResult.Counted = {
     val row = planned match {
       case _: SilverPlan.Range =>
         val both = made.countsWithTheOldest.head()
         // A value of the source, and so said to whoever asks for more than a run says
         // (D-118): the least order of the changes is that of one of their rows.
         val oldest = SilverChanges.Oldest.of(both)
+        oldestOfItsRead.set(batch.map(_ -> oldest))
         log.debug(
           s"of the changes of the batch of $sequence, the least order of the source is " +
             s"${oldest.order.fold("none: no change has one")(_.toString)}, and the least " +

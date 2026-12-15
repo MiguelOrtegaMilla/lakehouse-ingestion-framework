@@ -265,18 +265,20 @@ final class BatchWrite(
    * given is of one key, and no two of one.
    *
    * @param how which row of the table a row given is of, and whether it is after it
-   * @param shape as for `appendShaped`. It is the caller's to refuse a table that is not there:
-   *   a merge makes none
+   * @param shape as for `appendShaped`, of the table as an attempt finds it, with the version
+   *   that its commit names as its base: what the rows say of the rows of the table, as how
+   *   many of them are not after the row of their key (`Shaped.notAfter`), is of that version.
+   *   It is the caller's to refuse a table that is not there: a merge makes none
    * @return `Merged`, for a batch that this write committed
    * @throws RunFailedException as `appendShaped`
    * @throws IllegalStateException for rows that widen a column of the table, which no merge
    *   does, and for a session that names a transaction already
    */
   def merged(table: TableLocation, batch: Batch, how: Merge)(
-      shape: Option[StructType] => Shaped
+      shape: Option[TableShape] => Shaped
   ): Result =
     writeOf(table, batch, Map.empty, shapedAgainstTheTable = true, Way.ByMerge(how)) { now =>
-      val shaped = shape(now.map(_.schema))
+      val shaped = shape(now)
       // Type widening is turned on for rows that widen, and a `MERGE` that is not told to evolve
       // would cast them to the type of the table, with whatever does not fit lost.
       if (shaped.change.widens)
@@ -491,7 +493,18 @@ final class BatchWrite(
               }
               way match {
                 case _: Way.ByMerge =>
-                  Merged(commit.version, conflicts, commit.rows, shaped.change, commit.rowsGiven)
+                  Merged(
+                    commit.version,
+                    conflicts,
+                    commit.rows,
+                    shaped.change,
+                    commit.rowsGiven,
+                    for {
+                      counted <- shaped.notAfter
+                      against <- now
+                      known <- stillSo(table, batch, counted, against.version, commit)
+                    } yield known
+                  )
                 case _: Way.ByWriter =>
                   Written(
                     commit.version,
@@ -550,6 +563,56 @@ final class BatchWrite(
           }
       }
     }
+
+  /**
+   * What was counted of the rows given to a merge before it, of the table at the version that
+   * they were shaped against (`Shaped.notAfter`), where it is still true of the table that the
+   * merge was committed to: none, where it may not be, which is said.
+   *
+   * The count is a read of its own, before the transaction of the merge, and no other writer
+   * writes the rows of the source of a batch, under its lease: a compaction writes them again as
+   * they were, and another source writes its own. A writer that is none of the engine's may,
+   * between the version of the count and that of the commit, as a `DELETE` by hand does. Where
+   * the commit is not the next version, each commit between the two is asked, in the log, whether
+   * it may have changed such a row (`DeltaTableTransactions.changedBetween`); where one may,
+   * what was counted is not known to be of the table that the merge read. The merge itself reads
+   * the rows in its transaction, and is as right as ever: it is what is said of it that is not
+   * known.
+   *
+   * Nor is a count known that is more than the rows that the commit says it was given and did
+   * not add or change: each row that is not after the row of its key is one of those.
+   */
+  private def stillSo(
+      table: TableLocation,
+      batch: Batch,
+      counted: NotAfter,
+      against: Long,
+      commit: BatchCommit
+  ): Option[NotAfter] = {
+    val changed = tables.changedBetween(table, batch.id.app, against, commit.version)
+    val notApplied = for (all <- commit.rowsGiven; in <- commit.rows) yield all - in
+    changed.foreach { version =>
+      log.warn(
+        s"the table at ${table.uri} was changed at its version $version by a commit that may " +
+          s"have changed the rows of ${batch.source}: one that changes rows, and is of no " +
+          s"other source. It is between the version $against, at which the rows of " +
+          s"${batch.id} that are not after the row of their key were counted, and the version " +
+          s"${commit.version}, of their commit. The batch is written as the table was when " +
+          "its merge read it; how many of its rows came late is recorded as not known"
+      )
+    }
+    val more = notApplied.filter(counted.rows > _)
+    if (changed.isEmpty)
+      more.foreach { rows =>
+        log.warn(
+          s"${counted.rows} rows of ${batch.id} were counted as not after the row that the " +
+            s"table at ${table.uri} had of their key at its version $against, and its commit " +
+            s"at version ${commit.version} says that $rows of the rows that it was given " +
+            "changed nothing: how many of its rows came late is recorded as not known"
+        )
+      }
+    Option.when(changed.isEmpty && more.isEmpty)(counted)
+  }
 
   /**
    * Turns change data on for a table that is there, if the table does not say: by the property
@@ -952,9 +1015,7 @@ final class BatchWrite(
     val session = shaped.rows.sparkSession
     def ofTheTable(name: String): Column = col(s"${Merge.Table}.${quoted(name)}")
     def ofTheRows(name: String): Column = col(s"${Merge.Given}.${quoted(name)}")
-    val on = how.keys.foldLeft(ofTheTable(EngineColumns.SourceId) === lit(batch.source.value)) {
-      (condition, key) => condition && ofTheTable(key) === ofTheRows(key)
-    }
+    val on = Merge.sameKey(batch.source, how.keys)
     val values = shaped.rows.columns.toSeq.map(name => quoted(name) -> ofTheRows(name)).toMap
     // Of the shape of this attempt, which a table changed under it makes again.
     val matched = how.unlessTheSame.fold(how.after) { same =>
@@ -1062,6 +1123,20 @@ object BatchWrite {
 
     /** And a row of those given. */
     val Given = "s"
+
+    /**
+     * Whether a row of the table is the row of the key of a row given: of the source of the
+     * batch, as a literal, and of its key. It is the condition of the merge, and of whatever
+     * counts the rows given against the rows of the table as the merge reads them.
+     *
+     * @param keys the columns of the key, as both have them
+     */
+    def sameKey(source: SourceId, keys: Seq[String]): Column = {
+      def named(of: String, name: String): Column = col(s"$of.`${name.replace("`", "``")}`")
+      keys.foldLeft(named(Table, EngineColumns.SourceId) === lit(source.value)) {
+        (condition, key) => condition && named(Table, key) === named(Given, key)
+      }
+    }
 
     /**
      * The setting of a session that says whether Delta copies what a `MERGE` is given before it
@@ -1209,14 +1284,30 @@ object BatchWrite {
    * @param rowsGiven how many rows the commit says that the merge was given: those of the shape,
    *   and with them any that the shape read from the table itself; none, if the commit does not
    *   say
+   * @param notAfter how many of the rows given are not after the row that the table had of their
+   *   key, as the shape of the attempt that committed counted them (`Shaped.notAfter`); none,
+   *   where it counted none, and where the table may have changed between its count and its
+   *   commit (`stillSo`): it is then not known
    */
   final case class Merged(
       version: Long,
       conflicts: Int,
       rows: Option[Long],
       change: SchemaChange = SchemaChange.Unchanged,
-      rowsGiven: Option[Long] = None
+      rowsGiven: Option[Long] = None,
+      notAfter: Option[NotAfter] = None
   ) extends Result
+
+  /**
+   * The rows given to a merge that are not after the row that the table has of their key
+   * (`Merge.after`), which the merge is given and does not apply: counted before it, by whoever
+   * shaped them, in a read of the table at the version that they were shaped against.
+   *
+   * @param rows how many
+   * @param filesRead how many files of the table the count read: none, where what Delta keeps
+   *   of the values of each file said that no file could hold such a row, and nothing was read
+   */
+  final case class NotAfter(rows: Long, filesRead: Int)
 
   /**
    * The rows of an attempt of a write, as they are to be in the table.
@@ -1228,6 +1319,8 @@ object BatchWrite {
    *   one, which the commit records with them (`CommitMetadata.sourceClock`)
    * @param plan the fingerprint of the plan that the rows were made of, where the commit is to
    *   say it: that of the staging of a batch (`CommitMetadata.plan`)
+   * @param notAfter how many of the rows are not after the row that the table has of their key,
+   *   at the version that they were shaped against, where the shape of a merge counted them
    */
   /**
    * What the commit of the rows of a write is held to (ADR-0032): a count of its operation, which
@@ -1250,7 +1343,8 @@ object BatchWrite {
       rows: DataFrame,
       change: SchemaChange = SchemaChange.Unchanged,
       sourceClock: Option[Instant] = None,
-      plan: Option[String] = None
+      plan: Option[String] = None,
+      notAfter: Option[NotAfter] = None
   )
 
   /**
