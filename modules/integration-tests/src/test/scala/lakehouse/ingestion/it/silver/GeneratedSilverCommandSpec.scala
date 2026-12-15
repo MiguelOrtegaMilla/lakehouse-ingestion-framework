@@ -2,6 +2,10 @@ package lakehouse.ingestion.it.silver
 
 import java.sql.Timestamp
 
+import scala.util.matching.Regex
+
+import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import lakehouse.ingestion.it.control.ReadsTheViews
 import lakehouse.ingestion.it.support.TableGenerator._
 import org.apache.spark.sql.functions.col
 import org.scalatest.funsuite.AnyFunSuite
@@ -27,7 +31,10 @@ import org.scalatest.matchers.should.Matchers
  * another, which Bronze and then Silver follow. A load by a watermark sees no delete, and keeps
  * the last image that it read of a key that is gone. A row that a transaction kept from its
  * window is lost to the regular sequence, and a backfill of that stretch reads it, with the rows
- * that Bronze has already, which Silver has once.
+ * that Bronze has already, which Silver has once. Those have the values of their rows, and the
+ * run into Silver after the backfill does not write them again (P12.0): it writes the lost rows
+ * alone, says so on its line and in the view of the runs, and every other row is as the change
+ * that last wrote it left it.
  *
  * The windows are decided by the configuration alone, months behind any clock, as in
  * `GeneratedTableSpec`: nothing here depends on the time.
@@ -35,7 +42,40 @@ import org.scalatest.matchers.should.Matchers
 final class GeneratedSilverCommandSpec
     extends AnyFunSuite
     with Matchers
-    with GeneratedSilverCommands {
+    with GeneratedSilverCommands
+    with ReadsTheViews {
+
+  /** What Silver says of the change that last wrote each row of a source: its run, batch and version of Bronze. */
+  private def writesOf(of: Source): Map[Long, (String, Long, Long)] =
+    spark.read
+      .format("delta")
+      .load(silver(of).uri)
+      .where(col(EngineColumns.SourceId) === of.id.value)
+      .select(
+        col("order_id"),
+        col(EngineColumns.RunId),
+        col(EngineColumns.BatchSeq),
+        col(EngineColumns.BronzeVersion)
+      )
+      .collect()
+      .map(row => row.getLong(0) -> ((row.getString(1), row.getLong(2), row.getLong(3))))
+      .toMap
+
+  /** The number of the batch of Silver that the line of a run into Silver says it committed. */
+  private def batchOf(of: Source, said: String): Long =
+    s"committed the batch ${Regex.quote(app(of).toString)}#(\\d+)".r
+      .findFirstMatchIn(said)
+      .fold(fail(s"no batch of Silver committed in: $said"))(_.group(1).toLong)
+
+  /** What the view of the runs says that a batch of Silver of a source read, wrote and did not. */
+  private def countsOf(of: Source, seq: Long): Seq[Seq[String]] =
+    read(
+      "SELECT rows_read::text, rows_written::text, rows_rejected::text, " +
+        "rows_superseded::text, rows_not_applied::text FROM observability.runs " +
+        "WHERE source_id = ? AND layer = 'silver' AND batch_seq = ? AND status = 'SUCCEEDED'",
+      of.id.value,
+      java.lang.Long.valueOf(seq)
+    )
 
   // ---------------------------------------------------------------------------------------------
   // A table read by its watermark, altered, and a stretch of it read again by a backfill
@@ -97,6 +137,7 @@ final class GeneratedSilverCommandSpec
       val lost = rounds.filter(_.number <= 2).flatMap(_.lost)
       lost should not be empty
       again should contain allElementsOf lost
+      val wroteBefore = writesOf(orders)
       command(staged)(
         on(
           orders,
@@ -111,7 +152,7 @@ final class GeneratedSilverCommandSpec
           "what the open transactions kept from the first two windows"
         )
       )
-      intoSilver(staged, orders)
+      val said = intoSilver(staged, orders)
 
       // Bronze has the rows that it had twice, and Silver once, with the lost rows besides.
       val images = spark.read.format("delta").load(bronze(orders).uri)
@@ -124,6 +165,24 @@ final class GeneratedSilverCommandSpec
       }
       silverOf(orders) shouldBe lastOf(read ++ again)
       lost.foreach(row => silverOf(orders).map(_._1) should contain(row))
+
+      // The run into Silver read every image of the backfill and wrote the lost rows alone: the
+      // others have the values of their rows, and were given to its merge and not applied
+      // (P12.0). Its line says so, and the view of the runs, as whoever reads it reads it.
+      val lostKeys = lost.map(_.orderId).toSet
+      val notApplied = again.size - lostKeys.size
+      said should include(s"${again.size} rows read, ${lostKeys.size} written, 0 rejected")
+      val seq = batchOf(orders, said)
+      countsOf(orders, seq) shouldBe Seq(
+        Seq(again.size, lostKeys.size, 0, 0, notApplied).map(_.toString)
+      )
+      // Each row read again is as the change that last wrote it left it: its run, its batch
+      // and its version of Bronze. A lost row is of the batch of the run.
+      val wroteAfter = writesOf(orders)
+      again.map(_.orderId).filterNot(lostKeys).foreach { key =>
+        withClue(s"the order $key: ")(wroteAfter(key) shouldBe wroteBefore(key))
+      }
+      lostKeys.foreach(key => wroteAfter(key)._2 shouldBe seq)
       assertLedger(orders)
     }
 }
