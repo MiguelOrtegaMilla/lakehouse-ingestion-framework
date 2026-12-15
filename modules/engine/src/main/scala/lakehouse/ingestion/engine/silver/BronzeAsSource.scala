@@ -723,7 +723,7 @@ final class BronzeAsSource(
       rows = changes.changes,
       unparsed = Some(asRecords(changes.setApart)),
       letGo = letGo,
-      counts = Some(() => heldToItsPlan(counted(changes.counts), planned, plan))
+      counts = Some(() => heldToItsPlan(counted(changes, planned), planned, plan))
     )
 
   /**
@@ -1030,9 +1030,28 @@ final class BronzeAsSource(
       to_json(col(ReadResult.Record), BronzeWriter.RescuedAsJson).as(ReadResult.Record)
     )
 
-  /** What the batch counted of itself: a pass over the rows of the source in Bronze. */
-  private def counted(counts: DataFrame): ReadResult.Counted = {
-    val row = counts.head()
+  /**
+   * What the batch counted of itself: a pass over the rows of the source in Bronze. A range,
+   * whose changes are merged into the rows that the table has, asks in the same pass for the
+   * oldest of them (`SilverChanges.Oldest`); a rebuild writes every change that it is given, and
+   * asks for the counts alone.
+   */
+  private def counted(made: SilverChanges, planned: SilverPlan): ReadResult.Counted = {
+    val row = planned match {
+      case _: SilverPlan.Range =>
+        val both = made.countsWithTheOldest.head()
+        // A value of the source, and so said to whoever asks for more than a run says
+        // (D-118): the least order of the changes is that of one of their rows.
+        val oldest = SilverChanges.Oldest.of(both)
+        log.debug(
+          s"of the changes of the batch of $sequence, the least order of the source is " +
+            s"${oldest.order.fold("none: no change has one")(_.toString)}, and the least " +
+            "version of Bronze of those with no order is " +
+            oldest.versionWithNoOrder.fold("none: every change has an order")(_.toString)
+        )
+        both
+      case _ => made.counts.head()
+    }
     def of(name: String): Long = row.getAs[Long](name)
     val images = of(SilverChanges.Counts.Images)
     val failedCast = of(SilverChanges.Counts.FailedCast)

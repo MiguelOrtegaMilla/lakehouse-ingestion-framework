@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.silver
 
-import java.time.{ZoneId, ZoneOffset}
+import java.sql.Timestamp
+import java.time.{Instant, ZoneId, ZoneOffset}
 import java.util.Locale
 
 import scala.util.Try
@@ -12,7 +13,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 
 /**
  * What a batch of Silver applies to its table, made of rows of Bronze with no I/O (ADR-0028 §3,
@@ -29,8 +30,17 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
  *   (`ReadResult.ErrorDetail`), the file of the row, and the row of Bronze whole, as a struct
  *   (`ReadResult.Record`), with the version of Bronze that brought it (`_bronze_version`)
  * @param counts one row, of what a run says of its batch (`SilverChanges.Counts`)
+ * @param countsWithTheOldest one row: `counts`, and with them the oldest of the changes
+ *   (`SilverChanges.Oldest`), of the same pass over the rows. It is what a batch that merges
+ *   its changes asks for in place of `counts`, so that what bounds its read of the table costs
+ *   it no pass of its own
  */
-final case class SilverChanges(changes: DataFrame, setApart: DataFrame, counts: DataFrame)
+final case class SilverChanges(
+    changes: DataFrame,
+    setApart: DataFrame,
+    counts: DataFrame,
+    countsWithTheOldest: DataFrame
+)
 
 object SilverChanges {
 
@@ -74,6 +84,33 @@ object SilverChanges {
      * key (ADR-0028 §8); none, where the batch was given no snapshot.
      */
     val NotInTheSnapshot = "not_in_the_snapshot"
+  }
+
+  /**
+   * The oldest of the changes of a batch, by what a change is after the row of its key by
+   * (ADR-0028 §4): the order of the source, where one that has none is before any that has one,
+   * and the version of Bronze between two of none. A row of the table that is before both is
+   * one that every change of the batch is after.
+   *
+   * @param order the least order of the source among the changes that have one; none, where no
+   *   change has one, as in a batch of a full load
+   * @param versionWithNoOrder the least version of Bronze among the changes that have no order;
+   *   none, where every change has one
+   */
+  final case class Oldest(order: Option[Instant], versionWithNoOrder: Option[Long])
+
+  object Oldest {
+
+    /** The columns of `countsWithTheOldest` that say it: a moment, and a whole number. */
+    val Order = "oldest_order"
+    val VersionWithNoOrder = "oldest_version_with_no_order"
+
+    /** Of the row of `countsWithTheOldest`. */
+    def of(row: Row): Oldest =
+      Oldest(
+        Option(row.getAs[Timestamp](Order)).map(_.toInstant),
+        Option(row.getAs[java.lang.Long](VersionWithNoOrder)).map(_.longValue)
+      )
   }
 
   /**
@@ -254,7 +291,7 @@ object SilverChanges {
 
     def howMany(condition: Column): Column = count(when(condition, lit(1)))
     def all(field: String): Column = coalesce(sum(ofThePass(field)), lit(0L))
-    val counts = made.agg(
+    val counts = Seq(
       (all("images") + howMany(apart)).as(Counts.Images),
       howMany(ofThePass("error") === Quarantine.ErrorType.FailedCast).as(Counts.FailedCast),
       howMany(ofThePass("error") === Quarantine.ErrorType.MissingKey).as(Counts.MissingKey),
@@ -264,8 +301,20 @@ object SilverChanges {
       howMany(ofThePass("chosen")).as(Counts.ChosenFor),
       howMany(ofThePass("absent")).as(Counts.NotInTheSnapshot)
     )
+    // Of the changes alone, as they are given to be written: a row that is set apart is none.
+    val order = col(EngineColumns.SourceOrder)
+    val oldest = Seq(
+      min(when(!apart, order)).as(Oldest.Order),
+      min(when(!apart && order.isNull, col(EngineColumns.BronzeVersion)))
+        .as(Oldest.VersionWithNoOrder)
+    )
 
-    SilverChanges(changes, setApart, counts)
+    SilverChanges(
+      changes,
+      setApart,
+      made.agg(counts.head, counts.tail: _*),
+      made.agg(counts.head, counts.tail ++ oldest: _*)
+    )
   }
 
   /**
