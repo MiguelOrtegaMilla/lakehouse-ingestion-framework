@@ -74,9 +74,13 @@ The next run finds the batch planned and **runs it again**: its table does not h
 
 The guard held every commit that a table has of a batch from P11.3 on, so the counts of its commits are the batch's: a run that rolls a batch forward, or that finds it written by another writer of its sequence, records the counts of those commits (written and rejected), and read as their sum where the guard held both. The counts of a run are those of the batch that it committed, whichever run made them. A batch committed before P11.3 is recorded with what its commits say, and was held to nothing.
 
+*As built (P12.0):* the commit of a range of Silver says besides how many of its changes came late, which such a run records too (below, in the As built of P12.0).
+
 ### 6. What Silver records between read and written
 
 Two counts more of a run into Silver, which are what an audit asks for between what was read and what was written, and which the batch already makes: **`rows_superseded`**, the images that a later image of the same key in the batch took the place of; and **`rows_late`**, the changes that were not after the row that Silver had of their key, which the guard of the `MERGE` left out. The first is of the pass of the batch; the second is `numSourceRows` less what the `MERGE` added and changed. With them, read = rejected + written + superseded + late − marked, where marked are the rows that the last snapshot of a full load does not have, which the `MERGE` changes and which no image brought. A migration of `control` adds them, null for every other run.
+
+*As built (P12.0):* a change whose values are those of its row is not applied either. `rows_late` is still what it is here, and is counted apart; `rows_not_applied` is the two together, and takes its place in the sum (below, in the As built of P12.0).
 
 ## Alternatives
 
@@ -148,10 +152,43 @@ Found by the closing documentation of P11, as the row of §3 was written for dis
   - `PostgresLogStoreDeltaSpec` holds a `MERGE` to an exact count.
   - The sources of a full load of the specs of Silver are in one place (`FullLoadSources`).
 
-## As built (P12.0, 2026-12-14): what the `MERGE` does not apply
+## As built (P12.0, 2026-12-16): what the `MERGE` does not apply, and how much of it came late
 
-- **The second count of §6 counts what the `MERGE` of a range did not apply, for either reason.** From P12.0, a change whose values are those of its row is given and not applied (discovery §17, P12.0), and its commit counts it neither as added nor as changed, as one that came late. `numSourceRows` less what the `MERGE` added and changed counts both, and no metric of Delta tells them apart (`DeltaMergeContractSpec`). A count of each would take a read of Silver before the `MERGE`, which E3 measures with leaving such changes out before it (discovery §20, *The file of a change that is its row*).
-- **Its name, where it is read, is `rows_not_applied`:** in the engine (`RunCounts.rowsNotApplied`, `LayerSequence.notAppliedOf`) and in the view of the runs (observability V5). Not "not written": the records set apart and the images that a later one took the place of are not written either.
-- **The column of `control` keeps `rows_late`, with a comment that says what it counts** (control V14, decided 2026-12-14). The views of observability V3 and V4 read it by that name, and the migrations of observability are applied after every migration of `control`: a column renamed there would fail them on a database that has none of them yet (`MigrateCommandSpec`), and a migration that is merged is not edited. The schema of `control` is the engine's, and whoever reads the runs reads the view.
-- **With it, of a range of Silver:** read = rejected + written + superseded + not applied − marked.
-- **Tests.** `ControlSchemaUpgradeSpec`: a run into Silver of version 13 is read with what its column counted, by the new name, in the engine and in the view. `SilverSameRowSpec`: a change that is its row is given and not written.
+From P12.0, a change whose values are those of its row is given to the `MERGE` and not applied (ADR-0028, As built P12.0). The second count of §6, `numSourceRows` less what the `MERGE` added and changed, then holds two things: the changes that came late, and those that are their row already. In a full load the second are most of its rows, and would hide the few of the first, which may say that something is wrong with the source. No metric of Delta tells them apart (`DeltaMergeContractSpec`), so the engine counts the late ones itself (decided 2026-12-15).
+
+- **Three numbers are said of a run into Silver:**
+
+  | Number | What it is | Where it is kept |
+  |---|---|---|
+  | `rows_not_applied` | what the `MERGE` was given, less what it added and changed, by its commit | `control.ingestion_run` (V14), `observability.runs` (V5) |
+  | `rows_late` | of those, the changes that are not after the row of their key, as §6 has it | the same; null where it is not known |
+  | `rows_unchanged` | the rest, whose row had their values already | `observability.runs` alone, by subtraction |
+
+  Read = rejected + written + superseded + not applied − marked. V14 gives a run that ended before it the count that it had, as both: up to then, all that was not applied had come late.
+- **The late ones are counted in one read of Silver before the `MERGE`** (`SilverWriter.lateAmong`), of the rows of the source, marked ones among them, against the changes of the batch, by the very condition by which the `MERGE` leaves them out. The marks of a snapshot are not counted: a mark is always after its row.
+  - **It is of the version that the attempt shaped its rows against,** which its commit names as its base (ADR-0026). An attempt that is made again counts again.
+  - **It is bounded by the oldest of the changes:** the least of their orders and, for those with none, the least of their versions of Bronze. The pass that counts the changes says both, so that they cost no read more. They are given as literals, since Delta leaves files out by a value and not by what a join or a query says (`DeltaDataSkippingContractSpec`). The engine reads no statistics of Delta's itself: those of a timestamp are cut to the millisecond, and a comparison by hand would be wrong.
+  - **Delta is asked first which files the bound leaves** (`Dataset.inputFiles`). Where it leaves none, none of the changes came late and no file is read.
+- **Where it cannot be known, it is said to be not known,** with a warning, and the total is recorded all the same:
+  - the table was changed between the count and the commit by a commit that may have changed rows of the source, or by one that the log no longer keeps (`DeltaTableTransactions.changedBetween`). What a commit did is told by its files and its transaction, and not by what it says of itself: a compaction and the batch of another source change nothing of the source;
+  - more were counted than the commit left out;
+  - the run that writes the batch did not count its changes first, so that there is no bound (decided 2026-12-16).
+- **It is a count for the audit, and ends no run.** The guard of this record holds the commit to `numSourceRows`, exactly, as before; nothing holds `rows_late` at the commit, and no difference in it refuses a batch. V14 refuses the end of a run that says late changes and no total, or more of them than the total (`late_are_of_those_not_applied`), which the engine never writes: it is for the engine of before, if a run of it outlived the migration (ADR-0003).
+- **§5, a batch that is rolled forward:** the commit of the `MERGE` says how many came late and at which version they were counted (`late`, with `rows` and `as_of_version`, in its `userMetadata`). A run that commits a batch that another wrote reads them there, and holds them to the same rule of the commits between. A commit made before P12.0 says nothing of it: not known. A reader passes over a field that it does not have, so the engine of before reads such a commit as any other (`CommitMetadataSpec`).
+- **What it costs,** measured on one machine, with a local disk and two cores (`DeltaBoundedReadMeasureSpec`, medians of seven):
+
+  | The batch | Files that the bound leaves | The count | The `MERGE` of the batch |
+  |---|---|---|---|
+  | By a watermark with no `lookback`, or a full load | none, of a table of 10,000 rows or of 1,000,000 | 75–92 ms, one job | 1.8–2.5 s |
+  | With a `lookback` | the last one, of 4 or of 16 | 237–280 ms | 1.8–2.5 s |
+  | A backfill over the whole table, 10,000 rows | all 4 | 247–275 ms | 2.0 s |
+  | A backfill over the whole table, 1,000,000 rows | all 16 | 670–725 ms | 4.3–6.2 s |
+
+  It says that the fixed cost is a job, whatever the size of the table, and that a backfill pays by the rows that the bound leaves. It does not say what a table of thousands of millions of rows costs, nor a cluster, nor object storage: the last two rows are no slope to extend. There is no switch to turn the count off; E3 is to decide whether a backfill needs one (discovery §20), which `rows_late` null already allows.
+- **Where the bound helps:** Delta keeps statistics of the first 32 columns of a table, and the columns of the engine come after those of the source. `_source_order` has them in a source of up to 31 columns where the table is partitioned by `_source_id`, and of 30 where it is not; `_bronze_version`, up to 30 and 29. Each field of a struct counts as one. A wider table is counted the same, with every file of the source read.
+- **Tests.**
+  - `SilverLateChangesSpec` holds the count to an oracle: on a copy of the table, a `MERGE` with the guard alone leaves out exactly the late ones. With it, another source in the table, a table with no statistics of the order, two orders in one millisecond, and each way in which the count is not known.
+  - `SilverCountsHeldSpec` and `KilledSilverRunSpec`: a batch that another run wrote, staged or died in.
+  - `GeneratedSilverCommandSpec`, by command and read from the view: 34 read, 4 written, 30 not applied, of which 2 late and 28 unchanged.
+  - `ControlSchemaUpgradeSpec`: a run of version 13, read after V14.
+  - Mutants, of each bound, of the commits between, of the rows marked and of those of another source: one had survived, a count at a version before the last, for which a test was added.
