@@ -179,6 +179,12 @@ jobs:
       # control plane does not answer, and the one that dies under the leases of its writers
       # cut off from it (P11.10 d): some 230 seconds on a machine of two cores, most of them
       # the waits of runs that give up within their budget, or whose lease runs out.
+      #
+      # The eighth took 1,227, 1,287 and 1,310 seconds of step in three builds of P12.0 (52da71a,
+      # 2e120f9, 771f0cb), over its budget with the suites that the phase had added to it. The
+      # fourth, at 904 seconds at its longest in the builds of P12.0 d, takes the two longest of
+      # them: the counts that a batch of Silver is held to, 76 seconds there, and the changes
+      # that came late, 49, each with tests added since.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -227,6 +233,8 @@ jobs:
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
         lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
         lakehouse.ingestion.it.compaction.CompactionViewsSpec
+        lakehouse.ingestion.it.silver.SilverCountsHeldSpec
+        lakehouse.ingestion.it.silver.SilverLateChangesSpec
       PART_5: >-
         lakehouse.ingestion.it.cli.RunCommandSpec
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
