@@ -18,7 +18,11 @@ import org.scalatest.matchers.should.Matchers
  * LogStore. Either way nothing of the batch reaches Silver, the run ends as a mistake of the
  * application, and the batch stays planned.
  */
-final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoadSources {
+final class SilverCountsHeldSpec
+    extends AnyFunSuite
+    with Matchers
+    with FullLoadSources
+    with WatermarkedSources {
 
   test("a rebuild whose commit says fewer rows than its changes reaches no table, and stays") {
     val source = orders()
@@ -89,7 +93,8 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
         rowsRead = None,
         rowsWritten = Some(1),
         rowsRejected = Some(0),
-        rowsNotApplied = Some(0)
+        rowsNotApplied = Some(0),
+        rowsLate = Some(0)
       )
 
     toBronze(source, "b.csv", "id,amount\n2,20\n3,30\n", anHourAgo.plusSeconds(60))
@@ -101,8 +106,20 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
         rowsRead = Some(2),
         rowsWritten = Some(2),
         rowsRejected = Some(0),
-        rowsNotApplied = Some(0)
+        rowsNotApplied = Some(0),
+        rowsLate = Some(0)
       )
+  }
+
+  test("a batch of Silver rolled forward says what was not applied, and not how much came late") {
+    val source = withLateAndUnchanged("late_rolled_forward")
+    dies(source, FaultPoint.AfterSilverCommit)
+
+    // The commit says what its MERGE was given and wrote. How many of the others came late was
+    // counted by the run that died, and is not known.
+    val counts = rolledForward(toSilver(source)).counts
+    (counts.rowsRead, counts.rowsWritten) shouldBe ((Some(4L), Some(1L)))
+    (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(3L), None))
   }
 
   test("a batch of Silver says the images that a later image of their key took the place of") {
@@ -118,6 +135,7 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
     rebuilt.counts.rejectedByType shouldBe Some(Map(Quarantine.ErrorType.MissingKey -> 1L))
     rebuilt.counts.rowsSuperseded shouldBe Some(1)
     rebuilt.counts.rowsNotApplied shouldBe Some(0)
+    rebuilt.counts.rowsLate shouldBe Some(0)
     rebuilt.counts.rowsWritten shouldBe Some(2)
     runOf(rebuilt.run).counts shouldBe rebuilt.counts
 
@@ -133,6 +151,7 @@ final class SilverCountsHeldSpec extends AnyFunSuite with Matchers with FullLoad
     ranged.counts.rowsRejected shouldBe Some(0)
     ranged.counts.rowsSuperseded shouldBe Some(2)
     ranged.counts.rowsNotApplied shouldBe Some(0)
+    ranged.counts.rowsLate shouldBe Some(0)
     ranged.counts.rowsWritten shouldBe Some(2)
     runOf(ranged.run).counts shouldBe ranged.counts
     silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")

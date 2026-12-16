@@ -308,6 +308,8 @@ final class FullLoadDeletesSpec extends AnyFunSuite with Matchers with FullLoadS
     // applied: a row that the merge marks is no change of the source (ADR-0032 §6). Read is
     // rejected + written + superseded + not applied - marked: 0 + 3 + 2 + 2 - 1.
     (done.counts.rowsSuperseded, done.counts.rowsNotApplied) shouldBe ((Some(2L), Some(2L)))
+    // None of the two came late: both have the values of their rows (P12.0).
+    done.counts.rowsLate shouldBe Some(0L)
     logged.map(_.message).filter(_.contains("marked deleted")) shouldBe Seq(
       s"the merge of ${batch(source, 2).id} into ${silver(source).uri} marked deleted 1 rows " +
         "that the table had of the source as there, and that the last snapshot of the source " +

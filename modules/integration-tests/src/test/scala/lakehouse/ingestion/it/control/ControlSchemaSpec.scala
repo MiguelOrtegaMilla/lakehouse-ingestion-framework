@@ -272,6 +272,7 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     val source = newSource()
     // Records set apart by type, of a run that set two apart.
     def rejected(byType: String) = Seq("rows_rejected" -> "2", "rejected_by_type" -> byType)
+    def silver(counts: (String, String)*) = intoSilver(source) ++ counts
     def refused(columns: (String, String)*): String = as(Engine) { c =>
       snapshot(c)
       sqlState(insertRun(c, source, RunId.generate())(columns: _*))
@@ -313,15 +314,19 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       "rows that are fewer than none" -> Seq("rows_read" -> "-1"),
       // ADR-0032 §6: what a batch of Silver took the place of, and what it did not apply.
       "rows taken the place of, of Bronze" -> Seq("rows_superseded" -> "0"),
-      "rows not applied, of Bronze" -> Seq("rows_late" -> "0"),
+      "rows not applied, of Bronze" -> Seq("rows_not_applied" -> "0"),
+      "rows that came late, of Bronze" -> Seq("rows_late" -> "0"),
       "rows taken the place of that are fewer than none" ->
         Seq(
           "layer" -> "'silver'",
           "txn_app_id" -> text(s"$source/silver"),
           "rows_superseded" -> "-1"
         ),
-      "rows not applied that are fewer than none" ->
-        Seq("layer" -> "'silver'", "txn_app_id" -> text(s"$source/silver"), "rows_late" -> "-1"),
+      "rows not applied that are fewer than none" -> silver("rows_not_applied" -> "-1"),
+      "rows that came late that are fewer than none" -> silver("rows_late" -> "-1"),
+      // P12.0: those that came late are of those that were not applied.
+      "more rows that came late than were not applied" ->
+        silver("rows_not_applied" -> "1", "rows_late" -> "2"),
       "rejected records that are no object" -> rejected("'[1]'"),
       "rejected records of no type" -> rejected("'{}'"),
       "rejected records of a type that are no number" -> rejected("""'{"unparsed": "2"}'"""),
@@ -354,6 +359,28 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
     as(Engine) { c =>
       withClue("a hash that is not one: ")(sqlState(snapshot(c, "ABC")) shouldBe CheckViolation)
+    }
+  }
+
+  /** What a run into Silver of a source says of itself, where one of Bronze says another thing. */
+  private def intoSilver(source: String): Seq[(String, String)] =
+    Seq("layer" -> "'silver'", "txn_app_id" -> text(s"$source/silver"))
+
+  test("a run into Silver says how many changes it did not apply, and of them, where known, late") {
+    val source = newSource()
+    as(Engine) { c =>
+      snapshot(c)
+      Seq(
+        "all of them late" -> Seq("rows_not_applied" -> "2", "rows_late" -> "2"),
+        "some of them late" -> Seq("rows_not_applied" -> "2", "rows_late" -> "1"),
+        "how many came late is not known" -> Seq("rows_not_applied" -> "2"),
+        // As a process of version 13 ends its run, that was running as V14 was applied.
+        "how many were not applied is not known" -> Seq("rows_late" -> "2")
+      ).foreach { case (what, counts) =>
+        withClue(s"$what: ") {
+          insertRun(c, source, RunId.generate())(intoSilver(source) ++ counts: _*): Unit
+        }
+      }
     }
   }
 

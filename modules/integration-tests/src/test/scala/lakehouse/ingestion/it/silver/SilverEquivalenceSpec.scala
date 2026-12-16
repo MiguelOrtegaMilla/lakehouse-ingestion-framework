@@ -2,9 +2,7 @@ package lakehouse.ingestion.it.silver
 
 import java.sql.Timestamp
 import java.time.temporal.ChronoUnit
-import java.time.{Instant, OffsetDateTime, ZoneOffset}
-
-import scala.util.Using
+import java.time.Instant
 
 import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
 import lakehouse.ingestion.core.control.{FailureClass, OperatorRequest}
@@ -12,7 +10,6 @@ import lakehouse.ingestion.engine.IngestionService
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverCursor
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
-import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.it.support.TableGenerator
 import lakehouse.ingestion.it.support.TableGenerator._
@@ -53,15 +50,9 @@ import org.scalatest.matchers.should.Matchers
  * And a rename of the watermark column in Bronze, after which the ranges would not leave what
  * Bronze has: it is refused in Silver, until its state is reset (ADR-0030 §3; P10.12).
  */
-final class SilverEquivalenceSpec
-    extends AnyFunSuite
-    with Matchers
-    with JdbcIngestionSuite
-    with SilverRunsSuite {
+final class SilverEquivalenceSpec extends AnyFunSuite with Matchers with WatermarkedSources {
 
   import SilverEquivalenceSpec._
-
-  private val Start = Instant.parse("2026-01-01T00:00:00Z")
 
   private lazy val actions =
     new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
@@ -71,58 +62,6 @@ final class SilverEquivalenceSpec
   /** The window of the `n`th round of the generator: the `n`th day of 2026. */
   private def day(n: Int): Window =
     Window(Start.plus((n - 1).toLong, ChronoUnit.DAYS), Start.plus(n.toLong, ChronoUnit.DAYS))
-
-  /** A moment of the `n`th day of 2026, from its first. */
-  private def on(n: Int, hours: Int): Instant =
-    Start.plus((n - 1).toLong, ChronoUnit.DAYS).plus(hours.toLong, ChronoUnit.HOURS)
-
-  /**
-   * A source of a table of `sales` with a table of Silver, read by `updated_at` a day at a time,
-   * with the last six hours before its watermark read again by each batch.
-   *
-   * @param more what else the file says, whole lines
-   * @param id the source: a new one, unless a case says which
-   */
-  private def watermarked(
-      table: String,
-      more: String = "",
-      id: String = newSourceId().value
-  ): Source = {
-    val path = id.replace('.', '/')
-    Source
-      .load(
-        s"$id.yaml",
-        s"""id: $id
-           |connector:
-           |  type: jdbc
-           |  connection:
-           |    url: "${pg.jdbcUrl("sales")}"
-           |    user: sales_ro
-           |    password: { secretRef: "env:SALES_RO_PASSWORD" }
-           |    tls: { mode: disable }
-           |  table: public.$table
-           |load:
-           |  mode: incremental
-           |  watermark: { column: updated_at, safety_margin: 1m, lookback: 6h, start: "$Start" }
-           |  max_batch_range: 1d
-           |keys: [order_id]
-           |$more
-           |targets:
-           |  bronze: { table: bronze/$path }
-           |  silver: { table: silver/$path, partition_by: [_source_id] }
-           |""".stripMargin
-      )
-      .value
-      .value
-  }
-
-  /** One run of the source into Bronze, which commits a batch, and the version of its commit. */
-  private def bronzeBatch(of: Source): Long =
-    ingested(launch(of, reading())).outputs
-      .find(_.table == of.targets.bronze.table)
-      .value
-      .version
-      .value
 
   /** An operator sets change data off for the table of Bronze of a source: a version more. */
   private def changeDataOff(of: Source): Long = {
@@ -553,34 +492,6 @@ final class SilverEquivalenceSpec
   // A table with a column that marks a row deleted
   // ---------------------------------------------------------------------------------------------
 
-  /** A table of orders whose rows are marked deleted, and never taken away. */
-  private def markedTable(name: String): Unit =
-    asOwner(
-      execute(
-        _,
-        s"CREATE TABLE $name (order_id bigint PRIMARY KEY, amount numeric(12,2) NOT NULL, " +
-          "deleted boolean NOT NULL, updated_at timestamptz NOT NULL)"
-      )
-    )
-
-  /** A row of such a table, as the test says it and stamped by the test, not by the server. */
-  private def stamp(table: String, id: Long, amount: Int, deleted: Boolean, at: Instant): Unit =
-    asOwner { c =>
-      Using.resource(
-        c.prepareStatement(
-          s"INSERT INTO $table (order_id, amount, deleted, updated_at) VALUES (?, ?, ?, ?) " +
-            "ON CONFLICT (order_id) DO UPDATE SET amount = EXCLUDED.amount, " +
-            "deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at"
-        )
-      ) { statement =>
-        statement.setLong(1, id)
-        statement.setBigDecimal(2, java.math.BigDecimal.valueOf(amount.toLong))
-        statement.setBoolean(3, deleted)
-        statement.setObject(4, OffsetDateTime.ofInstant(at, ZoneOffset.UTC))
-        statement.executeUpdate(): Unit
-      }
-    }
-
   /** What Silver has of a source of such a table, as its rows say it. */
   private def markedIn(of: Source): Vector[MarkedInSilver] =
     rowsIn(
@@ -626,6 +537,7 @@ final class SilverEquivalenceSpec
     // has its values, and is given and not written (P12.0).
     (two.counts.rowsRead, two.counts.rowsWritten) shouldBe ((Some(4L), Some(3L)))
     (two.counts.rowsSuperseded, two.counts.rowsNotApplied) shouldBe ((Some(0L), Some(1L)))
+    two.counts.rowsLate shouldBe Some(0L)
 
     // Day 3: the order 3 is written with a moment before the one that Silver has of it, as a
     // transaction that took its moment and committed hours later leaves it, which the lookback
@@ -642,6 +554,7 @@ final class SilverEquivalenceSpec
     (three.counts.rowsRead, three.counts.rowsWritten) shouldBe ((Some(3L), Some(2L)))
     // And records it, as a change that it did not apply (ADR-0032 §6).
     (three.counts.rowsSuperseded, three.counts.rowsNotApplied) shouldBe ((Some(0L), Some(1L)))
+    three.counts.rowsLate shouldBe Some(1L)
     logged
       .filter(_.level == Level.INFO)
       .map(_.message)

@@ -99,8 +99,19 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
       rowsWritten = Some(5),
       rowsRejected = Some(1),
       rowsSuperseded = Some(2),
-      rowsNotApplied = Some(1)
+      rowsNotApplied = Some(3),
+      rowsLate = Some(1)
     )
+
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts))) shouldBe true
+
+    find(start.id).value.counts shouldBe counts
+  }
+
+  test("a run into Silver that does not know how many changes came late says that it does not") {
+    val start = starting(source(newSourceId().value), Layer.Silver)
+    database.run(Runs.open(_, start, epoch(1)))
+    val counts = RunCounts(rowsWritten = Some(5), rowsNotApplied = Some(3))
 
     database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts))) shouldBe true
 
@@ -380,18 +391,21 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     find(skipped.id).value.status shouldBe RunStatus.SkippedLocked
   }
 
-  test("a run of Bronze says neither: its rows are written or set apart") {
-    Seq(RunCounts(rowsSuperseded = Some(0)), RunCounts(rowsNotApplied = Some(0))).foreach {
-      counts =>
-        val start = starting(source(newSourceId().value))
-        database.run(Runs.open(_, start, epoch(1)))
+  test("a run of Bronze says none of them: its rows are written or set apart") {
+    Seq(
+      RunCounts(rowsSuperseded = Some(0)),
+      RunCounts(rowsNotApplied = Some(0)),
+      RunCounts(rowsLate = Some(0))
+    ).foreach { counts =>
+      val start = starting(source(newSourceId().value))
+      database.run(Runs.open(_, start, epoch(1)))
 
-        withClue(s"$counts: ") {
-          intercept[SQLException](
-            database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts)))
-          ).getSQLState shouldBe "23514"
-        }
-        find(start.id).value.status shouldBe RunStatus.Running
+      withClue(s"$counts: ") {
+        intercept[SQLException](
+          database.run(Runs.end(_, start.id, RunEnd.Succeeded(counts)))
+        ).getSQLState shouldBe "23514"
+      }
+      find(start.id).value.status shouldBe RunStatus.Running
     }
   }
 

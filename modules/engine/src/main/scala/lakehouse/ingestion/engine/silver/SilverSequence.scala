@@ -65,17 +65,20 @@ final class SilverSequence private (
     ofImages(plan).map(_ => read.read - read.unparsed - read.rows)
 
   // The guard of a `MERGE` leaves out a change that is not after the row of its key, which is
-  // given and not applied (ADR-0028 §4): one count, which Delta does not tell apart from a change
-  // that is its row (P12.0). A rebuild writes every change that it is given. What a
-  // reconciliation marks is not of changes.
+  // given and not applied (ADR-0028 §4), and so does its comparison one that is its row already
+  // (P12.0). The commit says the two as one count, and those that came late are counted before it
+  // (`SilverWriter.merge`). A rebuild writes every change that it is given. What a reconciliation
+  // marks is not of changes.
   override def notAppliedOf(
       plan: Json,
       written: Option[Long],
-      rowsGiven: Option[Long]
-  ): Option[Long] =
-    ofImages(plan).flatMap {
-      case _: SilverPlan.Range => for (in <- written; all <- rowsGiven) yield all - in
-      case _ => Some(0L)
+      rowsGiven: Option[Long],
+      late: Option[Long]
+  ): LayerSequence.NotApplied =
+    ofImages(plan).fold(LayerSequence.NotApplied.Unsaid) {
+      case _: SilverPlan.Range =>
+        LayerSequence.NotApplied.of(for (in <- written; all <- rowsGiven) yield all - in, late)
+      case _ => LayerSequence.NotApplied.of(Some(0L), None)
     }
 
   private def ofImages(plan: Json): Option[SilverPlan] =

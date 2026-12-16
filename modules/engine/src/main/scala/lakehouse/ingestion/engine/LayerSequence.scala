@@ -119,14 +119,21 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def supersededOf(plan: Json, read: ReadResult.Counted): Option[Long]
 
   /**
-   * The rows that the write of a batch was given and did not apply, as its commit says them:
-   * those whose key had a row after them, or one that was them already (ADR-0032 §6). None, for
-   * a sequence whose write writes every row that it is given.
+   * The rows that the write of a batch was given and did not apply, as its commit says them, and
+   * how many of them came late: those whose key had a row after them, and not one that was them
+   * already (ADR-0032 §6). Neither, for a sequence whose write writes every row that it is given.
    *
    * @param written the rows that the commit says that it wrote
    * @param rowsGiven the rows that the commit says that it was given, where it says it
+   * @param late the rows that were counted before the commit as late, where they were, and are
+   *   known to be of the table that it was made to
    */
-  def notAppliedOf(plan: Json, written: Option[Long], rowsGiven: Option[Long]): Option[Long]
+  def notAppliedOf(
+      plan: Json,
+      written: Option[Long],
+      rowsGiven: Option[Long],
+      late: Option[Long]
+  ): LayerSequence.NotApplied
 
   /**
    * What a sequence does once the rows of a batch are in its table, before the batch is
@@ -209,6 +216,29 @@ object LayerSequence {
       warnings: TableWarnings
   )
 
+  /**
+   * The rows that the write of a batch was given and did not apply (`notAppliedOf`).
+   *
+   * @param rows how many, as the commit says
+   * @param late how many of them came late; none, where it is not known. Never more than `rows`,
+   *   and never known where `rows` is not: the control plane refuses the end of a run that says
+   *   more of them than there are (control V14)
+   */
+  final case class NotApplied private (rows: Option[Long], late: Option[Long])
+
+  object NotApplied {
+
+    /** Of a write that applies every row that it is given, or that says nothing of them. */
+    val Unsaid: NotApplied = new NotApplied(None, None)
+
+    /** Where every row was applied none came late, whether or not anybody counted them. */
+    def of(rows: Option[Long], late: Option[Long]): NotApplied =
+      new NotApplied(
+        rows,
+        rows.flatMap(all => if (all == 0) Some(0L) else late.filter(_ <= all))
+      )
+  }
+
   /** What a run counted of the rows of a batch that it gives to be written (ADR-0032 §3). */
   sealed trait Counted
 
@@ -264,9 +294,10 @@ object LayerSequence {
     override def notAppliedOf(
         plan: Json,
         written: Option[Long],
-        rowsGiven: Option[Long]
-    ): Option[Long] =
-      None
+        rowsGiven: Option[Long],
+        late: Option[Long]
+    ): NotApplied =
+      NotApplied.Unsaid
 
     /**
      * What the commit of the rows of a batch of Bronze says that it wrote is what the run read
