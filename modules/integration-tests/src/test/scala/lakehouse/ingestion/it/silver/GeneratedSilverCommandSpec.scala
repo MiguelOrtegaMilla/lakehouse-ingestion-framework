@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.silver
 
 import java.sql.Timestamp
+import java.time.temporal.ChronoUnit
 
 import scala.util.matching.Regex
 
@@ -34,7 +35,9 @@ import org.scalatest.matchers.should.Matchers
  * that Bronze has already, which Silver has once. Those have the values of their rows, and the
  * run into Silver after the backfill does not write them again (P12.0): it writes the lost rows
  * alone, says so on its line and in the view of the runs, and every other row is as the change
- * that last wrote it left it.
+ * that last wrote it left it. Before the backfill the owner corrects two orders and stamps them
+ * back in its stretch: their images come late, after the rows that Silver has of them, and the
+ * view tells them from those that are their rows.
  *
  * The windows are decided by the configuration alone, months behind any clock, as in
  * `GeneratedTableSpec`: nothing here depends on the time.
@@ -71,7 +74,8 @@ final class GeneratedSilverCommandSpec
   private def countsOf(of: Source, seq: Long): Seq[Seq[String]] =
     read(
       "SELECT rows_read::text, rows_written::text, rows_rejected::text, " +
-        "rows_superseded::text, rows_not_applied::text FROM observability.runs " +
+        "rows_superseded::text, rows_not_applied::text, rows_late::text, " +
+        "rows_unchanged::text FROM observability.runs " +
         "WHERE source_id = ? AND layer = 'silver' AND batch_seq = ? AND status = 'SUCCEEDED'",
       of.id.value,
       java.lang.Long.valueOf(seq)
@@ -130,13 +134,44 @@ final class GeneratedSilverCommandSpec
       }
       typesOf(orders) should contain("amount" -> "DECIMAL(16,2)")
 
+      // Two orders whose last change is of a later day are corrected, and stamped back in the
+      // second: no window of the regular sequence holds them again, and Silver has a later image
+      // of each.
+      val stampedBack = table.rows.values.toVector
+        .filterNot(row => table.spared(row.orderId))
+        .filter(row => day(3).holds(row.updatedAt) || day(4).holds(row.updatedAt))
+        .take(2)
+        .zipWithIndex
+        .map { case (row, i) =>
+          row.copy(
+            amount = row.amount + 1,
+            updatedAt = day(2).lower.plus(12L + i, ChronoUnit.HOURS)
+          )
+        }
+      stampedBack should have size 2
+      asOwner { c =>
+        stampedBack.foreach { row =>
+          execute(
+            c,
+            s"UPDATE $name SET amount = ${row.amount}, updated_at = '${row.updatedAt}' " +
+              s"WHERE order_id = ${row.orderId}"
+          )
+        }
+      }
+
       // A backfill of the first two days reads them as the table has them now: the rows that
-      // Bronze has already, again, and those that the transactions kept from their windows.
-      val again = table.rows.values.toVector
+      // Bronze has already, again, those that the transactions kept from their windows, and the
+      // two that were stamped back.
+      val again = table
+        .after(stampedBack.map(Change.Update(_)))
+        .rows
+        .values
+        .toVector
         .filter(row => day(1).holds(row.updatedAt) || day(2).holds(row.updatedAt))
       val lost = rounds.filter(_.number <= 2).flatMap(_.lost)
       lost should not be empty
       again should contain allElementsOf lost
+      again should contain allElementsOf stampedBack
       val wroteBefore = writesOf(orders)
       command(staged)(
         on(
@@ -154,27 +189,33 @@ final class GeneratedSilverCommandSpec
       )
       val said = intoSilver(staged, orders)
 
-      // Bronze has the rows that it had twice, and Silver once, with the lost rows besides.
+      // Bronze has the rows that it had twice, and Silver once, with the lost rows besides. The
+      // images of the orders that were stamped back are in Bronze, and in Silver the later ones.
       val images = spark.read.format("delta").load(bronze(orders).uri)
       again.filterNot(lost.contains).foreach { row =>
         images
           .where(
             col("order_id") === row.orderId && col("updated_at") === Timestamp.from(row.updatedAt)
           )
-          .count() shouldBe 2L
+          .count() shouldBe (if (stampedBack.contains(row)) 1L else 2L)
       }
       silverOf(orders) shouldBe lastOf(read ++ again)
+      stampedBack.foreach(row => silverOf(orders).map(_._1) should not contain row)
       lost.foreach(row => silverOf(orders).map(_._1) should contain(row))
 
       // The run into Silver read every image of the backfill and wrote the lost rows alone: the
-      // others have the values of their rows, and were given to its merge and not applied
-      // (P12.0). Its line says so, and the view of the runs, as whoever reads it reads it.
+      // others were given to its merge and not applied (P12.0), two because they came late, and
+      // the rest because they have the values of their rows. Its line says what it wrote, and the
+      // view of the runs tells the two apart, as whoever reads it reads it.
       val lostKeys = lost.map(_.orderId).toSet
       val notApplied = again.size - lostKeys.size
+      val unchanged = notApplied - stampedBack.size
+      unchanged should be > 0
       said should include(s"${again.size} rows read, ${lostKeys.size} written, 0 rejected")
       val seq = batchOf(orders, said)
       countsOf(orders, seq) shouldBe Seq(
-        Seq(again.size, lostKeys.size, 0, 0, notApplied).map(_.toString)
+        Seq(again.size, lostKeys.size, 0, 0, notApplied, stampedBack.size, unchanged)
+          .map(_.toString)
       )
       // Each row read again is as the change that last wrote it left it: its run, its batch
       // and its version of Bronze. A lost row is of the batch of the run.
