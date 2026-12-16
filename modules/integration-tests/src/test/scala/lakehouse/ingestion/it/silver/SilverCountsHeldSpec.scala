@@ -1,12 +1,22 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.control.{FailureClass, Quarantine, RunCounts}
-import lakehouse.ingestion.engine.FaultPoint
+import java.sql.Timestamp
+import java.time.Instant
+
+import io.delta.tables.DeltaTable
+import lakehouse.ingestion.core.config.EngineColumns
+import lakehouse.ingestion.core.control.{FailureClass, PlannedBatch, Quarantine, RunCounts}
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.silver.SilverPlan
+import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.silver.{SilverBatch, SilverChanges, SilverPlan, SilverWriter}
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.CountsHeldSpec.LosesARow
 import lakehouse.ingestion.it.support.ControlPlaneSchema.update
+import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.logstore.CommitContext
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.functions.{col, lit}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -111,15 +121,93 @@ final class SilverCountsHeldSpec
       )
   }
 
-  test("a batch of Silver rolled forward says what was not applied, and not how much came late") {
+  test("a batch of Silver rolled forward says what was not applied, and how much came late") {
+    // Supersedes what P12.0 d2 had here, where how many came late was not known: the commit of
+    // the run that died says it, as it says the rest (ADR-0032 §5).
     val source = withLateAndUnchanged("late_rolled_forward")
     dies(source, FaultPoint.AfterSilverCommit)
 
-    // The commit says what its MERGE was given and wrote. How many of the others came late was
-    // counted by the run that died, and is not known.
-    val counts = rolledForward(toSilver(source)).counts
+    val done = rolledForward(toSilver(source))
+    val counts = done.counts
     (counts.rowsRead, counts.rowsWritten) shouldBe ((Some(4L), Some(1L)))
-    (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(3L), None))
+    (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(3L), Some(2L)))
+    runOf(done.run).counts shouldBe counts
+  }
+
+  test(
+    "a batch rolled forward over a table that was changed by hand does not say how much came late"
+  ) {
+    val source = withLateAndUnchanged("late_changed_by_hand")
+    // A row that a change came late for is deleted by hand, after the version that the changes
+    // are counted against and before the merge, which adds the change. Then the run dies.
+    val changedAndDies = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit =
+        if (point == FaultPoint.AfterSilverCommit) throw new Died
+      override def given(batch: PlannedBatch, rows: DataFrame): DataFrame = {
+        DeltaTable.forPath(spark, silver(source).uri).delete("order_id = 3")
+        rows
+      }
+    }
+    diesOf(source, changedAndDies)
+
+    // The commit says 2, of the table as it was: the run that finds it asks the log, as the one
+    // that died would have, and says what is known.
+    val counts = rolledForward(toSilver(source)).counts
+    (counts.rowsRead, counts.rowsWritten) shouldBe ((Some(4L), Some(2L)))
+    (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(2L), None))
+  }
+
+  test("a batch that another writer of its sequence wrote has the late changes of its commit") {
+    val source = withLateAndUnchanged("late_of_another_writer")
+    // The run that planned the batch is taken for one that died.
+    dies(source, FaultPoint.AfterCounts)
+    val other = batch(source, 2L).plannedBy
+    // And goes on: it merges the batch after the run that took its lease read it, and before that
+    // one writes. The changes are those that the test knows the batch has, made of the rows of
+    // Silver.
+    val overtaken = hookAt(FaultPoint.AfterCounts) { batch =>
+      val there = spark.read
+        .format("delta")
+        .load(silver(source).uri)
+        .drop(EngineColumns.DeletedAt, EngineColumns.RunId, EngineColumns.BatchSeq)
+      def change(row: Long, id: Long, amount: Int, at: Instant): DataFrame = there
+        .where(col("order_id") === row)
+        .withColumn("order_id", lit(id))
+        .withColumn("amount", lit(amount).cast("decimal(12,2)"))
+        .withColumn("updated_at", lit(Timestamp.from(at)))
+        .withColumn(EngineColumns.SourceOrder, lit(Timestamp.from(at)))
+        .withColumn(EngineColumns.BronzeVersion, lit(versionAt(bronze(source))))
+      new SilverWriter(
+        new Lake(lakeRoot, spark.sessionState.newHadoopConf()),
+        new DeltaTableTransactions(spark),
+        CommitContext.forRun(other.uuid)
+      ).merge(
+        silver(source),
+        SilverBatch(other, source.id, batch.id, Instant.parse("2026-12-16T10:00:00Z")),
+        change(3, 3, 31, on(1, 19))
+          .union(change(6, 6, 61, on(1, 19)))
+          .union(change(4, 4, 40, on(1, 21)))
+          .union(change(4, 5, 50, on(2, 10))),
+        Seq("order_id"),
+        oldest = Some(SilverChanges.Oldest(Some(on(1, 19)), None))
+      ) shouldBe a[BatchWrite.Merged]
+      ()
+    }
+
+    val done = ingested(toSilver(source, hooks = overtaken))
+
+    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(4L), Some(1L)))
+    (done.counts.rowsNotApplied, done.counts.rowsLate) shouldBe ((Some(3L), Some(2L)))
+    runOf(done.run).counts shouldBe done.counts
+    // Written once, by the other.
+    val rows = spark.read.format("delta").load(silver(source).uri)
+    rows
+      .where(col("order_id") === 5)
+      .select(EngineColumns.RunId)
+      .collect()
+      .map(_.getString(0)) shouldBe
+      Array(other.toString)
+    rows.count() shouldBe 5
   }
 
   test("a batch of Silver says the images that a later image of their key took the place of") {

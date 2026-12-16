@@ -68,6 +68,9 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
    * @param settled what Silver has of the source after it
    * @param apart how many rows of the source its quarantine of Silver has
    * @param others what else holds once the batch is finished
+   * @param notApplied how many of its changes its MERGE did not apply, and how many of those
+   *   came late, where the batch is a range: what the run that finishes it records, whether it
+   *   merged them or found them merged, by the commit of the run that died (P12.0)
    */
   final protected class Cell(
       val source: Source,
@@ -80,7 +83,8 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
       val settled: Seq[Row],
       val value: String,
       val apart: Long,
-      val others: () => Unit = () => ()
+      val others: () => Unit = () => (),
+      val notApplied: Option[(Long, Long)] = None
   ) {
     val batch: BatchId = BatchId(app(source), BatchSeq.of(seq).value)
     val lease: LeaseKey = LeaseKey.of(source.id, Layer.Silver)
@@ -148,7 +152,8 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
       val of = typed()
       toBronze(of, "a.csv", "id,amount\n1,10\n2,20\n")
       ingested(toSilver(of))
-      toBronze(of, "b.csv", "id,amount\n1,11\n3,30\n4,many\n", later)
+      // One change of its row, one that is its row already, one that is new, and one set apart.
+      toBronze(of, "b.csv", "id,amount\n1,11\n2,20\n3,30\n4,many\n", later)
       val had = Seq(("1", "11", false), ("2", "20", false), ("3", "30", false))
       new Cell(
         of,
@@ -160,7 +165,8 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
         () => toSilver(of),
         had :+ (("9", "90", false)),
         "amount",
-        apart = 1
+        apart = 1,
+        notApplied = Some((1L, 0L))
       )
 
     case Kind.Reconciled | Kind.ReconciledBeforeARun =>
@@ -431,6 +437,10 @@ trait SilverFaultCells extends JdbcIngestionSuite with SilverRunsSuite with Time
     runOf(next.run).status shouldBe RunStatus.Succeeded
     val record = batchOf(cell.batch)
     record.plannedBy shouldBe left
+    cell.notApplied.foreach { case (all, late) =>
+      val counts = runOf(next.run).counts
+      (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(all), Some(late)))
+    }
     val before = (1L until cell.seq).map(_ -> "COMMITTED")
     finish match {
       case Finish.LeftToItsKind =>

@@ -21,10 +21,14 @@ import lakehouse.ingestion.engine.control.StoredJson
  * step 5): the batch that it is the write of, and the run that made it. It is what
  * `DESCRIBE HISTORY` shows next to each version, for whoever reads the history of a table.
  *
- * It describes a commit, and decides nothing. Any writer of a table sets the `userMetadata` of
- * its commits as it likes, so the engine does not read it back: whether a batch is in a table,
- * and at which version, is asked of the transaction that Delta records with the write
- * (`DeltaTableTransactions`).
+ * It describes a commit, and decides nothing of the rows of a table. Any writer of a table sets
+ * the `userMetadata` of its commits as it likes: whether a batch is in a table, and at which
+ * version, is asked of the transaction that Delta records with the write
+ * (`DeltaTableTransactions`). What is read back is for the record of a batch, and of the commit
+ * that holds its transaction, which a run of its sequence wrote.
+ *
+ * '''Whoever reads a commit asks for what it says by its name, and passes over the rest:''' a
+ * version of the engine says more than the one before, whose runs may meet its commits.
  *
  * The batch is said whole, by the name of its sequence and its number. ADR-0005 lists the
  * number and the source, which do not tell a batch from the chunk of a backfill with the same
@@ -51,6 +55,10 @@ import lakehouse.ingestion.engine.control.StoredJson
  *   the commit are made of, for the commit of a reconciliation (ADR-0028 §8): what it marks is
  *   true of the source at that moment. Said only by a commit that has one
  * @param tableChange what the commit changes of its table, for one that changes no row of it
+ * @param late how many of the changes of a range of Silver came late, and the version of the
+ *   table that they were counted against, for the merge that counted them (P12.0): so that the
+ *   run that finds the batch written, and reads none of it, records what its commits say of it
+ *   (ADR-0032 §5). Numbers alone
  */
 final case class CommitMetadata(
     run: RunId,
@@ -59,7 +67,8 @@ final case class CommitMetadata(
     schema: SchemaChange = SchemaChange.Unchanged,
     sourceClock: Option[Instant] = None,
     plan: Option[String] = None,
-    tableChange: Option[TableChange] = None
+    tableChange: Option[TableChange] = None,
+    late: Option[CommitMetadata.Late] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -72,11 +81,22 @@ final case class CommitMetadata(
       tableChange.map(CommitMetadata.changed).toSeq ++
         Option.when(!schema.isEmpty)("schema" -> schema.json) ++
         sourceClock.map(at => "source_clock" -> Json.fromString(at.toString)) ++
-        plan.map(of => "plan" -> Json.fromString(of))
+        plan.map(of => "plan" -> Json.fromString(of)) ++
+        late.map(CommitMetadata.cameLate)
     )
 }
 
 object CommitMetadata {
+
+  /**
+   * The changes of a batch that came late, as the attempt that committed it counted them.
+   *
+   * @param rows how many of them are not after the row that the table had of their key
+   * @param asOfVersion the version of the table that had those rows. Delta may have committed
+   *   the merge over a later one, and then whether the count is still true is asked of the
+   *   commits between the two (`BatchWrite.stillSo`)
+   */
+  final case class Late(rows: Long, asOfVersion: Long)
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"
@@ -184,6 +204,27 @@ object CommitMetadata {
       .toOption
       .flatMap(_.hcursor.get[String]("source_clock").toOption)
       .flatMap(said => Try(Instant.parse(said)).toOption)
+
+  private def cameLate(late: Late): (String, Json) =
+    "late" -> Json.obj(
+      "rows" -> Json.fromLong(late.rows),
+      "as_of_version" -> Json.fromLong(late.asOfVersion)
+    )
+
+  /**
+   * What a commit says of the changes that came late (`late`), where it says both numbers as
+   * the engine writes them. It is asked, as `sourceClockOf`, of the commit that holds the
+   * transaction of a batch alone.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def lateOf(text: String): Option[Late] =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor.downField("late")).flatMap { said =>
+      for {
+        rows <- said.get[Long]("rows").toOption if rows >= 0
+        asOf <- said.get[Long]("as_of_version").toOption if asOf >= 0
+      } yield Late(rows, asOf)
+    }
 
   /** What a commit says its rows were made of: the fingerprint of the plan of its batch. */
   def planOf(text: String): Option[String] =

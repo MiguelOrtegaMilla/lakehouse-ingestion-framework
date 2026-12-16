@@ -41,6 +41,7 @@ import lakehouse.ingestion.engine.control.{
   SourceStates
 }
 import lakehouse.ingestion.engine.delta.{
+  BatchCommit,
   BatchWrite,
   DeltaTableTransactions,
   Lake,
@@ -1198,9 +1199,13 @@ final class IngestionService(
       val rejected =
         if (apart.isEmpty) Some(0L) else tables.commit(quarantine, batch.id).flatMap(_.rows)
       // How many of the changes that it did not apply came late was counted by the run that wrote
-      // it, and its commit does not say it.
-      val notApplied =
-        sequence.notAppliedOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven), late = None)
+      // it, and is as its commit says.
+      val notApplied = sequence.notAppliedOf(
+        batch.plan,
+        written,
+        ofTheData.flatMap(_.rowsGiven),
+        lateOf(table, batch.id, ofTheData)
+      )
       val read = RunCounts(
         rowsRead = sequence.readOf(batch.plan, written, rejected),
         rowsWritten = written,
@@ -1783,10 +1788,25 @@ final class IngestionService(
             byThisRun = false,
             conflicts = 0,
             rows = commit.flatMap(_.rows),
-            rowsGiven = commit.flatMap(_.rowsGiven)
+            rowsGiven = commit.flatMap(_.rowsGiven),
+            late = lateOf(to, batch.id, commit)
           )
       }
     }
+
+    /**
+     * How many changes of a batch that this run did not write came late, as its commit says, by
+     * the rule of the run that wrote it (`BatchWrite.stillSo`); none, where it is not known.
+     */
+    private def lateOf(
+        in: TableLocation,
+        batch: BatchId,
+        commit: Option[BatchCommit]
+    ): Option[Long] =
+      for {
+        of <- commit
+        late <- of.late if BatchWrite.stillSo(tables, in, batch, source.id, late, of)
+      } yield late.rows
 
     /**
      * What the writes of the run cost it: how often a table changed under one, and the versions

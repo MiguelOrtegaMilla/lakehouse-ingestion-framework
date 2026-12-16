@@ -60,6 +60,74 @@ final class CommitMetadataSpec
     CommitMetadata.sourceClockOf("""{"source_clock":7}""") shouldBe None
   }
 
+  test("the merge of a range says how many of its changes came late, and against which version") {
+    // Last, and the two together: a number is of the table as it was at a version.
+    val late = CommitMetadata.Late(rows = 2, asOfVersion = 14)
+    CommitMetadata(run, source, batch, late = Some(late)).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,""" +
+      """"late":{"rows":2,"as_of_version":14}}"""
+    CommitMetadata.lateOf(CommitMetadata(run, source, batch, late = Some(late)).text) shouldBe
+      Some(late)
+
+    // None came late, which is not that it is not said.
+    val none = CommitMetadata.Late(rows = 0, asOfVersion = 0)
+    CommitMetadata.lateOf(CommitMetadata(run, source, batch, late = Some(none)).text) shouldBe
+      Some(none)
+    CommitMetadata(run, source, batch).text should not include "late"
+    CommitMetadata.lateOf(CommitMetadata(run, source, batch).text) shouldBe None
+  }
+
+  test("what is not said of the changes that came late as the engine says it is not known") {
+    Seq(
+      "the notes of an operator",
+      """{"late":2}""",
+      """{"late":{}}""",
+      """{"late":{"rows":2}}""",
+      """{"late":{"as_of_version":14}}""",
+      """{"late":{"rows":-1,"as_of_version":14}}""",
+      """{"late":{"rows":2,"as_of_version":-1}}""",
+      """{"late":{"rows":1.5,"as_of_version":14}}""",
+      """{"late":{"rows":"two","as_of_version":14}}""",
+      """{"late":{"rows":2,"as_of_version":null}}"""
+    ).foreach(text => withClue(s"$text: ")(CommitMetadata.lateOf(text) shouldBe None))
+  }
+
+  test("a reader of a commit passes over what it does not know, as the versions before did") {
+    // A run of the version before may meet a commit of this one, and finish its batch: each
+    // reader asks for its field by its name, and takes the commit for what it took it for
+    // without the new one. A change of this is a change of what an upgrade can meet.
+    val asked = java.time.Instant.parse("2026-12-02T12:00:00.123456Z")
+    val said = CommitMetadata(
+      run,
+      source,
+      batch,
+      sourceClock = Some(asked),
+      plan = Some("a-plan"),
+      tableChange = Some(TableChange.ChangeData)
+    )
+    val more = Seq(
+      said.copy(late = Some(CommitMetadata.Late(2, 14))).text,
+      // And one of a version after this, whatever the form of what it says.
+      said.text.stripSuffix("}") + ""","said_later":{"a":[1,{"b":null}],"run_id":"none"}}"""
+    )
+
+    (said.text +: more).foreach { text =>
+      withClue(s"$text: ") {
+        CommitMetadata.runOf(text) shouldBe Some(run)
+        CommitMetadata.planOf(text) shouldBe Some("a-plan")
+        CommitMetadata.sourceClockOf(text) shouldBe Some(asked)
+        CommitMetadata.tableChangeOf(text, batch) shouldBe Some(TableChange.ChangeData)
+      }
+    }
+    val compacted = CommitMetadata
+      .compaction(run, source, batch.app, whole = true, underLeases = false)
+    CommitMetadata.compactionOf(
+      compacted.stripSuffix("}") + ""","late":{"rows":2,"as_of_version":14}}""",
+      run
+    ) shouldBe CommitMetadata.compactionOf(compacted, run)
+  }
+
   test("the largest number of a batch and the longest id of a source are said whole") {
     val longest = SourceId.parse("s" * SourceId.MaxBytes).value
     val app = TxnAppId.of(longest, Layer.Silver)
