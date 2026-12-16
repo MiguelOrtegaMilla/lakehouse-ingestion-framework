@@ -71,7 +71,7 @@ It can be run again at any time: a schema that is at its version is left as it i
 - **From then until the last schema is migrated, no run takes a lease.** A run that asks for one meanwhile tries again within its budget, and ends in 3 if it runs out: `the schemas of the control plane are being migrated`.
 - **A process that was started before the migration takes no lease after it.** Its next run ends in 4: `the control plane was migrated after this process started`.
 
-**What it does not see is a process that stopped for longer than its lease**, as a machine that was suspended, and that nobody took the lease of: it is taken for one that died. If it wakes, it goes on with the run that it had, by the version that it found. And the application of before P12.0 does not know of the last two rules: stop its processes, and do not count on its leases alone. With nothing to apply, `migrate` can be run beside anything.
+**What it does not see is a process that stopped for longer than its lease**, as a machine that was suspended, and that nobody took the lease of: it is taken for one that died. If it wakes, it goes on with the run that it had, by the version that it found. And the application of before P12.0 does not know of the last two rules: stop its processes, and do not count on its leases alone. The end of a run of it into Silver is refused after V14 (`late_are_of_those_not_applied`, SQLState 23514), with its batch planned: the next run of the source commits it. With nothing to apply, `migrate` can be run beside anything.
 
 What a process of a version before 6 does once version 6 is applied ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)), and what it says:
 
