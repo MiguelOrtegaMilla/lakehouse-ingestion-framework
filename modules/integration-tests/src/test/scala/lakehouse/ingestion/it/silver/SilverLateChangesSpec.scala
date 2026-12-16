@@ -1,8 +1,11 @@
 package lakehouse.ingestion.it.silver
 
-import java.nio.file.{Files, Path => LocalPath}
+import java.net.URI
+import java.nio.file.attribute.FileTime
+import java.nio.file.{Files, Path => LocalPath, Paths}
 import java.sql.Timestamp
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 import io.delta.tables.DeltaTable
@@ -23,6 +26,7 @@ import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, lit}
 import org.scalatest.{EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
@@ -446,6 +450,20 @@ final class SilverLateChangesSpec
   /** One change of its row, and one that came late. */
   private val oneLate = Seq(Change(1, "11", Some(Later), 7), Change(2, "21", Some(At), 7))
 
+  test("a change is late against a row that the last version before its merge wrote") {
+    val target = ofTwoFiles("of-the-last-version")
+    val before = versionOf(target)
+    // The order 3 is in the table since its last commit, and in no version before it.
+    val given = Seq(Change(1, "11", Some(Later), 7), Change(3, "31", Some(At), 7))
+    lateByAMergeAlone(target, given) shouldBe 1
+
+    val done = merge(target, 3, given)
+
+    done.notAfter.value shouldBe
+      BatchWrite.NotAfter(1, done.notAfter.value.filesRead, asOfVersion = before)
+    (done.rows, notApplied(done)) shouldBe ((Some(1L), 1L))
+  }
+
   test("a compaction between the count and the merge leaves what was counted as it is") {
     val target = ofTwoFiles("compacted")
     val before = versionOf(target)
@@ -525,6 +543,41 @@ final class SilverLateChangesSpec
     val (found, again) = CapturedLogs.of(classOf[BatchWrite])(foundWritten(target, 3))
     found shouldBe None
     again.filter(_.level == Level.WARN).map(_.message) shouldBe warned
+  }
+
+  test("what a commit says came late is not known once the log keeps no commit between the two") {
+    val target = ofTwoFiles("compacted-and-cleaned-up")
+    val before = versionOf(target)
+    val done = merge(
+      target,
+      3,
+      oneLate,
+      afterShape = () => DeltaTable.forPath(spark, target.uri).optimize().executeCompaction(): Unit
+    )
+    done.version shouldBe before + 2
+    foundWritten(target, 3) shouldBe Some(1L)
+
+    // Forty days pass, and a checkpoint cleans the log up: of the commits it keeps that of the
+    // batch, and not that of the compaction before it.
+    val log = Paths.get(URI.create(target.uri)).resolve("_delta_log")
+    def kept: Seq[Long] =
+      (0L to done.version).filter(v => Files.exists(log.resolve(f"$v%020d.json")))
+    val old = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    kept.foreach(v => Files.setLastModifiedTime(log.resolve(f"$v%020d.json"), old))
+    val table = DeltaLog.forTable(spark, target.uri)
+    table.checkpoint(table.update())
+    DeltaLog.clearCache()
+    kept shouldBe Seq(done.version)
+
+    // The commit says what it said. Whether it is still true nothing says: it is not known.
+    new DeltaTableTransactions(spark).commit(target, batch(orders, 3).id).value.late shouldBe
+      Some(CommitMetadata.Late(1, asOfVersion = before))
+    val (found, logged) = CapturedLogs.of(classOf[BatchWrite])(foundWritten(target, 3))
+    found shouldBe None
+    val warned = logged.filter(_.level == Level.WARN).map(_.message)
+    warned should have size 1
+    warned.head should include(s"was changed at its version ${before + 1} by a commit that may")
+    warned.head should include("or that the log no longer keeps")
   }
 
   test("a table changed under an attempt is counted again, as the attempt after it finds it") {

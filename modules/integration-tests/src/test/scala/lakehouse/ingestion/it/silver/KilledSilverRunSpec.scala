@@ -150,6 +150,9 @@ final class KilledSilverRunSpec
    * @param others what else holds then
    * @param again what the command after it says of the batch where it runs it again: that it
    *   committed it, unless the command says it otherwise
+   * @param notApplied how many of its changes its MERGE did not apply, and how many of those
+   *   came late, where the batch is a range: what the invocation that finishes it records,
+   *   whether it merged them or found them merged, by the commit of the one that died (P12.0)
    */
   final private class Cell(
       val source: Source,
@@ -161,7 +164,8 @@ final class KilledSilverRunSpec
       val value: String,
       val apart: Long,
       val others: () => Unit = () => (),
-      again: Option[String] = None
+      again: Option[String] = None,
+      val notApplied: Option[(Long, Long)] = None
   ) {
     val batch: BatchId = BatchId(app(source), BatchSeq.of(seq).value)
 
@@ -253,7 +257,8 @@ final class KilledSilverRunSpec
       val of = deployedSource()
       intoBronze(of, "a.csv", "id,amount\n1,10\n2,20\n")
       ingested(toSilver(of))
-      intoBronze(of, "b.csv", s"id,amount\n1,11\n3,30\n${if (clean) "" else "4,many\n"}")
+      // One change of its row, one that is its row already, one that is new; and one set apart.
+      intoBronze(of, "b.csv", s"id,amount\n1,11\n2,20\n3,30\n${if (clean) "" else "4,many\n"}")
       new Cell(
         of,
         seq = 2,
@@ -262,7 +267,8 @@ final class KilledSilverRunSpec
         _ => Seq(("1", "11", false), ("2", "20", false), ("3", "30", false)),
         _ => all("COMMITTED", 2),
         "amount",
-        apart = if (clean) 0 else 1
+        apart = if (clean) 0 else 1,
+        notApplied = Some((1L, 0L))
       )
 
     case Kind.Reconciled | Kind.ReconciledBeforeARun =>
@@ -424,6 +430,10 @@ final class KilledSilverRunSpec
         again.log should include(
           s"gave up the batch ${cell.batch}, with nothing of it written, and ended well"
         )
+    }
+    cell.notApplied.foreach { case (all, late) =>
+      val counts = runOf(record.committedBy.value).counts
+      (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(all), Some(late)))
     }
     statuses(cell.source) shouldBe cell.sequence(finish)
     holderOfSilver(cell.source) shouldBe None

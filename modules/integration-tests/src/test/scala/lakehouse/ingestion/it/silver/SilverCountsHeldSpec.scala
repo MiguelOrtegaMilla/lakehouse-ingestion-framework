@@ -4,16 +4,23 @@ import java.sql.Timestamp
 import java.time.Instant
 
 import io.delta.tables.DeltaTable
-import lakehouse.ingestion.core.config.EngineColumns
+import lakehouse.ingestion.core.config.{EngineColumns, Profile}
 import lakehouse.ingestion.core.control.{FailureClass, PlannedBatch, Quarantine, RunCounts}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
-import lakehouse.ingestion.engine.silver.{SilverBatch, SilverChanges, SilverPlan, SilverWriter}
+import lakehouse.ingestion.engine.silver.{
+  BronzeAsSource,
+  SilverBatch,
+  SilverChanges,
+  SilverPlan,
+  SilverWriter
+}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.CountsHeldSpec.LosesARow
 import lakehouse.ingestion.it.support.ControlPlaneSchema.update
-import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.it.support.{CapturedLogs, Died}
 import lakehouse.ingestion.logstore.CommitContext
+import org.apache.logging.log4j.Level
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, lit}
@@ -33,6 +40,11 @@ final class SilverCountsHeldSpec
     with Matchers
     with FullLoadSources
     with WatermarkedSources {
+
+  // From how many rows the batches of a run are staged: as a profile that says nothing has it,
+  // unless a test says otherwise.
+  private var from = Profile.Silver.Default
+  override protected def stagesFrom: Profile.Silver = from
 
   test("a rebuild whose commit says fewer rows than its changes reaches no table, and stays") {
     val source = orders()
@@ -155,6 +167,27 @@ final class SilverCountsHeldSpec
     val counts = rolledForward(toSilver(source)).counts
     (counts.rowsRead, counts.rowsWritten) shouldBe ((Some(4L), Some(2L)))
     (counts.rowsNotApplied, counts.rowsLate) shouldBe ((Some(2L), None))
+  }
+
+  test("a batch finished with the rows that a run before it staged says how much came late") {
+    val source = withLateAndUnchanged("late_staged_before")
+    from = Profile.Silver(stagingFromRows = 0L)
+    try dies(source, FaultPoint.AfterRead)
+    finally from = Profile.Silver.Default
+    SilverPlan.keepsOf(batch(source, 2L).plan) shouldBe Right(SilverPlan.Keeps.Staged)
+    val planner = batch(source, 2L).plannedBy
+
+    // The run that finishes it reads nothing of Bronze: the oldest of the changes, which bounds
+    // what it reads of Silver to count those that came late, is of the rows of the staging.
+    val (done, logged) =
+      CapturedLogs.under(classOf[BronzeAsSource].getName, Level.INFO)(ingested(toSilver(source)))
+
+    logged.map(_.message).filter(_.contains(s"the rows that the run $planner staged")) should
+      have size 1
+    logged.filter(_.level == Level.WARN) shouldBe empty
+    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(4L), Some(1L)))
+    (done.counts.rowsNotApplied, done.counts.rowsLate) shouldBe ((Some(3L), Some(2L)))
+    runOf(done.run).counts shouldBe done.counts
   }
 
   test("a batch that another writer of its sequence wrote has the late changes of its commit") {
