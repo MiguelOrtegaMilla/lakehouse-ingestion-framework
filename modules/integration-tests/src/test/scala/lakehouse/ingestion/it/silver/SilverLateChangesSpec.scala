@@ -409,6 +409,29 @@ final class SilverLateChangesSpec
     done.rows shouldBe Some(1L)
   }
 
+  test(
+    "a merge that is not told the oldest of its changes applies the same, and counts none late"
+  ) {
+    val rows = Seq(Change(1, "10", Some(At), 5), Change(2, "20", Some(Later), 5))
+    val (told, untold) = (made("told", rows: _*), made("untold", rows: _*))
+    val given = Seq(Change(1, "11", Some(Later), 7), Change(2, "21", Some(At), 7))
+    val second = batch(orders, 2)
+
+    merge(told, 2, given).notAfter.value.rows shouldBe 1
+    val done = writerOf(second).merge(untold, second, changes(orders)(given: _*), Keys) match {
+      case done: Merged => done
+      case other => fail(s"the batch was not merged by this write: $other")
+    }
+
+    // Not known, and not none: neither the run nor its commit says a number.
+    done.notAfter shouldBe None
+    new DeltaTableTransactions(spark).commit(untold, second.id).value.late shouldBe None
+    (done.rows, notApplied(done)) shouldBe ((Some(1L), 1L))
+    def left(table: TableLocation) =
+      read(table).select("order_id", "amount").collect().map(_.toString).sorted.toSeq
+    left(untold) shouldBe left(told)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Between the count and the merge
   // ---------------------------------------------------------------------------------------------

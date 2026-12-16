@@ -215,7 +215,7 @@ final class SilverSequence private (
             SilverWriter.Missing(snapshots.seen, snapshots.snapshots.first.version)
           ),
           // As the pass that counted the changes said it, with no pass of its own.
-          Some(bronze.oldest(rows.batch.plan, session, ofTheBatch(rows)))
+          bronze.oldest(ofTheBatch(rows))
         )
       case Right(_: SilverPlan.Reconcile) =>
         val keys = bronze.keys(rows.batch.plan, session)
