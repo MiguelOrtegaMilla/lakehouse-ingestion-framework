@@ -8,9 +8,10 @@
 --  - rows_not_applied: what the MERGE was given, less what it added and changed, as its commit
 --    says it;
 --  - rows_late: of those, the ones that were not after the row of their key, as V11 has it. The
---    run counts them before the MERGE, in a read of its own, and none is there where that count
---    is not known to be of the table that the MERGE read, or where the run made no count: one
---    that commits a batch whose rows a run before it wrote.
+--    run counts them before the MERGE, in a read of its own, and the commit of the MERGE says
+--    them: a run that commits a batch whose rows another wrote has them of that commit. None is
+--    there where no such count was made, or where it is not known to be of the table that the
+--    MERGE read.
 --
 -- The rest of rows_not_applied had the values of their rows already: observability.runs says it
 -- (observability V5), and it is not kept twice. With them, of a range of Silver:
