@@ -29,14 +29,17 @@ UPDATE control.ingestion_run
  WHERE rows_late IS NOT NULL;
 ALTER TABLE control.ingestion_run ENABLE TRIGGER ingestion_run_ended_stays;
 
--- A process of the version before this one that was running as it was applied ends its run with
--- rows_late alone: it is taken, with how many were not applied not known. A rule that asked for
--- both would refuse the end of a run whose rows are in their table.
+-- The changes that came late are said beside all that were not applied, and never alone. The
+-- version before this one said in rows_late every change that was not applied: a run of it that
+-- ended after this was applied would say as late those that had the values of their row. The
+-- schemas are migrated with every run stopped (ADR-0003), and one that is not has its end
+-- refused: its batch stays planned, and the next run of the source commits it.
 ALTER TABLE control.ingestion_run
     ADD CONSTRAINT not_applied_is_of_silver
         CHECK (rows_not_applied IS NULL OR layer = 'silver'),
     ADD CONSTRAINT late_are_of_those_not_applied
-        CHECK (rows_late <= rows_not_applied);
+        CHECK (rows_late IS NULL
+            OR (rows_not_applied IS NOT NULL AND rows_late <= rows_not_applied));
 
 COMMENT ON COLUMN control.ingestion_run.rows_not_applied IS
     'Of a run into Silver: the changes that its MERGE was given and did not apply, because the '

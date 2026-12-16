@@ -323,10 +323,13 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
           "rows_superseded" -> "-1"
         ),
       "rows not applied that are fewer than none" -> silver("rows_not_applied" -> "-1"),
-      "rows that came late that are fewer than none" -> silver("rows_late" -> "-1"),
+      "rows that came late that are fewer than none" ->
+        silver("rows_not_applied" -> "1", "rows_late" -> "-1"),
       // P12.0: those that came late are of those that were not applied.
       "more rows that came late than were not applied" ->
         silver("rows_not_applied" -> "1", "rows_late" -> "2"),
+      // As a process of version 13 ends its run, which calls late all that was not applied.
+      "rows that came late, with none said that were not applied" -> silver("rows_late" -> "2"),
       "rejected records that are no object" -> rejected("'[1]'"),
       "rejected records of no type" -> rejected("'{}'"),
       "rejected records of a type that are no number" -> rejected("""'{"unparsed": "2"}'"""),
@@ -373,9 +376,7 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       Seq(
         "all of them late" -> Seq("rows_not_applied" -> "2", "rows_late" -> "2"),
         "some of them late" -> Seq("rows_not_applied" -> "2", "rows_late" -> "1"),
-        "how many came late is not known" -> Seq("rows_not_applied" -> "2"),
-        // As a process of version 13 ends its run, that was running as V14 was applied.
-        "how many were not applied is not known" -> Seq("rows_late" -> "2")
+        "how many came late is not known" -> Seq("rows_not_applied" -> "2")
       ).foreach { case (what, counts) =>
         withClue(s"$what: ") {
           insertRun(c, source, RunId.generate())(intoSilver(source) ++ counts: _*): Unit

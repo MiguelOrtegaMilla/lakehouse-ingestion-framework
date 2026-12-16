@@ -345,14 +345,19 @@ final class ControlSchemaUpgradeSpec
           notApplied.uuid
         )
       }.getMessage should include("and what ended does not change")
-      // A process of version 13 that was running as V14 was applied ends its run as that version
-      // does, with what came late and nothing of the column that it does not know.
-      update(
-        c,
-        "UPDATE control.ingestion_run SET status = 'SUCCEEDED', finished_at = now(), " +
-          "rows_superseded = 0, rows_late = 1 WHERE run_id = ? AND status = 'RUNNING'",
-        running.uuid
-      ) shouldBe 1
+      // A process of version 13 that was not stopped for V14 ends its run as that version does,
+      // with what it did not apply as what came late: refused, and the run is as it was.
+      val late = intercept[java.sql.SQLException] {
+        update(
+          c,
+          "UPDATE control.ingestion_run SET status = 'SUCCEEDED', finished_at = now(), " +
+            "rows_superseded = 0, rows_late = 1 WHERE run_id = ? AND status = 'RUNNING'",
+          running.uuid
+        )
+      }
+      late.getSQLState shouldBe "23514"
+      late.getMessage should include("late_are_of_those_not_applied")
+      Runs.find(c, running).value.status shouldBe RunStatus.Running
       // And the view of the runs says so, for whoever reads it (observability V5): how many were
       // not applied, came late, and had the values of their row.
       as("ingest_reader")(reader =>
@@ -364,7 +369,7 @@ final class ControlSchemaUpgradeSpec
             run.uuid
           )
         )
-      ) shouldBe Seq(Seq("2", "2", "0"), Seq(null, null, null), Seq(null, "1", null))
+      ) shouldBe Seq(Seq("2", "2", "0"), Seq(null, null, null), Seq(null, null, null))
       // V12: a batch of before says nothing of the commits that changed its table, nor of the
       // version that its table had when it was planned: the run that finishes it looks for them
       // from the first commit of the log.
