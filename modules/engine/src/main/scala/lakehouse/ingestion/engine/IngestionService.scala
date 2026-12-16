@@ -1197,6 +1197,10 @@ final class IngestionService(
       val written = ofTheData.flatMap(_.rows)
       val rejected =
         if (apart.isEmpty) Some(0L) else tables.commit(quarantine, batch.id).flatMap(_.rows)
+      // How many of the changes that it did not apply came late was counted by the run that wrote
+      // it, and its commit does not say it.
+      val notApplied =
+        sequence.notAppliedOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven), late = None)
       val read = RunCounts(
         rowsRead = sequence.readOf(batch.plan, written, rejected),
         rowsWritten = written,
@@ -1204,7 +1208,8 @@ final class IngestionService(
         // Of its records set apart, its commit says how many, and not why: that is in the
         // records, which it does not read.
         bytesRead = progress.bytes,
-        rowsNotApplied = sequence.notAppliedOf(batch.plan, written, ofTheData.flatMap(_.rowsGiven))
+        rowsNotApplied = notApplied.rows,
+        rowsLate = notApplied.late
       )
       // And what the run that wrote it kept of its rows in the lake, and did not get to let go.
       sequence.afterItsRows(asItsRun, batch)
@@ -1569,17 +1574,20 @@ final class IngestionService(
 
         val outputs = apart.map(write => BatchOutput(quarantineTable, write.version)).toVector ++
           data.map(write => BatchOutput(sequence.table, write.version))
+        val notApplied = sequence.notAppliedOf(
+          batch.plan,
+          data.fold(Option(0L))(_.rows),
+          data.fold(Option(0L))(_.rowsGiven),
+          data.flatMap(_.late)
+        )
         val counts = withWrites(
           // What the commit of the table counted, and not what the run counted before it. If
           // another writer of this sequence wrote the batch, from the same plan, its rows are
           // there once, and this run wrote none of them.
           counted.copy(
             rowsWritten = data.fold(Option(0L))(_.rows),
-            rowsNotApplied = sequence.notAppliedOf(
-              batch.plan,
-              data.fold(Option(0L))(_.rows),
-              data.fold(Option(0L))(_.rowsGiven)
-            )
+            rowsNotApplied = notApplied.rows,
+            rowsLate = notApplied.late
           ),
           apart.toSeq ++ data
         )
@@ -1747,7 +1755,8 @@ final class IngestionService(
             conflicts,
             rows,
             Outcome.TableChanged(change, typeWideningTurnedOn = false),
-            rowsGiven = rowsGiven
+            rowsGiven = rowsGiven,
+            late = notAfter.map(_.rows)
           )
         // The merge of a reconciliation (ADR-0028 §8): what its commit counts is the rows that
         // it marked or brought back, which the write said before it made it. The run counted
@@ -2100,6 +2109,8 @@ object IngestionService {
    *   the table had already, and for a commit that does not say
    * @param changed what this write did to the table beyond its rows
    * @param rowsGiven for the commit of a `MERGE`, the rows that it says that it was given
+   * @param late for a `MERGE` that this write made, how many of those came late, where it is
+   *   known (`BatchWrite.Merged.notAfter`)
    */
   final private case class Written(
       version: Option[Long],
@@ -2107,7 +2118,8 @@ object IngestionService {
       conflicts: Int,
       rows: Option[Long],
       changed: Outcome.TableChanged = Outcome.TableChanged.Nothing,
-      rowsGiven: Option[Long] = None
+      rowsGiven: Option[Long] = None,
+      late: Option[Long] = None
   )
 
   /** How many things that changed are kept with a batch that is given up, of however many. */

@@ -42,8 +42,8 @@ object Runs {
     """run_id, source_id, layer, run_kind, txn_app_id, batch_seq, status, instance_id, app_version,
       |config_hash, lease_epoch, started_at, finished_at, rows_read, rows_written, rows_rejected,
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
-      |requested_by, reason, rows_superseded, rows_late, rejected_by_type,
-      |nothing_planned, compaction_table, compaction_lease_key, compacted,
+      |requested_by, reason, rows_superseded, rows_not_applied, rows_late,
+      |rejected_by_type, nothing_planned, compaction_table, compaction_lease_key, compacted,
       |compaction_from_version, skipped_for_run""".stripMargin
 
   private val Insert =
@@ -118,7 +118,8 @@ object Runs {
           |   SET status = ?, finished_at = now(),
           |       rows_read = ?, rows_written = ?, rows_rejected = ?, bytes_read = ?,
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
-          |       error_class = ?, error_message = ?, rows_superseded = ?, rows_late = ?,
+          |       error_class = ?, error_message = ?, rows_superseded = ?,
+          |       rows_not_applied = ?, rows_late = ?,
           |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb, compacted = ?::jsonb
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
@@ -139,10 +140,11 @@ object Runs {
       statement.setString(10, failure.map(f => stored(f.message)).orNull)
       setLong(statement, 11, end.counts.rowsSuperseded)
       setLong(statement, 12, end.counts.rowsNotApplied)
-      statement.setString(13, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
-      statement.setString(14, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
-      statement.setString(15, end.compaction.map(compacted(_).noSpaces).orNull)
-      statement.setObject(16, run.uuid)
+      setLong(statement, 13, end.counts.rowsLate)
+      statement.setString(14, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
+      statement.setString(15, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
+      statement.setString(16, end.compaction.map(compacted(_).noSpaces).orNull)
+      statement.setObject(17, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -287,9 +289,8 @@ object Runs {
         writeConflicts = long("write_conflicts").map(_.toInt),
         commitContention = long("commit_contention").map(_.toInt),
         rowsSuperseded = long("rows_superseded"),
-        // Of a column named before P12.0, which counts the changes that the MERGE did not apply,
-        // by any reason (control V14).
-        rowsNotApplied = long("rows_late"),
+        rowsNotApplied = long("rows_not_applied"),
+        rowsLate = long("rows_late"),
         rejectedByType = optional("rejected_by_type", byTypeOf)
       ),
       failure = optional("error_class", FailureClass.parse).map { failure =>

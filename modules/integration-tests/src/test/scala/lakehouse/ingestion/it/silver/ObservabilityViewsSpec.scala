@@ -15,7 +15,7 @@ import org.scalatest.matchers.should.Matchers
 final class ObservabilityViewsSpec
     extends AnyFunSuite
     with Matchers
-    with SilverRunsSuite
+    with WatermarkedSources
     with ReadsTheViews {
 
   test("each run with what it counted, and how long it took") {
@@ -31,6 +31,24 @@ final class ObservabilityViewsSpec
     ) shouldBe Seq(
       Seq("bronze", "regular", "SUCCEEDED", "2", "2", "0", "true"),
       Seq("silver", "regular", "SUCCEEDED", "2", "2", "0", "true")
+    )
+  }
+
+  test("a run into Silver with the changes that it did not apply: late, or as their rows are") {
+    val source = withLateAndUnchanged("late_in_the_view")
+    ingested(toSilver(source))
+
+    read(
+      "SELECT layer, rows_read::text, rows_written::text, rows_not_applied::text, " +
+        "rows_late::text, rows_unchanged::text FROM observability.runs " +
+        "WHERE source_id = ? ORDER BY started_at",
+      source.id.value
+    ) shouldBe Seq(
+      Seq("bronze", "4", "4", null, null, null),
+      // A rebuild, which writes every change.
+      Seq("silver", "4", "4", "0", "0", "0"),
+      Seq("bronze", "4", "4", null, null, null),
+      Seq("silver", "4", "1", "3", "2", "1")
     )
   }
 

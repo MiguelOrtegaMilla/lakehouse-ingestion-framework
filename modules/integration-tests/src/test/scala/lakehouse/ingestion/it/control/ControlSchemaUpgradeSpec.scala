@@ -176,10 +176,15 @@ final class ControlSchemaUpgradeSpec
   }
 
   /**
-   * A run into Silver of version 13 that ended with changes that its MERGE was given and did not
-   * apply, in the column that V11 named for those that came late.
+   * A run into Silver of version 13: with no more said of it, one that ended with two changes
+   * that its MERGE was given and did not apply, in the column that V11 named for those that
+   * came late, as every one of them was then.
    */
-  private def silverRunOfVersion13(c: Connection): RunId = {
+  private def silverRunOfVersion13(
+      c: Connection,
+      status: String = "SUCCEEDED",
+      late: Option[Long] = Some(2)
+  ): RunId = {
     val source = newSource()
     val run = RunId.generate()
     update(
@@ -187,12 +192,16 @@ final class ControlSchemaUpgradeSpec
       """INSERT INTO control.ingestion_run
         |  (run_id, source_id, layer, run_kind, txn_app_id, instance_id, app_version, config_hash,
         |   status, lease_epoch, finished_at, rows_superseded, rows_late)
-        |VALUES (?, ?, 'silver', 'regular', ?, 'host:1:0', '0.1.0', ?, 'SUCCEEDED', 1, now(), 0,
-        |        2)""".stripMargin,
+        |VALUES (?, ?, 'silver', 'regular', ?, 'host:1:0', '0.1.0', ?, ?, 1,
+        |        CASE WHEN ? THEN now() END, ?, ?)""".stripMargin,
       run.uuid,
       source,
       s"$source/silver",
-      Hash
+      Hash,
+      status,
+      java.lang.Boolean.valueOf(status != "RUNNING"),
+      late.map(_ => java.lang.Long.valueOf(0)).orNull,
+      late.map(java.lang.Long.valueOf(_)).orNull
     ) shouldBe 1
     run
   }
@@ -240,10 +249,16 @@ final class ControlSchemaUpgradeSpec
     ControlPlaneSchema.migrateUpTo(pg, "12") shouldBe 6
     val (heldLease, holder, skippedFor12, itsBatch) = as(Engine)(c => rowsOfVersion12(c))
 
-    // V13, and a run into Silver with changes that its MERGE did not apply, which V14 and the
-    // view of the runs say as such (P12.0).
+    // V13, and the runs into Silver that V14 has rules for (P12.0): one with changes that its
+    // MERGE did not apply, one that failed before it counted any, and one that is running.
     ControlPlaneSchema.migrateUpTo(pg, "13") shouldBe 1
-    val notApplied = as(Engine)(c => silverRunOfVersion13(c))
+    val (notApplied, countedNone, running) = as(Engine) { c =>
+      (
+        silverRunOfVersion13(c),
+        silverRunOfVersion13(c, status = "ABANDONED", late = None),
+        silverRunOfVersion13(c, status = "RUNNING", late = None)
+      )
+    }
 
     val ran = ControlPlaneSchema.migrate(pg)
 
@@ -301,16 +316,40 @@ final class ControlSchemaUpgradeSpec
         notApplied.uuid
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.counts.rowsSuperseded shouldBe None
-      // V14: what a run of before did not apply is read as it was written, by its new name.
-      Runs.find(c, notApplied).value.counts.rowsNotApplied shouldBe Some(2L)
-      // And the view of the runs names it so, for whoever reads it (observability V5).
-      as("ingest_reader")(reader =>
-        query(
-          reader,
-          "SELECT rows_not_applied::text FROM observability.runs WHERE run_id = ?",
+      // V14: what a run of before did not apply came late, every change of it, and it says both.
+      val before14 = Runs.find(c, notApplied).value.counts
+      (before14.rowsNotApplied, before14.rowsLate) shouldBe ((Some(2L), Some(2L)))
+      // A run that counted none says none.
+      val none14 = Runs.find(c, countedNone).value.counts
+      (none14.rowsNotApplied, none14.rowsLate) shouldBe ((None, None))
+      // The rule that V14 lifted for its one statement is back: what ended does not change.
+      intercept[java.sql.SQLException] {
+        update(
+          c,
+          "UPDATE control.ingestion_run SET rows_not_applied = 3 WHERE run_id = ?",
           notApplied.uuid
         )
-      ) shouldBe Seq(Seq("2"))
+      }.getMessage should include("and what ended does not change")
+      // A process of version 13 that was running as V14 was applied ends its run as that version
+      // does, with what came late and nothing of the column that it does not know.
+      update(
+        c,
+        "UPDATE control.ingestion_run SET status = 'SUCCEEDED', finished_at = now(), " +
+          "rows_superseded = 0, rows_late = 1 WHERE run_id = ? AND status = 'RUNNING'",
+        running.uuid
+      ) shouldBe 1
+      // And the view of the runs says so, for whoever reads it (observability V5): how many were
+      // not applied, came late, and had the values of their row.
+      as("ingest_reader")(reader =>
+        Seq(notApplied, countedNone, running).flatMap(run =>
+          query(
+            reader,
+            "SELECT rows_not_applied::text, rows_late::text, rows_unchanged::text " +
+              "FROM observability.runs WHERE run_id = ?",
+            run.uuid
+          )
+        )
+      ) shouldBe Seq(Seq("2", "2", "0"), Seq(null, null, null), Seq(null, "1", null))
       // V12: a batch of before says nothing of the commits that changed its table, nor of the
       // version that its table had when it was planned: the run that finishes it looks for them
       // from the first commit of the log.
