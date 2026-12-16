@@ -387,7 +387,14 @@ final class DeltaTableTransactions(
           val seen = page.saw(
             version,
             Option.when(holds(actions, batch))(
-              BatchCommit(version, rows(actions), rowsGiven(actions), sourceClock(actions))
+              BatchCommit(
+                version,
+                rows(actions),
+                rowsGiven(actions),
+                sourceClock(actions),
+                // Counted before the commit, or it is of no table that the commit changed.
+                late(actions).filter(_.asOfVersion < version)
+              )
             )
           )
           // After the last of the page the iterator is let be: asking it whether there is
@@ -551,10 +558,14 @@ object DeltaTableTransactions {
    * was, where it is that of a reconciliation (`CommitMetadata.sourceClockOf`).
    */
   private def sourceClock(actions: Seq[Action]): Option[Instant] =
-    actions
-      .collectFirst { case info: CommitInfo => info.userMetadata }
-      .flatten
-      .flatMap(CommitMetadata.sourceClockOf)
+    saidOfItself(actions).flatMap(CommitMetadata.sourceClockOf)
+
+  /** What that commit says of the changes of the batch that came late (`CommitMetadata.lateOf`). */
+  private def late(actions: Seq[Action]): Option[CommitMetadata.Late] =
+    saidOfItself(actions).flatMap(CommitMetadata.lateOf)
+
+  private def saidOfItself(actions: Seq[Action]): Option[String] =
+    actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
 
   /** A metric of the commit, where it says it, and it is a whole number. */
   private def counted(actions: Seq[Action], metric: String): Option[Long] =
@@ -575,10 +586,15 @@ object DeltaTableTransactions {
  *   that of any other write
  * @param sourceClock what the commit says that its source said the time was, for the commit of a
  *   reconciliation (`CommitMetadata.sourceClockOf`); none, for that of any other write
+ * @param late what the commit says of the changes that came late, for that of a merge that
+ *   counted them before it, against a version of the table before this one; none, for that of any
+ *   other write, and of an engine of before P12.0. It is what was counted: whether it is true of
+ *   the table that the merge read is `BatchWrite.stillSo`'s to say
  */
 final case class BatchCommit(
     version: Long,
     rows: Option[Long],
     rowsGiven: Option[Long] = None,
-    sourceClock: Option[Instant] = None
+    sourceClock: Option[Instant] = None,
+    late: Option[CommitMetadata.Late] = None
 )

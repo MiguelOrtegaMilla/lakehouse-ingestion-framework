@@ -499,11 +499,9 @@ final class BatchWrite(
                     commit.rows,
                     shaped.change,
                     commit.rowsGiven,
-                    for {
-                      counted <- shaped.notAfter
-                      against <- now
-                      known <- stillSo(table, batch, counted, against.version, commit)
-                    } yield known
+                    shaped.notAfter.filter(counted =>
+                      stillSo(tables, table, batch.id, batch.source, counted.late, commit)
+                    )
                   )
                 case _: Way.ByWriter =>
                   Written(
@@ -563,56 +561,6 @@ final class BatchWrite(
           }
       }
     }
-
-  /**
-   * What was counted of the rows given to a merge before it, of the table at the version that
-   * they were shaped against (`Shaped.notAfter`), where it is still true of the table that the
-   * merge was committed to: none, where it may not be, which is said.
-   *
-   * The count is a read of its own, before the transaction of the merge, and no other writer
-   * writes the rows of the source of a batch, under its lease: a compaction writes them again as
-   * they were, and another source writes its own. A writer that is none of the engine's may,
-   * between the version of the count and that of the commit, as a `DELETE` by hand does. Where
-   * the commit is not the next version, each commit between the two is asked, in the log, whether
-   * it may have changed such a row (`DeltaTableTransactions.changedBetween`); where one may,
-   * what was counted is not known to be of the table that the merge read. The merge itself reads
-   * the rows in its transaction, and is as right as ever: it is what is said of it that is not
-   * known.
-   *
-   * Nor is a count known that is more than the rows that the commit says it was given and did
-   * not add or change: each row that is not after the row of its key is one of those.
-   */
-  private def stillSo(
-      table: TableLocation,
-      batch: Batch,
-      counted: NotAfter,
-      against: Long,
-      commit: BatchCommit
-  ): Option[NotAfter] = {
-    val changed = tables.changedBetween(table, batch.id.app, against, commit.version)
-    val notApplied = for (all <- commit.rowsGiven; in <- commit.rows) yield all - in
-    changed.foreach { version =>
-      log.warn(
-        s"the table at ${table.uri} was changed at its version $version by a commit that may " +
-          s"have changed the rows of ${batch.source}: one that changes rows, and is of no " +
-          s"other source. It is between the version $against, at which the rows of " +
-          s"${batch.id} that are not after the row of their key were counted, and the version " +
-          s"${commit.version}, of their commit. The batch is written as the table was when " +
-          "its merge read it; how many of its rows came late is recorded as not known"
-      )
-    }
-    val more = notApplied.filter(counted.rows > _)
-    if (changed.isEmpty)
-      more.foreach { rows =>
-        log.warn(
-          s"${counted.rows} rows of ${batch.id} were counted as not after the row that the " +
-            s"table at ${table.uri} had of their key at its version $against, and its commit " +
-            s"at version ${commit.version} says that $rows of the rows that it was given " +
-            "changed nothing: how many of its rows came late is recorded as not known"
-        )
-      }
-    Option.when(changed.isEmpty && more.isEmpty)(counted)
-  }
 
   /**
    * Turns change data on for a table that is there, if the table does not say: by the property
@@ -1046,7 +994,14 @@ final class BatchWrite(
       TransactionApp -> batch.id.app.value,
       TransactionVersion -> batch.id.seq.value.toString,
       SaidByCommits ->
-        CommitMetadata(batch.run, batch.source, batch.id, shaped.change, shaped.sourceClock).text
+        CommitMetadata(
+          batch.run,
+          batch.source,
+          batch.id,
+          shaped.change,
+          shaped.sourceClock,
+          late = shaped.notAfter.map(_.late)
+        ).text
     )
     inTheSession(session, settings, s"${batch.id} is merged in") {
       // What the session set, and not Delta's default, which `getOption` gives where nothing is.
@@ -1306,8 +1261,72 @@ object BatchWrite {
    * @param rows how many
    * @param filesRead how many files of the table the count read: none, where what Delta keeps
    *   of the values of each file said that no file could hold such a row, and nothing was read
+   * @param asOfVersion the version of the table that they were counted against
    */
-  final case class NotAfter(rows: Long, filesRead: Int)
+  final case class NotAfter(rows: Long, filesRead: Int, asOfVersion: Long) {
+
+    /** What the commit of the merge says of them. */
+    def late: CommitMetadata.Late = CommitMetadata.Late(rows, asOfVersion)
+  }
+
+  /**
+   * Whether what was counted of the rows given to a merge before it, of the table at the version
+   * that they were shaped against (`Shaped.notAfter`), is still true of the table that the merge
+   * was committed to. Where it may not be, it is said why, and how many of them came late is not
+   * known.
+   *
+   * It is asked by the run that wrote the batch, of what it counted, and by one that finds the
+   * batch written, of what its commit says that was counted (`BatchCommit.late`): the two
+   * record the same of one commit, for as long as the log keeps the commits that it is asked of.
+   *
+   * The count is a read of its own, before the transaction of the merge, and no other writer
+   * writes the rows of the source of a batch, under its lease: a compaction writes them again as
+   * they were, and another source writes its own. A writer that is none of the engine's may,
+   * between the version of the count and that of the commit, as a `DELETE` by hand does. Where
+   * the commit is not the next version, each commit between the two is asked, in the log, whether
+   * it may have changed such a row (`DeltaTableTransactions.changedBetween`); where one may,
+   * what was counted is not known to be of the table that the merge read. The merge itself reads
+   * the rows in its transaction, and is as right as ever: it is what is said of it that is not
+   * known.
+   *
+   * Nor is a count known that is more than the rows that the commit says it was given and did
+   * not add or change: each row that is not after the row of its key is one of those.
+   *
+   * @param commit the commit of the batch
+   */
+  def stillSo(
+      tables: DeltaTableTransactions,
+      table: TableLocation,
+      batch: BatchId,
+      source: SourceId,
+      late: CommitMetadata.Late,
+      commit: BatchCommit
+  ): Boolean = {
+    val changed = tables.changedBetween(table, batch.app, late.asOfVersion, commit.version)
+    val notApplied = for (all <- commit.rowsGiven; in <- commit.rows) yield all - in
+    changed.foreach { version =>
+      log.warn(
+        s"the table at ${table.uri} was changed at its version $version by a commit that may " +
+          s"have changed the rows of $source: one that changes rows, and is of no other " +
+          s"source, or that the log no longer keeps. It is between the version " +
+          s"${late.asOfVersion}, at which the rows of $batch that are not after the row of " +
+          s"their key were counted, and the version ${commit.version}, of their commit. The " +
+          "batch is written as the table was when its merge read it; how many of its rows " +
+          "came late is recorded as not known"
+      )
+    }
+    val more = notApplied.filter(late.rows > _)
+    if (changed.isEmpty)
+      more.foreach { rows =>
+        log.warn(
+          s"${late.rows} rows of $batch were counted as not after the row that the table at " +
+            s"${table.uri} had of their key at its version ${late.asOfVersion}, and its commit " +
+            s"at version ${commit.version} says that $rows of the rows that it was given " +
+            "changed nothing: how many of its rows came late is recorded as not known"
+        )
+      }
+    changed.isEmpty && more.isEmpty
+  }
 
   /**
    * The rows of an attempt of a write, as they are to be in the table.

@@ -214,6 +214,29 @@ final class DeltaTableTransactionsSpec
     delta.commit(newTable("counted-nowhere"), batch(returns, 1)) shouldBe None
   }
 
+  test("what a commit says of the changes that came late is of a version before its own") {
+    val table = newTable("late")
+    def saying(seq: Long, asOf: Long): Option[CommitMetadata.Late] = {
+      val of = batch(returns, seq)
+      val late = CommitMetadata.Late(rows = 1, asOf)
+      append(
+        table,
+        of,
+        Seq("a"),
+        Some(CommitMetadata(RunId.generate(), returns, of, late = Some(late)).text)
+      ) shouldBe seq - 1
+      delta.commit(table, of).value.late
+    }
+    // Nothing is counted of a table before its first commit.
+    saying(1, asOf = 0) shouldBe None
+    saying(2, asOf = 0) shouldBe Some(CommitMetadata.Late(1, 0))
+    saying(3, asOf = 0) shouldBe Some(CommitMetadata.Late(1, 0))
+    // Its own version, or one after it: no count was made of a table that was not there yet,
+    // and the commits between the two, which say whether it is still true, would be none.
+    saying(4, asOf = 3) shouldBe None
+    saying(5, asOf = 9) shouldBe None
+  }
+
   test("a commit that added no file wrote no row, and says so by its files") {
     val table = newTable("no-file")
     write(table, returns, batch(returns, 1), Seq("a", "b")).value shouldBe 0

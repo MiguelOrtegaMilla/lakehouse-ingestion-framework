@@ -767,7 +767,7 @@ object SilverWriter {
          else s"$files files of the table were read for it") +
         s": those that may hold a row of the source ${bounding(oldest)}"
     )
-    BatchWrite.NotAfter(late, files)
+    BatchWrite.NotAfter(late, files, version)
   }
 
   /**

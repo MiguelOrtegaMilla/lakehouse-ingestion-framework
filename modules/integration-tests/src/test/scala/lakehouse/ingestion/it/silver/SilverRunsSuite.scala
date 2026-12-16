@@ -178,8 +178,12 @@ trait SilverRunsSuite
   protected def stagesFrom: Profile.Silver = Profile.Silver.Default
 
   /** A run of the source into Silver that dies at `point`, and whose lease then runs out. */
-  protected def dies(of: Source, at: FaultPoint, key: Option[MaskKey] = None): Unit = {
-    intercept[Died](toSilver(of, key, hookAt(at)(_ => throw new Died)))
+  protected def dies(of: Source, at: FaultPoint, key: Option[MaskKey] = None): Unit =
+    diesOf(of, hookAt(at)(_ => throw new Died), key)
+
+  /** A run of the source into Silver that dies of what its hooks do, and whose lease runs out. */
+  protected def diesOf(of: Source, hooks: FaultHooks, key: Option[MaskKey] = None): Unit = {
+    intercept[Died](toSilver(of, key, hooks))
     database.run(Leases.find(_, LeaseKey.of(of.id, Layer.Silver))).flatMap(_.holder) should
       not be empty
     asSuperuser { c =>

@@ -15,8 +15,8 @@ import lakehouse.ingestion.core.config.{
   TableLocation
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TxnAppId}
-import lakehouse.ingestion.engine.delta.BatchWrite.{Merged, NotAfter}
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.BatchWrite.Merged
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverChanges, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.it.support.CapturedLogs
@@ -152,6 +152,19 @@ final class SilverLateChangesSpec
     }
   }
 
+  /**
+   * How many changes of a batch of orders came late, as the run that finds it written knows it:
+   * by its commit alone, and by the rule of the run that wrote it.
+   */
+  private def foundWritten(target: TableLocation, seq: Long): Option[Long] = {
+    val tables = new DeltaTableTransactions(spark)
+    val of = batch(orders, seq)
+    val commit = tables.commit(target, of.id).value
+    commit.late
+      .filter(BatchWrite.stillSo(tables, target, of.id, of.source, _, commit))
+      .map(_.rows)
+  }
+
   private def read(table: TableLocation): DataFrame = spark.read.format("delta").load(table.uri)
 
   private def versionOf(table: TableLocation): Long =
@@ -190,6 +203,10 @@ final class SilverLateChangesSpec
     metrics("numSourceRows").toLong - metrics("numTargetRowsInserted").toLong -
       metrics("numTargetRowsUpdated").toLong
   }
+
+  /** No change came late, and no file of the table was read to know it. */
+  private def ofNone(done: Merged): Unit =
+    (done.notAfter.value.rows, done.notAfter.value.filesRead) shouldBe ((0L, 0)): Unit
 
   /** The rows that a merge was given and did not apply: those that came late among them. */
   private def notApplied(done: Merged): Long = done.rowsGiven.value - done.rows.value
@@ -230,6 +247,10 @@ final class SilverLateChangesSpec
     (done.rows, done.rowsGiven) shouldBe ((Some(2L), Some(6L)))
     // And the one that is neither written nor late has the values of its row.
     notApplied(done) - late shouldBe 1
+    // The commit says the same, to who finds the batch written.
+    new DeltaTableTransactions(spark).commit(target, batch(orders, 2).id).value.late shouldBe
+      Some(CommitMetadata.Late(late, asOfVersion = done.version - 1))
+    foundWritten(target, 2) shouldBe Some(late)
   }
 
   test("a change with no order is late against a row that has one, or of its version of Bronze") {
@@ -289,7 +310,7 @@ final class SilverLateChangesSpec
     val (byOrder, logged) = CapturedLogs.under(classOf[SilverWriter].getName, Level.INFO) {
       merge(ordered, 2, Seq(Change(1, "11", Some(Later), 6), Change(3, "30", Some(Later), 6)))
     }
-    byOrder.notAfter.value shouldBe NotAfter(0, filesRead = 0)
+    ofNone(byOrder)
     byOrder.rows shouldBe Some(2L)
     // With no value of the source: neither moment is in the line.
     val said = logged.filter(_.level == Level.INFO).map(_.message).filter(_.contains("came late"))
@@ -304,7 +325,7 @@ final class SilverLateChangesSpec
     val (byVersion, again) = CapturedLogs.under(classOf[SilverWriter].getName, Level.INFO) {
       merge(whole, 2, Seq(Change(1, "10", None, 6), Change(2, "21", None, 6)))
     }
-    byVersion.notAfter.value shouldBe NotAfter(0, filesRead = 0)
+    ofNone(byVersion)
     (byVersion.rows, byVersion.rowsGiven) shouldBe ((Some(1L), Some(2L)))
     again.map(_.message).filter(_.contains("came late")).head should include(
       "with an order, or with a version of Bronze that is not before the least of the changes " +
@@ -337,7 +358,7 @@ final class SilverLateChangesSpec
             merge(target, 2, Seq(Change(1, "11", Some(Later), 6), Change(2, "20", Some(Later), 6)))
 
           // Not even their file: the source of the batch is a literal of the read, as the order.
-          done.notAfter.value shouldBe NotAfter(0, filesRead = 0)
+          ofNone(done)
           done.rows shouldBe Some(2L)
         }
     }
@@ -367,7 +388,7 @@ final class SilverLateChangesSpec
     ofTheNewer.filesRead should be > 0
     // Narrower, the same batch reads none of them.
     val narrow = made("narrow", Change(1, "10", Some(At), 5), Change(2, "20", Some(Later), 5))
-    merge(narrow, 2, newer).notAfter.value shouldBe NotAfter(0, filesRead = 0)
+    ofNone(merge(narrow, 2, newer))
   }
 
   test("two orders within one millisecond are told apart, though Delta keeps neither whole") {
@@ -418,6 +439,10 @@ final class SilverLateChangesSpec
     done.version shouldBe before + 2
     done.notAfter.value.rows shouldBe late
     late shouldBe 1
+    foundWritten(target, 3) shouldBe Some(late)
+    // Nor is it another's to change what the commit says, once it is there.
+    DeltaTable.forPath(spark, target.uri).delete("order_id = 2")
+    foundWritten(target, 3) shouldBe Some(late)
   }
 
   test("so does the batch of another source of the table, written between them") {
@@ -446,6 +471,7 @@ final class SilverLateChangesSpec
 
     done.version shouldBe before + 2
     done.notAfter.value.rows shouldBe 1
+    foundWritten(target, 2) shouldBe Some(1L)
   }
 
   test("a writer that is none of the engine's, between them, leaves the count as not known") {
@@ -470,6 +496,12 @@ final class SilverLateChangesSpec
     warned should have size 1
     warned.head should include(s"was changed at its version ${before + 1} by a commit that may")
     warned.head should include("how many of its rows came late is recorded as not known")
+    // The commit says what was counted, and who finds the batch written holds it to the same.
+    new DeltaTableTransactions(spark).commit(target, batch(orders, 3).id).value.late shouldBe
+      Some(CommitMetadata.Late(1, asOfVersion = before))
+    val (found, again) = CapturedLogs.of(classOf[BatchWrite])(foundWritten(target, 3))
+    found shouldBe None
+    again.filter(_.level == Level.WARN).map(_.message) shouldBe warned
   }
 
   test("a table changed under an attempt is counted again, as the attempt after it finds it") {
@@ -502,6 +534,10 @@ final class SilverLateChangesSpec
     // Of the table as the second attempt found it, with nothing between its count and its commit.
     done.notAfter.value.rows shouldBe 1
     done.rows shouldBe Some(1L)
+    // Which is what its commit says, and not what the first counted, of the table before that.
+    new DeltaTableTransactions(spark).commit(target, batch(orders, 3).id).value.late shouldBe
+      Some(CommitMetadata.Late(1, asOfVersion = before + 2))
+    foundWritten(target, 3) shouldBe Some(1L)
   }
 
   test("a count of more rows than the merge left out is not known, whatever the log says") {
@@ -537,6 +573,7 @@ final class SilverLateChangesSpec
     warned should have size 1
     warned.head should startWith("1 rows of ")
     warned.head should include("says that 0 of the rows that it was given changed nothing")
+    foundWritten(target, 3) shouldBe None
   }
 }
 
