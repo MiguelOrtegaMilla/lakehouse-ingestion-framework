@@ -27,6 +27,7 @@ import lakehouse.ingestion.engine.silver.{
   BronzeAsSource,
   BronzeRanges,
   BronzeVersions,
+  SilverChanges,
   SilverCursor,
   SilverPlan
 }
@@ -678,6 +679,41 @@ final class BronzeRangesSpec
     val plan = document(source, Some(first))
     SilverPlan.of(plan).value shouldBe Range(first, last, None)
     SilverPlan.bronzeRowsOf(plan).value shouldBe Some(5L)
+  }
+
+  test("the oldest of the changes of a range is that of its count, and is missed with a warning") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10"))
+    toBronze(source, 2, rows("2" -> "20"))
+    val plan = planned(source, cursor = first)
+    def batch(seq: Long): ReadContext.Batch = {
+      val run = RunId.generate()
+      val id = BatchId(TxnAppId.of(source.id, Layer.Silver), BatchSeq.of(seq).value)
+      ReadContext.Batch(run, id, CommitContext.forRun(run.uuid))
+    }
+    val (written, another) = (batch(2), batch(3))
+    val reads = reader(source)
+    def asked(of: ReadContext.Batch): (Option[SilverChanges.Oldest], Seq[String]) = {
+      val (said, logged) = CapturedLogs.of(classOf[BronzeAsSource])(reads.oldest(Some(of)))
+      said -> logged.filter(_.level == Level.WARN).map(_.message)
+    }
+
+    // Read and not counted, which no run does before it writes: it is not known, and nothing
+    // fails for it.
+    val read = reads.read(plan.json, ReadContext(spark, batch = Some(written))) match {
+      case kept: ReadResult.Kept => kept
+      case other => fail(s"a read of Bronze is kept, and this is $other")
+    }
+    val (none, warned) = asked(written)
+    none shouldBe None
+    warned.loneElement should include(s"the batch ${written.id} is written by a run that did not")
+    warned.loneElement should include("how many they are is recorded as not known")
+
+    // Counted: the least version of Bronze of its changes, which have no order.
+    read.counts.value().rows shouldBe 1L
+    asked(written) shouldBe ((Some(SilverChanges.Oldest(None, Some(plan.to))), Nil))
+    // And of no other batch.
+    asked(another)._1 shouldBe None
   }
 
   test("a range with a commit of no batch is not counted, and is planned as any other") {

@@ -679,23 +679,27 @@ final class BronzeAsSource(
   /**
    * The oldest of the changes of a batch (`SilverChanges.Oldest`), for the write of a range,
    * which bounds by it its read of the rows that a change may not be after
-   * (`SilverWriter.merge`): as the pass that counted the changes of the batch said it, where
-   * this run counted them, which a run does before it writes; and of a pass of its own over
-   * what the batch made of its rows (`rowsOf`), where it did not.
+   * (`SilverWriter.merge`): as the pass that counted the changes of the batch said it, which a
+   * run makes before it writes, of rows that a run before it staged too. No pass is made for it.
+   *
+   * None, with a warning, where this run did not count the batch. The merge needs no bound: the
+   * batch is written as ever, and how many of its changes came late is not known. A count for
+   * the audit trail ends no run.
    *
    * @param batch the batch that is written, as its read was given it
    */
-  def oldest(
-      plan: Json,
-      spark: SparkSession,
-      batch: Option[ReadContext.Batch]
-  ): SilverChanges.Oldest =
-    oldestOfItsRead.get
-      .collect { case (counted, said) if batch.exists(_.id == counted) => said }
-      .getOrElse {
-        val rows = rowsOf(plan, planOf(plan), spark, batch)
-        SilverChanges.Oldest.of(SilverChanges.from(rows, of.id).countsWithTheOldest.head())
-      }
+  def oldest(batch: Option[ReadContext.Batch]): Option[SilverChanges.Oldest] = {
+    val said = oldestOfItsRead.get.collect {
+      case (counted, oldest) if batch.exists(_.id == counted) => oldest
+    }
+    if (said.isEmpty)
+      log.warn(
+        s"the batch ${batch.fold(s"of $sequence")(_.id.toString)} is written by a run that did " +
+          "not count its changes first: those that came late are not counted before its merge, " +
+          "which is as right without it, and how many they are is recorded as not known"
+      )
+    said
+  }
 
   /**
    * The snapshots of a full load that a plan reads (ADR-0028 §8), each a batch of the sequence of
