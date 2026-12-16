@@ -106,6 +106,11 @@ object Leases {
    *
    * To be called in a transaction that also writes the run: the holder of a lease is a run that
    * exists when the transaction ends.
+   *
+   * No lease is taken while the schemas are migrated, nor by a process that was built for
+   * another version of them than the one that is there by now (`MigrationLock.enter`).
+   *
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException for either of the two
    */
   @throws[SQLException]
   def acquire(
@@ -115,6 +120,7 @@ object Leases {
       instance: InstanceId,
       ttl: FiniteDuration
   ): Acquisition = {
+    MigrationLock.enter(connection)
     // The row is made the first time a key is asked for, by whoever asks first.
     Using.resource(
       connection.prepareStatement(
@@ -393,8 +399,34 @@ object Leases {
       Using.resource(statement.executeQuery())(row => Option.when(row.next())(lease(row)))
     }
 
-  private val Columns = "lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at, " +
-    "waiting_run_id, waiting_epoch, waiting_until"
+  /**
+   * The leases that are held and have not run out, by the clock of the database: those of the
+   * runs that are going on, and of the ones that died less than a time to live ago. It is asked
+   * by whoever migrates the schema, of one at any version: none, if it has no leases yet.
+   */
+  @throws[SQLException]
+  def live(connection: Connection): Seq[Lease] =
+    Using.resource(connection.createStatement()) { statement =>
+      val there = Using.resource(
+        statement.executeQuery("SELECT to_regclass('control.source_lease') IS NOT NULL")
+      )(row => row.next() && row.getBoolean(1))
+      if (!there) Nil
+      else
+        Using.resource(
+          // The columns that the table has had since its first version, and so no mark.
+          statement.executeQuery(
+            s"""SELECT $HeldColumns, NULL::uuid AS waiting_run_id
+               |  FROM control.source_lease
+               | WHERE holder_run_id IS NOT NULL AND expires_at >= now()
+               | ORDER BY lease_key""".stripMargin
+          )
+        )(rows => Iterator.continually(rows).takeWhile(_.next()).map(lease).toVector)
+    }
+
+  private val HeldColumns =
+    "lease_key, epoch, holder_run_id, instance_id, acquired_at, expires_at"
+
+  private val Columns = HeldColumns + ", waiting_run_id, waiting_epoch, waiting_until"
 
   /** Whether a row has a mark that has not run out, by the clock of the database. */
   private val InForce = "(waiting_run_id IS NOT NULL AND waiting_until >= now())"

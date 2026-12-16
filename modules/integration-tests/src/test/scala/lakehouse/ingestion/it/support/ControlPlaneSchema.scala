@@ -108,17 +108,22 @@ object ControlPlaneSchema {
     )
 
   /**
-   * Brings the schema `control` of `pg` to version `upTo` and no further: a deployment that is
-   * not upgraded yet. By Flyway itself, as the migrator: the command only goes to the last.
+   * Brings a schema of `pg`, `control` unless said, to version `upTo` and no further: a
+   * deployment that is not upgraded yet. By Flyway itself, as the migrator: the command only goes to the last.
    *
    * @return how many migrations were applied
    */
-  def migrateUpTo(pg: BootstrappedPostgres, upTo: String): Int =
+  def migrateUpTo(
+      pg: BootstrappedPostgres,
+      upTo: String,
+      schema: String = ControlSchema.Name,
+      migrations: String = ControlSchema.Migrations
+  ): Int =
     Flyway
       .configure()
       .dataSource(pg.jdbcUrl(Database), Migrator, pg.password(Migrator))
-      .locations(ControlSchema.Migrations)
-      .defaultSchema(ControlSchema.Name)
+      .locations(migrations)
+      .defaultSchema(schema)
       .createSchemas(false)
       .target(upTo)
       .load()

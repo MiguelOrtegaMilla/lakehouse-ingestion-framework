@@ -157,7 +157,8 @@ object Main {
        |              them. No connection is opened: it runs anywhere, in a moment.
        |  migrate     Brings the schemas of the control plane and of the commit coordination to
        |              the version of this application, in the databases of the profile, as the
-       |              role that owns them.
+       |              role that owns them. With every run stopped: where there is anything
+       |              to apply, it applies nothing while a run holds a lease.
        |  run         Runs one source into its table of Bronze, a batch a run: and again, while
        |              the source has more than one batch takes, up to where its first plan saw.
        |              The configuration is validated whole first. SIGTERM or SIGINT lets the
@@ -909,8 +910,7 @@ object Main {
 
   /**
    * The profile is validated whole first, and the password is looked for, before a connection
-   * is opened. Then each schema in its turn: the first that fails ends the command, and what
-   * was migrated before it stays migrated, which running the command again finds.
+   * is opened. Then each schema in its turn, with every run stopped (`Migrations.migrateAll`).
    */
   private def migrate(
       profile: String,
@@ -934,23 +934,18 @@ object Main {
             Exit.Permanent
 
           case Right(secret) =>
-            val failed = Migrations
-              .targets(valid)
-              .iterator
-              .map { target =>
-                val result = Migrations.migrate(target, user, secret)
-                result.foreach(done => out.println(migrated(done, target)))
-                result
-              }
-              .collectFirst { case Left(failure) => failure }
-
-            failed match {
-              case None => Exit.Ok
-              case Some(failure) =>
-                err.println(s"error: ${Text.printable(failure.message)}")
-                failure match {
-                  case _: DatabaseFailure.Unreachable => Exit.Transient
-                  case _: DatabaseFailure.Refused => Exit.Permanent
+            val all = Migrations.migrateAll(valid, user, secret) { (target, done) =>
+              out.println(migrated(done, target))
+            }
+            all match {
+              case Right(()) => Exit.Ok
+              case Left(stopped) =>
+                err.println(s"error: ${Text.printable(stopped.message)}")
+                stopped match {
+                  // Once they have ended, or their leases have run out.
+                  case _: Migrations.RunsGoingOn => Exit.Transient
+                  case Migrations.Failed(_: DatabaseFailure.Unreachable) => Exit.Transient
+                  case Migrations.Failed(_: DatabaseFailure.Refused) => Exit.Permanent
                 }
             }
         }

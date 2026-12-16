@@ -51,6 +51,22 @@ In production these would be separate instances. The coordination store sits on 
 - **The repositories are functions on a connection**, with no interface over them: whoever calls them decides what is one transaction. They are tested against a real PostgreSQL, as the role of the engine.
 - **The JSON that is stored is read back by the safe reader of the configuration** (`StoredJson`), and the engine has no JSON parser of its own: the one that circe has was refused by the dependency review, and its fixed versions are built for a Scala newer than the build's (discovery §17, P4.4).
 
+*Updated in P12.0 (decided 2026-12-16):* **the schemas are migrated with every run stopped, and `migrate` sees to it.**
+
+A run works in batches and ends; no version of the engine is built to work beside another on one control plane. What made it worth a check: a process of the version before, still running after V14, could have finished a batch whose commit the new version made, and recorded as late every change that was not applied, those with the values of their row among them. The rows were right, and the audit trail was not, for good.
+
+- **`migrate` refuses while a lease is held**, before it touches any of the three schemas, and ends in 3 (discovery §14.1). It asks only where there is anything to apply. A lease is what says that a run is alive: the `RUNNING` of a run that died stays until the next run of its source, and would have it refused for ever.
+- **No lease is taken from then until the last schema is migrated** (`MigrationLock`): an advisory lock of the database of the control plane, which `migrate` has alone on a connection of its own, over the three schemas, whichever database the coordination is in. The transaction that takes a lease has it shared. It asks for it and does not wait: it may have read a table that a migration is to alter, and the two would wait for each other on connections that the database does not relate. And it is no lock on the table of the leases, which V13 altered: `migrate` would have waited for itself.
+- **Each lease is taken on condition of the version of the schema**, read under that lock, and not only when the process connects: a process that chains runs, or that was starting, takes none once the schema is at another version.
+- **Known limits.** A process that is frozen for longer than its lease, and that nobody took the lease of, is taken for one that died, and goes on with its run if it wakes. And the engine of before P12.0 does not take the lock, nor look at the version again: for the migration to V14, the guide asks for its processes to be stopped.
+
+| Alternative | Why not |
+|---|---|
+| Migrations that the version before can work beside (expand, then contract) | What a service that cannot stop needs. Each change would be two releases, and each of them tested beside the other, for an engine whose runs end |
+| A trigger that puts right what the version before writes | Decided against: code for a coexistence that is not supported |
+| The sessions that are open on the database | They would tell a process that is starting as well. A connection whose machine is gone stays for as long as TCP takes to notice, and the role that migrates would need to see the sessions of others |
+| To document it alone | Nothing says so to who forgets |
+
 ## Alternatives
 
 | Option | Verdict |

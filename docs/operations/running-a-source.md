@@ -57,7 +57,21 @@ Then run `migrate`.
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
 
-**A new version of `delta_coordination` is applied with every writer stopped.** Stop every process of the application that writes a table, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and a process of the old version that was started before the migration goes on with what it checked when it started.
+**The schemas are migrated with every run stopped.** Stop every process of the application, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and one of the old version checked the schema as it started.
+
+`migrate` sees to it, where there is anything to apply ([ADR-0003](../adr/0003-control-plane-in-postgresql.md)):
+
+- **While a run holds a lease it applies nothing, to any of the three schemas, and ends in 3.** It says each lease, the run that holds it, the process of the run (its host and its process) and until when:
+
+  ```text
+  error: nothing was migrated: the schemas are migrated with every run stopped, and a run that may be going on holds a lease: <source>/<layer> by the run <run> (<instance>) until <time>. Stop the runs, and run migrate again. The lease of a run that died runs out by itself at that time, by the clock of the database
+  ```
+
+  A run that died is told from one that goes on by its lease alone, which runs out by itself: two minutes after it was last renewed, unless the profile says otherwise (`leases.ttl`). Its row says `RUNNING` until the next run of its source, which is in the way of nothing.
+- **From then until the last schema is migrated, no run takes a lease.** A run that asks for one meanwhile tries again within its budget, and ends in 3 if it runs out: `the schemas of the control plane are being migrated`.
+- **A process that was started before the migration takes no lease after it.** Its next run ends in 4: `the control plane was migrated after this process started`.
+
+**What it does not see is a process that stopped for longer than its lease**, as a machine that was suspended, and that nobody took the lease of: it is taken for one that died. If it wakes, it goes on with the run that it had, by the version that it found. And the application of before P12.0 does not know of the last two rules: stop its processes, and do not count on its leases alone. With nothing to apply, `migrate` can be run beside anything.
 
 What a process of a version before 6 does once version 6 is applied ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)), and what it says:
 
