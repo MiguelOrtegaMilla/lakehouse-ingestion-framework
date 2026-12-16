@@ -47,12 +47,17 @@ trait ControlPlaneSuite extends BeforeAndAfterAll with EitherValues with OptionV
   protected lazy val database: ControlDatabase =
     ControlDatabase.open(profile.databases.control, SecretResolver(environment(pg).get)).value
 
+  /** Whether the suite has its control plane migrated before its tests, and not by them. */
+  protected def migratedFirst: Boolean = true
+
   // Start, migrate and connect in beforeAll: if any fails, the suite aborts once, with the error.
   override def beforeAll(): Unit = {
     super.beforeAll()
-    val ran = ControlPlaneSchema.migrate(pg)
-    require(ran.exit == Main.Exit.Ok, ran.err)
-    database: Unit
+    if (migratedFirst) {
+      val ran = ControlPlaneSchema.migrate(pg)
+      require(ran.exit == Main.Exit.Ok, ran.err)
+      database: Unit
+    }
   }
 
   override def afterAll(): Unit =

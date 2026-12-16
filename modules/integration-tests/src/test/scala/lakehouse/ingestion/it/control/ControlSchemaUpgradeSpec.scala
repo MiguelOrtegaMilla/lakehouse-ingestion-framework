@@ -260,6 +260,21 @@ final class ControlSchemaUpgradeSpec
       )
     }
 
+    // The run that took a lease under version 12 may be going on: nothing is migrated until it
+    // ends, or its lease runs out, and its row stays as it left it.
+    val refused = ControlPlaneSchema.migrate(pg)
+    refused.exit shouldBe Main.Exit.Transient
+    refused.err should include(s"$heldLease by the run $holder (host:1:0) until ")
+    refused.out shouldBe empty
+    as(Migrator) { c =>
+      query(c, "SELECT version::text FROM control.schema_version") shouldBe Seq(Seq("13"))
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        heldLease.value
+      ) shouldBe 1
+    }
     val ran = ControlPlaneSchema.migrate(pg)
 
     withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
