@@ -6,7 +6,7 @@ A metadata-driven ingestion framework on Apache Spark and Delta Lake: adding a s
 
 It runs on one machine, with no cloud service: Spark in local mode, Delta Lake on a local disk, and one PostgreSQL in Docker.
 
-> **Status: Bronze and Silver, with their lineage and observability (P11).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, and a source whose schema changes is held to its table by a policy of its own. Silver is made of Bronze by the same engine, as one more sequence of a source: a rebuild of all that Bronze has of it, then ranges of versions of Bronze read as change data and merged by key, with a guard of order, under the number of their batch. A column is typed, renamed and masked as the source says, deletes are marked from the snapshots of a full load or by reconciling the keys of the source, and several sources write one table, each in its partition. What every run, batch and compaction did is in views of the control plane, read by a role that reads nothing else, and each line of the log is JSON with the run that it is of; a table is compacted beside the runs that write it. A demo of several processes at once, a compaction among them and some killed with -9, is held to a verifier every week. Next comes a step of its own, P12.0, so that a change whose values are those of its row is not written again, and then P12, the documentation of the whole ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
+> **Status: Bronze and Silver, with their lineage and observability (P11).** Files and JDBC into Bronze, in full and incrementally, once whatever happens: a process killed at any point, a lease taken over, two processes writing one table. Every run is audited, and an operator has commands for a source that is stuck. A failure is classified once and ends in a code that says what to do, a run that may pass rides it out within a budget, and a source whose schema changes is held to its table by a policy of its own. Silver is made of Bronze by the same engine, as one more sequence of a source: a rebuild of all that Bronze has of it, then ranges of versions of Bronze read as change data and merged by key, with a guard of order, under the number of their batch. A column is typed, renamed and masked as the source says, deletes are marked from the snapshots of a full load or by reconciling the keys of the source, and several sources write one table, each in its partition. What every run, batch and compaction did is in views of the control plane, read by a role that reads nothing else, and each line of the log is JSON with the run that it is of; a table is compacted beside the runs that write it. A demo of several processes at once, a compaction among them and some killed with -9, is held to a verifier every week. What a `lookback` or a backfill reads again unchanged is not written again in Silver (P12.0). Next comes P12, the documentation of the whole ([the plan](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan)).
 
 ## What it does, and what shows it
 
@@ -26,7 +26,7 @@ Each line is something the framework is to guarantee, with the test that fails i
 | **A file that cannot be read stops its source, or is skipped and recorded**, as the source says | Each file of a batch that fails is read alone; a file cut short, one that may not be opened, one not of its encoding, and one with a value or a line too long for memory are named, and never what they hold ([ADR-0023](docs/adr/0023-a-file-that-cannot-be-read.md)) | `UnreadableFilesSpec`, with files broken for real; `SparkUnreadableFileContractSpec`, what Spark raises for each |
 | **What a source sent is kept as it sent it** | A line of JSON is a record only as it was written; CSV says its dialect and its encoding, and a batch is read as it was planned; a record that cannot be parsed is kept whole in a quarantine, which a command reads ([ADR-0024](docs/adr/0024-the-dialect-and-the-encoding-of-a-source-of-csv.md)) | `JsonRecordsSpec`, `CsvDialectSpec`, `QuarantineCommandSpec` |
 | **No value of a source reaches a log** at the level that a process logs at | Delta writes no statistics of a row where it logs them, the log of the application takes out what Spark's parser of CSV says it parsed, and Spark, Delta, Parquet and Hadoop, which log the paths of files with the values of the columns that partition a table in them, log at `WARN` | `RunCommandLogsSpec` and `SilverRunCommandLogsSpec`, which look at every line of the log of a run, in the JVM and in processes of their own |
-| **Silver has one row for each key of a source, and a batch of Silver is in its table once** | A batch reads a range of versions of Bronze that its plan fixes, keeps the last image of each key, and merges it with a guard of order under the number of the batch; a change older than the row of its key changes nothing ([ADR-0028](docs/adr/0028-the-silver-of-a-source.md)). Its rows are made of Bronze once, and kept until they are written: on the disks of the run, or staged in the lake from a size, so that the run that finishes a batch that another left need not make them again ([ADR-0029](docs/adr/0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)) | `SilverFaultMatrixSpec` and `SilverStagedFaultMatrixSpec`: a run into Silver that dies or loses its lease at each point, for each kind of batch; `KilledSilverRunSpec` with `kill -9`; `SilverEquivalenceSpec`; a ledger of Silver after every test |
+| **Silver has one row for each key of a source, and a batch of Silver is in its table once** | A batch reads a range of versions of Bronze that its plan fixes, keeps the last image of each key, and merges it with a guard of order under the number of the batch; a change older than the row of its key changes nothing, and one that has its values is not written again ([ADR-0028](docs/adr/0028-the-silver-of-a-source.md)). Its rows are made of Bronze once, and kept until they are written: on the disks of the run, or staged in the lake from a size, so that the run that finishes a batch that another left need not make them again ([ADR-0029](docs/adr/0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)) | `SilverFaultMatrixSpec` and `SilverStagedFaultMatrixSpec`: a run into Silver that dies or loses its lease at each point, for each kind of batch; `KilledSilverRunSpec` with `kill -9`; `SilverEquivalenceSpec`; `SilverSameRowSpec`, a change that is its row already; a ledger of Silver after every test |
 | **A row is typed, named and masked as its source says**, and one that cannot be is set apart | Eight types and the formats of dates, names in `snake_case`, and a mask: `hmac`, a token of the value by a key that is never in the configuration, which still joins, or `redact`; a value that does not cast goes to the quarantine of Silver with its row of Bronze | `SilverCastSpec`, `SilverChangesSpec`, `MaskKeySpec`, and the demo below, checked by SQL against the source |
 | **What the source deleted is marked, and never removed** | The last snapshot of a full load says which keys are gone; `reconcile-deletes` reads the keys that a table of the source has, and marks the rest as of its clock less the margin of its load | `FullLoadDeletesSpec`, `ReconcileDeletesSpec`, `GeneratedSilverFullLoadCommandSpec` |
 | **Several sources and several processes write one table of Silver** | In a table partitioned by its source (`partition_by: [_source_id]`), each source writes its own partition and its `MERGE` names it, so writers of different sources do not meet; where they do, in a table partitioned otherwise, Delta's conflict is tried again within the budget of the run | `SilverFanInSpec`, in two processes; `SilverConflictSpec`, with a real conflict of Delta |
@@ -67,7 +67,7 @@ A run of a source is one process, started by whatever schedules it, and its exit
 4. It **reads** what the plan says and **writes** it to Delta under the number of the batch: a second write of the same batch adds nothing.
 5. It **commits**, in one transaction of PostgreSQL: the state of the source, the batch, the run and the lease.
 
-A run into Silver (`run --layer silver`) is the same protocol, on a sequence of its own with its own lease. Its state is a cursor, the last version of the table of Bronze that Silver has; its first batch is a rebuild of all that Bronze has of the source, and each after it a range of versions, which it reads as the change data of Delta. A batch keeps the last image of each key, types, renames and masks its columns, and merges them into the rows of its source, where a change older than the row of its key changes nothing. Bronze keeps every image as it arrived, and Silver the state of each key now.
+A run into Silver (`run --layer silver`) is the same protocol, on a sequence of its own with its own lease. Its state is a cursor, the last version of the table of Bronze that Silver has; its first batch is a rebuild of all that Bronze has of the source, and each after it a range of versions, which it reads as the change data of Delta. A batch keeps the last image of each key, types, renames and masks its columns, and merges them into the rows of its source, where a change older than the row of its key changes nothing, nor does one that has its values already. Bronze keeps every image as it arrived, and Silver the state of each key now.
 
 The whole design, with the alternatives that were weighed, is in the [discovery document](docs/architecture/00-architecture-discovery.md) and in 30 [decision records](docs/adr/README.md).
 
@@ -112,9 +112,9 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 13, 13 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 14, 14 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 4, 4 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 5, 5 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A command reads its passwords from the environment of its shell**, by the references of its configuration (`env:INGEST_CONTROL_PASSWORD`), and never from a file of the configuration. `source scripts/dev-env.sh` exports them into the shell that it is sourced from, and into no other: a new terminal sources it again. Run as a command, it says so and exports nothing.
@@ -129,16 +129,16 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-public.orders was made, with 2253 rows changed in 50 rounds of a week, from 2026-01-01T00:00:00Z to 2026-12-13T17:34:27Z.
+public.orders was made, with 2253 rows changed in 50 rounds of a week, from 2026-01-01T00:00:00Z to 2026-12-16T22:30:03Z.
 
-The run 01a2707a-a5f1-… of sales.orders committed the batch sales.orders/bronze#1: 76 rows read, 76 written, 0 rejected, into bronze/sales/orders at version 0.
-The run 01a2707a-ecfa-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
+The run 01a280fc-7ea2-… of sales.orders committed the batch sales.orders/bronze#1: 76 rows read, 76 written, 0 rejected, into bronze/sales/orders at version 0.
+The run 01a280fc-c82b-… of sales.orders committed the batch sales.orders/bronze#2: 119 rows read, 119 written, 0 rejected, into bronze/sales/orders at version 1.
 …
-The run 01a2707b-b88b-… of sales.orders committed the batch sales.orders/bronze#13: 120 rows read, 120 written, 0 rejected, into bronze/sales/orders at version 12.
+The run 01a280fd-a6d3-… of sales.orders committed the batch sales.orders/bronze#13: 120 rows read, 120 written, 0 rejected, into bronze/sales/orders at version 12.
 The invocation of sales.orders made 13 runs and committed 13 batches.
 ```
 
-The numbers are of a table made on 2026-12-13: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
+The numbers are of a table made on 2026-12-16: there is a batch more every four weeks. Each batch is a run of its own, with its lease and its row in the audit trail; kill the process at any moment and run the command again, and it goes on from the batch that was left.
 
 Each command says what it did on the standard output, as above. Its log goes to the error output, a JSON object a line with the run, the source, the layer and the batch that the line is of ([Running it](docs/operations/running-a-source.md#where-a-command-logs), with how to read it with `jq`): the application's at `INFO`, and Spark's, Delta's, Parquet's and Hadoop's at `WARN`. `INGEST_SPARK_LOG_LEVEL=info` gives theirs back, with the values of the columns that partition a table of Silver in the paths of the files that they read ([Running it](docs/operations/running-a-source.md#what-a-run-logs-of-what-its-source-holds)).
 
@@ -149,7 +149,7 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-The run 01a2707c-4ab3-… of sales.orders committed the batch sales.orders/silver#1: 2253 rows read, 2253 written, 0 rejected, into silver/sales/orders at version 0.
+The run 01a280fe-050b-… of sales.orders committed the batch sales.orders/silver#1: 2253 rows read, 2253 written, 0 rejected, into silver/sales/orders at version 0.
 ```
 
 The first batch of a source is a rebuild of all that Bronze has of it; each after it reads the versions of Bronze that are new since, as change data.
@@ -164,11 +164,11 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-public.orders was changed at moments after 2026-12-13T17:38:54Z and up to 2026-12-13T17:39:54Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-13T17:39:54Z.
+public.orders was changed at moments after 2026-12-16T22:34:16Z and up to 2026-12-16T22:35:16Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-16T22:35:16Z.
 
-The run 01a2707e-d8ce-… of sales.orders committed the batch sales.orders/bronze#14: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 13.
+The run 01a28100-08f0-… of sales.orders committed the batch sales.orders/bronze#14: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 13.
 
-The run 01a2707f-be2a-… of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
+The run 01a28100-9ecb-… of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
 ```
 
 The 14 rows are the orders that the minute changed and that are there to be read, each once, as the minute left it: an order changed twice is one row, and one that was deleted is not read. Run sooner than the minute, a batch reads only the changes that are older than the margin, and the next one the rest: none is lost, and none is read twice.
@@ -180,7 +180,7 @@ sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sour
 ```
 
 ```text
-The run 01a27080-51cf-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 2260 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
+The run 01a28101-4372-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 2260 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
 ```
 
 **A stretch of history, beside the regular load.** A backfill reads a range of the same column on a sequence of its own, with its own lease, so the regular runs of the source neither wait for it nor are moved by it. What it reads again is in Bronze twice, and in Silver once:
@@ -191,17 +191,17 @@ sbt "cli/run run --profile conf/app/local.yaml --sources conf/sources --source s
 ```
 
 ```text
-The run 01a27081-0236-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
+The run 01a28102-06d8-… of sales.orders created the backfill march-again: it reads (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-03-01T00:00:00Z exactly are not read; those at 2026-03-15T00:00:00Z are.
 warning: the regular sequence of sales.orders reads the rows whose updated_at is after 2026-01-01T00:00:00Z, its load.watermark.start: all of (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z] is read by both, and is in Bronze twice, each copy with its run, unless a reset of the state took the watermark of the source past it.
-The run 01a27081-0236-… of sales.orders committed the chunk 1 of the backfill march-again: 41 rows read, 41 written, 0 rejected, into bronze/sales/orders at version 14.
-The run 01a27081-5407-… of sales.orders committed the chunk 2 of the backfill march-again: 30 rows read, 30 written, 0 rejected, into bronze/sales/orders at version 15.
+The run 01a28102-06d8-… of sales.orders committed the chunk 1 of the backfill march-again: 41 rows read, 41 written, 0 rejected, into bronze/sales/orders at version 14.
+The run 01a28102-5aae-… of sales.orders committed the chunk 2 of the backfill march-again: 30 rows read, 30 written, 0 rejected, into bronze/sales/orders at version 15.
 The backfill march-again of sales.orders is complete: it has read (2026-03-01T00:00:00Z, 2026-03-15T00:00:00Z].
 The invocation of the backfill march-again of sales.orders made 2 runs and committed 2 chunks.
 
-The run 01a27081-9e79-… of sales.orders committed the batch sales.orders/silver#4: 71 rows read, 71 written, 0 rejected, into silver/sales/orders at version 3.
+The run 01a28102-ad6c-… of sales.orders committed the batch sales.orders/silver#4: 71 rows read, 0 written, 0 rejected, into silver/sales/orders at version 3.
 ```
 
-Each of the 71 images that the backfill read again has the order of the row that Silver has of its key, and a later version of Bronze: the batch writes it again, with the same values. Silver still has one row for each order, 2260 there and 2 marked deleted, with the values of `public.orders`; an image older than the row of its key would have changed nothing.
+Each of the 71 images that the backfill read again has the values of the row that Silver has of its key, so the batch writes none of them: 71 read, 0 written. Whoever reads what changed in Silver sees no change where there was none. Silver still has one row for each order, 2260 there and 2 marked deleted, with the values of `public.orders`; an image older than the row of its key would have changed nothing either, and is counted apart, as one that came late.
 
 **Its tables compacted.** Each batch of Bronze appends a file, and the backfill one for each chunk: 16 small files by now. `compact` puts them together beside the runs that write the table, which go on, and changes no row: Delta writes the same rows again, in a commit that says the run of the compaction ([Running it](docs/operations/running-a-source.md#compacting-a-table-compact)). The partition of the source in Silver has one file already, since each `MERGE` writes again the file that it changes, and there the compaction ends well with nothing committed:
 
@@ -211,9 +211,9 @@ sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --sour
 ```
 
 ```text
-The run 01a27085-6fd4-… compacted the table bronze/sales/orders, at file:///…/lake/bronze/sales/orders: 16 files (100539 bytes) written again as 1 file (50644 bytes), at version 16.
+The run 01a28104-9ede-… compacted the table bronze/sales/orders, at file:///…/lake/bronze/sales/orders: 16 files (100557 bytes) written again as 1 file (50665 bytes), at version 16.
 
-The run 01a27086-0a83-… found nothing to put together in the partition of sales.orders in silver/sales/orders, at file:///…/lake/silver/sales/orders: nothing was committed.
+The run 01a28105-2c55-… found nothing to put together in the partition of sales.orders in silver/sales/orders, at file:///…/lake/silver/sales/orders: nothing was committed.
 ```
 
 The runs go on over the compacted tables. The next batch of Silver reads the versions of Bronze that are new, the compaction's among them, which changes no row and gives it none:
@@ -227,13 +227,13 @@ sbt "cli/run reconcile-deletes --profile conf/app/local.yaml --sources conf/sour
 ```
 
 ```text
-public.orders was changed at moments after 2026-12-13T17:50:28Z and up to 2026-12-13T17:51:28Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-13T17:51:28Z.
+public.orders was changed at moments after 2026-12-16T22:42:49Z and up to 2026-12-16T22:43:49Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-16T22:43:49Z.
 
-The run 01a27089-49ab-… of sales.orders committed the batch sales.orders/bronze#15: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 17.
+The run 01a28107-df68-… of sales.orders committed the batch sales.orders/bronze#15: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 17.
 
-The run 01a2708a-1401-… of sales.orders committed the batch sales.orders/silver#5: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 4.
+The run 01a28108-8e52-… of sales.orders committed the batch sales.orders/silver#5: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 4.
 
-The run 01a2708a-ecb0-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#6: 2267 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 5.
+The run 01a28109-48b4-… of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#6: 2267 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 5.
 ```
 
 **What happened, asked of the views.** The views of the schema `observability` are the lineage and the observability of the lake ([Running it](docs/operations/running-a-source.md#lineage-and-observability-the-views)), and the role `ingest_reader` reads them and nothing else: the tables of the control plane are refused to it.
@@ -253,7 +253,24 @@ views "SELECT run_kind, txn_app_id AS sequence, status, count(*) AS runs,
  backfill  | sales.orders/bronze/backfill/march-again | SUCCEEDED |    2 |        71 |           71 |        0
  compact   | sales.orders/silver                      | SUCCEEDED |    1 |           |              |
  reconcile | sales.orders/silver                      | SUCCEEDED |    2 |      4527 |            4 |        0
- regular   | sales.orders/silver                      | SUCCEEDED |    4 |      2352 |         2352 |        0
+ regular   | sales.orders/silver                      | SUCCEEDED |    4 |      2352 |         2281 |        0
+```
+
+What each batch of Silver was given and did not write: the changes that came late, since Silver had a newer row of their key, and those whose row had their values already. Batch 4 is the backfill, read again and unchanged; batches 3 and 6 are the reconciliations, which are not asked for here.
+
+```bash
+views "SELECT batch_seq, rows_read, rows_written, rows_not_applied, rows_late, rows_unchanged
+         FROM observability.runs
+        WHERE source_id = 'sales.orders' AND layer = 'silver' AND run_kind = 'regular' ORDER BY batch_seq"
+```
+
+```text
+ batch_seq | rows_read | rows_written | rows_not_applied | rows_late | rows_unchanged
+-----------+-----------+--------------+------------------+-----------+----------------
+         1 |      2253 |         2253 |                0 |         0 |              0
+         2 |        14 |           14 |                0 |         0 |              0
+         4 |        71 |            0 |               71 |         0 |             71
+         5 |        14 |           14 |                0 |         0 |              0
 ```
 
 Each batch of Silver, with the versions of Bronze that it read and the version of Silver that it made; and each version of Bronze, with the batch that made it. Version 16 is the compaction's, which is no batch: `compactions` has it.
@@ -297,7 +314,7 @@ views "SELECT count(*) AS paused FROM observability.paused_sources"
 ```text
  layer  |  status   | committed | version | files_removed | files_added | bytes_removed | bytes_added
 --------+-----------+-----------+---------+---------------+-------------+---------------+-------------
- bronze | SUCCEEDED | yes       |      16 |            16 |           1 |        100539 |       50644
+ bronze | SUCCEEDED | yes       |      16 |            16 |           1 |        100557 |       50665
  silver | SUCCEEDED | no        |         |               |             |               |
 
  layer  | last_batch | last_run_status | bronze_version_read | bronze_versions_behind
