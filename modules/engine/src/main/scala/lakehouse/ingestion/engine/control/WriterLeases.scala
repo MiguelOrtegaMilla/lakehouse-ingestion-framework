@@ -100,7 +100,7 @@ final class WriterLeases private[control] (
             Right(Held(key, acquired.epoch, acquired.tookOver))
           case Leases.Acquisition.Busy(holder, _) => Left(Waiting.ForItsHolder(key, holder.run))
           // The mark of this run ran out, and another compaction set its own.
-          case Leases.Acquisition.Awaited(by, _) => Left(Waiting.ForAMark(key, by))
+          case Leases.Acquisition.Awaited(by, _, _) => Left(Waiting.ForAMark(key, by))
         }
       }
       asked match {

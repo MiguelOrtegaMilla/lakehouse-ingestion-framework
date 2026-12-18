@@ -804,8 +804,7 @@ object OperatorActions {
      *
      * @param holder the run that holds the lease, or the compaction that waits for it
      * @param awaited whether `holder` waits for the lease, and does not hold it
-     * @param compacts the table that `holder` compacts, where it is a compaction that holds the
-     *   lease
+     * @param compacts the table that `holder` compacts, where it is a compaction
      */
     final case class Skipped(
         run: RunId,

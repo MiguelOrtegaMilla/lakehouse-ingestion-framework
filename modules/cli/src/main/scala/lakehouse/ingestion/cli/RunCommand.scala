@@ -230,26 +230,27 @@ object RunCommand {
 
   /**
    * Why a lease is not a run's to take: a run holds it, or nobody does and a compaction waits
-   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1). A run that
-   * holds it and is a compaction is said to be one, with its table: it is no run of the
+   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1). A compaction
+   * that holds it, or waits for it, is said to be one, with its table: it is no run of the
    * source, and whoever reads the line need not look the run up to learn why the source is
    * paused.
    *
    * @param of what the lease is of, as a line says it
-   * @param compacts the table that `holder` compacts, where it is a compaction that holds the
-   *   lease
+   * @param compacts the table that `holder` compacts, where it is a compaction
    */
   def busy(
       of: String,
       holder: RunId,
       awaited: Boolean,
       compacts: Option[RelativePath] = None
-  ): String =
-    if (awaited) s"a compaction, the run $holder, waits for the lease of $of"
-    else
-      compacts.fold(s"the run $holder holds the lease of $of") { table =>
-        s"a compaction of $table, the run $holder, holds the lease of $of"
-      }
+  ): String = {
+    // A run that waits for a lease is a compaction, whether or not its table is known.
+    val compaction = compacts.fold(if (awaited) "a compaction, " else "") { table =>
+      s"a compaction of $table, "
+    }
+    s"${compaction}the run $holder${if (compaction.isEmpty) "" else ","} " +
+      s"${if (awaited) "waits for" else "holds"} the lease of $of"
+  }
 
   /** The code of a run, by how it ended (discovery §14.1). */
   def exitOf(outcome: Outcome): Int = outcome match {

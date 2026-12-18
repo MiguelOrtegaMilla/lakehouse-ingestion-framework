@@ -682,8 +682,9 @@ object LeasedRun {
    * @param until when its lease expires, or its mark runs out, unless it is renewed
    * @param awaited whether `holder` is a compaction that waits for the lease, and does not
    *   hold it
-   * @param compacts the table that `holder` compacts, where it is a compaction that holds the
-   *   lease: that of a sequence that writes what it compacts (ADR-0033 §1), or of its table
+   * @param compacts the table that `holder` compacts, where it is a compaction: one that holds
+   *   the lease of a sequence that writes what it compacts, or waits for it (ADR-0033 §1), or
+   *   that holds the lease of its table
    */
   final case class Skipped(
       start: RunStart,
@@ -746,8 +747,7 @@ object LeasedRun {
             other.instance,
             held.orElse(waited).getOrElse(written.startedAt),
             awaited,
-            // Of a compaction that held the lease, as the first answer said it.
-            compacts = other.compacts.map(_.name).filterNot(_ => awaited)
+            compacts = other.compacts.map(_.name)
           )
         )
       // Ended by the run that took its lease over, between the two askings.
@@ -821,24 +821,23 @@ object LeasedRun {
               Left(
                 Skipped(start, holder.run, holder.instance, holder.expiresAt, compacts = compacts)
               )
-            case Leases.Acquisition.Awaited(by, instance) =>
+            case Leases.Acquisition.Awaited(by, instance, compacts) =>
               Runs.skip(connection, start, by.run)
-              Left(Skipped(start, by.run, instance, by.until, awaited = true))
+              Left(Skipped(start, by.run, instance, by.until, awaited = true, compacts))
           }
       }
     }
 
     taken.left.foreach { skipped =>
+      // A run that waits for a lease is a compaction, whether or not its table is known.
+      val compaction = skipped.compacts.fold(if (skipped.awaited) "a compaction, " else "") {
+        table => s"a compaction of $table, "
+      }
       logger.info(
-        (if (skipped.awaited)
-           s"the lease of ${start.leaseKey} is waited for by a compaction, the run " +
-             s"${skipped.holder} (${skipped.instance}), "
-         else
-           s"the lease of ${start.leaseKey} is held by " +
-             skipped.compacts.fold("")(table => s"a compaction of $table, ") +
-             s"the run ${skipped.holder} (${skipped.instance})" +
-             skipped.compacts.fold(" ")(_ => ", ")) +
-          s"until ${skipped.until}, unless it is renewed: the run ${start.id} is skipped"
+        s"the lease of ${start.leaseKey} is ${if (skipped.awaited) "waited for" else "held"} " +
+          s"by ${compaction}the run ${skipped.holder} (${skipped.instance})" +
+          s"${if (compaction.isEmpty) "" else ","} until ${skipped.until}, unless it is " +
+          s"renewed: the run ${start.id} is skipped"
       )
     }
     taken.map { acquired =>
