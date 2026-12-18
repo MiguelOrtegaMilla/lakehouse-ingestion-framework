@@ -176,6 +176,31 @@ final class CompactionViewsSpec
     ) shouldBe Seq(Seq("3"))
   }
 
+  test("a compaction is seen with the versions that another writer took first from its commit") {
+    val orders = twoFilesInBronze()
+    val table = bronze(orders)
+
+    // A batch of its source is appended at the moment its commit is about to take its version.
+    val (outcome, others) = underItsCommits(table) { _ =>
+      bronzeElsewhere(orders, "f3.csv", "id,name\n3,c\n", laterStill)
+    }(compact(orders, Layer.Bronze))
+    ingested(others.loneElement.get)
+    val beside = compacted(outcome)
+    // Then one with no writer beside it, and one of a table that is not there.
+    val alone = compacted(compact(orders, Layer.Bronze))
+    alone.compaction.value.commit should not be empty
+    val noTable = compacted(compact(orders, Layer.Bronze, quarantine = true))
+
+    def contentionOf(run: RunId): String =
+      read(
+        "SELECT coalesce(commit_contention::text, '-') FROM observability.runs WHERE run_id = ?",
+        run.uuid
+      ).loneElement.loneElement
+    // The one that asked for no commit counted nothing.
+    (contentionOf(beside.run), contentionOf(alone.run), contentionOf(noTable.run)) shouldBe
+      (("1", "0", "-"))
+  }
+
   test("a compaction that died after its commit is not seen as one that did nothing") {
     val orders = twoFilesInBronze()
     val table = bronze(orders)

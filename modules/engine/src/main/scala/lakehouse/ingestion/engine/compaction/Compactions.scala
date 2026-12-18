@@ -372,6 +372,9 @@ final class Compactions(
     private var whole = Option.empty[Boolean]
     // The attempts that a commit of what was compacted failed, and that were made again at once.
     private var lost = 0
+    // The versions of the table that commits of its attempts found another writer had taken,
+    // whether the attempt then committed or failed: none, until an attempt asked for one.
+    private var contention = Option.empty[Long]
     // The leases of the writers, from the moment the last attempt asks for them.
     @volatile private var writers = Option.empty[WriterLeases]
     // Whether the last attempt came to hold every one of them: it then compacts under them.
@@ -404,10 +407,16 @@ final class Compactions(
 
     /**
      * What the run counted, as its end says it: the attempts that it lost and made again at
-     * once, with what its retries count, after a failure that passed and after a conflict.
+     * once, with what its retries count, after a failure that passed and after a conflict; and
+     * the versions that its commits found taken, once an attempt asked for its `OPTIMIZE`.
      */
     def counts: RunCounts =
-      retried.into(RunCounts(writeConflicts = Option.when(lost > 0)(lost)))
+      retried.into(
+        RunCounts(
+          writeConflicts = Option.when(lost > 0)(lost),
+          commitContention = contention.map(Math.toIntExact)
+        )
+      )
 
     def run(turn: WriterEpoch): Outcome = {
       leased.verify()
@@ -830,13 +839,17 @@ final class Compactions(
           underLeases = heldTo.nonEmpty
         )
       )
-      CommitContext.forRun(start.id.uuid, turn, heldTo.getOrElse(Nil)).attribute {
-        val all = DeltaTable.forPath(own, table.uri).optimize()
-        val asked =
-          if (ofTheSource) all.where(s"${EngineColumns.SourceId} = '${start.source.value}'")
-          else all
-        asked.executeCompaction(): Unit
-      }
+      val context = CommitContext.forRun(start.id.uuid, turn, heldTo.getOrElse(Nil))
+      try
+        context.attribute {
+          val all = DeltaTable.forPath(own, table.uri).optimize()
+          val asked =
+            if (ofTheSource) all.where(s"${EngineColumns.SourceId} = '${start.source.value}'")
+            else all
+          asked.executeCompaction(): Unit
+        }
+      // What an attempt that a conflict failed lost to the writer that won is counted too.
+      finally contention = Some(contention.getOrElse(0L) + context.contention)
       hooks.compacting(CompactionPoint.AfterItsCommit, start)
     }
 
