@@ -95,17 +95,17 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in nine parts side by side. Stress runs are tagged and left out
+  # Delta and real files, in ten parts side by side. Stress runs are tagged and left out
   # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 9)
+    name: Integration tests (${{ matrix.part }} of 10)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
       # The suites of every part but the eighth, by their whole names, as `testOnly` takes them.
       # The heaviest are shared between them, by the times of each suite that the jobs publish
@@ -197,11 +197,28 @@ jobs:
       # fourth, at 904 seconds at its longest in the builds of P12.0 d, takes the two longest of
       # them: the counts that a batch of Silver is held to, 76 seconds there, and the changes
       # that came late, 49, each with tests added since.
+      #
+      # The tenth (P12.1). In the build of main of 2026-12-17 (a1aa849b) the fourth took 1,262
+      # seconds of step and the eighth 1,214, of a budget of 1,200, and the third 1,181: the
+      # suites of every part came to some 8,800 seconds at their longest in three builds of
+      # P12.0 (a1aa849b, 2429becd, 3a8b7b21), some 980 a part in nine before what each costs
+      # besides, and moving a suite or two from part to part no longer did. The tenth takes the
+      # longest suite of each of the five parts that were nearest their budget, two of the
+      # fourth, and the three longest of the eighth, some 880 seconds by those times: the last
+      # attempt of a compaction under the leases of its writers from the fifth (150), two runs
+      # into one table of Bronze from the first (171), the faults of a compaction (135) and the
+      # command that reconciles deletes (107) from the fourth, the runs killed with -9 from the
+      # third (109), the contract of the staging from the seventh (96), and the rows that Silver
+      # does not write again (41), its writer (36) and what Delta keeps of the values of a file
+      # (32) from the eighth. By those times no part has more than some 950 seconds of suites,
+      # and none more than some 1,110 of step, on a slow runner and with the four minutes that
+      # the eighth costs besides. The second, the sixth and the ninth, at 805, 754 and 850, are
+      # where the suites of the commands that P12 adds are to be listed when they are written,
+      # and not left to the eighth, which is how it filled.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
         lakehouse.ingestion.it.ingestion.LostAnswerSpec
-        lakehouse.ingestion.it.ingestion.FanInSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreEndToEndSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreDeltaSpec
         lakehouse.ingestion.it.ingestion.SchemaPolicySpec
@@ -235,15 +252,12 @@ jobs:
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
-        lakehouse.ingestion.it.ingestion.KilledRunSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
         lakehouse.ingestion.it.silver.SilverEquivalenceSpec
         lakehouse.ingestion.it.silver.FullLoadDeletesSpec
-        lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
-        lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
         lakehouse.ingestion.it.compaction.CompactionViewsSpec
         lakehouse.ingestion.it.silver.SilverCountsHeldSpec
         lakehouse.ingestion.it.silver.SilverLateChangesSpec
@@ -257,7 +271,6 @@ jobs:
         lakehouse.ingestion.it.bronze.BronzeWriterSpec
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
-        lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
@@ -271,7 +284,6 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
-        lakehouse.ingestion.it.delta.DeltaStagingContractSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
@@ -280,6 +292,16 @@ jobs:
         lakehouse.ingestion.it.silver.KilledSilverRunSpec
         lakehouse.ingestion.it.delta.DeltaMergeContractSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
+      PART_10: >-
+        lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
+        lakehouse.ingestion.it.ingestion.FanInSpec
+        lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
+        lakehouse.ingestion.it.ingestion.KilledRunSpec
+        lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
+        lakehouse.ingestion.it.delta.DeltaStagingContractSpec
+        lakehouse.ingestion.it.silver.SilverSameRowSpec
+        lakehouse.ingestion.it.silver.SilverWriterSpec
+        lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -301,8 +323,9 @@ jobs:
             5) suites="$PART_5" ;;
             6) suites="$PART_6" ;;
             7) suites="$PART_7" ;;
-            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9)" ;;
+            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9 $PART_10)" ;;
             9) suites="$PART_9" ;;
+            10) suites="$PART_10" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
@@ -327,7 +350,7 @@ jobs:
 
   # The check that main requires, under the name that it had when it was one job. It runs
   # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
-  # result of the integration tests is that of their nine parts: success only if each is): a
+  # result of the integration tests is that of their ten parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:
