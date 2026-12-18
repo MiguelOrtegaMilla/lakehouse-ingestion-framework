@@ -228,8 +228,10 @@ jobs:
       # build of 255d23ec, where a suite takes less than half of what it does on that machine,
       # the fourth had the most room, with 787 seconds of step, and then the seventh, with 837:
       # the faults of a vacuum, five minutes there, go to the fourth, and the cell of every
-      # build of a vacuum killed with -9, a minute, to the seventh. The ninth, which had room
-      # when the phase was planned, has none: its step took 1,146 seconds.
+      # build of a vacuum killed with -9, a minute, to the seventh, with a vacuum cut off from
+      # its control plane, two minutes and a quarter. A vacuum beside a run of another process,
+      # a minute, goes to the fifth (850). The ninth, which had room when the phase was
+      # planned, has none: its step took 1,146 seconds.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -290,6 +292,7 @@ jobs:
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
         lakehouse.ingestion.it.cli.VacuumCommandSpec
+        lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
@@ -305,6 +308,7 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.KilledVacuumSpec
+        lakehouse.ingestion.it.vacuum.VacuumControlPlaneFaultSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec

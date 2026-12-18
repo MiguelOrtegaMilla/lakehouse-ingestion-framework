@@ -348,6 +348,20 @@ object VacuumFaultMatrixSpec {
           deleted = true
         )
 
+    /**
+     * Both its commits are in the log, and that of its end says that it failed: its delete was
+     * stopped, and Delta commits its end whether it deleted or not. It had deleted nothing.
+     */
+    case object Stopped
+        extends Left(
+          "is said by the next with a commit of its end that says that it failed",
+          Seq("VACUUM START", "VACUUM END"),
+          deleted = false
+        ) {
+      override def found(gone: Long): Option[FoundCommits] =
+        Some(FoundCommits(gone, Some(0), Some(false)))
+    }
+
     /** Both its commits are in the log. */
     case object Ended
         extends Left(

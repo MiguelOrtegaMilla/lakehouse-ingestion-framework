@@ -4,6 +4,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.util.Try
 
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{FaultPoint, RunJobs}
@@ -12,14 +13,16 @@ import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.HeldTasks
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
 /**
  * A vacuum beside the runs of the sources of its table (ADR-0034; discovery §17, P12.3 e): the
- * run of Silver whose files of Bronze it deletes under its read, and the run into Bronze that
- * keeps it from deleting.
+ * run of Silver whose files of Bronze it deletes under its read, the run into Bronze that
+ * keeps it from deleting, and the runs into Bronze that commit under its commits and between
+ * them, which keep nothing from it and lose nothing to it.
  *
  * Each run is held at a point of wait, and nothing of it goes on while the vacuum runs: a run
  * of Silver in the tasks of the job that reads its rows (`HeldTasks`), and a run into Bronze at
@@ -152,6 +155,66 @@ final class VacuumBesideRunsSpec
     vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
     dataFilesIn(table) should have size 2
     spark.read.format("delta").load(table.uri).count() shouldBe 4
+    assertLedger(orders)
+  }
+
+  test(
+    "a run into Bronze that takes the version that the commit of the start of a vacuum was to " +
+      "take keeps nothing from it: the vacuum commits after it, counts it, and deletes"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+
+    val (done, loads) = underItsCommits(table) { _ =>
+      ingested(bronzeElsewhere(orders, "f4.csv", "id,name\n4,d\n", laterStill.plusSeconds(60)))
+    }(vacuumed(vacuum(orders, Layer.Bronze)))
+
+    loads.loneElement.isSuccess shouldBe true
+    // The run took the version: the commits of the vacuum are the two after it.
+    val did = done.vacuum.value
+    val loaded = loads.loneElement.get.outputs.loneElement.version.value
+    (did.start.value.version, did.end.value.version) shouldBe ((loaded + 1, loaded + 2))
+    runOf(done.run).counts.commitContention shouldBe Some(1)
+    // It deleted what the table had no longer when it looked, and the file of the run is there.
+    did.end.value.filesDeleted shouldBe 3
+    dataFilesIn(table) should have size 2
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3", "4")
+    assertLedger(orders)
+  }
+
+  test(
+    "a run into Bronze that writes and commits between the two commits of a vacuum loses " +
+      "nothing: the vacuum deletes what it had listed, and no file that came after"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val loaded = new AtomicReference[Try[Outcome.Ingested]]
+
+    // The commit of the start of the vacuum is published: it has listed what it is to delete,
+    // and has deleted nothing. The run writes its file and commits it there.
+    HookedLogStore.runAt(LogPoint.AfterPublish, 1)(inTheLogOf(table.uri)) { _ =>
+      if (loaded.get == null)
+        loaded.set(
+          Try(
+            ingested(
+              bronzeElsewhere(orders, "f4.csv", "id,name\n4,d\n", laterStill.plusSeconds(60))
+            )
+          )
+        )
+    }
+    val done =
+      try vacuumed(vacuum(orders, Layer.Bronze))
+      finally HookedLogStore.disarm()
+
+    val did = done.vacuum.value
+    // Between the two: the version of the run is the one after the start of the vacuum.
+    loaded.get.get.outputs.loneElement.version.value shouldBe did.start.value.version + 1
+    did.end.value.version shouldBe did.start.value.version + 2
+    (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((3L, 3L))
+    dataFilesIn(table) should have size 2
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3", "4")
     assertLedger(orders)
   }
 }
