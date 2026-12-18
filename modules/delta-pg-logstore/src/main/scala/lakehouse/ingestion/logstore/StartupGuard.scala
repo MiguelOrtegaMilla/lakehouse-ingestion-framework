@@ -188,6 +188,7 @@ object StartupGuard {
     try {
       FaultHooks.delaysIn(conf)
       FaultHooks.tableIn(conf)
+      FaultHooks.afterIn(conf)
       None
     } catch { case e: IOException => Some(e.getMessage) }
 }

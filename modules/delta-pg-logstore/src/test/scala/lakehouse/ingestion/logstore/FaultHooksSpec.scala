@@ -108,6 +108,45 @@ final class FaultHooksSpec
     millisOf(hooks.at(FaultPoint.AfterInsert, named)) should be < 100L
   }
 
+  test(
+    "a configuration that says how many commits pass has that many pass each point with no " +
+      "wait, among those that wait, and the one after them waits"
+  ) {
+    val (named, where) = newTable()
+    val (another, _) = newTable()
+    val conf = new Configuration()
+    conf.setLong(FaultHooks.delayKey(FaultPoint.BeforeInsert), 120L)
+    conf.setLong(FaultHooks.delayKey(FaultPoint.AfterPublish), 120L)
+    conf.set(FaultHooks.TableKey, where)
+    conf.setInt(FaultHooks.AfterKey, 1)
+    FaultHooks.afterIn(conf) shouldBe 1
+    FaultHooks.afterIn(new Configuration()) shouldBe 0
+    val hooks = FaultHooks.from(conf)
+    val before = FaultPoint.All.map(FaultHooks.waitsAt)
+
+    // The commits of another table are not counted: they are not of those that wait.
+    (1 to 3).foreach(_ => hooks.at(FaultPoint.BeforeInsert, another))
+    // The first commit of the table passes each of its points, and the second waits at each.
+    millisOf(FaultPoint.All.foreach(hooks.at(_, named))) should be < 100L
+    countedSince(before) shouldBe Seq(0L, 0L, 0L)
+    millisOf(hooks.at(FaultPoint.BeforeInsert, named)) should be >= 110L
+    millisOf(hooks.at(FaultPoint.AfterInsert, named)) should be < 100L
+    millisOf(hooks.at(FaultPoint.AfterPublish, named)) should be >= 110L
+    countedSince(before) shouldBe Seq(1L, 0L, 1L)
+    // And so does every commit after it.
+    millisOf(hooks.at(FaultPoint.BeforeInsert, named)) should be >= 110L
+
+    Seq("-1", "one", "1.5").foreach { text =>
+      val wrong = new Configuration()
+      wrong.set(FaultHooks.AfterKey, text)
+      withClue(text) {
+        intercept[IOException](FaultHooks.afterIn(wrong)).getMessage should include(
+          s"${FaultHooks.AfterKey} must be a number of commits, 0 or more"
+        )
+      }
+    }
+  }
+
   test("the table of a configuration is the one that its path reaches, however it is spelled") {
     val (named, where) = newTable()
     val local = where.stripPrefix("file:")

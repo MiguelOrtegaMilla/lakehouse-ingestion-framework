@@ -52,6 +52,17 @@ object FaultHooks {
   val TableKey: String = "lakehouse.logstore.fault.table"
 
   /**
+   * The setting that has the first commits wait for nothing: how many times a writer passes a
+   * point that the configuration delays, in the commits that wait, before one waits there;
+   * under Spark, with `spark.hadoop.` first. Without it, the first waits.
+   *
+   * A command that commits to its table more than once is held so inside the commit that a test
+   * kills it in: a `VACUUM` commits before it deletes anything and after, and what it leaves
+   * when it is killed inside the second is not what it leaves inside the first.
+   */
+  val AfterKey: String = "lakehouse.logstore.fault.after"
+
+  /**
    * The hooks a configuration selects. A configuration can only make a writer wait, which is
    * how the stress test widens the windows between the steps of a commit in writers that are
    * separate JVMs (ADR-0004 §7.3), and how a test holds a process at a point to kill it there
@@ -61,6 +72,9 @@ object FaultHooks {
    * names it (`TableKey`): a process commits to more tables than the one that a test kills it
    * in, and to some of them first, and which of its commits comes first is not the test's to
    * know.
+   *
+   * The first commits may pass each point with no wait, as many as the configuration says
+   * (`AfterKey`), counted by the hooks of one LogStore: a table has one in a process.
    *
    * The first wait at each point is said, as it begins, with the table of its commit: a test
    * that kills a writer in it knows from what the process printed that it is there. The waits
@@ -73,21 +87,27 @@ object FaultHooks {
     if (delays.isEmpty) Off
     else {
       val only = tableIn(conf)
+      val after = afterIn(conf)
+      val passed = new AtomicIntegerArray(FaultPoint.All.size)
       val said = new AtomicIntegerArray(FaultPoint.All.size)
       (point, table) =>
-        delays.get(point).filter(_ => only.forall(_ == table)).foreach { millis =>
-          if (said.compareAndSet(FaultPoint.All.indexOf(point), 0, 1))
-            logger.warn(
-              "A writer waits {} ms at {} of a commit of {}, as {} asks; the waits after it at " +
-                "that point are not said. Fault hooks are for tests only.",
-              millis,
-              point.key,
-              table,
-              delayKey(point)
-            )
-          Thread.sleep(millis)
-          waits.incrementAndGet(FaultPoint.All.indexOf(point)): Unit
-        }
+        delays
+          .get(point)
+          .filter(_ => only.forall(_ == table))
+          .filter(_ => passed.getAndIncrement(FaultPoint.All.indexOf(point)) >= after)
+          .foreach { millis =>
+            if (said.compareAndSet(FaultPoint.All.indexOf(point), 0, 1))
+              logger.warn(
+                "A writer waits {} ms at {} of a commit of {}, as {} asks; the waits after it " +
+                  "at that point are not said. Fault hooks are for tests only.",
+                millis,
+                point.key,
+                table,
+                delayKey(point)
+              )
+            Thread.sleep(millis)
+            waits.incrementAndGet(FaultPoint.All.indexOf(point)): Unit
+          }
     }
   }
 
@@ -131,6 +151,18 @@ object FaultHooks {
         // A text that is no path, and a location that no table of this LogStore can be at.
         case e @ (_: IllegalArgumentException | _: IOException) =>
           throw new IOException(s"$TableKey must be the path of a table: ${e.getMessage}", e)
+      }
+    }
+
+  /**
+   * How many times a writer passes each point that the configuration delays before one waits
+   * there: none, unless the configuration says so.
+   */
+  @throws[IOException]
+  def afterIn(conf: Configuration): Int =
+    Option(conf.get(AfterKey)).map(_.trim).filter(_.nonEmpty).fold(0) { text =>
+      text.toIntOption.filter(_ >= 0).getOrElse {
+        throw new IOException(s"$AfterKey must be a number of commits, 0 or more")
       }
     }
 
