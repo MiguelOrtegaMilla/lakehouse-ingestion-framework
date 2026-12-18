@@ -96,6 +96,9 @@ import org.slf4j.LoggerFactory
  * '''Asked to stop, it goes on''': a vacuum waits for nothing, and one that has started has
  * said in the log what it deletes. Whoever starts it sees to that.
  *
+ * '''What a vacuum would delete is asked with no run''' (`wouldVacuum`): it reads the table
+ * and the control plane, and writes to neither.
+ *
  * The staging of a sequence of Silver is no table of this: its batch empties it (ADR-0029).
  *
  * @param lake the root of the lake of the profile, where the configuration of a source names
@@ -142,14 +145,9 @@ final class Vacuums(
       others: Seq[SourceId] = Nil
   ): Outcome = {
     val id = RunId.generate()
-    val name =
-      if (quarantine) Quarantine.table(source.id, layer)
-      else
-        SourceLayer.table(source, layer).getOrElse {
-          throw new IllegalArgumentException(s"${source.id} has no table of $layer")
-        }
+    val name = named(source, layer, quarantine)
     val table = locator.locate(name)
-    val writers = if (quarantine) Seq(source.id) else (source.id +: others).distinct
+    val writers = writersOf(source, quarantine, others)
     leaseOf(table) match {
       // Before anything is opened: there is no lease to ask for, and no run to record.
       case Left(refused) =>
@@ -169,6 +167,95 @@ final class Vacuums(
         LogContext.ofRun(start, spark.sparkContext)(held(start, config, table, writers))
     }
   }
+
+  /**
+   * What a vacuum of the table of `source` in `layer`, or of its quarantine there, would delete
+   * now, and what would keep it from deleting: Delta's `VACUUM` of the table as a dry run, and
+   * the look of the guard.
+   *
+   * It is no run. It takes no lease, records nothing in the control plane, and its `VACUUM`
+   * makes no commit and writes no file (`DeltaVacuumContractSpec`): nothing says afterwards
+   * that it was asked, but the log of its process, which has how many files it found and no
+   * path. So it may be asked beside a compaction of the table, or a vacuum of it, and it says
+   * what one that started at that moment would find: a vacuum that runs later goes by a later
+   * moment, and finds those files and any that have grown old since.
+   *
+   * A path of a table that is partitioned says the values of its partition columns, which are
+   * of its source: the paths are given to `each`, and to nothing else.
+   *
+   * @param each what is done with each path that a `VACUUM` would delete, a file or a
+   *   directory left empty, as Delta gives it: the whole of its location
+   * @param others as for `vacuum`
+   * @throws RunFailedException for a table that is outside the lake
+   * @throws IllegalArgumentException for the table of Silver of a source that has none
+   */
+  def wouldVacuum(
+      source: Source,
+      layer: Layer,
+      quarantine: Boolean = false,
+      others: Seq[SourceId] = Nil
+  )(each: String => Unit): DryRun = {
+    val name = named(source, layer, quarantine)
+    val table = locator.locate(name)
+    confinement.confine(table)
+    tables.keptFor(table) match {
+      case None =>
+        log.info(s"there is no table at ${table.uri}: a vacuum of $name would find nothing")
+        DryRun(name, table, None)
+      case Some(kept) =>
+        val looked = database.run(
+          VacuumGuard.look(
+            _,
+            writersOf(source, quarantine, others),
+            layer,
+            kept.retention,
+            settings.guardMargin
+          )
+        )
+        val own = spark.newSession()
+        own.conf.set(ListedIn, spark.sparkContext.defaultParallelism.toString)
+        own.conf.set(Profile.EngineSpark.VacuumLite, "false")
+        own.conf.set(Profile.EngineSpark.RetentionCheck, "true")
+        // A dry run is of SQL alone. The location is the engine's own, of the profile and of a
+        // name that the configuration validated; a backtick in it is written twice.
+        val paths =
+          own.sql(s"VACUUM delta.`${table.uri.replace("`", "``")}` DRY RUN").collect()
+        paths.foreach(row => each(row.getString(0)))
+        log.info(
+          s"a vacuum of $name, at ${table.uri}, would delete ${files(paths.length.toLong)} " +
+            s"now, which the table has not had for ${Durations.render(kept.retention)}" +
+            looked.inFlight.fold("")(writer =>
+              s"; it would delete none while the run ${writer.run} of ${writer.source} is in " +
+                "flight"
+            ) + ". Nothing was deleted, and nothing is recorded"
+        )
+        DryRun(
+          name,
+          table,
+          Some(
+            DryRun.Found(
+              paths.length.toLong,
+              kept.retention,
+              looked.horizon,
+              looked.inFlight,
+              Option.when(kept.retention < settings.guardMargin)(settings.guardMargin)
+            )
+          )
+        )
+    }
+  }
+
+  /** The table that is vacuumed, by the name that the configuration of its source gives it. */
+  private def named(source: Source, layer: Layer, quarantine: Boolean): RelativePath =
+    if (quarantine) Quarantine.table(source.id, layer)
+    else
+      SourceLayer.table(source, layer).getOrElse {
+        throw new IllegalArgumentException(s"${source.id} has no table of $layer")
+      }
+
+  /** The sources whose runs write the table: the quarantine of a source, its runs alone. */
+  private def writersOf(source: Source, quarantine: Boolean, others: Seq[SourceId]) =
+    if (quarantine) Seq(source.id) else (source.id +: others).distinct
 
   /**
    * The lease that a vacuum of a table runs under, which is that of its compaction: by the key
@@ -289,7 +376,14 @@ final class Vacuums(
   ): Either[Outcome, LeasedRun] =
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
-        skipped => Outcome.Skipped(start.id, nameOf(start), skipped.holder, skipped.until)
+        skipped =>
+          Outcome.Skipped(
+            start.id,
+            nameOf(start),
+            skipped.holder,
+            skipped.until,
+            holderVacuums = skipped.vacuums.nonEmpty
+          )
       }
     catch {
       // Opened, with its answer lost, and its lease taken over before it was asked for again
@@ -766,6 +860,33 @@ object Vacuums {
   /** Where what Delta prints of a `VACUUM` goes. */
   private val NotPrinted: OutputStream = OutputStream.nullOutputStream()
 
+  /**
+   * What a vacuum of a table would do now (`Vacuums.wouldVacuum`).
+   *
+   * @param table the table, by its name, and `at` where it is
+   * @param found what was found of it: none, where the table is not there yet
+   */
+  final case class DryRun(table: RelativePath, at: TableLocation, found: Option[DryRun.Found])
+
+  object DryRun {
+
+    /**
+     * @param paths how many files and directories a `VACUUM` of the table would delete
+     * @param retention for how long the table keeps a file that it has no longer
+     * @param horizon the moment from which it keeps them, by the clock of the control plane
+     * @param keptFor the run in flight that a vacuum would delete nothing for, if there is one
+     * @param belowTheMargin the margin of the guard, where the table keeps its files for less
+     *   than it: no vacuum deletes anything in such a table
+     */
+    final case class Found(
+        paths: Long,
+        retention: FiniteDuration,
+        horizon: Instant,
+        keptFor: Option[VacuumGuard.InFlight],
+        belowTheMargin: Option[FiniteDuration]
+    )
+  }
+
   /** How a vacuum ended. */
   sealed trait Outcome {
     def run: RunId
@@ -784,9 +905,17 @@ object Vacuums {
     /**
      * A compaction of the table holds its lease, or another vacuum of it: nothing was done, and
      * the run is recorded.
+     *
+     * @param holderVacuums whether the run that holds the lease is a vacuum, and not a
+     *   compaction
      */
-    final case class Skipped(run: RunId, table: RelativePath, holder: RunId, until: Instant)
-        extends Outcome
+    final case class Skipped(
+        run: RunId,
+        table: RelativePath,
+        holder: RunId,
+        until: Instant,
+        holderVacuums: Boolean
+    ) extends Outcome
 
     /**
      * It deleted nothing, for a run in flight that writes the table since before the table

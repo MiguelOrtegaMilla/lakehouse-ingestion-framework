@@ -104,6 +104,21 @@ trait VacuumSuite extends CompactionSuite {
     ): Unit
 
   /**
+   * A source of files whose table of Bronze keeps its files for seconds, with three batches
+   * that a compaction wrote again as one file: the table has three files no longer.
+   */
+  protected def compactedInBronze(): Source = {
+    val orders = fileSource()
+    toBronze(orders, "f1.csv", "id,name\n1,a\n")
+    toBronze(orders, "f2.csv", "id,name\n2,b\n", later)
+    toBronze(orders, "f3.csv", "id,name\n3,c\n", laterStill)
+    keeps(bronze(orders))
+    compacted(compact(orders, Layer.Bronze)).compaction.value.commit.value.filesRemoved shouldBe 3
+    dataFilesIn(bronze(orders)) should have size 4
+    orders
+  }
+
+  /**
    * How many files a `VACUUM` of the table would delete now, as Delta says it with one that
    * deletes nothing and writes nothing (`DeltaVacuumContractSpec`), in a session of its own
    * that lists the table in few tasks.

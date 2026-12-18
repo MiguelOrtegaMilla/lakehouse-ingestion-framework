@@ -30,21 +30,6 @@ import org.scalatest.matchers.should.Matchers
  */
 final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with VacuumSuite {
 
-  /**
-   * A source of files whose table of Bronze keeps its files for seconds, with three batches
-   * that a compaction wrote again as one file: the table has three files no longer.
-   */
-  private def compactedInBronze(): Source = {
-    val orders = fileSource()
-    toBronze(orders, "f1.csv", "id,name\n1,a\n")
-    toBronze(orders, "f2.csv", "id,name\n2,b\n", later)
-    toBronze(orders, "f3.csv", "id,name\n3,c\n", laterStill)
-    keeps(bronze(orders))
-    compacted(compact(orders, Layer.Bronze)).compaction.value.commit.value.filesRemoved shouldBe 3
-    dataFilesIn(bronze(orders)) should have size 4
-    orders
-  }
-
   private def openedBy(start: RunStart, of: Source): LeasedRun =
     LeasedRun.open(database, start, versionOf(of), timing, TakenAtItsWord).value
 

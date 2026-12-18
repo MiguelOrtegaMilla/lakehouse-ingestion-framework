@@ -11,7 +11,12 @@ import org.scalatest.matchers.should.Matchers
  */
 final class SilverTableWritersSpec extends AnyFunSuite with Matchers with EitherValues {
 
-  private def source(id: String, silver: Option[String], enabled: Boolean = true): Source =
+  private def source(
+      id: String,
+      silver: Option[String],
+      enabled: Boolean = true,
+      bronze: Option[String] = None
+  ): Source =
     Source
       .load(
         s"$id.yaml",
@@ -21,7 +26,7 @@ final class SilverTableWritersSpec extends AnyFunSuite with Matchers with Either
            |load: { mode: new_files }
            |keys: [id]
            |targets:
-           |  bronze: { table: bronze/${id.replace('.', '/')} }
+           |  bronze: { table: ${bronze.getOrElse(s"bronze/${id.replace('.', '/')}")} }
            |${silver.fold("")(table => s"  silver: { table: $table, partition_by: [_source_id] }")}
            |""".stripMargin
       )
@@ -45,5 +50,20 @@ final class SilverTableWritersSpec extends AnyFunSuite with Matchers with Either
   test("none, for a table that one source names, and for a source with no table of Silver") {
     Configuration.writingTheSilverOf(stock, all) shouldBe empty
     Configuration.writingTheSilverOf(raw, all) shouldBe empty
+  }
+
+  test("the other sources that name the table of Bronze of a source, disabled ones among them") {
+    val madrid = source("shop.madrid", None, bronze = Some("bronze/shop/visits"))
+    val lisbon = source("shop.lisbon", None, bronze = Some("bronze/shop/visits"))
+    val closed = source("shop.closed", None, enabled = false, bronze = Some("bronze/shop/visits"))
+    val every = all ++ Seq(madrid, lisbon, closed)
+
+    Configuration.writingTheBronzeOf(madrid, every).map(_.value) shouldBe
+      Vector("shop.lisbon", "shop.closed")
+    Configuration.writingTheBronzeOf(closed, every).map(_.value) shouldBe
+      Vector("shop.madrid", "shop.lisbon")
+    // A table that one source names; and what writes a table of Silver says nothing of it.
+    Configuration.writingTheBronzeOf(orders, every) shouldBe empty
+    Configuration.writingTheBronzeOf(returns, every) shouldBe empty
   }
 }

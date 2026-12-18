@@ -85,8 +85,15 @@ object Leases {
      * @param compacts the table that the holder compacts, by the name that its source gives it,
      *   where the holder is a compaction: one that holds the lease of a sequence that writes
      *   what it compacts (ADR-0033 §1), or that of its table
+     * @param vacuums the table that the holder vacuums, by that name, where the holder is a
+     *   vacuum: the lease is then that of the compaction of its table, the only one that a
+     *   vacuum holds (ADR-0034)
      */
-    final case class Busy(holder: Holder, compacts: Option[RelativePath]) extends Acquisition
+    final case class Busy(
+        holder: Holder,
+        compacts: Option[RelativePath],
+        vacuums: Option[RelativePath] = None
+    ) extends Acquisition
 
     /**
      * Nobody holds the lease, or who held it let it expire, and a compaction waits for it: it
@@ -158,7 +165,9 @@ object Leases {
     }
 
     (found.holder, found.awaited) match {
-      case (Some(other), _) if !free => Acquisition.Busy(other, compactedBy(connection, other.run))
+      case (Some(other), _) if !free =>
+        val (compacts, vacuums) = tablesOf(connection, other.run)
+        Acquisition.Busy(other, compacts, vacuums)
       case (_, Some(mark)) if awaited =>
         Acquisition.Awaited(
           mark,
@@ -474,26 +483,39 @@ object Leases {
    * a run that exists, as the table sees to, and that says its table from its start to its end.
    */
   private def compactedBy(connection: Connection, run: RunId): Option[RelativePath] =
+    tablesOf(connection, run)._1
+
+  /**
+   * The table that a run that holds a lease compacts, if it is a compaction, and the table
+   * that it vacuums, if it is a vacuum: one of the two at the most, as the table of the runs
+   * sees to.
+   */
+  private def tablesOf(
+      connection: Connection,
+      run: RunId
+  ): (Option[RelativePath], Option[RelativePath]) =
     Using.resource(
       connection.prepareStatement(
-        "SELECT compaction_table FROM control.ingestion_run WHERE run_id = ?"
+        "SELECT compaction_table, vacuum_table FROM control.ingestion_run WHERE run_id = ?"
       )
     ) { statement =>
       statement.setObject(1, run.uuid)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next())
           throw new IllegalStateException(s"the run $run, which a lease is kept for, has no row")
-        Option(row.getString("compaction_table")).map { table =>
-          RelativePath
-            .stored(table)
-            .fold(
-              reason =>
-                throw new IllegalStateException(
-                  s"control.ingestion_run.compaction_table of $run $reason"
-                ),
-              identity
-            )
-        }
+        def table(column: String): Option[RelativePath] =
+          Option(row.getString(column)).map { table =>
+            RelativePath
+              .stored(table)
+              .fold(
+                reason =>
+                  throw new IllegalStateException(
+                    s"control.ingestion_run.$column of $run $reason"
+                  ),
+                identity
+              )
+          }
+        (table("compaction_table"), table("vacuum_table"))
       }
     }
 

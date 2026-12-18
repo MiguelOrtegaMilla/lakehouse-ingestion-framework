@@ -221,7 +221,9 @@ jobs:
       #
       # The vacuum (P12.3). The suite of its engine goes to the seventh, whose job took 771
       # seconds in the build of b81e84c1, the least of the ten, where the first took 1,185: it
-      # takes some four minutes on the machine that it was written on.
+      # takes some four minutes on the machine that it was written on. That of its command, a
+      # minute and a half there, goes to the fifth (873 seconds of job in that build), and that
+      # of its views, a minute, to the second (861).
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -256,6 +258,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRebuildSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFilesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
+        lakehouse.ingestion.it.vacuum.VacuumViewsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
@@ -279,6 +282,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
+        lakehouse.ingestion.it.cli.VacuumCommandSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
