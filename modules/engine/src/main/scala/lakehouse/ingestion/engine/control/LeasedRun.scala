@@ -682,13 +682,16 @@ object LeasedRun {
    * @param until when its lease expires, or its mark runs out, unless it is renewed
    * @param awaited whether `holder` is a compaction that waits for the lease, and does not
    *   hold it
+   * @param compacts the table that `holder` compacts, where it is a compaction that holds the
+   *   lease: that of a sequence that writes what it compacts (ADR-0033 §1), or of its table
    */
   final case class Skipped(
       start: RunStart,
       holder: RunId,
       instance: InstanceId,
       until: Instant,
-      awaited: Boolean = false
+      awaited: Boolean = false,
+      compacts: Option[RelativePath] = None
   )
 
   /**
@@ -726,22 +729,25 @@ object LeasedRun {
         val busyFor = written.skippedFor.getOrElse {
           throw new IllegalStateException(s"the run ${start.id} was skipped for no run")
         }
-        val instance = Runs
+        val other = Runs
           .find(connection, busyFor)
-          .map(_.start.instance)
+          .map(_.start)
           .getOrElse(throw new IllegalStateException(s"the run $busyFor has no row"))
         // Until when, as the lease says it now; where that run is gone from it, the moment at
         // which this one was skipped.
         val now = lease
         val held = now.holder.filter(_.run == busyFor).map(_.expiresAt)
         val waited = now.awaited.filter(_.run == busyFor).map(_.until)
+        val awaited = held.isEmpty && waited.nonEmpty
         Left(
           Skipped(
             start,
             busyFor,
-            instance,
+            other.instance,
             held.orElse(waited).getOrElse(written.startedAt),
-            awaited = held.isEmpty && waited.nonEmpty
+            awaited,
+            // Of a compaction that held the lease, as the first answer said it.
+            compacts = other.compacts.map(_.name).filterNot(_ => awaited)
           )
         )
       // Ended by the run that took its lease over, between the two askings.
@@ -810,9 +816,11 @@ object LeasedRun {
               acquired.tookOver.foreach(Runs.abandon(connection, _))
               Runs.open(connection, start, acquired.epoch)
               Right(acquired)
-            case Leases.Acquisition.Busy(holder) =>
+            case Leases.Acquisition.Busy(holder, compacts) =>
               Runs.skip(connection, start, holder.run)
-              Left(Skipped(start, holder.run, holder.instance, holder.expiresAt))
+              Left(
+                Skipped(start, holder.run, holder.instance, holder.expiresAt, compacts = compacts)
+              )
             case Leases.Acquisition.Awaited(by, instance) =>
               Runs.skip(connection, start, by.run)
               Left(Skipped(start, by.run, instance, by.until, awaited = true))
@@ -826,8 +834,10 @@ object LeasedRun {
            s"the lease of ${start.leaseKey} is waited for by a compaction, the run " +
              s"${skipped.holder} (${skipped.instance}), "
          else
-           s"the lease of ${start.leaseKey} is held by the run ${skipped.holder} " +
-             s"(${skipped.instance}) ") +
+           s"the lease of ${start.leaseKey} is held by " +
+             skipped.compacts.fold("")(table => s"a compaction of $table, ") +
+             s"the run ${skipped.holder} (${skipped.instance})" +
+             skipped.compacts.fold(" ")(_ => ", ")) +
           s"until ${skipped.until}, unless it is renewed: the run ${start.id} is skipped"
       )
     }

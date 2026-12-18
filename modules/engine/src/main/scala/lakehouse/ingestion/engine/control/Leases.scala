@@ -7,6 +7,7 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
+import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control.{Epoch, InstanceId, LeaseKey, RunId}
 
 /**
@@ -78,8 +79,14 @@ object Leases {
     final case class Acquired(epoch: Epoch, expiresAt: Instant, tookOver: Option[RunId])
         extends Acquisition
 
-    /** Another run holds the lease, and it has not expired. Nothing was changed. */
-    final case class Busy(holder: Holder) extends Acquisition
+    /**
+     * Another run holds the lease, and it has not expired. Nothing was changed.
+     *
+     * @param compacts the table that the holder compacts, by the name that its source gives it,
+     *   where the holder is a compaction: one that holds the lease of a sequence that writes
+     *   what it compacts (ADR-0033 §1), or that of its table
+     */
+    final case class Busy(holder: Holder, compacts: Option[RelativePath]) extends Acquisition
 
     /**
      * Nobody holds the lease, or who held it let it expire, and a compaction waits for it: it
@@ -148,7 +155,7 @@ object Leases {
     }
 
     (found.holder, found.awaited) match {
-      case (Some(other), _) if !free => Acquisition.Busy(other)
+      case (Some(other), _) if !free => Acquisition.Busy(other, compactedBy(connection, other.run))
       case (_, Some(mark)) if awaited => Acquisition.Awaited(mark, instanceOf(connection, mark.run))
       case (previous, _) =>
         Using.resource(
@@ -453,6 +460,33 @@ object Leases {
       |  AND EXISTS (SELECT 1 FROM control.ingestion_run r
       |               WHERE r.run_id = source_lease.holder_run_id
       |                 AND r.run_kind = 'compact'))""".stripMargin
+
+  /**
+   * The table that a run that holds a lease compacts, if it is a compaction: a run that
+   * exists, as the table sees to, and that says its table from its start to its end.
+   */
+  private def compactedBy(connection: Connection, run: RunId): Option[RelativePath] =
+    Using.resource(
+      connection.prepareStatement(
+        "SELECT compaction_table FROM control.ingestion_run WHERE run_id = ?"
+      )
+    ) { statement =>
+      statement.setObject(1, run.uuid)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next()) throw new IllegalStateException(s"the run $run, which holds, has no row")
+        Option(row.getString("compaction_table")).map { table =>
+          RelativePath
+            .stored(table)
+            .fold(
+              reason =>
+                throw new IllegalStateException(
+                  s"control.ingestion_run.compaction_table of $run $reason"
+                ),
+              identity
+            )
+        }
+      }
+    }
 
   /** The instance of a run that waits for a lease: a run that exists, as the table sees to. */
   private def instanceOf(connection: Connection, run: RunId): InstanceId =

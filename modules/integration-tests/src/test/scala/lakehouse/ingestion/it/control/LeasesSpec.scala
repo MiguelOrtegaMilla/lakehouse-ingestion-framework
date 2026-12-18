@@ -659,6 +659,32 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
   }
 
   test(
+    "a run that finds its lease held by a compaction is told so, with its table, and so is " +
+      "one that asks again with the answer lost"
+  ) {
+    val orders = newSource()
+    val compaction = compacting(orders)
+    val table = compaction.start.compacts.value.name
+    compaction.writers(Seq(silverOf(orders))).ask().waiting shouldBe empty
+
+    val start = starting(orders, Layer.Silver)
+    val first = opening(start, orders).left.value
+    (first.holder, first.awaited, first.compacts) shouldBe
+      ((compaction.start.id, false, Some(table)))
+    val again = opening(start, orders).left.value
+    (again.holder, again.awaited, again.compacts) shouldBe
+      ((compaction.start.id, false, Some(table)))
+    run(start.id).skippedFor shouldBe Some(compaction.start.id)
+
+    // Under a run of the source, a run is told the run, and of no table.
+    compaction.finish(RunEnd.Failed(FailureClass.Transient, "it was stopped")) shouldBe true
+    val holder = open(orders, Layer.Silver).value
+    val other = opening(starting(orders, Layer.Silver), orders).left.value
+    (other.holder, other.awaited, other.compacts) shouldBe ((holder.start.id, false, None))
+    holder.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test(
     "a lease says since when a compaction keeps it from the runs of its source: from its mark, " +
       "until the compaction gives it up"
   ) {
