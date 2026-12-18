@@ -3,7 +3,7 @@ package lakehouse.ingestion.it.delta
 import java.io.{ByteArrayOutputStream, IOException}
 import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.{FileTime, PosixFilePermissions}
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Duration, Instant}
 import java.time.temporal.ChronoUnit
@@ -34,8 +34,8 @@ import org.scalatest.matchers.should.Matchers
  * And what a `VACUUM` is as a command runs it over a table that it keeps (discovery §17, P12.3):
  * which of its two kinds it is, by what retention it goes whatever it is given, what its two
  * commits and its process say of what it deleted, what a `DRY RUN` gives and leaves, what it does
- * to a write that takes longer than its table keeps a file for, and what one that died leaves in
- * the log. What its commits say of the session that it is run in is in
+ * to a write that takes longer than its table keeps a file for, what one that died leaves in the
+ * log, and what one that is denied a delete says. What its commits say of the session that it is run in is in
  * `DeltaUserMetadataContractSpec`.
  *
  * These are characterisation tests, as those of `DeltaChangeDataContractSpec` are: they test
@@ -634,6 +634,38 @@ final class DeltaVacuumContractSpec
       Seq("VACUUM START", "WRITE", "VACUUM START", "VACUUM END")
     vacuums(path)(1).metric("numFilesToDelete") shouldBe Some(0L)
     idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 2, 3, 4, 5)
+  }
+
+  test(
+    "a VACUUM that cannot delete a file ends as one that did, and says it nowhere but in a " +
+      "count of the deleted that is below what it was to delete"
+  ) {
+    val path = partitioned("denied", KeepsFilesFor -> "interval 0 hours")
+    val doomed = dataFiles(path).diff(liveFiles(path))
+    doomed should have size 4
+    // A directory that whoever runs the VACUUM lists and reads, and deletes nothing in.
+    val closed = directoryOf(path).resolve("part=1")
+    val asItWas = Files.getPosixFilePermissions(closed)
+    Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("r-xr-xr-x")): Unit
+    try {
+      // Whoever may write anywhere, as root may, is denied nothing.
+      assume(!Files.isWritable(closed), "the user of the tests is denied no delete")
+
+      val (_, printed) = printedBy(vacuum(spark, path))
+
+      doomed.filter(file => Files.exists(directoryOf(path).resolve(file))) shouldBe
+        doomed.filter(_.startsWith("part=1/"))
+      val (start, end) = (vacuums(path).head, vacuums(path)(1))
+      start.metric("numFilesToDelete") shouldBe Some(4L)
+      end.parameters shouldBe Map("status" -> "\"COMPLETED\"")
+      end.metric("numDeletedFiles") shouldBe Some(2L)
+      printed shouldBe Seq("Deleted 2 files and directories in a total of 3 directories.")
+    } finally Files.setPosixFilePermissions(closed, asItWas): Unit
+
+    // Once it may, the next VACUUM deletes what that one left.
+    vacuum(spark, path)
+    dataFiles(path) shouldBe liveFiles(path)
+    vacuums(path)(3).metric("numDeletedFiles") shouldBe Some(2L)
   }
 
   // ---------------------------------------------------------------------------------------------
