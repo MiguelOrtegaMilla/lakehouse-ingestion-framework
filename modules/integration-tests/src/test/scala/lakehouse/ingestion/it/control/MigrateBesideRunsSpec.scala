@@ -31,15 +31,22 @@ import org.scalatest.matchers.should.Matchers
  * migrated, and a process that was started before takes none after it.
  *
  * The tests are the life of one database, in the order they are written: a deployment whose
- * control plane and whose views are a version behind, which runs use, until it is migrated.
+ * control plane and whose views are behind, which runs use, until it is migrated.
  */
 final class MigrateBesideRunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
 
   /** This suite has a deployment that is behind, and migrates it in its tests. */
   override protected def migratedFirst: Boolean = false
 
-  private val Behind = ControlSchema.Version - 1
-  private val ViewsBehind = ObservabilitySchema.Version - 1
+  /**
+   * The deployment that is behind, as one was: the control plane of P11 and the views that
+   * were written for it. A version of the views reads the control plane of its time, so one
+   * less than each of the versions of today is not a deployment that there ever was: the fifth
+   * of the views reads what the fourteenth of the control plane added. Both have something to
+   * apply from here, whatever is added after.
+   */
+  private val Behind = 13
+  private val ViewsBehind = 4
   private val Timing = LeaseTiming(2.minutes)
 
   override def beforeAll(): Unit = {
