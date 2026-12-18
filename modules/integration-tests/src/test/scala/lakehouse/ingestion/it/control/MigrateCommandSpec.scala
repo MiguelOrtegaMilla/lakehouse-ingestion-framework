@@ -141,7 +141,8 @@ final class MigrateCommandSpec
       "schema_version",
       "source_lease",
       "source_state",
-      "state_change_log"
+      "state_change_log",
+      "vacuum_found"
     )
     // What the engine checks, and what the LogStore checks, each as its own role.
     as(Engine)(c => ControlSchema.verify(c) shouldBe Right(()))

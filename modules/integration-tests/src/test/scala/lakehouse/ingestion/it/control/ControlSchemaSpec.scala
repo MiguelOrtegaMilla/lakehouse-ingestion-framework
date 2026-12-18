@@ -915,18 +915,25 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     "compaction_lease_key" -> "'compaction:file:/srv/lake/silver/sales/orders'"
   )
 
+  /** The table that a vacuum says it vacuums, and the lease that it does it under. */
+  private val Vacuums = Seq(
+    "vacuum_table" -> "'silver/sales/orders'",
+    "vacuum_lease_key" -> "'compaction:file:/srv/lake/silver/sales/orders'"
+  )
+
   /**
    * A run of `kind` on `sequence`, which an operator asked for where its kind is an operator's,
-   * and which says its table where it is a compaction.
+   * and which says its table where it is a compaction or a vacuum.
    */
   private def runOn(c: Connection, source: String, sequence: String, kind: RunKind)(
       columns: (String, String)*
   ): RunId = {
     val run = RunId.generate()
     val asked = if (kind.operators) Asked else Nil
-    val compacts = if (kind == RunKind.Compact) Compacts else Nil
+    val table =
+      if (kind == RunKind.Compact) Compacts else if (kind == RunKind.Vacuum) Vacuums else Nil
     insertRun(c, source, run)(
-      (Seq("run_kind" -> text(kind), "txn_app_id" -> text(sequence)) ++ asked ++ compacts ++
+      (Seq("run_kind" -> text(kind), "txn_app_id" -> text(sequence)) ++ asked ++ table ++
         columns): _*
     )
     run
@@ -1696,6 +1703,655 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
           "UPDATE control.ingestion_run SET compacted = ?::jsonb WHERE run_id = ?",
           commit,
           committed.uuid
+        )
+      )
+      refused.getSQLState shouldBe CheckViolation
+      refused.getMessage should include("and what ended does not change")
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Vacuums (V15, ADR-0034)
+  // -----------------------------------------------------------------------------------------------
+
+  test("a vacuum is a run of its source and layer that says its table, and plans no batch") {
+    val source = newSource()
+    val (ofSilver, ofBronze) = (s"$source/silver", s"$source/bronze")
+    val history = s"$source/bronze/backfill/history-2024"
+    val silver = "layer" -> text(Layer.Silver)
+    as(Engine) { c =>
+      snapshot(c)
+      // Of the regular sequence of its source in either layer, beside whose runs it is seen; it
+      // says neither who asked for it nor why, and it says its table and its lease, which is
+      // that of the compaction of the table.
+      val run = runOn(c, source, ofSilver, RunKind.Vacuum)(silver)
+      query(
+        c,
+        "SELECT run_kind, coalesce(reason, 'none'), vacuum_table, vacuum_lease_key, " +
+          "coalesce(batch_seq::text, 'none'), coalesce(compaction_table, 'none') " +
+          "FROM control.ingestion_run WHERE run_id = ?",
+        run.uuid
+      ) shouldBe Seq(
+        Seq(
+          "vacuum",
+          "none",
+          "silver/sales/orders",
+          "compaction:file:/srv/lake/silver/sales/orders",
+          "none",
+          "none"
+        )
+      )
+      // And of the quarantine of the source, which is another table.
+      runOn(c, source, ofBronze, RunKind.Vacuum)(
+        "vacuum_table" -> text(s"_quarantine/bronze/$source"),
+        "vacuum_lease_key" -> text(s"compaction:file:/srv/lake/_quarantine/bronze/$source")
+      )
+      // One that found the lease of its table taken says which table it was for.
+      runOn(c, source, ofSilver, RunKind.Vacuum)(
+        silver,
+        "status" -> text(RunStatus.SkippedLocked),
+        "lease_epoch" -> "NULL",
+        "finished_at" -> "now()"
+      )
+
+      val regular = runOn(c, source, ofSilver, RunKind.Regular)(silver)
+      insertBatch(c, source, 1, regular)(silver, "txn_app_id" -> text(ofSilver))
+      val did = """'{"retention_ms": 604800000, "horizon_ms": 1797000000000}'"""
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "one that says who asked and why",
+          RunKind.Vacuum,
+          silver +: Asked,
+          "asked_for_iff_an_operator_action"
+        ),
+        (
+          "one on the sequence of a backfill",
+          RunKind.Vacuum,
+          Seq("txn_app_id" -> text(history)),
+          "run_of_a_sequence_of_its_kind"
+        ),
+        (
+          "one that says no table",
+          RunKind.Vacuum,
+          Seq(silver, "vacuum_table" -> "NULL"),
+          "vacuum_says_its_table_and_its_lease"
+        ),
+        (
+          "one that says no lease",
+          RunKind.Vacuum,
+          Seq(silver, "vacuum_lease_key" -> "NULL"),
+          "vacuum_says_its_table_and_its_lease"
+        ),
+        (
+          "a table that is no name",
+          RunKind.Vacuum,
+          Seq(silver, "vacuum_table" -> "' '"),
+          "ingestion_run_vacuum_table_check"
+        ),
+        (
+          "the lease of a sequence",
+          RunKind.Vacuum,
+          Seq(silver, "vacuum_lease_key" -> text(ofSilver)),
+          "ingestion_run_vacuum_lease_key_check"
+        ),
+        (
+          "the lease of no table",
+          RunKind.Vacuum,
+          Seq(silver, "vacuum_lease_key" -> "'compaction: '"),
+          "ingestion_run_vacuum_lease_key_check"
+        ),
+        (
+          "one that took a batch",
+          RunKind.Vacuum,
+          Seq(silver, "batch_seq" -> "1"),
+          "vacuum_takes_no_batch"
+        ),
+        (
+          "one that says a table to compact too",
+          RunKind.Vacuum,
+          silver +: Compacts,
+          "compaction_says_its_table_and_its_lease"
+        ),
+        (
+          "a compaction that says a table to vacuum too",
+          RunKind.Compact,
+          silver +: Vacuums,
+          "vacuum_says_its_table_and_its_lease"
+        ),
+        (
+          "a regular run that says a table to vacuum",
+          RunKind.Regular,
+          silver +: Vacuums,
+          "vacuum_says_its_table_and_its_lease"
+        ),
+        (
+          "a regular run that says what it vacuumed",
+          RunKind.Regular,
+          Seq(silver, "vacuumed" -> did),
+          "vacuumed_by_a_vacuum_that_ended"
+        ),
+        (
+          "one that says what it vacuumed, and is still running",
+          RunKind.Vacuum,
+          Seq(silver, "vacuumed" -> did),
+          "vacuumed_by_a_vacuum_that_ended"
+        ),
+        (
+          "one that was skipped, and says what it vacuumed",
+          RunKind.Vacuum,
+          Seq(
+            silver,
+            "status" -> text(RunStatus.SkippedLocked),
+            "lease_epoch" -> "NULL",
+            "finished_at" -> "now()",
+            "vacuumed" -> did
+          ),
+          "vacuumed_by_a_vacuum_that_ended"
+        )
+      )
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, ofSilver, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+      // No batch is of its kind: it plans none.
+      sqlState(
+        insertBatch(c, source, 2, run)(
+          silver,
+          "txn_app_id" -> text(ofSilver),
+          "run_kind" -> text(RunKind.Vacuum)
+        )
+      ) shouldBe CheckViolation
+    }
+  }
+
+  private val VacuumStart =
+    """"start": {"version": 12, "files_to_delete": 40, "bytes_to_delete": 4096}"""
+  private val VacuumEnd =
+    """"end": {"version": 13, "files_deleted": 40, "directories": 3, "completed": true}"""
+  private val WentBy = """"retention_ms": 604800000, "horizon_ms": 1797000000000"""
+
+  test(
+    "what a vacuum did is written with its end: by what it went, and each commit that it made"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    // Each looked at its table first, at version 3, as a run does before it vacuums it.
+    def ended(c: Connection, status: String, vacuumed: String): Int = {
+      val run = runOn(c, source, sequence, RunKind.Vacuum)("vacuum_from_version" -> "3")
+      val failure = if (status == "FAILED") ", error_class = 'transient'" else ""
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET status = '$status', finished_at = now()$failure, " +
+          "vacuumed = ?::jsonb WHERE run_id = ? AND status = 'RUNNING'",
+        vacuumed,
+        run.uuid
+      )
+    }
+    as(Engine) { c =>
+      snapshot(c)
+      // One that deleted, one that had nothing to delete, which makes its two commits all the
+      // same, and one that was denied the delete of two files, and completed.
+      ended(c, "SUCCEEDED", s"{$WentBy, $VacuumStart, $VacuumEnd}") shouldBe 1
+      ended(
+        c,
+        "SUCCEEDED",
+        s"""{$WentBy, "start": {"version": 4, "files_to_delete": 0, "bytes_to_delete": 0}, """ +
+          """"end": {"version": 5, "files_deleted": 0, "directories": 1, "completed": true}}"""
+      ) shouldBe 1
+      ended(
+        c,
+        "SUCCEEDED",
+        s"{$WentBy, $VacuumStart, ${VacuumEnd.replace("\"files_deleted\": 40", "\"files_deleted\": 38")}}"
+      ) shouldBe 1
+      // One that failed says by what it went, and no commit; and one whose end says that it
+      // failed says so.
+      ended(c, "FAILED", s"{$WentBy}") shouldBe 1
+      ended(
+        c,
+        "FAILED",
+        s"{$WentBy, $VacuumStart, ${VacuumEnd.replace("true", "false")}}"
+      ) shouldBe 1
+      // And one whose table is not there yet says none of it.
+      val nothing = runOn(c, source, sequence, RunKind.Vacuum)()
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?",
+        nothing.uuid
+      ) shouldBe 1
+
+      val notDocuments = Seq(
+        "a list" -> "[604800000]",
+        "a text" -> """"vacuumed"""",
+        "one that does not say by what retention" ->
+          s"""{"horizon_ms": 1797000000000, $VacuumStart, $VacuumEnd}""",
+        "a retention that is a text" ->
+          s"""{"retention_ms": "7 days", "horizon_ms": 1797000000000, $VacuumStart, $VacuumEnd}""",
+        "a retention below none" ->
+          s"""{"retention_ms": -1, "horizon_ms": 1797000000000, $VacuumStart, $VacuumEnd}""",
+        "a horizon that is a text" ->
+          s"""{"retention_ms": 0, "horizon_ms": "2026-12-11T08:00:00Z", $VacuumStart, $VacuumEnd}""",
+        "a field more" -> s"""{$WentBy, $VacuumStart, $VacuumEnd, "dry_run": true}""",
+        "a start that is a number" -> s"""{$WentBy, "start": 12}""",
+        "a start with no version" ->
+          s"""{$WentBy, "start": {"files_to_delete": 40, "bytes_to_delete": 4096}}""",
+        "a start with a count missing" ->
+          s"""{$WentBy, "start": {"version": 12, "files_to_delete": 40}}""",
+        "a start with a field more" ->
+          s"""{$WentBy, ${VacuumStart.dropRight(1)}, "rows": 0}}""",
+        "a count that is below none" ->
+          s"""{$WentBy, ${VacuumStart.replace("40", "-40")}, $VacuumEnd}""",
+        "a count that is no whole number" ->
+          s"""{$WentBy, ${VacuumStart.replace("4096", "40.5")}, $VacuumEnd}""",
+        "a count that is a text" ->
+          s"""{$WentBy, ${VacuumStart.replace("12,", "\"12\",")}, $VacuumEnd}""",
+        // A list is no commit and no count, whatever is in it.
+        "a start that is an empty list" -> s"""{$WentBy, "start": []}""",
+        "a start that is a list of a start" ->
+          s"""{$WentBy, ${VacuumStart.replace("\"start\": {", "\"start\": [{")}]}""",
+        "a count that is a list of a number" ->
+          s"""{$WentBy, ${VacuumStart.replace("12,", "[12],")}, $VacuumEnd}""",
+        "a count that is more than a count holds" ->
+          s"""{$WentBy, ${VacuumStart.replace("40,", "1e30,")}, $VacuumEnd}""",
+        // The commit of an end is of a vacuum that started, and comes after that of its start.
+        "an end with no start" -> s"""{$WentBy, $VacuumEnd}""",
+        "an end at the version of its start" ->
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.replace("13", "12")}}""",
+        "an end before its start" ->
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.replace("13", "11")}}""",
+        "an end that is a number" -> s"""{$WentBy, $VacuumStart, "end": 13}""",
+        "an end with a count missing" ->
+          (s"""{$WentBy, $VacuumStart, "end": {"version": 13, "files_deleted": 40, """ +
+            """"completed": true}}"""),
+        "an end that does not say whether it completed" ->
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.replace(""", "completed": true""", "")}}""",
+        "an end that says so with a text" ->
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.replace("true", "\"COMPLETED\"")}}""",
+        "an end with a field more" ->
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.dropRight(1)}, "status": "COMPLETED"}}"""
+      )
+      notDocuments.foreach { case (what, document) =>
+        withClue(s"$what: ") {
+          violated(ended(c, "FAILED", document)) shouldBe "ingestion_run_vacuumed_check"
+        }
+      }
+      // What a run says of itself has its horizon, which it knows.
+      withClue("one that does not say by what horizon: ") {
+        violated(
+          ended(c, "SUCCEEDED", s"""{"retention_ms": 604800000, $VacuumStart, $VacuumEnd}""")
+        ) shouldBe "vacuumed_says_its_horizon"
+      }
+    }
+  }
+
+  test(
+    "a vacuum writes down the version that it looked at its table from, its commits are " +
+      "after it, and one that ended well says both"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    def commitsAt(start: Int): String =
+      s"""{$WentBy, "start": {"version": $start, "files_to_delete": 2, "bytes_to_delete": 80}, """ +
+        s""""end": {"version": ${start + 1}, "files_deleted": 2, "directories": 1, """ +
+        """"completed": true}}"""
+    def endedWith(c: Connection, run: RunId, vacuumed: String, how: String = Ended): Int = update(
+      c,
+      s"UPDATE control.ingestion_run SET $how, vacuumed = ?::jsonb WHERE run_id = ?",
+      vacuumed,
+      run.uuid
+    )
+    val failed = "status = 'FAILED', finished_at = now(), error_class = 'transient'"
+    as(Engine) { c =>
+      snapshot(c)
+      // Written by the run while it runs, before it deletes anything, so that the commits of
+      // one that then dies are looked for from there.
+      val run = runOn(c, source, sequence, RunKind.Vacuum)()
+      def lookedFrom(version: Int): Int = update(
+        c,
+        s"UPDATE control.ingestion_run SET vacuum_from_version = $version WHERE run_id = ?",
+        run.uuid
+      )
+      lookedFrom(7) shouldBe 1
+      // Once, whoever asks: told the same again, it keeps it, and it takes no other.
+      lookedFrom(7) shouldBe 1
+      val moved = intercept[SQLException](lookedFrom(9))
+      moved.getSQLState shouldBe CheckViolation
+      moved.getMessage should include("looked at its table from version 7, which is written once")
+      // A table has a version from its first commit, which is 0.
+      runOn(c, source, sequence, RunKind.Vacuum)("vacuum_from_version" -> "0")
+
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "a regular run that looks at a table to vacuum it",
+          RunKind.Regular,
+          Seq("vacuum_from_version" -> "7"),
+          "looked_at_its_table_as_a_vacuum_that_ran"
+        ),
+        (
+          "a compaction that looks at its table to vacuum it",
+          RunKind.Compact,
+          Seq("vacuum_from_version" -> "7"),
+          "looked_at_its_table_as_a_vacuum_that_ran"
+        ),
+        (
+          "a vacuum that looks at its table to compact it",
+          RunKind.Vacuum,
+          Seq("compaction_from_version" -> "7"),
+          "looked_at_its_table_as_a_compaction_that_ran"
+        ),
+        (
+          "a vacuum that was skipped, and looked at its table",
+          RunKind.Vacuum,
+          Seq(
+            "status" -> text(RunStatus.SkippedLocked),
+            "lease_epoch" -> "NULL",
+            "finished_at" -> "now()",
+            "vacuum_from_version" -> "7"
+          ),
+          "looked_at_its_table_as_a_vacuum_that_ran"
+        ),
+        (
+          "a version below the first",
+          RunKind.Vacuum,
+          Seq("vacuum_from_version" -> "-1"),
+          "ingestion_run_vacuum_from_version_check"
+        )
+      )
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, sequence, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+
+      // The commit of its start is after the version that it looked from: the next, at the
+      // least.
+      endedWith(c, run, commitsAt(8)) shouldBe 1
+      Seq("at that version" -> 7, "before it" -> 6).foreach { case (what, version) =>
+        withClue(s"a start $what: ") {
+          val looked = runOn(c, source, sequence, RunKind.Vacuum)("vacuum_from_version" -> "7")
+          violated(endedWith(c, looked, commitsAt(version))) shouldBe
+            "commits_of_a_vacuum_after_what_it_looked_from"
+        }
+      }
+      // And a run that says its commits looked at its table.
+      withClue("commits of a run that did not look at its table: ") {
+        val blind = runOn(c, source, sequence, RunKind.Vacuum)()
+        violated(endedWith(c, blind, commitsAt(8))) shouldBe
+          "commits_of_a_vacuum_after_what_it_looked_from"
+      }
+
+      // A vacuum makes its two commits whether it has anything to delete or not: one that
+      // looked at its table and ended well says the commit of its end, and that it completed.
+      val unsaid = Seq(
+        "nothing of what it did" -> null,
+        "by what it went, and no commit" -> s"{$WentBy}",
+        "the commit of its start alone" -> s"{$WentBy, $VacuumStart}",
+        "an end that did not complete" ->
+          s"{$WentBy, $VacuumStart, ${VacuumEnd.replace("true", "false")}}"
+      )
+      unsaid.foreach { case (what, document) =>
+        withClue(s"one that ended well and says $what: ") {
+          val looked = runOn(c, source, sequence, RunKind.Vacuum)("vacuum_from_version" -> "7")
+          violated(endedWith(c, looked, document)) shouldBe "vacuum_that_ended_well_says_its_end"
+          // One that failed may say any of them.
+          endedWith(c, looked, document, failed) shouldBe 1
+        }
+      }
+    }
+  }
+
+  test("a vacuum that deleted nothing for a run in flight says which run, and no commit") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    val failed = "status = 'FAILED', finished_at = now(), error_class = 'transient'"
+    as(Engine) { c =>
+      snapshot(c)
+      val inFlight = runOn(c, source, sequence, RunKind.Regular)()
+      def kept(
+          how: String,
+          vacuumed: String,
+          forRun: Option[RunId] = Some(inFlight),
+          kind: RunKind = RunKind.Vacuum,
+          columns: Seq[(String, String)] = Nil
+      ): Int = {
+        val run = runOn(c, source, sequence, kind)(columns: _*)
+        update(
+          c,
+          s"UPDATE control.ingestion_run SET $how, vacuumed = ?::jsonb, kept_for_run = ? " +
+            "WHERE run_id = ?",
+          vacuumed,
+          forRun.getOrElse(run).uuid,
+          run.uuid
+        )
+      }
+      // ADR-0034: written with its end, by one that failed having made no commit.
+      kept(failed, s"{$WentBy}") shouldBe 1
+
+      val rule = "kept_for_a_run_by_a_vacuum_that_deleted_nothing"
+      withClue("one that ended well: ")(violated(kept(Ended, s"{$WentBy}")) shouldBe rule)
+      withClue("one that says the commit of its start: ") {
+        violated(
+          kept(failed, s"{$WentBy, $VacuumStart}", columns = Seq("vacuum_from_version" -> "7"))
+        ) shouldBe rule
+      }
+      withClue("one that had looked at its table to vacuum it: ") {
+        violated(kept(failed, s"{$WentBy}", columns = Seq("vacuum_from_version" -> "7"))) shouldBe
+          rule
+      }
+      withClue("one that does not say by what horizon: ") {
+        violated(kept(failed, null)) shouldBe rule
+      }
+      withClue("for itself: ")(violated(kept(failed, s"{$WentBy}", forRun = None)) shouldBe rule)
+      withClue("a compaction: ") {
+        violated(kept(failed, null, kind = RunKind.Compact)) shouldBe rule
+      }
+      withClue("for a run that is none: ") {
+        sqlState(kept(failed, s"{$WentBy}", forRun = Some(RunId.generate()))) shouldBe
+          ForeignKeyViolation
+      }
+    }
+  }
+
+  test(
+    "what a vacuum that ended with no end said had done is written once, by the one that " +
+      "looked for it, and its own row stays as it ended"
+  ) {
+    val source = newSource()
+    val sequence = s"$source/silver"
+    val silver = "layer" -> text(Layer.Silver)
+    // What the commits of a run say, with no horizon, which no commit says.
+    val started = s"""{"retention_ms": 604800000, $VacuumStart}"""
+    val both = s"""{"retention_ms": 604800000, $VacuumStart, $VacuumEnd}"""
+    // Each died having looked at its table at version 7: a look that is whole starts at 8.
+    val ofItsTable = "compaction:file:/srv/lake/silver/sales/orders"
+    def found(
+        c: Connection,
+        dead: RunId,
+        by: RunId,
+        vacuumed: String,
+        from: Long = 8,
+        table: String = ofItsTable
+    ): Int =
+      update(
+        c,
+        "INSERT INTO control.vacuum_found (run_id, found_by_run, vacuumed, " +
+          "looked_from_version, vacuum_lease_key) VALUES (?, ?, ?::jsonb, ?, ?)",
+        dead.uuid,
+        by.uuid,
+        vacuumed,
+        Long.box(from),
+        table
+      )
+    as(Engine) { c =>
+      snapshot(c)
+      def ended(status: String, columns: (String, String)*): RunId = {
+        val run = runOn(c, source, sequence, RunKind.Vacuum)((silver +: columns): _*)
+        val failure = if (status == "FAILED") ", error_class = 'transient'" else ""
+        if (status != "RUNNING")
+          update(
+            c,
+            s"UPDATE control.ingestion_run SET status = '$status', finished_at = now()$failure " +
+              "WHERE run_id = ?",
+            run.uuid
+          ) shouldBe 1
+        run
+      }
+      val looked = "vacuum_from_version" -> "7"
+      // Vacuums of a table that died having looked at it, and the one that came after.
+      def died(): RunId = ended("ABANDONED", looked)
+      val (between, after, before, another) = (died(), died(), died(), died())
+      val next = runOn(c, source, sequence, RunKind.Vacuum)(silver)
+
+      // What the log of its table says of each, in a row of its own: the commit of its start,
+      // of one that died between the two; both, of one that died after them; or that it made
+      // none.
+      found(c, between, next, started) shouldBe 1
+      found(c, after, next, both) shouldBe 1
+      found(c, before, next, null) shouldBe 1
+      query(
+        c,
+        "SELECT found_by_run::text, found_at <= now(), vacuumed #>> '{start,files_to_delete}', " +
+          "coalesce(vacuumed #>> '{end,files_deleted}', 'none') FROM control.vacuum_found " +
+          "WHERE run_id = ?",
+        between.uuid
+      ) shouldBe Seq(Seq(next.toString, "t", "40", "none"))
+      query(
+        c,
+        "SELECT vacuumed #>> '{end,files_deleted}' FROM control.vacuum_found WHERE run_id = ?",
+        after.uuid
+      ) shouldBe Seq(Seq("40"))
+      query(
+        c,
+        "SELECT coalesce(vacuumed::text, 'none') FROM control.vacuum_found WHERE run_id = ?",
+        before.uuid
+      ) shouldBe Seq(Seq("none"))
+
+      // Once: a vacuum that died has one row, whoever looks again.
+      sqlState(found(c, between, next, both)) shouldBe UniqueViolation
+      sqlState(found(c, before, next, started)) shouldBe UniqueViolation
+      // What it says is the commit of a start, whole, and no horizon; and it is said by another
+      // run, which is one.
+      val notFound = Seq(
+        "by what it went, and no commit" -> """{"retention_ms": 604800000}""",
+        "a start and nothing else" -> s"{$VacuumStart}",
+        "a horizon, which no commit says" -> s"{$WentBy, $VacuumStart}",
+        "a start with a count missing" -> started.replace(""", "bytes_to_delete": 4096""", ""),
+        "a list" -> "[12]"
+      )
+      notFound.foreach { case (what, document) =>
+        withClue(s"$what: ") {
+          violated(found(c, another, next, document)) shouldBe "vacuum_found_vacuumed_check"
+        }
+      }
+      withClue("said by itself: ") {
+        violated(found(c, another, another, started)) shouldBe "vacuum_found_check"
+      }
+      // With the first version of the log that was read, which a commit that was found is not
+      // before.
+      withClue("found before what was read: ") {
+        violated(found(c, another, next, started, from = 13)) shouldBe
+          "vacuum_found_in_what_was_read"
+      }
+      withClue("read from before the first version: ") {
+        violated(found(c, another, next, started, from = -1)) shouldBe
+          "vacuum_found_looked_from_version_check"
+      }
+      withClue("read from no version: ") {
+        sqlState(
+          update(
+            c,
+            "INSERT INTO control.vacuum_found (run_id, found_by_run) VALUES (?, ?)",
+            another.uuid,
+            next.uuid
+          )
+        ) shouldBe NotNullViolation
+      }
+      withClue("said by a run that is none: ") {
+        sqlState(found(c, another, RunId.generate(), started)) shouldBe ForeignKeyViolation
+      }
+      val noSuch = "is no vacuum that ended with no end said, having looked at its table"
+      withClue("of a run that is none: ") {
+        val refused = intercept[SQLException](found(c, RunId.generate(), next, started))
+        refused.getSQLState shouldBe CheckViolation
+        refused.getMessage should include(noSuch)
+      }
+
+      // Of a vacuum of the table, by a vacuum of the same table, as the table itself holds
+      // them; and of one that ended with no end said, having looked.
+      val elsewhere = "compaction:file:/srv/lake/silver/sales/returns"
+      val there =
+        Seq("vacuum_table" -> "'silver/sales/returns'", "vacuum_lease_key" -> s"'$elsewhere'")
+      val ofAnother = ended("ABANDONED", (looked +: there): _*)
+      val byAnother = ended("RUNNING", there: _*)
+      withClue("of a vacuum of another table: ") {
+        violated(found(c, ofAnother, next, started)) shouldBe "found_of_a_vacuum_of_the_table"
+      }
+      withClue("by a vacuum of another table: ") {
+        violated(found(c, another, byAnother, started)) shouldBe "found_by_a_vacuum_of_the_table"
+        violated(found(c, ofAnother, next, started, table = elsewhere)) shouldBe
+          "found_by_a_vacuum_of_the_table"
+      }
+      // A compaction of the table runs under the same lease, and is no vacuum of it: neither
+      // is what is found of one written here, nor does one write it.
+      def compaction(status: String): RunId = {
+        val run = runOn(c, source, sequence, RunKind.Compact)(
+          silver,
+          "compaction_from_version" -> "7"
+        )
+        if (status != "RUNNING")
+          update(
+            c,
+            s"UPDATE control.ingestion_run SET status = '$status', finished_at = now() " +
+              "WHERE run_id = ?",
+            run.uuid
+          ) shouldBe 1
+        run
+      }
+      withClue("by a compaction of the table: ") {
+        violated(found(c, another, compaction("RUNNING"), started)) shouldBe
+          "found_by_a_vacuum_of_the_table"
+      }
+      val wentWell = runOn(c, source, sequence, RunKind.Vacuum)(silver, looked)
+      update(
+        c,
+        s"UPDATE control.ingestion_run SET $Ended, vacuumed = ?::jsonb WHERE run_id = ?",
+        s"{$WentBy, $VacuumStart, $VacuumEnd}",
+        wentWell.uuid
+      ) shouldBe 1
+      val saidItsEnd = runOn(c, source, sequence, RunKind.Vacuum)(silver, looked)
+      update(
+        c,
+        "UPDATE control.ingestion_run SET status = 'FAILED', finished_at = now(), " +
+          "error_class = 'transient', vacuumed = ?::jsonb WHERE run_id = ?",
+        s"{$WentBy, $VacuumStart, ${VacuumEnd.replace("true", "false")}}",
+        saidItsEnd.uuid
+      ) shouldBe 1
+      val notUnsaid = Seq(
+        "a compaction of the table that died" -> compaction("ABANDONED"),
+        "one that runs" -> ended("RUNNING", looked),
+        "one that ended well" -> wentWell,
+        "one that failed, and says the commit of its end" -> saidItsEnd,
+        "one that was abandoned before it looked at its table" -> ended("ABANDONED"),
+        "one that failed before it looked at its table" -> ended("FAILED")
+      )
+      notUnsaid.foreach { case (what, run) =>
+        withClue(s"of $what: ") {
+          val refused = intercept[SQLException](found(c, run, next, started))
+          refused.getSQLState shouldBe CheckViolation
+          refused.getMessage should include(noSuch)
+        }
+      }
+      // And of one that failed, having looked, as of one that was abandoned.
+      found(c, ended("FAILED", looked), next, null) shouldBe 1
+
+      // The row of the run that died says nothing of it, and stays as it ended (V1): it is
+      // why what was found has a row of its own.
+      val refused = intercept[SQLException](
+        update(
+          c,
+          "UPDATE control.ingestion_run SET vacuumed = ?::jsonb WHERE run_id = ?",
+          s"{$WentBy, $VacuumStart}",
+          between.uuid
         )
       )
       refused.getSQLState shouldBe CheckViolation

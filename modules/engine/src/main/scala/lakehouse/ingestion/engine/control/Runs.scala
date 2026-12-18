@@ -1,7 +1,7 @@
 package lakehouse.ingestion.engine.control
 
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
-import java.time.OffsetDateTime
+import java.time.{Instant, OffsetDateTime}
 import java.util.UUID
 
 import scala.util.Using
@@ -44,14 +44,15 @@ object Runs {
       |bytes_read, retries, write_conflicts, commit_contention, error_class, error_message,
       |requested_by, reason, rows_superseded, rows_not_applied, rows_late,
       |rejected_by_type, nothing_planned, compaction_table, compaction_lease_key, compacted,
-      |compaction_from_version, skipped_for_run""".stripMargin
+      |compaction_from_version, skipped_for_run, vacuum_table, vacuum_lease_key, vacuumed,
+      |vacuum_from_version, kept_for_run""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
       |  (run_id, source_id, layer, run_kind, txn_app_id, status, instance_id, app_version,
       |   config_hash, lease_epoch, finished_at, requested_by, reason, compaction_table,
-      |   compaction_lease_key, skipped_for_run)
-      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?)""".stripMargin
+      |   compaction_lease_key, skipped_for_run, vacuum_table, vacuum_lease_key)
+      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
 
   /**
    * Opens a run that took its lease: `RUNNING`, under the epoch it was given.
@@ -101,6 +102,9 @@ object Runs {
       statement.setString(14, start.compacts.map(_.name.value).orNull)
       statement.setString(15, start.compacts.map(_.lease.value).orNull)
       statement.setObject(16, busyFor.map(_.uuid).orNull)
+      // And the table that a vacuum is of, with the lease that it runs under (ADR-0034).
+      statement.setString(17, start.vacuums.map(_.name.value).orNull)
+      statement.setString(18, start.vacuums.map(_.lease.value).orNull)
       statement.executeUpdate(): Unit
     }
 
@@ -120,13 +124,14 @@ object Runs {
           |       retries = ?, write_conflicts = ?, commit_contention = ?,
           |       error_class = ?, error_message = ?, rows_superseded = ?,
           |       rows_not_applied = ?, rows_late = ?,
-          |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb, compacted = ?::jsonb
+          |       rejected_by_type = ?::jsonb, nothing_planned = ?::jsonb, compacted = ?::jsonb,
+          |       vacuumed = ?::jsonb, kept_for_run = ?
           | WHERE run_id = ? AND status = 'RUNNING'""".stripMargin
       )
     ) { statement =>
       val (failure, nothingPlanned) = end match {
-        case RunEnd.Failed(failure, message, _, _) => (Some(RunFailure(failure, message)), None)
-        case RunEnd.Succeeded(_, nothing, _) => (None, nothing)
+        case failed: RunEnd.Failed => (Some(RunFailure(failed.failure, failed.message)), None)
+        case succeeded: RunEnd.Succeeded => (None, succeeded.nothingPlanned)
       }
       statement.setString(1, end.status.name)
       setLong(statement, 2, end.counts.rowsRead)
@@ -144,7 +149,9 @@ object Runs {
       statement.setString(14, end.counts.rejectedByType.map(byType(_).noSpaces).orNull)
       statement.setString(15, nothingPlanned.map(Json.fromJsonObject(_).noSpaces).orNull)
       statement.setString(16, end.compaction.map(compacted(_).noSpaces).orNull)
-      statement.setObject(17, run.uuid)
+      statement.setString(17, end.vacuum.map(vacuumed(_).noSpaces).orNull)
+      statement.setObject(18, end.keptFor.map(_.uuid).orNull)
+      statement.setObject(19, run.uuid)
       statement.executeUpdate() == 1
     }
 
@@ -214,6 +221,32 @@ object Runs {
       }
     }
 
+  /**
+   * Records the version that the table of a vacuum had when the run looked at it to vacuum it,
+   * once, while the run is running, as `lookedFrom` does that of a compaction: both commits of
+   * the run are after it, and it is where the commits of a run that ended with no end said are
+   * looked for from (`VacuumsFound`).
+   *
+   * @return the version that the run looks from: `version`, or the one that it had already; none
+   *   if the run is not a vacuum that is `RUNNING`, and nothing was changed
+   */
+  @throws[SQLException]
+  def vacuumsFrom(connection: Connection, run: RunId, version: Long): Option[Long] =
+    Using.resource(
+      connection.prepareStatement(
+        """UPDATE control.ingestion_run
+          |   SET vacuum_from_version = coalesce(vacuum_from_version, ?)
+          | WHERE run_id = ? AND run_kind = 'vacuum' AND status = 'RUNNING'
+          |RETURNING vacuum_from_version""".stripMargin
+      )
+    ) { statement =>
+      statement.setLong(1, version)
+      statement.setObject(2, run.uuid)
+      Using.resource(statement.executeQuery()) { rows =>
+        Option.when(rows.next())(rows.getLong("vacuum_from_version"))
+      }
+    }
+
   @throws[SQLException]
   def find(connection: Connection, run: RunId): Option[RunRecord] =
     Using.resource(
@@ -272,6 +305,9 @@ object Runs {
         // Both or neither: the table sees to it.
         compacts = optional("compaction_table", RelativePath.stored).map { table =>
           CompactedTable(table, known("compaction_lease_key", LeaseKey.parse))
+        },
+        vacuums = optional("vacuum_table", RelativePath.stored).map { table =>
+          VacuumedTable(table, known("vacuum_lease_key", LeaseKey.parse))
         }
       ),
       txnAppId = known("txn_app_id", TxnAppId.parse),
@@ -302,7 +338,10 @@ object Runs {
       ),
       compaction = optional("compacted", compactedOf),
       compactionFrom = long("compaction_from_version"),
-      skippedFor = run("skipped_for_run")
+      skippedFor = run("skipped_for_run"),
+      vacuum = optional("vacuumed", vacuumedOf),
+      vacuumFrom = long("vacuum_from_version"),
+      keptFor = run("kept_for_run")
     )
   }
 
@@ -367,6 +406,74 @@ object Runs {
             "that it held them, or a commit"
         )
       } yield compaction
+    }
+
+  /**
+   * What a vacuum did, as a document: by what it went, and each of its two commits where it
+   * made it.
+   */
+  private[control] def vacuumed(vacuum: Vacuum): Json =
+    Json.fromFields(
+      Seq("retention_ms" -> Json.fromLong(vacuum.retentionMillis)) ++
+        vacuum.horizon.map(horizon => "horizon_ms" -> Json.fromLong(horizon.toEpochMilli)) ++
+        vacuum.start.map { start =>
+          "start" -> Json.obj(
+            "version" -> Json.fromLong(start.version),
+            "files_to_delete" -> Json.fromLong(start.filesToDelete),
+            "bytes_to_delete" -> Json.fromLong(start.bytesToDelete)
+          )
+        } ++
+        vacuum.end.map { end =>
+          "end" -> Json.obj(
+            "version" -> Json.fromLong(end.version),
+            "files_deleted" -> Json.fromLong(end.filesDeleted),
+            "directories" -> Json.fromLong(end.directories),
+            "completed" -> Json.fromBoolean(end.completed)
+          )
+        }
+    )
+
+  private def vacuumedOf(text: String): Either[String, Vacuum] =
+    StoredJson.parse(text).flatMap { document =>
+      val fields = document.hcursor
+      def count(of: io.circe.ACursor, name: String): Either[String, Long] =
+        of.get[Long](name)
+          .left
+          .map(_ => s"says no $name that is a number")
+          .filterOrElse(_ >= 0, s"says a $name below zero")
+      def there[A](name: String)(read: io.circe.ACursor => Either[String, A]) = {
+        val field = fields.downField(name)
+        if (field.failed) Right(None) else read(field).map(Some(_))
+      }
+      for {
+        retention <- count(fields, "retention_ms")
+        horizon <-
+          if (fields.downField("horizon_ms").failed) Right(None)
+          else count(fields, "horizon_ms").map(millis => Some(Instant.ofEpochMilli(millis)))
+        start <- there("start") { commit =>
+          for {
+            version <- count(commit, "version")
+            files <- count(commit, "files_to_delete")
+            bytes <- count(commit, "bytes_to_delete")
+          } yield Vacuum.Start(version, files, bytes)
+        }
+        end <- there("end") { commit =>
+          for {
+            version <- count(commit, "version")
+            files <- count(commit, "files_deleted")
+            directories <- count(commit, "directories")
+            completed <- commit
+              .get[Boolean]("completed")
+              .left
+              .map(_ => "does not say whether its end completed")
+          } yield Vacuum.End(version, files, directories, completed)
+        }
+        vacuum <- Either.cond(
+          end.forall(ended => start.exists(_.version < ended.version)),
+          Vacuum(retention, horizon, start, end),
+          "says the commit of an end that is not after that of a start"
+        )
+      } yield vacuum
     }
 
   /** The records that a run set apart by type, as a document of one object: by name, each once. */

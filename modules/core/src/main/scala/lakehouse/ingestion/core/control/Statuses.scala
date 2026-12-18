@@ -55,8 +55,8 @@ object RunStatus {
  * planned batch up, resetting the state of a source, reading the files of a committed batch
  * again, and reading a range of its watermark on a sequence of its own, a backfill. And two are
  * neither, which whoever schedules the source runs: a reconciliation of the deletes of a source
- * (ADR-0028 §8), and a compaction of a table that the source writes (ADR-0031 §1). The names are
- * those of `run_kind` in the control plane.
+ * (ADR-0028 §8), and a compaction and a vacuum of a table that the source writes (ADR-0031 §1,
+ * ADR-0034). The names are those of `run_kind` in the control plane.
  *
  * A kind acts on the regular sequence of its source, on that of a backfill of it, or on either:
  * a batch is given up in the sequence that it is planned in, and the state of a source, or its
@@ -157,7 +157,25 @@ object RunKind {
         ofBackfills = false
       )
 
-  val All: Seq[RunKind] = Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact)
+  /**
+   * A vacuum (ADR-0034): it deletes the files that a table which its source writes in its layer
+   * has no longer, once they are older than the table keeps a file for, of the table of the
+   * source or of its quarantine. As a compaction, it is a run of the source and of the layer,
+   * beside those of their regular sequence; it plans no batch, commits none and moves no state;
+   * what it holds the lease of is its table (`RunStart.vacuums`); and it is no action of an
+   * operator.
+   */
+  case object Vacuum
+      extends RunKind(
+        "vacuum",
+        operators = false,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = false
+      )
+
+  val All: Seq[RunKind] =
+    Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact, Vacuum)
 
   /** The kinds that a batch may have: those of the runs that plan one. */
   val OfBatches: Seq[RunKind] = All.filter(_.plans)
