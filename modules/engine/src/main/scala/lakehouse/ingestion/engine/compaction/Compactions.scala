@@ -322,7 +322,14 @@ final class Compactions(
   ): Either[Outcome, LeasedRun] =
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
-        skipped => Outcome.Skipped(start.id, nameOf(start), skipped.holder, skipped.until)
+        skipped =>
+          Outcome.Skipped(
+            start.id,
+            nameOf(start),
+            skipped.holder,
+            skipped.until,
+            holderVacuums = skipped.vacuums.nonEmpty
+          )
       }
     catch {
       // Opened, with its answer lost, and its lease taken over before it was asked for again
@@ -1091,11 +1098,19 @@ object Compactions {
         extends Outcome
 
     /**
-     * Another compaction of the table holds its lease: nothing was done, and the run is
-     * recorded.
+     * Another compaction of the table holds its lease, or a vacuum of it (ADR-0034): nothing
+     * was done, and the run is recorded.
+     *
+     * @param holderVacuums whether the run that holds the lease is a vacuum, and not a
+     *   compaction
      */
-    final case class Skipped(run: RunId, table: RelativePath, holder: RunId, until: Instant)
-        extends Outcome
+    final case class Skipped(
+        run: RunId,
+        table: RelativePath,
+        holder: RunId,
+        until: Instant,
+        holderVacuums: Boolean = false
+    ) extends Outcome
 
     /** It compacted nothing, for the reason given, of the class that says what running again does. */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

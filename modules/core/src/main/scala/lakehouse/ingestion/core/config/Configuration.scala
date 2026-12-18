@@ -28,6 +28,18 @@ object Configuration {
         .map(_.id)
     }
 
+  /**
+   * The other sources among `sources` that name the table of Bronze of `source`, disabled ones
+   * among them: those whose runs append to it besides its own (ADR-0010). What keeps a vacuum
+   * of the table from deleting is a run in flight of any of them (ADR-0034).
+   */
+  def writingTheBronzeOf(source: Source, sources: Seq[Source]): Vector[SourceId] =
+    sources.toVector
+      .filter { other =>
+        other.id != source.id && other.targets.bronze.table == source.targets.bronze.table
+      }
+      .map(_.id)
+
   /** A file of configuration: its name, for the errors, and what is written in it. */
   final case class File(name: String, text: String)
 

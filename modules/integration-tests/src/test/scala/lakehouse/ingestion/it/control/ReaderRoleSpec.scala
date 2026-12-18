@@ -53,7 +53,8 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
       "paused_sources",
       "runs",
       "runs_in_flight",
-      "table_versions"
+      "table_versions",
+      "vacuums"
     )
     as(Reader) { c =>
       views.foreach { view =>
