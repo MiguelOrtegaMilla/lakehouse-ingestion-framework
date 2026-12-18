@@ -223,7 +223,8 @@ jobs:
       # seconds in the build of b81e84c1, the least of the ten, where the first took 1,185: it
       # takes some four minutes on the machine that it was written on. That of its command, a
       # minute and a half there, goes to the fifth (873 seconds of job in that build), and that
-      # of its views, a minute, to the second (861).
+      # of its views, a minute, to the second (861). That of a vacuum beside the runs of its
+      # table, a minute and a quarter, goes to the sixth.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -291,6 +292,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.KeptCopiesSpec
         lakehouse.ingestion.it.ingestion.LostExecutorSpec
         lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
+        lakehouse.ingestion.it.vacuum.VacuumBesideRunsSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
