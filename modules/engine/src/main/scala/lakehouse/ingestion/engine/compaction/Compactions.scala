@@ -108,7 +108,10 @@ import org.slf4j.LoggerFactory
  *  - ''It has `compaction.lease_hold` to commit'', from the moment it holds them all, or what
  *    whoever asked for it gave that one compaction. Past that its jobs are stopped, again and
  *    again until its `OPTIMIZE` has failed on its thread, it commits nothing, and it ends as a
- *    conflict; a commit that was being made by then is made, and stands.
+ *    conflict; a commit that was being made by then is made, and stands. So, before it says
+ *    that it committed nothing, it looks in the log of the table for its commit: one that
+ *    failed with its commit made, as the answer to it was lost, has compacted, and says by how
+ *    much it went past its time.
  *  - ''It gives the leases up right after its commit'', or as soon as it gives the attempt up,
  *    before the run ends.
  *  - ''It is made once.'' Whatever it fails with ends the run with the class of that failure,
@@ -436,6 +439,15 @@ final class Compactions(
                 // Ended by the run itself, and not tried again as a conflict of any run is: it
                 // has had the attempts that a compaction has.
                 case Some(Unmade.Lost(why)) => fail(leased, FailureClass.Conflict, why, this)
+                // What failed it past its time may be the answer to its commit, made all the
+                // same: the log of the table says whether it was, before the run says not.
+                case Some(Unmade.OutOfTime(why, held)) =>
+                  tables.compactionBy(table, start.id, from) match {
+                    case committed @ Some(found) if found.commit.nonEmpty =>
+                      overran(held, found)
+                      done(committed)
+                    case _ => fail(leased, FailureClass.Conflict, why, this)
+                  }
                 case Some(Unmade.Asked(why)) => stoppedAsAsked(leased, why, this)
                 case None => done(tables.compactionBy(table, start.id, from))
               }
@@ -477,6 +489,27 @@ final class Compactions(
           )
         }
       }
+
+    /**
+     * Says that the compaction failed past the time that it has under the leases of its writers
+     * and found its commit all the same: it stands, and the compaction took longer than it was
+     * given, by as much as this says.
+     *
+     * @param held for how long it had held the leases when it failed
+     */
+    private def overran(held: FiniteDuration, found: Compaction): Unit = {
+      val past = (held - leaseHold).max(Duration.Zero)
+      log.warn(
+        s"the run ${start.id} failed under the leases of the sources that write $name once the " +
+          "time that it has under them had run out, and found its commit in the log of the " +
+          s"table, at ${table.uri}: the compaction was made" +
+          found.commit.fold("")(commit => s", at version ${commit.version}") +
+          s", and stands. It held the leases for ${held.toMillis} ms, ${past.toMillis} ms past " +
+          s"the time that it has, ${Durations.render(leaseHold)} (compaction.lease_hold, or " +
+          s"--lease-hold): a compaction of $name that takes as long is given more time with " +
+          "--lease-hold"
+      )
+    }
 
     /** Ends the run well, with what it did: as its commit says it, where it made one. */
     private def done(committed: Option[Compaction]): Outcome = {
@@ -698,12 +731,15 @@ final class Compactions(
      * is past, the jobs of the run are stopped, and stopped again until `compact` has ended,
      * since an `OPTIMIZE` starts a job for each part of what it puts together.
      *
-     * @return why nothing was compacted, for one that was stopped; nothing, for one that was
-     *   made, in time or with its commit under way as the time ran out
+     * @return why nothing was compacted, for one that was stopped and failed, with its commit
+     *   left to be looked for; nothing, for one that was made, in time or with its commit under
+     *   way as the time ran out
      */
     private def within(asked: WriterLeases)(compact: => Unit): Either[Unmade, Unit] = {
       val reason = s"the run ${start.id} did not commit its compaction of $name within " +
         s"${Durations.render(leaseHold)} of holding the leases of the sources that write it"
+      // The time that it has is counted from here, as the timer counts it.
+      val since = System.nanoTime()
       @volatile var toldAt = Option.empty[Long]
       val timer = Executors.newSingleThreadScheduledExecutor(Daemon)
       timer.scheduleWithFixedDelay(
@@ -726,12 +762,13 @@ final class Compactions(
         case NonFatal(stoppedWith)
             if toldAt.nonEmpty && leased.lost.isEmpty &&
               Failures.outOfTurn(stoppedWith).isEmpty =>
-          val took = (System.nanoTime() - toldAt.get).nanos
+          val failedAt = System.nanoTime()
+          val took = (failedAt - toldAt.get).nanos
           log.warn(
             s"$reason: its jobs were stopped, and it failed ${took.toMillis} ms after",
             stoppedWith
           )
-          Left(Unmade.Lost {
+          val why =
             s"the run ${start.id} did not compact $name, at ${table.uri}: what it compacts did " +
               "not fit in the time that a compaction has under the leases of the sources " +
               s"that write it (${asked.keys.mkString(", ")}): ${Durations.render(leaseHold)} " +
@@ -742,7 +779,7 @@ final class Compactions(
               "(targets.silver.partition_by) is compacted a partition at a time, and where " +
               "it is a partition that does not fit, the command takes a longer time for that " +
               "compaction (--lease-hold)"
-          })
+          Left(Unmade.OutOfTime(why, held = (failedAt - since).nanos))
       } finally {
         timer.shutdown()
         // What a part of the compaction started after its jobs were last stopped.
@@ -1063,8 +1100,18 @@ object Compactions {
 
   private object Unmade {
 
-    /** It lost to its writers, or to the time that it has under their leases: a conflict. */
+    /** It lost to its writers: it did not come to hold their leases in time. A conflict. */
     final case class Lost(why: String) extends Unmade
+
+    /**
+     * It did not fit in the time that it has under their leases: its jobs were stopped, and it
+     * failed. A conflict, unless what failed it was the answer to its commit, which was made all
+     * the same, as the time ran out: the log of its table says which.
+     *
+     * @param held for how long it had held the leases when it failed, counted as the time that
+     *   it has is
+     */
+    final case class OutOfTime(why: String, held: FiniteDuration) extends Unmade
 
     /** Whoever started it asked it to stop while it waited for the leases. */
     final case class Asked(why: String) extends Unmade
