@@ -114,7 +114,7 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```text
 control: version 14, 14 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 5, 5 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A command reads its passwords from the environment of its shell**, by the references of its configuration (`env:INGEST_CONTROL_PASSWORD`), and never from a file of the configuration. `source scripts/dev-env.sh` exports them into the shell that it is sourced from, and into no other: a new terminal sources it again. Run as a command, it says so and exports nothing.
