@@ -743,6 +743,10 @@ final class MainSpec
     said(Outcome.Skipped(run, holder, Instant.EPOCH, compacts = Some(table))) shouldBe
       s"${skipped}a compaction of silver/sales/orders, the run $holder, holds the lease of " +
       s"the source$rest"
+    // And so is one that waits for it, with nobody holding it.
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true, Some(table))) shouldBe
+      s"${skipped}a compaction of silver/sales/orders, the run $holder, waits for the lease " +
+      s"of the source$rest"
     said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true)) shouldBe
       s"${skipped}a compaction, the run $holder, waits for the lease of the source$rest"
 

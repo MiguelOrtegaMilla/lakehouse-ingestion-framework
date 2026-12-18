@@ -94,8 +94,11 @@ object Leases {
      * changed.
      *
      * @param instance the instance of the run that waits
+     * @param compacts the table that the run that waits compacts, by the name that its source
+     *   gives it: that of a compaction, which is what marks a lease
      */
-    final case class Awaited(by: Mark, instance: InstanceId) extends Acquisition
+    final case class Awaited(by: Mark, instance: InstanceId, compacts: Option[RelativePath])
+        extends Acquisition
   }
 
   /**
@@ -156,7 +159,12 @@ object Leases {
 
     (found.holder, found.awaited) match {
       case (Some(other), _) if !free => Acquisition.Busy(other, compactedBy(connection, other.run))
-      case (_, Some(mark)) if awaited => Acquisition.Awaited(mark, instanceOf(connection, mark.run))
+      case (_, Some(mark)) if awaited =>
+        Acquisition.Awaited(
+          mark,
+          instanceOf(connection, mark.run),
+          compactedBy(connection, mark.run)
+        )
       case (previous, _) =>
         Using.resource(
           connection.prepareStatement(
@@ -462,8 +470,8 @@ object Leases {
       |                 AND r.run_kind = 'compact'))""".stripMargin
 
   /**
-   * The table that a run that holds a lease compacts, if it is a compaction: a run that
-   * exists, as the table sees to, and that says its table from its start to its end.
+   * The table that a run that holds a lease, or waits for it, compacts, if it is a compaction:
+   * a run that exists, as the table sees to, and that says its table from its start to its end.
    */
   private def compactedBy(connection: Connection, run: RunId): Option[RelativePath] =
     Using.resource(
@@ -473,7 +481,8 @@ object Leases {
     ) { statement =>
       statement.setObject(1, run.uuid)
       Using.resource(statement.executeQuery()) { row =>
-        if (!row.next()) throw new IllegalStateException(s"the run $run, which holds, has no row")
+        if (!row.next())
+          throw new IllegalStateException(s"the run $run, which a lease is kept for, has no row")
         Option(row.getString("compaction_table")).map { table =>
           RelativePath
             .stored(table)

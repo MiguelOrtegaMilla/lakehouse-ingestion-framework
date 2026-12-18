@@ -318,7 +318,8 @@ final class CompactCommandSpec
     ok(ran("run", of))
     awaited(Some(compaction)) shouldBe 1
 
-    val waits = s"a compaction, the run $compaction, waits for the lease of"
+    val waits = s"a compaction of silver/${of.id.value.replace('.', '/')}, the run " +
+      s"$compaction, waits for the lease of"
     // The run of the source into Silver, which has a batch of Bronze to read, and the
     // reconciliation of its deletes: both are skipped, as under a lease that is held.
     Seq(ran("run", of, "--layer", "silver"), ran("reconcile-deletes", of)).foreach { skipped =>
