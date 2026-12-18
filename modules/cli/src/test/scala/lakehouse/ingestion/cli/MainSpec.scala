@@ -725,6 +725,35 @@ final class MainSpec
     out.toString(UTF_8) should include("made 2 runs and committed 0 batches")
   }
 
+  test("run: a run that was skipped says who has the lease: a run, or a compaction and its table") {
+    val orders = SourceId.parse("sales.orders").value
+    val (run, holder) = (RunId.generate(), RunId.generate())
+    val table = RelativePath.parse("silver/sales/orders").value
+    def said(skipped: Outcome.Skipped): String = RunCommand.report(orders, skipped) match {
+      case (RunCommand.Stream.Out, line) => line
+      case other => fail(s"a run that was skipped is said as an error: $other")
+    }
+    val skipped = s"The run $run of sales.orders was skipped: "
+    val rest = s", until ${Instant.EPOCH} at the latest. Nothing was read or written."
+
+    said(Outcome.Skipped(run, holder, Instant.EPOCH)) shouldBe
+      s"${skipped}the run $holder holds the lease of the source$rest"
+    // A compaction that holds the lease, for its last attempt (ADR-0033 §1), is no run of the
+    // source: the line says what it is, and of which table.
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, compacts = Some(table))) shouldBe
+      s"${skipped}a compaction of silver/sales/orders, the run $holder, holds the lease of " +
+      s"the source$rest"
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true)) shouldBe
+      s"${skipped}a compaction, the run $holder, waits for the lease of the source$rest"
+
+    // As an action of an operator says it, of the lease that it asked for.
+    RunCommand.busy("the source in Silver", holder, awaited = false, Some(table)) shouldBe
+      s"a compaction of silver/sales/orders, the run $holder, holds the lease of the source " +
+      "in Silver"
+    RunCommand.busy("the backfill history", holder, awaited = false) shouldBe
+      s"the run $holder holds the lease of the backfill history"
+  }
+
   test("run: each way a run ends has its code") {
     val run = RunId.generate()
     val batch =
