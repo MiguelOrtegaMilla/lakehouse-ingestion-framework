@@ -3,6 +3,7 @@ package lakehouse.ingestion.engine.delta
 import java.time.Instant
 
 import scala.annotation.tailrec
+import scala.concurrent.duration._
 
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{
@@ -11,7 +12,8 @@ import lakehouse.ingestion.core.control.{
   RunId,
   TableChange,
   TableTransactions,
-  TxnAppId
+  TxnAppId,
+  Vacuum
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
@@ -226,7 +228,7 @@ final class DeltaTableTransactions(
    *   four: Delta counts them all (`DeltaOptimizeContractSpec`)
    */
   def compactionBy(table: TableLocation, run: RunId, after: Long): Option[Compaction] =
-    lookedFor(table, run, after).compaction
+    lookedFor(table, run, after).found
 
   /**
    * `compactionBy`, with how far back the log was read for it: by whoever looks for the commit
@@ -235,7 +237,7 @@ final class DeltaTableTransactions(
    * what is found among those that are is found, and where none is, whether the run made one
    * among those that are gone is not known (`Looked.whole`).
    */
-  def lookedFor(table: TableLocation, run: RunId, after: Long): Looked = {
+  def lookedFor(table: TableLocation, run: RunId, after: Long): Looked[Compaction] = {
     val log = DeltaLog.forTable(spark, new Path(table.uri))
     val last = log.update().version
     if (last <= after) Looked(None, from = after + 1, after)
@@ -270,6 +272,96 @@ final class DeltaTableTransactions(
                 bytesAdded = count(BytesAdded)
               )
             )
+          )
+        }
+      Looked(found, from, after)
+    }
+  }
+
+  /**
+   * For how long a table keeps a file that it has no longer, as it says now
+   * (`delta.deletedFileRetentionDuration`), or the week that Delta keeps it for where the table
+   * says nothing, with the version of the snapshot that says it; none, if there is no table
+   * there. It is what a `VACUUM` of the table goes by, whatever it is asked
+   * (`DeltaVacuumContractSpec`).
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def keptFor(table: TableLocation): Option[Kept] =
+    current(table).map { case (_, snapshot) =>
+      Kept(snapshot.version, DeltaLog.tombstoneRetentionMillis(snapshot.metadata).millis)
+    }
+
+  /**
+   * What a vacuum of `run` did in `table` after version `after`, as its commits say it: the
+   * commit of its start, which a `VACUUM` makes before it deletes anything, with what the table
+   * kept its files for and what it was to delete; and that of its end, with what it deleted,
+   * where it made it. None, if the run made no commit: its `VACUUM` did not come to start.
+   *
+   * They are found by what each commit says of itself (`CommitMetadata.vacuum`), among the
+   * commits that the run made under its own lease, which no other run makes; and it is all in
+   * the log, so that it is the same whoever asks: the run itself, or a vacuum that comes after
+   * one that ended halfway. A run that vacuumed, failed and vacuumed again made more than two:
+   * the last commit of a start is given, with the commit of an end that came after it. Those of
+   * the commits that the log no longer keeps are not known.
+   *
+   * @param after the version that the table had before the run vacuumed anything; -1, for the
+   *   log from its first commit
+   * @return what it did, with no horizon, which no commit says
+   * @throws IllegalStateException for a commit of a vacuum that does not say what Delta has
+   *   each say (`DeltaVacuumContractSpec`)
+   */
+  def vacuumBy(table: TableLocation, run: RunId, after: Long): Option[Vacuum] =
+    lookedForAVacuum(table, run, after).found
+
+  /**
+   * `vacuumBy`, with how far back the log was read for it, as `lookedFor` is of `compactionBy`:
+   * by whoever looks for the commits of a run that ended with no end said.
+   */
+  def lookedForAVacuum(table: TableLocation, run: RunId, after: Long): Looked[Vacuum] = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    val last = log.update().version
+    if (last <= after) Looked(None, from = after + 1, after)
+    else {
+      val commits = log.history.getHistory(after + 1, Some(last))
+      val from = commits.flatMap(_.version.map(_.toLong)).minOption.getOrElse(last + 1)
+      val ofTheRun = commits
+        .filter(_.userMetadata.exists(CommitMetadata.ofTheVacuum(_, run)))
+        .flatMap(commit => commit.version.map(_.toLong -> commit))
+        .sortBy(_._1)
+      val found =
+        ofTheRun.filter(_._2.operation == VacuumStart).lastOption.map { case (startedAt, started) =>
+          def said(of: String, version: Long, what: String, in: Map[String, String]): Long =
+            in.get(what).flatMap(_.toLongOption).getOrElse {
+              throw new IllegalStateException(
+                s"the commit $version of the $of of the vacuum of the run $run in " +
+                  s"${table.uri} does not say $what"
+              )
+            }
+          val toDelete = started.operationMetrics.getOrElse(Map.empty)
+          val ended = ofTheRun.collectFirst {
+            case (endedAt, end) if endedAt > startedAt && end.operation == VacuumEnd =>
+              val counted = end.operationMetrics.getOrElse(Map.empty)
+              // As Delta writes the value of a parameter: a text of JSON.
+              val completed =
+                end.operationParameters.get(Status).map(_.replace("\"", "")).contains(Completed)
+              // One that says that it failed counts what it had counted by then, if anything.
+              def count(what: String): Long =
+                if (completed) said("end", endedAt, what, counted)
+                else counted.get(what).flatMap(_.toLongOption).getOrElse(0L)
+              Vacuum.End(endedAt, count(FilesDeleted), count(DirectoriesVacuumed), completed)
+          }
+          Vacuum(
+            said("start", startedAt, RetentionOfTheTable, started.operationParameters),
+            horizon = None,
+            Some(
+              Vacuum.Start(
+                startedAt,
+                said("start", startedAt, FilesToDelete, toDelete),
+                said("start", startedAt, BytesToDelete, toDelete)
+              )
+            ),
+            ended
           )
         }
       Looked(found, from, after)
@@ -469,15 +561,15 @@ object DeltaTableTransactions {
   }
 
   /**
-   * What a look in the log of a table found of the commit of a compaction
-   * (`DeltaTableTransactions.lookedFor`).
+   * What a look in the log of a table found of the commit of a compaction, or of those of a
+   * vacuum (`DeltaTableTransactions.lookedFor`, `lookedForAVacuum`).
    *
-   * @param compaction what its commit says; none, if the commits that were read have none of it
+   * @param found what its commits say; none, if the commits that were read have none of it
    * @param from the first version whose commit was read: the one after `after`, where the log
    *   keeps it, and a later one where it has let commits go
-   * @param after the version that the commit was looked for after
+   * @param after the version that the commits were looked for after
    */
-  final case class Looked(compaction: Option[Compaction], from: Long, after: Long) {
+  final case class Looked[+A](found: Option[A], from: Long, after: Long) {
 
     /**
      * Whether every commit after `after` was read: no commit found then says that the run made
@@ -505,6 +597,30 @@ object DeltaTableTransactions {
   val BytesRemoved = "numRemovedBytes"
   val FilesAdded = "numAddedFiles"
   val BytesAdded = "numAddedBytes"
+
+  /**
+   * For how long a table keeps a file that it has no longer, as it said at a version.
+   *
+   * @param version the version of the snapshot that says it
+   */
+  final case class Kept(version: Long, retention: FiniteDuration)
+
+  /**
+   * The two commits of a `VACUUM`, by the operation that each says, and what each says of it
+   * (`DeltaVacuumContractSpec`): the first, for how long the table keeps its files, in a
+   * parameter, and the files and the bytes that it is to delete; the second, whether the
+   * `VACUUM` completed, in a parameter, the files that it deleted and the directories that it
+   * went through.
+   */
+  private val VacuumStart = "VACUUM START"
+  private val VacuumEnd = "VACUUM END"
+  private val RetentionOfTheTable = "defaultRetentionMillis"
+  private val FilesToDelete = "numFilesToDelete"
+  private val BytesToDelete = "sizeOfDataToDelete"
+  private val Status = "status"
+  private val Completed = "COMPLETED"
+  private val FilesDeleted = "numDeletedFiles"
+  private val DirectoriesVacuumed = "numVacuumedDirectories"
 
   /** The metric of a write that counts the files it added to the table. */
   private val FilesWritten = "numFiles"

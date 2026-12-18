@@ -230,13 +230,27 @@ object RunCommand {
 
   /**
    * Why a lease is not a run's to take: a run holds it, or nobody does and a compaction waits
-   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1).
+   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1). A compaction
+   * that holds it, or waits for it, is said to be one, with its table: it is no run of the
+   * source, and whoever reads the line need not look the run up to learn why the source is
+   * paused.
    *
    * @param of what the lease is of, as a line says it
+   * @param compacts the table that `holder` compacts, where it is a compaction
    */
-  def busy(of: String, holder: RunId, awaited: Boolean): String =
-    if (awaited) s"a compaction, the run $holder, waits for the lease of $of"
-    else s"the run $holder holds the lease of $of"
+  def busy(
+      of: String,
+      holder: RunId,
+      awaited: Boolean,
+      compacts: Option[RelativePath] = None
+  ): String = {
+    // A run that waits for a lease is a compaction, whether or not its table is known.
+    val compaction = compacts.fold(if (awaited) "a compaction, " else "") { table =>
+      s"a compaction of $table, "
+    }
+    s"${compaction}the run $holder${if (compaction.isEmpty) "" else ","} " +
+      s"${if (awaited) "waits for" else "holds"} the lease of $of"
+  }
 
   /** The code of a run, by how it ended (discovery §14.1). */
   def exitOf(outcome: Outcome): Int = outcome match {
@@ -280,8 +294,8 @@ object RunCommand {
       case Outcome.RolledForward(_, batch, outputs, _) =>
         Stream.Out -> (s"$run committed the batch $batch, which a run before it had written " +
           s"and not committed: nothing was read${written(outputs)}.")
-      case Outcome.Skipped(_, holder, until, awaited) =>
-        Stream.Out -> (s"$run was skipped: ${busy("the source", holder, awaited)}, " +
+      case Outcome.Skipped(_, holder, until, awaited, compacts) =>
+        Stream.Out -> (s"$run was skipped: ${busy("the source", holder, awaited, compacts)}, " +
           s"until $until at the latest. Nothing was read or written.")
       case Outcome.GivenUp(_, batch, reason) =>
         Stream.Err -> (s"error: $run gave up the batch $batch: ${Text.printable(reason)}. The " +

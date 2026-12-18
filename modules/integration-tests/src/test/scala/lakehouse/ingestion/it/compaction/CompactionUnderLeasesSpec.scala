@@ -1,5 +1,6 @@
 package lakehouse.ingestion.it.compaction
 
+import java.io.IOException
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 import scala.concurrent.Await
@@ -17,6 +18,7 @@ import lakehouse.ingestion.engine.{CompactionPoint, FaultPoint, RunEnded}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, HeldTasks, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import org.apache.logging.log4j.Level
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -88,10 +90,12 @@ final class CompactionUnderLeasesSpec
       merged.outputs.find(_.table == ours.targets.silver.value.table).value.version.value + 1
     (commit.filesRemoved, commit.filesAdded) shouldBe ((2L, 1L))
     // The run of the source that asked while the compaction held its lease was skipped, as
-    // under the lease of any run, and nothing was read.
+    // under the lease of any run, and nothing was read. It is told that a compaction holds it,
+    // and of which table.
     others(1).get match {
-      case Outcome.Skipped(run, holder, _, awaited) =>
+      case Outcome.Skipped(run, holder, _, awaited, compacts) =>
         (holder, awaited) shouldBe ((done.run, false))
+        compacts shouldBe Some(ours.targets.silver.value.table)
         runOf(run).status shouldBe RunStatus.SkippedLocked
       case other => fail(s"the run of the source was not skipped: $other")
     }
@@ -176,7 +180,9 @@ final class CompactionUnderLeasesSpec
     compactionsIn(table) shouldBe empty
     // A run of that source is skipped meanwhile: its lease is held, by the compaction.
     toSilver(second, others = Seq(first.id)) match {
-      case Outcome.Skipped(_, holder, _, awaited) => (holder, awaited) shouldBe ((waiting, false))
+      case Outcome.Skipped(_, holder, _, awaited, compacts) =>
+        (holder, awaited) shouldBe ((waiting, false))
+        compacts shouldBe Some(second.targets.silver.value.table)
       case other => fail(s"the run of the source was not skipped: $other")
     }
 
@@ -894,6 +900,71 @@ final class CompactionUnderLeasesSpec
     filesOf(silver(ours), Some(ours)) shouldBe 1
     silverLease(ours).holder shouldBe None
   }
+
+  test(
+    "a compaction that fails once the time under the leases has run out, with its commit made, " +
+      "finds the commit in the log of its table, and has compacted"
+  ) {
+    val ours = twoFilesInSilver()
+    val table = silver(ours)
+    val hold = 10.seconds
+
+    // Its commit is made, and durable, and the answer to it is lost two seconds past the time
+    // that the compaction has, counted from the moment at which it held the leases, as the
+    // engine counts it: what failed the compaction past its time was its own commit.
+    val heldAt = new AtomicLong(0L)
+    val atItsCommit = new AtomicInteger
+    HookedLogStore.runAt(LogPoint.AfterPublish, 1)(inTheLogOf(table.uri)) { _ =>
+      atItsCommit.incrementAndGet()
+      val left = (hold + 2.seconds).toNanos - (System.nanoTime() - heldAt.get)
+      if (left > 0) Thread.sleep(left / 1000000L + 1)
+      throw new IOException("the answer to the commit of the compaction was lost")
+    }
+    val (outcome, logged) =
+      try
+        CapturedLogs.under(classOf[Compactions].getName, Level.WARN) {
+          compactionsOn(
+            attempts = 0,
+            hooks = compactingAt(CompactionPoint.WithTheLeasesOfItsWriters) { _ =>
+              heldAt.set(System.nanoTime())
+            }
+          ).compact(ours, versionOf(ours), Layer.Silver, leaseHold = Some(hold))
+        }
+      finally HookedLogStore.disarm()
+
+    // It looked in the log of its table before it said that nothing was committed, and found
+    // its commit there: it compacted, under the leases.
+    atItsCommit.get shouldBe 1
+    val done = compacted(outcome)
+    val commit = done.compaction.value.commit.value
+    done.compaction.value shouldBe Compaction(whole = false, underLeases = true, Some(commit))
+    (commit.filesRemoved, commit.filesAdded) shouldBe ((2L, 1L))
+    val record = runOf(done.run)
+    (record.status, record.compaction, record.failure) shouldBe
+      ((RunStatus.Succeeded, done.compaction, None))
+    compactionsIn(table).map(_._1) shouldBe Seq(commit.version)
+    filesOf(table, Some(ours)) shouldBe 1
+    amountsOf(ours) shouldBe Seq("1" -> "10", "2" -> "20", "3" -> "30")
+    // It gave up the leases of its writers, and that of its table.
+    silverLease(ours).holder shouldBe None
+    holderOf(table) shouldBe None
+
+    // And it says that it went past its time, by how much, and what it had.
+    val overran = logged
+      .filter(_.level == Level.WARN)
+      .map(_.message)
+      .filter(_.contains("found its commit in the log of the table"))
+      .loneElement
+    overran should include(s"the run ${done.run}")
+    overran should include(s"at version ${commit.version}")
+    overran should include(s"${Durations.render(hold)} (compaction.lease_hold, or --lease-hold)")
+    val (held, past) = overran match {
+      case Overran(held, past) => (held.toLong, past.toLong)
+      case other => fail(s"the warning does not say for how long the leases were held: $other")
+    }
+    past shouldBe held - hold.toMillis
+    past should be >= 1900L
+  }
 }
 
 object CompactionUnderLeasesSpec {
@@ -902,4 +973,7 @@ object CompactionUnderLeasesSpec {
   private val UnderLeases = "under-leases"
 
   private val TookToStop = """Its jobs were stopped, which took (\d+) ms""".r
+
+  /** What a compaction that went past its time under the leases says it held them for. */
+  private val Overran = """(?s).*It held the leases for (\d+) ms, (\d+) ms past .*""".r
 }

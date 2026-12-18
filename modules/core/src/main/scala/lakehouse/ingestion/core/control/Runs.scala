@@ -110,6 +110,23 @@ final case class CompactedTable(name: RelativePath, lease: LeaseKey) {
 }
 
 /**
+ * The table that a vacuum deletes the files of that it has no longer (ADR-0034): the table of
+ * its source in its layer, or the quarantine of the source there.
+ *
+ * @param name the table by the name that its source gives it, relative to the lake, as that of a
+ *   compaction is (`CompactedTable`)
+ * @param lease the lease that the vacuum runs under, which is that of the compaction of the
+ *   table (`LeaseKey.compaction`) and none of its own: one run of the two has a table at a time
+ */
+final case class VacuumedTable(name: RelativePath, lease: LeaseKey) {
+  require(
+    lease.ofACompaction,
+    s"a vacuum runs under the lease of the compaction of its table, and $lease is that of a " +
+      "sequence"
+  )
+}
+
+/**
  * What is known of a run when it starts, and never changes: who runs, what, with which
  * configuration (discovery §13.2). The control plane lets none of it be written twice.
  *
@@ -119,6 +136,7 @@ final case class CompactedTable(name: RelativePath, lease: LeaseKey) {
  * @param backfill the backfill whose sequence it acts on; none, for the regular sequence of its
  *   source. Which a run may act on is its kind's to say (`RunKind.ofRegular`, `ofBackfills`)
  * @param compacts the table that it compacts: for a compaction, and for no other run
+ * @param vacuums the table that it vacuums: for a vacuum, and for no other run
  */
 final case class RunStart(
     id: RunId,
@@ -130,7 +148,8 @@ final case class RunStart(
     configHash: String,
     request: Option[OperatorRequest] = None,
     backfill: Option[BackfillId] = None,
-    compacts: Option[CompactedTable] = None
+    compacts: Option[CompactedTable] = None,
+    vacuums: Option[VacuumedTable] = None
 ) {
   require(
     kind.operators == request.nonEmpty,
@@ -149,23 +168,37 @@ final case class RunStart(
     s"a run of the kind $kind says the table that it compacts exactly when it is a compaction"
   )
 
+  require(
+    (kind == RunKind.Vacuum) == vacuums.nonEmpty,
+    s"a run of the kind $kind says the table that it vacuums exactly when it is a vacuum"
+  )
+
   /**
    * The sequence that its batch belongs to: the regular one, or that of its backfill. A run
    * that plans no batch is of a sequence all the same: the one that it acts on, or, for a
-   * compaction, the regular one of its source and layer, beside whose runs it is seen.
+   * compaction and for a vacuum, the regular one of its source and layer, beside whose runs it
+   * is seen.
    */
   def txnAppId: TxnAppId =
     backfill.fold(TxnAppId.of(source, layer))(TxnAppId.backfill(source, layer, _))
 
   /**
-   * What it must hold the lease of: its sequence, by the same name. Or, for a compaction, the
-   * compaction of its table, so that one compaction of a table runs at a time, whichever of
-   * its sources asked for it (ADR-0031 §1).
+   * What it must hold the lease of: its sequence, by the same name. Or, for a compaction and
+   * for a vacuum, the compaction of its table, so that one of them runs on a table at a time,
+   * whichever of its sources asked for it (ADR-0031 §1, ADR-0034).
    */
   def leaseKey: LeaseKey =
-    compacts.fold(
-      backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _))
-    )(_.lease)
+    compacts
+      .map(_.lease)
+      .orElse(vacuums.map(_.lease))
+      .getOrElse(backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _)))
+
+  /**
+   * Whether the lease that it holds is of a table, and not of a sequence: a compaction, and a
+   * vacuum. Such a run plans no batch and commits none, and a batch of its sequence is of a run
+   * of its source.
+   */
+  def holdsATable: Boolean = compacts.nonEmpty || vacuums.nonEmpty
 }
 
 /**
@@ -219,6 +252,82 @@ object Compaction {
 }
 
 /**
+ * What a vacuum did (ADR-0034): by what it went, and what its two commits say. It is said by its
+ * run when it ends, and, of a vacuum that ended without saying the commit of its end, by the
+ * next vacuum of its table, which reads its commits in the log.
+ *
+ * @param retentionMillis for how long its table keeps a file that it has no longer, which is
+ *   what the vacuum went by
+ * @param horizon the moment from which its table kept its files when the vacuum looked for the
+ *   runs in flight that write it, by the clock of the control plane, which is the clock that
+ *   says when each of them started. Its run says it; none, of a vacuum whose commits another
+ *   found in the log, which do not say it
+ * @param start what the commit of its start says; none where it made none: it failed before, or
+ *   it deleted nothing for a run in flight
+ * @param end what the commit of its end says; none where it made none. With a start, the vacuum
+ *   died or failed between the two, and how many files it deleted is not known
+ */
+final case class Vacuum(
+    retentionMillis: Long,
+    horizon: Option[Instant],
+    start: Option[Vacuum.Start],
+    end: Option[Vacuum.End]
+) {
+  require(retentionMillis >= 0, s"a table keeps a file for no time below none: $this")
+  require(
+    horizon.forall(_.toEpochMilli >= 0),
+    s"the horizon of a vacuum is no moment before 1970: $this"
+  )
+  require(
+    end.forall(ended => start.exists(_.version < ended.version)),
+    s"the commit of the end of a vacuum comes after that of its start: $this"
+  )
+
+  /**
+   * The files that it was to delete and did not: of a vacuum that says both its commits, where
+   * the second says fewer deleted than the first was to delete. A vacuum that is denied the
+   * delete of a file completes all the same, and says it nowhere else.
+   */
+  def filesLeft: Option[Long] =
+    for {
+      started <- start
+      ended <- end
+      left = started.filesToDelete - ended.filesDeleted if left > 0
+    } yield left
+}
+
+object Vacuum {
+
+  /**
+   * The commit of the start of a vacuum, made before it deletes anything.
+   *
+   * @param version the version of the table that it made
+   * @param filesToDelete the files that the vacuum was to delete
+   */
+  final case class Start(version: Long, filesToDelete: Long, bytesToDelete: Long) {
+    require(
+      Seq(version, filesToDelete, bytesToDelete).forall(_ >= 0),
+      s"the commit of the start of a vacuum counts nothing below zero: $this"
+    )
+  }
+
+  /**
+   * The commit of the end of a vacuum.
+   *
+   * @param version the version of the table that it made
+   * @param filesDeleted the files that it deleted
+   * @param directories the directories of the table that it went through
+   * @param completed whether it says that the vacuum completed, and not that it failed
+   */
+  final case class End(version: Long, filesDeleted: Long, directories: Long, completed: Boolean) {
+    require(
+      Seq(version, filesDeleted, directories).forall(_ >= 0),
+      s"the commit of the end of a vacuum counts nothing below zero: $this"
+    )
+  }
+}
+
+/**
  * What a run counted. Each is there when something counted it: a count that is missing says
  * that nothing did, which is not zero.
  *
@@ -265,6 +374,12 @@ sealed trait RunEnd {
 
   /** What it compacted, and how: of a compaction that got as far as its table, and of no other. */
   def compaction: Option[Compaction]
+
+  /** What it vacuumed: of a vacuum that got as far as its table, and of no other. */
+  def vacuum: Option[Vacuum]
+
+  /** The run in flight that a vacuum deleted nothing for (ADR-0034): of one that failed so. */
+  def keptFor: Option[RunId]
 }
 
 object RunEnd {
@@ -276,18 +391,31 @@ object RunEnd {
   final case class Succeeded(
       counts: RunCounts = RunCounts.Nothing,
       nothingPlanned: Option[JsonObject] = None,
-      compaction: Option[Compaction] = None
+      compaction: Option[Compaction] = None,
+      vacuum: Option[Vacuum] = None
   ) extends RunEnd {
     override def status: RunStatus = RunStatus.Succeeded
+    override def keptFor: Option[RunId] = None
   }
 
-  /** @param message what went wrong, for a person. Never a secret */
+  /**
+   * @param message what went wrong, for a person. Never a secret
+   * @param keptFor the run in flight that a vacuum deleted nothing for, which then says by what
+   *   horizon it went, and no commit
+   */
   final case class Failed(
       failure: FailureClass,
       message: String,
       counts: RunCounts = RunCounts.Nothing,
-      compaction: Option[Compaction] = None
+      compaction: Option[Compaction] = None,
+      vacuum: Option[Vacuum] = None,
+      keptFor: Option[RunId] = None
   ) extends RunEnd {
+    require(
+      keptFor.forall(_ => vacuum.exists(_.start.isEmpty)),
+      s"a vacuum that deleted nothing for the run ${keptFor.fold("")(_.toString)} says by what " +
+        "horizon it went, and no commit"
+    )
     override def status: RunStatus = RunStatus.Failed
   }
 }
@@ -308,6 +436,11 @@ final case class RunFailure(failure: FailureClass, message: String)
  * @param skippedFor the run that a run was skipped for: the one that held the lease that it asked
  *   for, or the compaction that waited for it. None, for a run that was not skipped, and for one
  *   that was before the control plane kept it
+ * @param vacuum what a vacuum did, once it ended having got as far as its table
+ * @param vacuumFrom the version that the table of a vacuum had when the run looked at it to
+ *   vacuum it: both its commits are after it. None, for a vacuum that did not get as far, or
+ *   whose table is not there yet, and for every other run
+ * @param keptFor the run in flight that a vacuum deleted nothing for
  */
 final case class RunRecord(
     start: RunStart,
@@ -322,5 +455,8 @@ final case class RunRecord(
     nothingPlanned: Option[JsonObject] = None,
     compaction: Option[Compaction] = None,
     compactionFrom: Option[Long] = None,
-    skippedFor: Option[RunId] = None
+    skippedFor: Option[RunId] = None,
+    vacuum: Option[Vacuum] = None,
+    vacuumFrom: Option[Long] = None,
+    keptFor: Option[RunId] = None
 )

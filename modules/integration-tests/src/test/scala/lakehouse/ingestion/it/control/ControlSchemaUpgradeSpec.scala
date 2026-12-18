@@ -7,7 +7,14 @@ import scala.util.Using
 
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.{Batches, ControlSchema, Leases, Runs}
+import lakehouse.ingestion.engine.control.{
+  Batches,
+  CompactionsFound,
+  ControlSchema,
+  Leases,
+  Runs,
+  VacuumsFound
+}
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, ControlPlaneSchema}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.{BeforeAndAfterAll, EitherValues, OptionValues}
@@ -206,6 +213,32 @@ final class ControlSchemaUpgradeSpec
     run
   }
 
+  /**
+   * A compaction that died having looked at its table, as the engine of version 13 wrote it: the
+   * run, and the table whose lease it held.
+   */
+  private def deadCompactionOfVersion13(c: Connection): (RunId, LeaseKey) = {
+    val source = newSource()
+    val run = RunId.generate()
+    val lease = LeaseKey.compaction(s"file:/srv/lake/bronze/$source").value
+    update(
+      c,
+      """INSERT INTO control.ingestion_run
+        |  (run_id, source_id, layer, run_kind, txn_app_id, instance_id, app_version, config_hash,
+        |   status, lease_epoch, finished_at, compaction_table, compaction_lease_key,
+        |   compaction_from_version)
+        |VALUES (?, ?, 'bronze', 'compact', ?, 'host:1:0', '0.1.0', ?, 'ABANDONED', 1, now(),
+        |        ?, ?, 7)""".stripMargin,
+      run.uuid,
+      source,
+      s"$source/bronze",
+      Hash,
+      s"bronze/$source",
+      lease.value
+    ) shouldBe 1
+    (run, lease)
+  }
+
   private def newSource(): String = s"test.s${UUID.randomUUID().toString.take(8)}"
 
   test("V3 leaves the batches of version 2 as they were, and each can end as V3 has it") {
@@ -259,6 +292,9 @@ final class ControlSchemaUpgradeSpec
         silverRunOfVersion13(c, status = "RUNNING", late = None)
       )
     }
+    // And a compaction that died having looked at its table, which V15 has a vacuum share the
+    // lease of (P12.3).
+    val (deadCompaction, itsLease) = as(Engine)(c => deadCompactionOfVersion13(c))
 
     // The run that took a lease under version 12 may be going on: nothing is migrated until it
     // ends, or its lease runs out, and its row stays as it left it.
@@ -313,10 +349,12 @@ final class ControlSchemaUpgradeSpec
         found.start.request.value.reason shouldBe s"what an operator did: $kind"
       }
       // V10: every run of before says who asked and why exactly when it did, as it was taken.
+      // The compaction that was written under version 13 is of a kind that came after.
       query(
         c,
         "SELECT count(*)::text FROM control.ingestion_run " +
-          "WHERE (run_kind = 'regular') <> (reason IS NULL)"
+          "WHERE run_id <> ? AND (run_kind = 'regular') <> (reason IS NULL)",
+        deadCompaction.uuid
       ) shouldBe Seq(Seq("0"))
       // V11: a run of before says nothing of what its batch took the place of, of what it did
       // not apply (rows_late), of its records set apart by type, nor of what its plan saw.
@@ -385,17 +423,40 @@ final class ControlSchemaUpgradeSpec
       Batches.planned(c, planned.app).value.plannedAtVersion shouldBe None
       // V13: a run of before is no compaction, and says neither a table to compact nor what a
       // compaction did, nor which run it was skipped for; and no lease of before is waited for
-      // by a compaction, nor kept by one.
+      // by a compaction, nor kept by one. But for the compaction that was written under
+      // version 13.
       query(
         c,
-        "SELECT count(*)::text FROM control.ingestion_run WHERE compaction_table IS NOT NULL " +
+        "SELECT count(*)::text FROM control.ingestion_run WHERE run_id <> ? AND (" +
+          "compaction_table IS NOT NULL " +
           "OR compaction_lease_key IS NOT NULL OR compacted IS NOT NULL " +
-          "OR compaction_from_version IS NOT NULL OR skipped_for_run IS NOT NULL"
+          "OR compaction_from_version IS NOT NULL OR skipped_for_run IS NOT NULL)",
+        deadCompaction.uuid
       ) shouldBe Seq(Seq("0"))
       Runs.find(c, plannedBy).value.start.compacts shouldBe None
       Runs.find(c, plannedBy).value.compaction shouldBe None
       Runs.find(c, plannedBy).value.compactionFrom shouldBe None
       query(c, "SELECT count(*)::text FROM control.compaction_found") shouldBe Seq(Seq("0"))
+      // V15: a run of before is no vacuum, and says neither a table to vacuum, nor what a
+      // vacuum did, nor a run that one deleted nothing for.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_run WHERE vacuum_table IS NOT NULL " +
+          "OR vacuum_lease_key IS NOT NULL OR vacuumed IS NOT NULL " +
+          "OR vacuum_from_version IS NOT NULL OR kept_for_run IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
+      val before15 = Runs.find(c, plannedBy).value
+      (before15.start.vacuums, before15.vacuum, before15.vacuumFrom, before15.keptFor) shouldBe
+        ((None, None, None, None))
+      query(c, "SELECT count(*)::text FROM control.vacuum_found") shouldBe Seq(Seq("0"))
+      // And the compaction that died under version 13 is the compaction that it was: the next
+      // compaction of its table looks for its commit, and a vacuum of the table, which runs
+      // under the same lease, looks for nothing of it.
+      val dead = Runs.find(c, deadCompaction).value
+      (dead.start.kind, dead.start.leaseKey, dead.compactionFrom, dead.start.vacuums) shouldBe
+        ((RunKind.Compact, itsLease, Some(7L), None))
+      CompactionsFound.unsaid(c, itsLease).map(_.run) shouldBe Seq(deadCompaction)
+      VacuumsFound.unsaid(c, itsLease) shouldBe Nil
       query(
         c,
         "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +

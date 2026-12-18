@@ -659,6 +659,43 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
   }
 
   test(
+    "a run that finds its lease held by a compaction, or waited for by one, is told so, with " +
+      "its table, and so is one that asks again with the answer lost"
+  ) {
+    val orders = newSource()
+    val compaction = compacting(orders)
+    val table = compaction.start.compacts.value.name
+    compaction.writers(Seq(silverOf(orders))).ask().waiting shouldBe empty
+
+    val start = starting(orders, Layer.Silver)
+    val first = opening(start, orders).left.value
+    (first.holder, first.awaited, first.compacts) shouldBe
+      ((compaction.start.id, false, Some(table)))
+    val again = opening(start, orders).left.value
+    (again.holder, again.awaited, again.compacts) shouldBe
+      ((compaction.start.id, false, Some(table)))
+    run(start.id).skippedFor shouldBe Some(compaction.start.id)
+
+    // Under a run of the source, a run is told the run, and of no table.
+    compaction.finish(RunEnd.Failed(FailureClass.Transient, "it was stopped")) shouldBe true
+    val holder = open(orders, Layer.Silver).value
+    val other = opening(starting(orders, Layer.Silver), orders).left.value
+    (other.holder, other.awaited, other.compacts) shouldBe ((holder.start.id, false, None))
+
+    // And under the mark of a compaction that waits for the lease, once that run has ended.
+    val waiting = compacting(orders)
+    waiting.writers(Seq(silverOf(orders))).ask().waiting should not be empty
+    holder.finish(RunEnd.Succeeded()) shouldBe true
+    val next = starting(orders, Layer.Silver)
+    val kept = opening(next, orders).left.value
+    (kept.holder, kept.awaited, kept.compacts) shouldBe ((waiting.start.id, true, Some(table)))
+    val keptAgain = opening(next, orders).left.value
+    (keptAgain.holder, keptAgain.awaited, keptAgain.compacts) shouldBe
+      ((waiting.start.id, true, Some(table)))
+    waiting.finish(RunEnd.Failed(FailureClass.Transient, "it was stopped")) shouldBe true
+  }
+
+  test(
     "a lease says since when a compaction keeps it from the runs of its source: from its mark, " +
       "until the compaction gives it up"
   ) {
@@ -760,6 +797,147 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
     markedAt(orders) shouldBe None
     over.finish(RunEnd.Succeeded()) shouldBe true
     first.finish(RunEnd.Succeeded()) shouldBe true
+    second.close()
+  }
+
+  test(
+    "a compaction that marks a lease that another compaction holds keeps since when that one " +
+      "marked it, and one that marks a lease that a run of the source holds does not"
+  ) {
+    val orders = newSource()
+    val key = silverOf(orders)
+    val (first, second, third) =
+      (compacting(orders), compacting(newSource()), compacting(newSource()))
+    def marks(by: LeasedRun): Unit =
+      database.transaction(Leases.mark(_, key, by.start.id, by.epoch, Long.ttl)) shouldBe None: Unit
+    def markedAnHourAgo(): Unit = asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET marked_at = now() - interval '1 hour' WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+    def unmarks(by: LeasedRun): Unit =
+      database.transaction(Leases.letGoOf(_, key, by.start.id)) shouldBe ((false, true)): Unit
+    def hourAgo: Boolean = asSuperuser { c =>
+      query(
+        c,
+        "SELECT marked_at < now() - interval '30 minutes' FROM control.source_lease " +
+          "WHERE lease_key = ?",
+        key.value
+      ) == Seq(Seq("t"))
+    }
+
+    // The first marks the lease and takes it, as the run that waited for it: since its mark.
+    marks(first)
+    database.transaction(
+      Leases.acquire(_, key, first.start.id, first.start.instance, Long.ttl)
+    ) shouldBe a[Leases.Acquisition.Acquired]
+    markedAnHourAgo()
+    // It dies holding it, and the second marks it while it is in force: the source has been
+    // paused since the first mark, with no gap, and that is what the lease says.
+    marks(second)
+    val marked = lease(orders, Layer.Silver)
+    (marked.holder.value.run, marked.awaited.value.run) shouldBe
+      ((first.start.id, second.start.id))
+    hourAgo shouldBe true
+
+    // The second gives its mark up, as one that was told to stop while it waited. The first
+    // still holds the lease, and keeps the source out since the same moment: the lease says so
+    // with no mark on it, and with the mark of a third, and once that one gives its own up.
+    unmarks(second)
+    lease(orders, Layer.Silver).awaited shouldBe empty
+    hourAgo shouldBe true
+    marks(third)
+    hourAgo shouldBe true
+    unmarks(third)
+    hourAgo shouldBe true
+
+    // A run of the source that holds the lease, with the mark of a compaction that ran out: it
+    // keeps the moment of that mark, which paused nothing after it ran out, and a mark set
+    // later is since then.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+    val ingesting = open(orders, Layer.Silver).value
+    marks(first)
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET waiting_until = now() - interval '1 second', " +
+          "marked_at = now() - interval '1 hour' WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+    marks(second)
+    hourAgo shouldBe false
+    markedAt(orders) should not be empty
+    lease(orders, Layer.Silver).holder.value.run shouldBe ingesting.start.id
+    // And the mark that is given up under a run of the source takes its moment with it.
+    unmarks(second)
+    markedAt(orders) shouldBe empty
+    ingesting.finish(RunEnd.Succeeded()) shouldBe true
+    first.close()
+    second.close()
+    third.close()
+  }
+
+  test(
+    "a compaction that marks a lease that another compaction took with no mark of its own " +
+      "left keeps since when that one took it"
+  ) {
+    val orders = newSource()
+    val key = silverOf(orders)
+    val (first, second) = (compacting(orders), compacting(newSource()))
+    def marks(by: LeasedRun): Unit =
+      database.transaction(Leases.mark(_, key, by.start.id, by.epoch, Long.ttl)) shouldBe None: Unit
+    def sinceItWasTaken: Boolean = asSuperuser { c =>
+      query(
+        c,
+        "SELECT marked_at = acquired_at AND marked_at < now() - interval '30 minutes' " +
+          "FROM control.source_lease WHERE lease_key = ?",
+        key.value
+      ) == Seq(Seq("t"))
+    }
+
+    // The mark of the first runs out, as that of a compaction that was frozen, and a run of the
+    // source takes the lease and ends: the pause of that mark is over. The first then takes the
+    // lease, with no mark of its own left on it, and has kept the source out since it took it.
+    marks(first)
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET waiting_until = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+    open(orders, Layer.Silver).value.finish(RunEnd.Succeeded()) shouldBe true
+    database.transaction(
+      Leases.acquire(_, key, first.start.id, first.start.instance, Long.ttl)
+    ) shouldBe a[Leases.Acquisition.Acquired]
+    markedAt(orders) shouldBe empty
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET acquired_at = now() - interval '1 hour' " +
+          "WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+
+    // It dies holding it, and the second marks it: the source has been paused since the first
+    // took the lease, and the mark of the second says so, as does the lease once it is gone.
+    marks(second)
+    sinceItWasTaken shouldBe true
+    database.transaction(Leases.letGoOf(_, key, second.start.id)) shouldBe ((false, true))
+    sinceItWasTaken shouldBe true
+    first.close()
     second.close()
   }
 

@@ -28,7 +28,9 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - what a batch keeps of the rows of a read, on the local disk of Spark, compressed
  *    (`Profile.EngineSpark.RddCompress`);
  *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
- *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`);
+ *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`), and no `VACUUM`
+ *    that reads what to delete from the log alone, and leaves the files that no commit names
+ *    (`VacuumLite`; ADR-0034);
  *  - no compaction by Delta after a write, whatever the table says, and no `VACUUM` that keeps
  *    the files of a table for less than the table says (`Profile.EngineSpark.AutoCompact`,
  *    `RetentionCheck`; ADR-0031 §3, §4);
@@ -113,13 +115,15 @@ object RunSession {
       Profile.EngineSpark.FilesInChecksum -> "false",
       Profile.EngineSpark.RddCompress -> "true",
       Profile.EngineSpark.VacuumLogged -> "true",
+      Profile.EngineSpark.VacuumLite -> "false",
       Profile.EngineSpark.AutoCompact -> "false",
       Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
     ) ++ LogStoreSettings
       .hadoop(profile.databases.coordination, profile.logStore.claimIdle)
       .map { case (key, value) => s"spark.hadoop.$key" -> value } ++ waits.toSeq.flatMap { in =>
-      (s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) +:
+      Seq(s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) ++
+        Option.when(in.after > 0)(s"spark.hadoop.${FaultHooks.AfterKey}" -> in.after.toString) ++
         in.at.toSeq.map { case (point, wait) =>
           s"spark.hadoop.${FaultHooks.delayKey(point)}" -> wait.toMillis.toString
         }
@@ -132,8 +136,11 @@ object RunSession {
    *
    * @param table where the table is, however it is spelled
    * @param at how long a writer waits at each of the points that it waits at
+   * @param after how many times a writer passes each of those points, in the commits of the
+   *   table, before one waits there: none, unless the command commits to its table more than
+   *   once and is held inside a commit that is not its first, as a vacuum inside its second
    */
-  final case class WaitsIn(table: String, at: Map[FaultPoint, FiniteDuration])
+  final case class WaitsIn(table: String, at: Map[FaultPoint, FiniteDuration], after: Int = 0)
 
   /** The waits of the writers of the LogStore of a session, if they wait at all. */
   type LogStoreWaits = Option[WaitsIn]

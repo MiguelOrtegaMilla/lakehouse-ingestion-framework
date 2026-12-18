@@ -235,6 +235,12 @@ final class MainSpec
     Main.onASignal(Seq("compact", "--layer", "silver")) shouldBe
       "a compaction that has not started, or that waits for the leases of the sources that " +
       "write its table, stops, and gives up what it holds; one that compacts goes on to its commit"
+    // A vacuum asks before it starts, and one that has started goes on (ADR-0034); its dry run
+    // is no run, and does not ask.
+    Main.onASignal(Seq("vacuum", "--layer", "silver")) shouldBe
+      "a vacuum that has not started stops; one that has started goes on to its end"
+    Main.onASignal(Seq("vacuum", "--source", "s.o", "--dry-run")) shouldBe
+      "the command goes on to its end"
     // No other command asks.
     Seq(
       "validate",
@@ -725,6 +731,39 @@ final class MainSpec
     out.toString(UTF_8) should include("made 2 runs and committed 0 batches")
   }
 
+  test("run: a run that was skipped says who has the lease: a run, or a compaction and its table") {
+    val orders = SourceId.parse("sales.orders").value
+    val (run, holder) = (RunId.generate(), RunId.generate())
+    val table = RelativePath.parse("silver/sales/orders").value
+    def said(skipped: Outcome.Skipped): String = RunCommand.report(orders, skipped) match {
+      case (RunCommand.Stream.Out, line) => line
+      case other => fail(s"a run that was skipped is said as an error: $other")
+    }
+    val skipped = s"The run $run of sales.orders was skipped: "
+    val rest = s", until ${Instant.EPOCH} at the latest. Nothing was read or written."
+
+    said(Outcome.Skipped(run, holder, Instant.EPOCH)) shouldBe
+      s"${skipped}the run $holder holds the lease of the source$rest"
+    // A compaction that holds the lease, for its last attempt (ADR-0033 §1), is no run of the
+    // source: the line says what it is, and of which table.
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, compacts = Some(table))) shouldBe
+      s"${skipped}a compaction of silver/sales/orders, the run $holder, holds the lease of " +
+      s"the source$rest"
+    // And so is one that waits for it, with nobody holding it.
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true, Some(table))) shouldBe
+      s"${skipped}a compaction of silver/sales/orders, the run $holder, waits for the lease " +
+      s"of the source$rest"
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true)) shouldBe
+      s"${skipped}a compaction, the run $holder, waits for the lease of the source$rest"
+
+    // As an action of an operator says it, of the lease that it asked for.
+    RunCommand.busy("the source in Silver", holder, awaited = false, Some(table)) shouldBe
+      s"a compaction of silver/sales/orders, the run $holder, holds the lease of the source " +
+      "in Silver"
+    RunCommand.busy("the backfill history", holder, awaited = false) shouldBe
+      s"the run $holder holds the lease of the backfill history"
+  }
+
   test("run: each way a run ends has its code") {
     val run = RunId.generate()
     val batch =
@@ -818,11 +857,185 @@ final class MainSpec
       "lakehouse-ingestion compact --profile <file> --sources <directory> --source <id>"
     )
     usage should include("[--layer <layer>] [--quarantine | --lease-hold <duration>]")
-    usage should include("--quarantine compact: the quarantine of the source in the layer")
+    usage should include("--quarantine compact, vacuum: the quarantine of the source in the layer")
     usage should include(
       "or a compaction waits for it or holds it, or another compaction holds that of the " +
-        "table: nothing was done"
+        "table, or a vacuum of it does: nothing was done"
     )
+  }
+
+  test(
+    "vacuum: a source, its layer, its quarantine and a dry run, or the command line is not one"
+  ) {
+    def vacuum(more: String*): Ran =
+      run(Seq("vacuum", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    vacuum().errors.head shouldBe "error: --source must be given"
+    vacuum("--source", "Sales.Orders").errors.head should startWith(
+      "error: --source must be words of lower-case letters"
+    )
+    vacuum("--source", "sales.orders", "--layer", "gold").errors.head shouldBe
+      "error: --layer 'gold' must be one of bronze, silver"
+    // One table for each invocation (ADR-0034): there is no vacuum of every table.
+    vacuum("--all").errors.head shouldBe "error: '--all' is not an option of this command"
+    // The time that a file is kept for is the table's, and no command line says another.
+    vacuum("--source", "sales.orders", "--retain", "0h").errors.head shouldBe
+      "error: '--retain' is not an option of this command"
+    // It is no action of an operator, and it holds the lease of no writer: neither is said.
+    vacuum("--source", "sales.orders", "--reason", "x").errors.head shouldBe
+      "error: '--reason' is not an option of this command"
+    vacuum("--source", "sales.orders", "--lease-hold", "30m").errors.head shouldBe
+      "error: '--lease-hold' is not an option of this command"
+    // The quarantine and the dry run are said, or not: they take no value.
+    vacuum("--source", "sales.orders", "--dry-run", "--dry-run").errors.head shouldBe
+      "error: --dry-run is given twice"
+    vacuum("--source", "sales.orders", "--dry-run", "yes").errors.head shouldBe
+      "error: 'yes' is not an option of this command"
+    Seq(
+      vacuum(),
+      vacuum("--all"),
+      vacuum("--source", "sales.orders", "--layer", "gold"),
+      vacuum("--source", "sales.orders", "--retain", "0h"),
+      vacuum("--source", "sales.orders", "--dry-run", "yes")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    // Each of them is taken with the others: the command goes on to its profile, which is not
+    // there.
+    vacuum("--source", "sales.orders", "--layer", "silver", "--quarantine", "--dry-run").exit should
+      not be Main.Exit.Usage
+    usage should include(
+      "lakehouse-ingestion vacuum --profile <file> --sources <directory> --source <id> " +
+        "[--layer <layer>] [--quarantine] [--dry-run]"
+    )
+    usage should include("--dry-run vacuum: each path that a vacuum would delete now")
+    usage should include("or it was vacuumed, had nothing to delete, or what a vacuum would delete")
+    usage should include(
+      "or a vacuum deleted nothing for a run in flight that writes its table, or the storage " +
+        "did not let it delete a file"
+    )
+  }
+
+  test("vacuum: a source with no table of Silver has no Silver to vacuum: 4, before any database") {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("vacuum")
+    val sources = runSources("vacuum")
+    def vacuum(more: String*): Ran = {
+      val ran = run(
+        Seq("vacuum", "--profile", profile.toString, "--sources", sources.toString) ++
+          Seq("--source", "sales.returns") ++ more: _*
+      )
+      ran.copy(err = ran.errors.filterNot(_.startsWith("warning: ")).map(_ + "\n").mkString)
+    }
+    // Its table of Silver, and the quarantine of its Silver: it has neither. Its dry run is
+    // refused the same, and says that it read nothing.
+    Seq(
+      vacuum("--layer", "silver") -> "deleted",
+      vacuum("--layer", "silver", "--quarantine") -> "deleted",
+      vacuum("--layer", "silver", "--dry-run") -> "read"
+    ).foreach { case (ran, done) =>
+      ran.exit shouldBe Main.Exit.Permanent
+      ran.errors shouldBe Seq(
+        "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+          "Silver of it to vacuum",
+        s"Nothing was $done."
+      )
+      ran.out shouldBe empty
+    }
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test(
+    "vacuum: each way a vacuum ends has its code, and one kept back that of a run to make again"
+  ) {
+    import lakehouse.ingestion.engine.control.VacuumGuard
+    import lakehouse.ingestion.engine.vacuum.Vacuums.{Outcome => Vacuumed}
+    val run = RunId.generate()
+    val table = RelativePath.parse("silver/sales/orders").value
+    val orders = SourceId.parse("sales.orders").value
+    val writer = VacuumGuard.InFlight(
+      RunId.generate(),
+      orders,
+      RunKind.Backfill,
+      Instant.EPOCH,
+      LeaseKey.of(orders, Layer.Bronze),
+      leaseRanOut = false
+    )
+
+    VacuumCommand.exitOf(Vacuumed.Done(run, None, "nothing to vacuum")) shouldBe 0
+    Seq(true, false).foreach { vacuums =>
+      VacuumCommand.exitOf(
+        Vacuumed.Skipped(run, table, RunId.generate(), Instant.EPOCH, vacuums)
+      ) shouldBe 2
+    }
+    // Nothing deleted for a run in flight: the vacuum is asked for again once it has ended.
+    VacuumCommand.exitOf(Vacuumed.KeptBack(run, writer, "a run writes the table")) shouldBe 3
+    Seq(
+      FailureClass.Transient -> 3,
+      FailureClass.Conflict -> 3,
+      FailureClass.Permanent -> 4,
+      FailureClass.Internal -> 70
+    ).foreach { case (failure, code) =>
+      VacuumCommand.exitOf(Vacuumed.Failed(run, failure, "it failed")) shouldBe code
+    }
+    usage should include("Or vacuum was, before it started: nothing was deleted")
+  }
+
+  test("vacuum --dry-run: what it says of what it found, and of what would keep a vacuum back") {
+    import lakehouse.ingestion.core.config.TableLocation
+    import lakehouse.ingestion.engine.control.VacuumGuard
+    import lakehouse.ingestion.engine.vacuum.Vacuums.DryRun
+    val orders = SourceId.parse("sales.orders").value
+    val table = RelativePath.parse("bronze/sales/orders").value
+    val at = TableLocation.stored("file:/srv/lake/bronze/sales/orders").value
+    val horizon = Instant.parse("2026-12-11T10:00:00Z")
+    def found(
+        paths: Long,
+        retention: FiniteDuration = 7.days,
+        keptFor: Option[VacuumGuard.InFlight] = None,
+        below: Option[FiniteDuration] = None
+    ): DryRun = DryRun(table, at, Some(DryRun.Found(paths, retention, horizon, keptFor, below)))
+    val nothing = "Nothing was deleted, and nothing was recorded."
+
+    VacuumCommand.would(orders, DryRun(table, at, None)) shouldBe Seq(
+      "The table bronze/sales/orders of sales.orders, at file:/srv/lake/bronze/sales/orders, " +
+        "is not there yet: no batch was written to it, and there is nothing to vacuum."
+    )
+    val some = VacuumCommand.would(orders, found(3))
+    some should have size 1
+    some.head should (startWith(
+      "A vacuum of bronze/sales/orders, at file:/srv/lake/bronze/sales/orders, would delete " +
+        "3 paths now: the files that the table has not had for 7d"
+    ) and endWith(nothing))
+    VacuumCommand.would(orders, found(1)).head should include("would delete 1 path now")
+    VacuumCommand.would(orders, found(0)).head should include("would delete 0 paths now")
+
+    // What would keep a vacuum from deleting them is said after, as a warning each.
+    val writer = VacuumGuard.InFlight(
+      RunId.generate(),
+      orders,
+      RunKind.Backfill,
+      Instant.parse("2026-12-01T08:00:00Z"),
+      LeaseKey.of(orders, Layer.Bronze),
+      leaseRanOut = false
+    )
+    val kept = VacuumCommand.would(orders, found(3, keptFor = Some(writer)))
+    kept should have size 2
+    kept(1) shouldBe
+      s"warning: a vacuum would delete nothing now: the run ${writer.run} of sales.orders " +
+      "(backfill) writes the table, and has been in flight since 2026-12-01T08:00:00Z, which " +
+      "is not after the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by " +
+      "more than vacuum.guard_margin. It holds the lease of sales.orders/bronze."
+    VacuumCommand
+      .would(orders, found(3, keptFor = Some(writer.copy(leaseRanOut = true))))(1) should
+      endWith(
+        "Its lease, of sales.orders/bronze, ran out, and no run has taken it over: a run of " +
+          "that sequence does, and so does an action of an operator on it."
+      )
+    VacuumCommand.would(orders, found(3, 1.minute, below = Some(5.minutes)))(1) shouldBe
+      "warning: no vacuum deletes anything in this table as it is: it keeps a file for 1m " +
+      "(delta.deletedFileRetentionDuration), which is less than vacuum.guard_margin, 5m."
   }
 
   test("compact: --lease-hold is of a compaction of Silver, and a time that a profile may say") {
@@ -1501,6 +1714,8 @@ final class MainSpec
     engine("spark.databricks.delta.allFilesInCrc.enabled") shouldBe "false"
     engine("spark.rdd.compress") shouldBe "true"
     engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
+    // A VACUUM is whole: it deletes the files that no commit names too (ADR-0034).
+    engine("spark.databricks.delta.vacuum.lite.enabled") shouldBe "false"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     // No compaction by Delta after a write, whatever a table says, and no VACUUM that keeps the
@@ -1547,6 +1762,16 @@ final class MainSpec
     RunSession.foreign(waiting, waiting) shouldBe empty
     // The same settings from anywhere else are refused, as they were: the guard of a profile holds.
     RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key, table)
+
+    // The first commits of the table may wait for nothing: the session is told how many.
+    val after = s"spark.hadoop.${FaultHooks.AfterKey}"
+    waiting.keySet should not contain after
+    val later = RunSession.engine(profile, id, Some(waits.copy(after = 1)))
+    later(after) shouldBe "1"
+    (later - after) shouldBe waiting
+    RunSession.foreign(later, later) shouldBe empty
+    RunSession.foreign(later, RunSession.engine(profile, id)).map(_._1) should contain(after)
+    Profile.refusedSparkSetting(after) should not be empty
   }
 
   test("run: a setting from outside the profile that a profile could not set is found") {

@@ -109,12 +109,14 @@ private[cli] object CompactCommand {
           )
           outcome match {
             case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
-            case Outcome.Skipped(run, table, holder, until) =>
+            case Outcome.Skipped(run, table, holder, until, holderVacuums) =>
               out.println(
-                s"The run $run of ${id.value} was skipped: the run $holder holds the lease of " +
-                  s"the compaction of $table until $until, unless it is renewed. One " +
+                s"The run $run of ${id.value} was skipped: the run $holder" +
+                  s"${if (holderVacuums) ", a vacuum of the table," else ""} holds the lease " +
+                  s"of the compaction of $table until $until, unless it is renewed. One " +
                   "compaction of a table runs at a time, whichever of its sources asked for " +
-                  "it. Nothing was compacted."
+                  s"it${if (holderVacuums) ", and none beside a vacuum of it" else ""}. " +
+                  "Nothing was compacted."
               )
             case Outcome.Failed(_, _, message) =>
               err.println(s"error: ${Text.printable(message)}")

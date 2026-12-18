@@ -7,7 +7,7 @@ import scala.concurrent.duration._
 
 import lakehouse.ingestion.cli.{Main, RunSession, Stop}
 import lakehouse.ingestion.core.control.{PlannedBatch, RunStart}
-import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint}
+import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint, VacuumPoint}
 import lakehouse.ingestion.logstore.coordination.TableUri
 import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
 
@@ -18,13 +18,15 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *
  *  - `HeldMain --hold <point> -- <command line>`, at a point of the engine: the first time a run
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
- *    waits there for ever. A point of a batch, or one of a compaction (`CompactionPoint`), which
- *    has no batch: the process then says the run.
- *  - `HeldMain --wait-in <point> --of <table> -- <command line>`, at a point of the LogStore,
- *    inside a commit of the table at that path: a writer waits there for `WaitInside`, and the
- *    LogStore says so the first time (`waitingIn`). The commits of the command to every other
- *    table wait for nothing, whichever come first: a batch of Silver that stages its rows
- *    commits them to its staging before anything else, and one that does not, does not.
+ *    waits there for ever. A point of a batch, or one of a compaction (`CompactionPoint`) or of
+ *    a vacuum (`VacuumPoint`), which have no batch: the process then says the run.
+ *  - `HeldMain --wait-in <point> --of <table> [--after <commits>] -- <command line>`, at a
+ *    point of the LogStore, inside a commit of the table at that path: a writer waits there for
+ *    `WaitInside`, and the LogStore says so the first time (`waitingIn`). The commits of the
+ *    command to every other table wait for nothing, whichever come first: a batch of Silver
+ *    that stages its rows commits them to its staging before anything else, and one that does
+ *    not, does not. With `--after`, neither do that many commits of the table itself, the
+ *    first that the command makes: a vacuum commits twice, and deletes between the two.
  *  - `HeldMain --hold-after-shape -- <command line>`, in the window of ADR-0026: the first time
  *    that a write of the command has shaped its rows, before its transaction starts, the process
  *    says so (`heldAfterShape`), and waits there until its standard input is closed
@@ -44,6 +46,9 @@ object HeldMain {
   /** What the process says, and then the run, once a compaction is held at a point of its own. */
   def heldAt(point: CompactionPoint): String = s"held at $point of the compaction"
 
+  /** What the process says, and then the run, once a vacuum is held at a point of its own. */
+  def heldAt(point: VacuumPoint): String = s"held at $point of the vacuum"
+
   /** How long a writer waits at its point of the LogStore: far longer than a test takes. */
   val WaitInside: FiniteDuration = 10.minutes
 
@@ -60,24 +65,10 @@ object HeldMain {
     s"A writer waits ${WaitInside.toMillis} ms at ${point.key} of a commit of $table,"
 
   def main(args: Array[String]): Unit = args.toList match {
+    case "--wait-in" :: name :: "--of" :: table :: "--after" :: commits :: "--" :: command =>
+      waitingInside(name, table, commits.toInt, command)
     case "--wait-in" :: name :: "--of" :: table :: "--" :: command =>
-      val point = LogStorePoint.All
-        .find(_.key == name)
-        .getOrElse(
-          throw new IllegalArgumentException(
-            s"no point of the LogStore is named $name: ${LogStorePoint.All.map(_.key).mkString(", ")} are"
-          )
-        )
-      sys.exit(
-        Main.run(
-          command,
-          System.out,
-          System.err,
-          sys.env.get,
-          Stop.onSignals(System.err, Main.onASignal(command)),
-          waits = Some(RunSession.WaitsIn(table, Map(point -> WaitInside)))
-        )
-      )
+      waitingInside(name, table, 0, command)
     case "--hold" :: name :: "--" :: command =>
       val hooks = EnginePoints
         .find(_.name == name)
@@ -99,6 +90,24 @@ object HeldMain {
           hooks = hooks
         )
       )
+    case "--hold-vacuum" :: name :: "--" :: command =>
+      val point = VacuumPoint.All
+        .find(_.name == name)
+        .getOrElse(
+          throw new IllegalArgumentException(
+            s"no point of a vacuum is named $name: ${VacuumPoint.All.mkString(", ")} are"
+          )
+        )
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err, Main.onASignal(command)),
+          hooks = holdingAVacuum(point)
+        )
+      )
     case "--hold-after-shape" :: "--" :: command =>
       sys.exit(
         Main.run(
@@ -113,9 +122,36 @@ object HeldMain {
     case _ =>
       throw new IllegalArgumentException(
         "usage: HeldMain --hold <point> -- <command line>, " +
-          "--wait-in <point> --of <table> -- <command line>, " +
+          "--hold-vacuum <point> -- <command line>, " +
+          "--wait-in <point> --of <table> [--after <commits>] -- <command line>, " +
           "or --hold-after-shape -- <command line>"
       )
+  }
+
+  /** The command with a wait of the LogStore inside the commits of a table, after the first. */
+  private def waitingInside(
+      name: String,
+      table: String,
+      after: Int,
+      command: List[String]
+  ): Unit = {
+    val point = LogStorePoint.All
+      .find(_.key == name)
+      .getOrElse(
+        throw new IllegalArgumentException(
+          s"no point of the LogStore is named $name: ${LogStorePoint.All.map(_.key).mkString(", ")} are"
+        )
+      )
+    sys.exit(
+      Main.run(
+        command,
+        System.out,
+        System.err,
+        sys.env.get,
+        Stop.onSignals(System.err, Main.onASignal(command)),
+        waits = Some(RunSession.WaitsIn(table, Map(point -> WaitInside), after))
+      )
+    )
   }
 
   /** Hooks that hold the run the first time it reaches `point`, and do nothing else. */
@@ -141,6 +177,21 @@ object HeldMain {
         System.out.println(s"${heldAt(point)} ${run.id}")
         System.out.flush()
         // Counted down by nobody: the compaction stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold a vacuum the first time it reaches `point`, and do nothing else. */
+  private def holdingAVacuum(point: VacuumPoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def vacuuming(reached: VacuumPoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the vacuum stays here until the process is killed.
         new CountDownLatch(1).await()
       }
   }

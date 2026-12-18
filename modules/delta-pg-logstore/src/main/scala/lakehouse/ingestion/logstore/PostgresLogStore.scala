@@ -267,8 +267,12 @@ object PostgresLogStore {
    */
   private def warnOfConfiguredFaults(conf: Configuration): Unit =
     try {
-      val commits = FaultHooks.tableNamedIn(conf).fold("every commit") { table =>
-        s"every commit of the table at $table (${FaultHooks.TableKey})"
+      val which = FaultHooks.afterIn(conf) match {
+        case 0 => "every commit"
+        case after => s"every commit after the first $after (${FaultHooks.AfterKey})"
+      }
+      val commits = FaultHooks.tableNamedIn(conf).fold(which) { table =>
+        s"$which of the table at $table (${FaultHooks.TableKey})"
       }
       FaultHooks.delaysIn(conf).foreach { case (point, millis) =>
         logger.warn(

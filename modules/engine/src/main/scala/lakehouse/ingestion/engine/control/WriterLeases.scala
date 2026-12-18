@@ -98,9 +98,9 @@ final class WriterLeases private[control] (
             // It held the lease and let it expire: it ended halfway, and said nothing.
             acquired.tookOver.foreach(Runs.abandon(connection, _))
             Right(Held(key, acquired.epoch, acquired.tookOver))
-          case Leases.Acquisition.Busy(holder) => Left(Waiting.ForItsHolder(key, holder.run))
+          case Leases.Acquisition.Busy(holder, _, _) => Left(Waiting.ForItsHolder(key, holder.run))
           // The mark of this run ran out, and another compaction set its own.
-          case Leases.Acquisition.Awaited(by, _) => Left(Waiting.ForAMark(key, by))
+          case Leases.Acquisition.Awaited(by, _, _) => Left(Waiting.ForAMark(key, by))
         }
       }
       asked match {

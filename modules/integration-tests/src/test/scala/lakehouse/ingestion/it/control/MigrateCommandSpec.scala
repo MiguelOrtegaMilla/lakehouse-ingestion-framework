@@ -141,7 +141,8 @@ final class MigrateCommandSpec
       "schema_version",
       "source_lease",
       "source_state",
-      "state_change_log"
+      "state_change_log",
+      "vacuum_found"
     )
     // What the engine checks, and what the LogStore checks, each as its own role.
     as(Engine)(c => ControlSchema.verify(c) shouldBe Right(()))
@@ -182,6 +183,39 @@ final class MigrateCommandSpec
     )
   }
 
+  test("a migration that changed after it was applied is refused in 4, by its version") {
+    // What a database migrated from a branch meets when the branch changes a migration that it
+    // had applied, if only in a comment: Flyway keeps a checksum of each, and its file has
+    // another. The guide says what to do (running-a-source.md), and quotes this.
+    val kept = as(Migrator)(c =>
+      query(
+        c,
+        "SELECT checksum::text FROM control.flyway_schema_history WHERE version = ?",
+        Control.toString
+      )
+    ).head.head
+    def checksum(to: String): Int = as(Migrator)(c =>
+      update(
+        c,
+        s"UPDATE control.flyway_schema_history SET checksum = $to WHERE version = ?",
+        Control.toString
+      )
+    )
+
+    try {
+      checksum("checksum # 1") shouldBe 1
+
+      val ran = migrateAs(Migrator, pg.password(Migrator))
+
+      withClue(ran.err)(ran.exit shouldBe Main.Exit.Permanent)
+      ran.errors.head should startWith("error: the schema control was not migrated: ")
+      ran.err should include(s"Migration checksum mismatch for migration version $Control")
+      // The checksum of the file, which a change of its comments alone may be given (the guide).
+      ran.err should include(s"-> Resolved locally    : $kept")
+      ran.out shouldBe empty
+    } finally (checksum(kept) shouldBe 1): Unit
+  }
+
   test("the engine refuses a schema that is behind it, and one that is ahead of it") {
     def at(version: Int): Either[String, Unit] = {
       as(Migrator)(c =>
@@ -214,6 +248,74 @@ final class MigrateCommandSpec
       s"the schema control is at version '$Control' with every migration applied, and this " +
         s"application needs version ${Control + 1}: it was not built whole"
     )
+  }
+
+  test(
+    "a schema that the bootstrap did not make is not made, until the SQL of the guide makes it"
+  ) {
+    // A database as the bootstrap left it before P11.5, which made neither the schema
+    // observability nor its reader (D-213), in a server of its own: the roles are the server's.
+    val old = BootstrappedPostgres.start()
+    def superuser[T](body: Connection => T): T =
+      Using.resource(old.connectAsSuperuser(Database))(body)
+    def observability: Seq[Seq[String]] = superuser(c =>
+      query(c, "SELECT nspname::text FROM pg_namespace WHERE nspname = 'observability'")
+    )
+
+    try {
+      superuser { c =>
+        update(c, "DROP SCHEMA observability")
+        update(c, "REVOKE CONNECT ON DATABASE ingestion_control FROM ingest_reader")
+        update(c, "DROP ROLE ingest_reader")
+        // The bootstrap gives the migrator no schema of its own making, and Flyway would be
+        // refused one. With it, what makes no schema is migrate, as D-213 says, and not the
+        // privileges of a database that another deployment may give otherwise.
+        update(c, "GRANT CREATE ON DATABASE ingestion_control TO ingest_migrator")
+      }: Unit
+
+      val refused = ControlPlaneSchema.migrate(old)
+
+      // The two schemas that the bootstrap made are migrated, before the views, which are over
+      // them; Flyway is refused the table of its history in the schema that is not there.
+      withClue(refused.err)(refused.exit shouldBe Main.Exit.Permanent)
+      refused.lines shouldBe Seq(
+        s"control: version $Control, ${applied(Control)} (${old.jdbcUrl(Database)})",
+        s"delta_coordination: version $Coordination, ${applied(Coordination)} " +
+          s"(${old.jdbcUrl(Database)})"
+      )
+      refused.errors.head should startWith("error: the schema observability was not migrated: ")
+      refused.err should include("3F000")
+      refused.err should include("schema \"observability\" does not exist")
+      observability shouldBe empty
+
+      // What the guide gives to whoever keeps the database (running-a-source.md), as it gives it:
+      // psql as the superuser in the container, with the password of the reader from its secret.
+      val made = old.exec(
+        "bash",
+        "-c",
+        """psql -v ON_ERROR_STOP=1 -U postgres -d ingestion_control \
+          |  -v pw="$(cat /run/secrets/ingest_reader_password)" 2>&1 <<'SQL'
+          |CREATE ROLE ingest_reader LOGIN PASSWORD :'pw';
+          |GRANT CONNECT ON DATABASE ingestion_control TO ingest_reader;
+          |CREATE SCHEMA observability AUTHORIZATION ingest_migrator;
+          |SQL""".stripMargin
+      )
+      made shouldBe "CREATE ROLE\nGRANT\nCREATE SCHEMA"
+
+      val ran = ControlPlaneSchema.migrate(old)
+
+      withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+      ran.lines shouldBe Seq(
+        s"control: version $Control, nothing to apply (${old.jdbcUrl(Database)})",
+        s"delta_coordination: version $Coordination, nothing to apply (${old.jdbcUrl(Database)})",
+        s"observability: version $Observability, ${applied(Observability)} " +
+          s"(${old.jdbcUrl(Database)})"
+      )
+      // The reader of the views, as the guide made it, reads them.
+      Using.resource(old.connect("ingest_reader", Database))(c =>
+        query(c, "SELECT count(*)::text FROM observability.runs")
+      ) shouldBe Seq(Seq("0"))
+    } finally old.stop()
   }
 
   test("the schemas of the profile are those of a deployment, each in its database") {

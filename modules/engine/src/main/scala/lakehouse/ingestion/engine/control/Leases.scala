@@ -7,6 +7,7 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
+import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control.{Epoch, InstanceId, LeaseKey, RunId}
 
 /**
@@ -78,8 +79,21 @@ object Leases {
     final case class Acquired(epoch: Epoch, expiresAt: Instant, tookOver: Option[RunId])
         extends Acquisition
 
-    /** Another run holds the lease, and it has not expired. Nothing was changed. */
-    final case class Busy(holder: Holder) extends Acquisition
+    /**
+     * Another run holds the lease, and it has not expired. Nothing was changed.
+     *
+     * @param compacts the table that the holder compacts, by the name that its source gives it,
+     *   where the holder is a compaction: one that holds the lease of a sequence that writes
+     *   what it compacts (ADR-0033 §1), or that of its table
+     * @param vacuums the table that the holder vacuums, by that name, where the holder is a
+     *   vacuum: the lease is then that of the compaction of its table, the only one that a
+     *   vacuum holds (ADR-0034)
+     */
+    final case class Busy(
+        holder: Holder,
+        compacts: Option[RelativePath],
+        vacuums: Option[RelativePath] = None
+    ) extends Acquisition
 
     /**
      * Nobody holds the lease, or who held it let it expire, and a compaction waits for it: it
@@ -87,8 +101,11 @@ object Leases {
      * changed.
      *
      * @param instance the instance of the run that waits
+     * @param compacts the table that the run that waits compacts, by the name that its source
+     *   gives it: that of a compaction, which is what marks a lease
      */
-    final case class Awaited(by: Mark, instance: InstanceId) extends Acquisition
+    final case class Awaited(by: Mark, instance: InstanceId, compacts: Option[RelativePath])
+        extends Acquisition
   }
 
   /**
@@ -148,8 +165,15 @@ object Leases {
     }
 
     (found.holder, found.awaited) match {
-      case (Some(other), _) if !free => Acquisition.Busy(other)
-      case (_, Some(mark)) if awaited => Acquisition.Awaited(mark, instanceOf(connection, mark.run))
+      case (Some(other), _) if !free =>
+        val (compacts, vacuums) = tablesOf(connection, other.run)
+        Acquisition.Busy(other, compacts, vacuums)
+      case (_, Some(mark)) if awaited =>
+        Acquisition.Awaited(
+          mark,
+          instanceOf(connection, mark.run),
+          compactedBy(connection, mark.run)
+        )
       case (previous, _) =>
         Using.resource(
           connection.prepareStatement(
@@ -302,13 +326,21 @@ object Leases {
         lease(row).awaited.filter(_ => row.getBoolean("awaited"))
       }
     }
+    // The source has been paused since the first of the marks that kept it out with no gap:
+    // that of a mark in force, which this one replaces, or that of the compaction that holds
+    // the lease, which it took as the run that waited for it, kept, and keeps it out with. A
+    // compaction that died holding it keeps it until the lease runs out, and this mark waits
+    // for that. One that took it with its mark run out, after a run of the source, has kept the
+    // source out since it took it (P12.2 c).
     if (other.isEmpty)
       Using.resource(
         connection.prepareStatement(
           s"""UPDATE control.source_lease
              |   SET waiting_run_id = ?, waiting_epoch = ?,
              |       waiting_until = now() + (? * interval '1 millisecond'),
-             |       marked_at = CASE WHEN $InForce THEN marked_at ELSE now() END
+             |       marked_at = CASE WHEN $InForce THEN marked_at
+             |                        WHEN $HeldByACompaction THEN coalesce(marked_at, acquired_at)
+             |                        ELSE now() END
              | WHERE lease_key = ?""".stripMargin
         )
       ) { statement =>
@@ -358,16 +390,19 @@ object Leases {
    * been committed with its answer lost, and then the run has neither the epoch nor the word of
    * it. A run holds a lease once, and waits for it once, so its name is condition enough.
    *
+   * Since when the source has been paused goes with the mark, unless a compaction holds the
+   * lease: that one goes on keeping the source out, since the same moment (P12.2 c).
+   *
    * @return whether it held the lease, and whether it had a mark on it
    */
   @throws[SQLException]
   def letGoOf(connection: Connection, key: LeaseKey, run: RunId): (Boolean, Boolean) = {
     val unmarked = Using.resource(
       connection.prepareStatement(
-        """UPDATE control.source_lease
-          |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
-          |       marked_at = NULL
-          | WHERE lease_key = ? AND waiting_run_id = ?""".stripMargin
+        s"""UPDATE control.source_lease
+           |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
+           |       marked_at = CASE WHEN $HeldByACompaction THEN marked_at END
+           | WHERE lease_key = ? AND waiting_run_id = ?""".stripMargin
       )
     ) { statement =>
       statement.setString(1, key.value)
@@ -430,6 +465,59 @@ object Leases {
 
   /** Whether a row has a mark that has not run out, by the clock of the database. */
   private val InForce = "(waiting_run_id IS NOT NULL AND waiting_until >= now())"
+
+  /**
+   * Whether a row is held, in force, by a compaction: one that has kept the source out since
+   * the moment that the row keeps, of its mark or of a mark before it with no gap, or since it
+   * took the lease if the row keeps none. A lease that a run of the sequence holds may keep the
+   * moment of a mark that ran out, which paused nothing after it.
+   */
+  private val HeldByACompaction =
+    """(holder_run_id IS NOT NULL AND expires_at >= now()
+      |  AND EXISTS (SELECT 1 FROM control.ingestion_run r
+      |               WHERE r.run_id = source_lease.holder_run_id
+      |                 AND r.run_kind = 'compact'))""".stripMargin
+
+  /**
+   * The table that a run that holds a lease, or waits for it, compacts, if it is a compaction:
+   * a run that exists, as the table sees to, and that says its table from its start to its end.
+   */
+  private def compactedBy(connection: Connection, run: RunId): Option[RelativePath] =
+    tablesOf(connection, run)._1
+
+  /**
+   * The table that a run that holds a lease compacts, if it is a compaction, and the table
+   * that it vacuums, if it is a vacuum: one of the two at the most, as the table of the runs
+   * sees to.
+   */
+  private def tablesOf(
+      connection: Connection,
+      run: RunId
+  ): (Option[RelativePath], Option[RelativePath]) =
+    Using.resource(
+      connection.prepareStatement(
+        "SELECT compaction_table, vacuum_table FROM control.ingestion_run WHERE run_id = ?"
+      )
+    ) { statement =>
+      statement.setObject(1, run.uuid)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next())
+          throw new IllegalStateException(s"the run $run, which a lease is kept for, has no row")
+        def table(column: String): Option[RelativePath] =
+          Option(row.getString(column)).map { table =>
+            RelativePath
+              .stored(table)
+              .fold(
+                reason =>
+                  throw new IllegalStateException(
+                    s"control.ingestion_run.$column of $run $reason"
+                  ),
+                identity
+              )
+          }
+        (table("compaction_table"), table("vacuum_table"))
+      }
+    }
 
   /** The instance of a run that waits for a lease: a run that exists, as the table sees to. */
   private def instanceOf(connection: Connection, run: RunId): InstanceId =

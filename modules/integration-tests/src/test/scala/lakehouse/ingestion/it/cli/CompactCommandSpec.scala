@@ -318,7 +318,8 @@ final class CompactCommandSpec
     ok(ran("run", of))
     awaited(Some(compaction)) shouldBe 1
 
-    val waits = s"a compaction, the run $compaction, waits for the lease of"
+    val waits = s"a compaction of silver/${of.id.value.replace('.', '/')}, the run " +
+      s"$compaction, waits for the lease of"
     // The run of the source into Silver, which has a batch of Bronze to read, and the
     // reconciliation of its deletes: both are skipped, as under a lease that is held.
     Seq(ran("run", of, "--layer", "silver"), ran("reconcile-deletes", of)).foreach { skipped =>
@@ -353,6 +354,71 @@ final class CompactCommandSpec
     // Once the mark is taken away, the source goes on into Silver with what it has.
     awaited(None) shouldBe 1
     ok(ran("run", of, "--layer", "silver")).out should include("2 rows read, 2 written")
+  }
+
+  test(
+    "while a compaction holds the lease of the Silver of a source, every command that takes " +
+      "that lease is skipped, and says that a compaction holds it, and of which table"
+  ) {
+    val of = intoBothLayers()
+    (1 to 2).foreach { n =>
+      drop(of, s"f$n.csv", s"id,name\n$n,a\n")
+      ok(ran("run", of))
+      ok(ran("run", of, "--layer", "silver"))
+    }
+    ok(ran("compact", of, "--layer", "silver"))
+    val compaction = asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text FROM control.ingestion_run WHERE source_id = ? AND run_kind = 'compact'",
+        of.id.value
+      ).head.head
+    }
+    // The lease as a compaction holds it for its last attempt, taken as the run that waited
+    // for it (ADR-0033 §1), and as one that died with it leaves it until it runs out.
+    def held(by: Option[String]): Int = asSuperuser { c =>
+      update(
+        c,
+        by.fold(
+          "UPDATE control.source_lease SET holder_run_id = NULL, instance_id = NULL, " +
+            "acquired_at = NULL, expires_at = NULL, marked_at = NULL WHERE lease_key = ?"
+        )(run =>
+          s"UPDATE control.source_lease SET holder_run_id = '$run', instance_id = 'host:1:0', " +
+            "epoch = epoch + 1, acquired_at = now(), marked_at = now(), " +
+            "expires_at = now() + interval '2 minutes' WHERE lease_key = ?"
+        ),
+        s"${of.id.value}/silver"
+      )
+    }
+    drop(of, "f3.csv", "id,name\n3,a\n")
+    ok(ran("run", of))
+    held(Some(compaction)) shouldBe 1
+
+    val holds = s"a compaction of silver/${of.id.value.replace('.', '/')}, the run " +
+      s"$compaction, holds the lease of"
+    // The run of the source into Silver and the reconciliation of its deletes.
+    Seq(ran("run", of, "--layer", "silver"), ran("reconcile-deletes", of)).foreach { skipped =>
+      withClue(skipped.err)(skipped.exit shouldBe Main.Exit.SkippedLocked)
+      skipped.err shouldBe empty
+      skipped.lines.head should fullyMatch regex
+        s"The run \\S+ of ${of.id.value} was skipped: $holds the source, until \\S+ at the " +
+        "latest\\. Nothing was read or written\\."
+    }
+    // And the actions of an operator on that sequence (ADR-0021).
+    Seq(
+      ran("reset-state", of, "--layer", "silver", "--reason", "the source changed"),
+      ran("abandon-batch", of, "--layer", "silver", "--batch", "3", "--reason", "it is stuck")
+    ).foreach { skipped =>
+      withClue(skipped.err)(skipped.exit shouldBe Main.Exit.SkippedLocked)
+      skipped.err shouldBe empty
+      skipped.lines.head should fullyMatch regex
+        s"The run \\S+ of ${of.id.value} was skipped: $holds the source in Silver until \\S+, " +
+        "unless it is renewed\\. Nothing was changed; ask again once it has ended\\."
+    }
+
+    // Once the lease is given up, the source goes on into Silver with what it has.
+    held(None) shouldBe 1
+    ok(ran("run", of, "--layer", "silver")).out should include("1 rows read, 1 written")
   }
 
   test(

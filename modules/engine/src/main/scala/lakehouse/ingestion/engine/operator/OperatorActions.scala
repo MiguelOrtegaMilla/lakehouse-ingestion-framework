@@ -599,7 +599,13 @@ final class OperatorActions(
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
         skipped =>
-          Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
+          Outcome.Skipped(
+            start.id,
+            skipped.holder,
+            skipped.until,
+            skipped.awaited,
+            skipped.compacts
+          )
       }
     catch {
       // Opened, with its answer lost, and its lease taken over before it was asked for again
@@ -798,9 +804,15 @@ object OperatorActions {
      *
      * @param holder the run that holds the lease, or the compaction that waits for it
      * @param awaited whether `holder` waits for the lease, and does not hold it
+     * @param compacts the table that `holder` compacts, where it is a compaction
      */
-    final case class Skipped(run: RunId, holder: RunId, until: Instant, awaited: Boolean = false)
-        extends Outcome
+    final case class Skipped(
+        run: RunId,
+        holder: RunId,
+        until: Instant,
+        awaited: Boolean = false,
+        compacts: Option[RelativePath] = None
+    ) extends Outcome
 
     /** It did nothing, for the reason given, of the class that says what running again does. */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

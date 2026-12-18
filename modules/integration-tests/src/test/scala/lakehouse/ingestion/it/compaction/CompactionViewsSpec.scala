@@ -176,6 +176,31 @@ final class CompactionViewsSpec
     ) shouldBe Seq(Seq("3"))
   }
 
+  test("a compaction is seen with the versions that another writer took first from its commit") {
+    val orders = twoFilesInBronze()
+    val table = bronze(orders)
+
+    // A batch of its source is appended at the moment its commit is about to take its version.
+    val (outcome, others) = underItsCommits(table) { _ =>
+      bronzeElsewhere(orders, "f3.csv", "id,name\n3,c\n", laterStill)
+    }(compact(orders, Layer.Bronze))
+    ingested(others.loneElement.get)
+    val beside = compacted(outcome)
+    // Then one with no writer beside it, and one of a table that is not there.
+    val alone = compacted(compact(orders, Layer.Bronze))
+    alone.compaction.value.commit should not be empty
+    val noTable = compacted(compact(orders, Layer.Bronze, quarantine = true))
+
+    def contentionOf(run: RunId): String =
+      read(
+        "SELECT coalesce(commit_contention::text, '-') FROM observability.runs WHERE run_id = ?",
+        run.uuid
+      ).loneElement.loneElement
+    // The one that asked for no commit counted nothing.
+    (contentionOf(beside.run), contentionOf(alone.run), contentionOf(noTable.run)) shouldBe
+      (("1", "0", "-"))
+  }
+
   test("a compaction that died after its commit is not seen as one that did nothing") {
     val orders = twoFilesInBronze()
     val table = bronze(orders)
@@ -313,7 +338,7 @@ final class CompactionViewsSpec
 
     // A run of ours that comes meanwhile is skipped.
     val skipped = toSilver(ours, others = Seq(theirs.id)) match {
-      case Outcome.Skipped(run, _, _, _) => run
+      case Outcome.Skipped(run, _, _, _, _) => run
       case other => fail(s"the run of the source was not skipped: $other")
     }
     compaction.isCompleted shouldBe false
@@ -348,7 +373,7 @@ final class CompactionViewsSpec
     val orders = twoFilesInSilver()
     val running = inFlight(orders)
     val skipped = toSilver(orders) match {
-      case Outcome.Skipped(run, _, _, _) => run
+      case Outcome.Skipped(run, _, _, _, _) => run
       case other => fail(s"the run of the source was not skipped: $other")
     }
     paused(orders) shouldBe empty
@@ -394,6 +419,73 @@ final class CompactionViewsSpec
       Seq(Seq("holding", start.id.toString, "-"))
     compaction.close()
     runsOut(silverKey(orders))
+    paused(orders) shouldBe empty
+    runsOut(leaseOf(table))
+  }
+
+  test(
+    "a source whose lease a compaction that died holds, and another marks, or gives up, is " +
+      "seen once, since the first mark"
+  ) {
+    val orders = twoFilesInSilver()
+    val table: TableLocation = silver(orders)
+    def compaction(): LeasedRun = LeasedRun
+      .open(
+        database,
+        starting(orders, Layer.Silver).copy(
+          kind = RunKind.Compact,
+          compacts = Some(CompactedTable(orders.targets.silver.value.table, leaseOf(table)))
+        ),
+        versionOf(orders),
+        timing,
+        TakenAtItsWord
+      )
+      .value
+
+    // The first marks the lease of its source and takes it, and dies holding it: the lease of
+    // its table runs out first, as the lease of a writer was taken after its last renewal.
+    val first = compaction()
+    first.writers(Seq(silverKey(orders))).ask().waiting shouldBe empty
+    val since = paused(orders).loneElement match {
+      case Seq(_, _, "holding", at, run, "-") if run == first.start.id.toString => at
+      case other => fail(s"the source is not seen paused by the first compaction: $other")
+    }
+    first.close()
+    runsOut(leaseOf(table))
+
+    // The second takes the table and marks the lease, which the first still holds: one pause,
+    // seen once, as the mark of the second, waiting for the first, since the first mark.
+    def waiting(compaction: LeasedRun) = Seq(
+      Seq(
+        orders.id.value,
+        "silver",
+        "waiting",
+        since,
+        compaction.start.id.toString,
+        first.start.id.toString
+      )
+    )
+    val second = compaction()
+    val asked = second.writers(Seq(silverKey(orders)))
+    asked.ask().waiting should not be empty
+    paused(orders) shouldBe waiting(second)
+
+    // The second gives up, as one that was told to stop while it waited, and the first still
+    // holds the lease: it is the first that keeps the source out, since its mark. And a third
+    // that marks the lease waits for the first since that mark, and not since its own.
+    asked.giveUp()
+    paused(orders) shouldBe Seq(
+      Seq(orders.id.value, "silver", "holding", since, first.start.id.toString, "-")
+    )
+    second.close()
+    runsOut(leaseOf(table))
+    val third = compaction()
+    third.writers(Seq(silverKey(orders))).ask().waiting should not be empty
+    paused(orders) shouldBe waiting(third)
+
+    third.close()
+    runsOut(silverKey(orders))
+    markRunsOut(silverKey(orders))
     paused(orders) shouldBe empty
     runsOut(leaseOf(table))
   }

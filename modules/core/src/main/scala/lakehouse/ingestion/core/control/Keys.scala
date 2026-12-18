@@ -68,7 +68,8 @@ object BackfillId {
  * (ADR-0011). Whoever holds it is the one run that compacts the table, whichever of the sources
  * of the table asked for it. It is no lock on the table either: its sources write it meanwhile,
  * each under the key of its own sequence. No id of a source has a `:`, so no key is of two
- * forms.
+ * forms. A vacuum of the table runs under the same lease, by the same key (ADR-0034): one run
+ * of the two has a table at a time.
  */
 final class LeaseKey private (val value: String) extends AnyVal {
 

@@ -11,6 +11,7 @@ import lakehouse.ingestion.core.config.{
   Load,
   PathTableLocator,
   Profile,
+  RelativePath,
   RootUri,
   Source,
   TableLocation
@@ -529,7 +530,13 @@ final class IngestionService(
     try
       retried(may = true)(LeasedRun.open(database, start, config, timing, retried)).left.map {
         skipped =>
-          Outcome.Skipped(start.id, skipped.holder, skipped.until, skipped.awaited)
+          Outcome.Skipped(
+            start.id,
+            skipped.holder,
+            skipped.until,
+            skipped.awaited,
+            skipped.compacts
+          )
       }
     catch {
       // Opened, with its answer lost, and its lease taken over before it was asked for again
@@ -1978,9 +1985,15 @@ object IngestionService {
      *
      * @param holder the run that holds the lease, or the compaction that waits for it
      * @param awaited whether `holder` waits for the lease, and does not hold it
+     * @param compacts the table that `holder` compacts, where it is a compaction
      */
-    final case class Skipped(run: RunId, holder: RunId, until: Instant, awaited: Boolean = false)
-        extends Outcome
+    final case class Skipped(
+        run: RunId,
+        holder: RunId,
+        until: Instant,
+        awaited: Boolean = false,
+        compacts: Option[RelativePath] = None
+    ) extends Outcome
 
     /** The source had nothing new. The run succeeded, with no batch (0). */
     final case class NothingNew(run: RunId) extends Outcome

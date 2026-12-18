@@ -56,7 +56,8 @@ final class ObservabilityMigrationSpec
       "paused_sources",
       "runs",
       "runs_in_flight",
-      "table_versions"
+      "table_versions",
+      "vacuums"
     )
 
   private def views: Seq[String] = as(Migrator) { c =>
