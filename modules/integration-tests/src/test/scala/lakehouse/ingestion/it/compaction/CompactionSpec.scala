@@ -86,6 +86,8 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
       CompactedTable(ours.targets.silver.value.table, leaseOf(table))
     record.compaction shouldBe done.compaction
     record.counts.writeConflicts shouldBe None
+    // No other writer took a version of the table from its commit: it is counted, as none.
+    record.counts.commitContention shouldBe Some(0)
     // Its lease is given up, and the leases of the runs of the sources were never asked for.
     holderOf(table) shouldBe None
     holderOfSilver(ours) shouldBe None
@@ -220,6 +222,9 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     commit.version shouldBe appended.outputs.loneElement.version.value + 1
     runOf(done.run).counts.writeConflicts shouldBe None
     runOf(done.run).counts.retries shouldBe None
+    // Its commit found the version that it had read the table at taken by the append, and took
+    // the next: the run counts that version, as any run counts those that it lost.
+    runOf(done.run).counts.commitContention shouldBe Some(1)
     filesOf(bronze(ours)) shouldBe 2
     rowsOf(ours).map(_._1) shouldBe Seq("1", "2", "7", "8")
 
@@ -312,10 +317,12 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     commit.version shouldBe
       merged.outputs.find(_.table == ours.targets.silver.value.table).value.version.value + 1
     (commit.filesRemoved, commit.filesAdded) shouldBe ((2L, 1L))
-    // The attempt that it lost is counted as the conflict of any run is.
+    // The attempt that it lost is counted as the conflict of any run is, and the version that
+    // its commit found taken by the merge with it, though that attempt failed.
     val counts = runOf(done.run).counts
     counts.writeConflicts shouldBe Some(1)
     counts.retries shouldBe None
+    counts.commitContention shouldBe Some(1)
     compactionsIn(silver(ours)).map(_._1) shouldBe Seq(commit.version)
     filesOf(silver(ours), Some(ours)) shouldBe 1
     amountsOf(ours) shouldBe Seq("1" -> "11", "2" -> "20", "3" -> "30")
