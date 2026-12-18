@@ -1,13 +1,15 @@
 package lakehouse.ingestion.it.delta
 
+import java.io.{ByteArrayOutputStream, IOException}
 import java.net.URI
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Path, Paths}
-import java.time.Instant
+import java.time.{Duration, Instant}
 import java.time.temporal.ChronoUnit
 
 import scala.jdk.CollectionConverters._
-import scala.util.Using
+import scala.util.{Try, Using}
 
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
@@ -28,6 +30,13 @@ import org.scalatest.matchers.should.Matchers
  * The facts that the read of Bronze by Silver after a compaction is decided on (discovery §17,
  * P11; §20). And what a read says of a file that is not on disk, by its path, with what Delta
  * and Spark have for whoever has lost one for good (P11.8 g).
+ *
+ * And what a `VACUUM` is as a command runs it over a table that it keeps (discovery §17, P12.3):
+ * which of its two kinds it is, by what retention it goes whatever it is given, what its two
+ * commits and its process say of what it deleted, what a `DRY RUN` gives and leaves, what it does
+ * to a write that takes longer than its table keeps a file for, and what one that died leaves in
+ * the log. What its commits say of the session that it is run in is in
+ * `DeltaUserMetadataContractSpec`.
  *
  * These are characterisation tests, as those of `DeltaChangeDataContractSpec` are: they test
  * Delta, and no code of the engine is in them. What a `VACUUM` with no retention does to a table
@@ -368,6 +377,266 @@ final class DeltaVacuumContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // A VACUUM as a command runs it: which, by what retention, what it says and what it leaves
+  // (discovery §17, P12.3)
+  // ---------------------------------------------------------------------------------------------
+
+  test("a VACUUM takes what no commit names too, unless a statement or a session says LITE") {
+
+    /** A table with what a compaction took away, and a file that no commit names. */
+    def littered(name: String): (String, Seq[Path], Path) = {
+      val path = compacted(name, KeepsFilesFor -> "interval 0 hours")
+      val takenAway = commits(path)(3).removed.map(file => directoryOf(path).resolve(file.path))
+      (path, takenAway, strayIn(path, "stray", Duration.ofHours(1)))
+    }
+    def left(files: Seq[Path]): Seq[Boolean] = files.map(Files.exists(_)).distinct
+
+    // Whole, as a session that says nothing has it: it lists the directory of the table.
+    val (whole, removed, stray) = littered("whole")
+    spark.conf.get(Lite) shouldBe "false"
+    vacuum(spark, whole)
+    left(removed :+ stray) shouldBe Seq(false)
+
+    // LITE reads what to delete in the log: what a write that died left is not there.
+    val (lite, known, unknown) = littered("lite")
+    spark.sql(s"VACUUM delta.`$lite` LITE").collect(): Unit
+    left(known) shouldBe Seq(false)
+    Files.exists(unknown) shouldBe true
+
+    // A session may say LITE for every VACUUM of it that says nothing, the one of the API too;
+    // and a statement that says FULL is whole all the same.
+    val (said, logged, unlogged) = littered("said")
+    val session = spark.newSession()
+    session.conf.set(Lite, "true")
+    vacuum(session, said)
+    left(logged) shouldBe Seq(false)
+    Files.exists(unlogged) shouldBe true
+    session.sql(s"VACUUM delta.`$said` FULL").collect(): Unit
+    Files.exists(unlogged) shouldBe false
+    // Neither commit says which of the two a VACUUM was.
+    vacuums(said).flatMap(_.parameters.keys).distinct.sorted shouldBe
+      Seq("defaultRetentionMillis", "retentionCheckEnabled", "status")
+  }
+
+  test("the two commits of a VACUUM say how many files it deleted, and of how many bytes") {
+    val path = partitioned("counted", KeepsFilesFor -> "interval 0 hours")
+    strayIn(path, "stray", Duration.ofHours(1)): Unit
+    val doomed = dataFiles(path).diff(liveFiles(path))
+    doomed should have size 5
+    val bytes = doomed.map(file => Files.size(directoryOf(path).resolve(file))).sum
+
+    val (told, printed) = printedBy(spark.sql(s"VACUUM delta.`$path`").collect().toSeq)
+
+    dataFiles(path) shouldBe liveFiles(path)
+    val (start, end) = (vacuums(path).head, vacuums(path)(1))
+    start.parameters shouldBe
+      Map("retentionCheckEnabled" -> "true", "defaultRetentionMillis" -> "0")
+    start.metrics shouldBe
+      Map("numFilesToDelete" -> "5", "sizeOfDataToDelete" -> bytes.toString)
+    end.parameters shouldBe Map("status" -> "\"COMPLETED\"")
+    // The directories are those that it went through, the one of the table and one for each
+    // partition, whether it deleted in them or not.
+    end.metrics shouldBe Map("numDeletedFiles" -> "5", "numVacuumedDirectories" -> "3")
+    start.timestamp should be <= end.timestamp
+    // The statement gives the table, and Delta prints what it did to the standard output of
+    // its process, with no path of a file.
+    told.map(_.getString(0)).map(given => Paths.get(URI.create(given))) shouldBe
+      Seq(directoryOf(path))
+    printed shouldBe Seq("Deleted 5 files and directories in a total of 3 directories.")
+
+    // With nothing to delete it makes its two commits all the same, and says so in them. The
+    // API gives nothing.
+    val (given, again) = printedBy(DeltaTable.forPath(spark, path).vacuum().collect().toSeq)
+    given shouldBe empty
+    again shouldBe Seq("Deleted 0 files and directories in a total of 3 directories.")
+    vacuums(path).flatMap(_.operation) shouldBe
+      Seq("VACUUM START", "VACUUM END", "VACUUM START", "VACUUM END")
+    vacuums(path)(2).metrics shouldBe Map("numFilesToDelete" -> "0", "sizeOfDataToDelete" -> "0")
+    vacuums(path)(3).metrics shouldBe
+      Map("numDeletedFiles" -> "0", "numVacuumedDirectories" -> "3")
+  }
+
+  test("a table that keeps its files for an hour is vacuumed by the hour, with the check on") {
+    val path = compacted("hour", KeepsFilesFor -> "interval 1 hours")
+    spark.conf.get(RetentionChecked) shouldBe "true"
+    val takenAway = commits(path)(3).removed.map(file => directoryOf(path).resolve(file.path))
+    // The age of a file that no commit names is what the storage says of it.
+    val old = strayIn(path, "old", Duration.ofHours(2))
+    val young = strayIn(path, "young", Duration.ofMinutes(30))
+
+    vacuum(spark, path)
+
+    Files.exists(old) shouldBe false
+    Files.exists(young) shouldBe true
+    takenAway.map(Files.exists(_)).distinct shouldBe Seq(true)
+    val start = vacuums(path).head
+    start.parameters shouldBe
+      Map("retentionCheckEnabled" -> "true", "defaultRetentionMillis" -> "3600000")
+    start.metric("numFilesToDelete") shouldBe Some(1L)
+    // And a table that says nothing, by the week.
+    val week = compacted("week")
+    vacuum(spark, week)
+    vacuums(week).head.parameter("defaultRetentionMillis") shouldBe Some("604800000")
+  }
+
+  test(
+    "a VACUUM that is given a retention goes by that of its table all the same, shorter or " +
+      "longer, unless it is given none at all, which a table that keeps its files refuses"
+  ) {
+    val path = compacted("given", KeepsFilesFor -> "interval 2 hours")
+    spark.conf.get(GivenRetentionIgnored) shouldBe "true"
+    val young = strayIn(path, "young", Duration.ofMinutes(90))
+    val old = strayIn(path, "old", Duration.ofMinutes(150))
+
+    // An hour is not refused, and is not what the VACUUM goes by.
+    DeltaTable.forPath(spark, path).vacuum(1.0): Unit
+    Files.exists(young) shouldBe true
+    Files.exists(old) shouldBe false
+    // Nor are three hours: what is older than the two of the table is deleted.
+    val older = strayIn(path, "older", Duration.ofMinutes(150))
+    DeltaTable.forPath(spark, path).vacuum(3.0): Unit
+    Files.exists(older) shouldBe false
+    // Neither says what it was given.
+    vacuums(path).filter(_.operation.contains("VACUUM START")).map(_.parameters).distinct shouldBe
+      Seq(Map("retentionCheckEnabled" -> "true", "defaultRetentionMillis" -> "7200000"))
+
+    // No retention at all is heard, and is refused before a commit, as less than the table says.
+    val before = snapshot(path).version
+    val refused = intercept[IllegalArgumentException](DeltaTable.forPath(spark, path).vacuum(0.0))
+    refused.getMessage should include("retention")
+    snapshot(path).version shouldBe before
+    Files.exists(young) shouldBe true
+
+    // A session may have a VACUUM go by what it is given: less than the table says is then
+    // refused, and as much is taken, and said.
+    val heeding = spark.newSession()
+    heeding.conf.set(GivenRetentionIgnored, "false")
+    intercept[IllegalArgumentException](DeltaTable.forPath(heeding, path).vacuum(1.0))
+    snapshot(path).version shouldBe before
+    DeltaTable.forPath(heeding, path).vacuum(2.0): Unit
+    commits(path)(before.toInt + 1).parameters shouldBe Map(
+      "retentionCheckEnabled" -> "true",
+      "specifiedRetentionMillis" -> "7200000",
+      "defaultRetentionMillis" -> "7200000"
+    )
+    Files.exists(young) shouldBe true
+  }
+
+  test(
+    "a DRY RUN gives each file that a VACUUM would delete by its whole path, and neither " +
+      "writes nor deletes"
+  ) {
+    val path = partitioned("dry", KeepsFilesFor -> "interval 0 hours")
+    strayIn(path, "stray", Duration.ofHours(1)): Unit
+    val before = dataFiles(path)
+    val doomed = before.diff(liveFiles(path))
+    val version = snapshot(path).version
+    RecordingLogStore.clearJournal()
+
+    val (told, printed) = printedBy(spark.sql(s"VACUUM delta.`$path` DRY RUN"))
+
+    told.schema.fieldNames shouldBe Array("path")
+    // One row for each file, by where it is: the value of its partition is in its path.
+    val paths = told.collect().toSeq.map(_.getString(0))
+    paths.map(given => Paths.get(URI.create(given))).sorted shouldBe
+      doomed.map(directoryOf(path).resolve).sorted
+    paths.count(_.contains("/part=0/")) shouldBe 3
+    printed shouldBe empty
+    // Nothing was asked of the store of the log but to read it.
+    RecordingLogStore.events.collect { case write: RecordingLogStore.Write => write } shouldBe
+      empty
+    snapshot(path).version shouldBe version
+    lastVacuumInfo(path) shouldBe None
+    dataFiles(path) shouldBe before
+
+    // It is refused what a VACUUM is.
+    val week = compacted("dry-week")
+    intercept[IllegalArgumentException](
+      spark.sql(s"VACUUM delta.`$week` RETAIN 0 HOURS DRY RUN").collect()
+    )
+  }
+
+  test("a DRY RUN gives every file that a VACUUM would delete, however many") {
+    val path = compacted("many", KeepsFilesFor -> "interval 0 hours")
+    val strays = (1 to 1100).map { n =>
+      val stray = directoryOf(path).resolve(f"part-$n%05d-stray.snappy.parquet")
+      Files.createFile(stray)
+      datedBack(stray, Duration.ofHours(1))
+      stray
+    }
+
+    val told = spark.sql(s"VACUUM delta.`$path` DRY RUN").collect().toSeq
+
+    told should have size (strays.size + 3L)
+    filesOnDisk(path) should have size (strays.size + 3L + liveFiles(path).size)
+  }
+
+  test(
+    "a VACUUM deletes the file of a write that has not committed yet once it is older than " +
+      "its table keeps, and not before"
+  ) {
+    val path = compacted("long-write", KeepsFilesFor -> "interval 1 hours")
+
+    /** An append held at its commit, with the file that it has written and no commit names. */
+    def heldWhile(id: Int)(meanwhile: Path => Unit): Try[Unit] =
+      HeldCommit.under(snapshot(path).version + 1)(append(spark.newSession(), path, id)) {
+        val named = commits(path).flatMap(_.actions).collect {
+          case add: AddFile => add.path
+          case remove: RemoveFile => remove.path
+        }
+        meanwhile(directoryOf(path).resolve(filesOnDisk(path).diff(named).loneElement))
+      }
+
+    // A write that takes less than the table keeps its files for has its file after a VACUUM.
+    heldWhile(9) { written =>
+      vacuum(spark.newSession(), path)
+      Files.exists(written) shouldBe true: Unit
+    }.isSuccess shouldBe true
+    idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 2, 3, 4, 9)
+
+    // One that takes longer has it no more, and commits it all the same.
+    heldWhile(10) { written =>
+      datedBack(written, Duration.ofHours(2))
+      vacuum(spark.newSession(), path)
+      Files.exists(written) shouldBe false: Unit
+    }.isSuccess shouldBe true
+    chainOf(intercept[Exception](spark.read.format("delta").load(path).collect())) shouldBe
+      MissingFile
+  }
+
+  test(
+    "a VACUUM that dies once it has deleted leaves the commit of its start alone, with what " +
+      "it was to delete, and the next VACUUM makes its own two"
+  ) {
+    val path = compacted("died", KeepsFilesFor -> "interval 0 hours")
+    val takenAway = commits(path)(3).removed.map(file => directoryOf(path).resolve(file.path))
+    val bytes = takenAway.map(Files.size(_)).sum
+    val start = snapshot(path).version + 1
+    RecordingLogStore.onCommitWrite { version =>
+      if (version == start + 1) RecordingLogStore.Fail(() => new IOException("no end"))
+      else RecordingLogStore.Delegate
+    }
+
+    val died = intercept[Exception](vacuum(spark, path))
+    RecordingLogStore.reset()
+
+    chainOf(died).last shouldBe "IOException[-]"
+    takenAway.map(Files.exists(_)).distinct shouldBe Seq(false)
+    snapshot(path).version shouldBe start
+    vacuums(path).flatMap(_.operation) shouldBe Seq("VACUUM START")
+    vacuums(path).head.metrics shouldBe
+      Map("numFilesToDelete" -> "3", "sizeOfDataToDelete" -> bytes.toString)
+
+    // The table is read and written, and the next VACUUM has nothing of the first to end.
+    append(spark, path, 5)
+    vacuum(spark, path)
+    commits(path).drop(start.toInt).flatMap(_.operation) shouldBe
+      Seq("VACUUM START", "WRITE", "VACUUM START", "VACUUM END")
+    vacuums(path)(1).metric("numFilesToDelete") shouldBe Some(0L)
+    idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 2, 3, 4, 5)
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -458,6 +727,68 @@ final class DeltaVacuumContractSpec
   private def vacuums(path: String): Seq[Commit] =
     commits(path).filter(_.operation.exists(_.startsWith("VACUUM")))
 
+  /**
+   * A partitioned table of the rows 1 to 4, two to a partition, each in a file of its own, that a
+   * compaction at version 2 puts in one file for each partition.
+   */
+  private def partitioned(name: String, properties: (String, String)*): String = {
+    count += 1
+    val path = tablePath(s"$name-$count")
+    def halves(ids: Int*): DataFrame = {
+      val session = spark
+      import session.implicits._
+      ids.map(id => (id, s"value-$id", id % 2)).toDF("id", "v", "part").coalesce(1)
+    }
+    properties
+      .foldLeft(halves(1, 2).write.format("delta").partitionBy("part")) {
+        case (writer, (key, value)) => writer.option(key, value)
+      }
+      .save(path) // 0
+    halves(3, 4).write.format("delta").mode("append").save(path) // 1
+    compact(spark, path) // 2
+    path
+  }
+
+  /**
+   * A file of rows that no commit names, beside one of the table, as a write that died before
+   * its commit leaves it: as old as said, by the time that the storage has of it.
+   */
+  private def strayIn(path: String, name: String, old: Duration): Path = {
+    val stray = directoryOf(path)
+      .resolve(liveFiles(path).head)
+      .resolveSibling(s"part-00000-$name.snappy.parquet")
+    Files.copy(directoryOf(path).resolve(liveFiles(path).head), stray): Unit
+    datedBack(stray, old)
+    stray
+  }
+
+  private def datedBack(file: Path, old: Duration): Unit =
+    Files.setLastModifiedTime(file, FileTime.from(Instant.now().minus(old))): Unit
+
+  /** The files of rows of a table on disk, in whatever directory, by their paths in the table. */
+  private def dataFiles(path: String): Seq[String] =
+    Using.resource(Files.walk(directoryOf(path))) {
+      _.iterator.asScala
+        .filter(file => Files.isRegularFile(file) && file.getFileName.toString.endsWith(".parquet"))
+        .map(file => directoryOf(path).relativize(file).toString)
+        .filterNot(_.startsWith("_delta_log"))
+        .toSeq
+        .sorted
+    }
+
+  /** What `body` gave, and the lines that it printed to the standard output meanwhile. */
+  private def printedBy[A](body: => A): (A, Seq[String]) = {
+    val printed = new ByteArrayOutputStream
+    val given = Console.withOut(printed)(body)
+    given -> printed.toString(UTF_8).linesIterator.toSeq
+  }
+
+  /** What Delta keeps in the log of a table of its last VACUUM, once one has ended. */
+  private def lastVacuumInfo(path: String): Option[String] = {
+    val file = directoryOf(path).resolve("_delta_log").resolve("_last_vacuum_info")
+    Option.when(Files.exists(file))(Files.readString(file))
+  }
+
   /** Days pass for the commits of a table up to a version: Delta takes their time from the files. */
   private def agedUpTo(path: String, days: Long, version: Long): Unit = {
     val log = directoryOf(path).resolve("_delta_log")
@@ -480,6 +811,13 @@ object DeltaVacuumContractSpec {
 
   /** And the one under which a VACUUM refuses a retention shorter than the table says. */
   private val RetentionChecked = "spark.databricks.delta.retentionDurationCheck.enabled"
+
+  /** The one under which a VACUUM goes by the retention of its table whatever it is given. */
+  private val GivenRetentionIgnored =
+    "spark.databricks.delta.vacuum.retentionWindowIgnore.enabled"
+
+  /** The setting of a session under which a VACUUM that says nothing of it is LITE. */
+  private val Lite = "spark.databricks.delta.vacuum.lite.enabled"
 
   /** What Delta refuses a read of a version with, where the table keeps its files no longer. */
   private val BeyondRetention =
@@ -523,6 +861,8 @@ object DeltaVacuumContractSpec {
     def timestamp: Long = info.map(_.timestamp.getTime).getOrElse(-1L)
     def removed: Seq[RemoveFile] = actions.collect { case r: RemoveFile => r }
     def parameter(name: String): Option[String] = info.flatMap(_.operationParameters.get(name))
+    def parameters: Map[String, String] = info.map(_.operationParameters).getOrElse(Map.empty)
+    def metrics: Map[String, String] = info.flatMap(_.operationMetrics).getOrElse(Map.empty)
     def metric(name: String): Option[Long] =
       info.flatMap(_.operationMetrics).flatMap(_.get(name)).flatMap(_.toLongOption)
   }
