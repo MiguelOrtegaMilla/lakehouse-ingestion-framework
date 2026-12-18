@@ -1,5 +1,6 @@
 package lakehouse.ingestion.it.support
 
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration._
@@ -48,8 +49,12 @@ object HeldTasks {
    * The tasks of the jobs of a tag, held.
    *
    * @param tag what the tags of a job are to have for its tasks to wait: a tag, or part of one
+   * @param tasks how many of them wait at the most: the first that start. Every one, unless a
+   *   test leaves the others their way, and with them a thread of the session for the jobs of
+   *   whatever else it runs meanwhile: a task that waits has one for as long as it waits
    */
-  final class Hold private[HeldTasks] (val tag: String) {
+  final class Hold private[HeldTasks] (val tag: String, tasks: Int) {
+    private[HeldTasks] val toHold = new AtomicInteger(tasks)
     private[HeldTasks] val reached = new CountDownLatch(1)
     private[HeldTasks] val released = new CountDownLatch(1)
 
@@ -70,19 +75,19 @@ object HeldTasks {
   @volatile private var holding = Option.empty[Hold]
 
   /**
-   * Holds every task of a job whose tags have `tag`, from now until the hold is let go. One
-   * hold at a time: a JVM of tests has one session.
+   * Holds every task of a job whose tags have `tag`, or the first `tasks` of them that start,
+   * from now until the hold is let go. One hold at a time: a JVM of tests has one session.
    */
-  def hold(tag: String): Hold = {
+  def hold(tag: String, tasks: Int = Int.MaxValue): Hold = {
     require(holding.isEmpty, s"the tasks of ${holding.map(_.tag)} are held already")
-    val hold = new Hold(tag)
+    val hold = new Hold(tag, tasks)
     holding = Some(hold)
     hold
   }
 
   private def atTaskStart(): Unit = holding.foreach { hold =>
     val tags = Option(TaskContext.get()).flatMap(task => Option(task.getLocalProperty(JobTags)))
-    if (tags.exists(_.contains(hold.tag))) {
+    if (tags.exists(_.contains(hold.tag)) && hold.toHold.getAndDecrement() > 0) {
       hold.reached.countDown()
       hold.released.await(AtMost.toMillis, TimeUnit.MILLISECONDS): Unit
     }
