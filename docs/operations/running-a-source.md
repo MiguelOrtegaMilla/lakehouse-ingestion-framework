@@ -57,6 +57,22 @@ Then run `migrate`.
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
 
+**A migration is never changed once it is in `main`**, not even in a comment: a change goes in a new migration. Flyway keeps a checksum of each migration that it applied, and `migrate` refuses, in 4, a database whose checksum of a version is not that of its file, naming the version (`MigrateCommandSpec`):
+
+```text
+error: the schema control was not migrated: Validate failed: Migrations have failed validation\n  Migration checksum mismatch for migration version <n>\n  -> Applied to database : <its checksum when it was applied>\n  -> Resolved locally    : <the checksum of the file>\n  Either revert the changes to the migration, or run repair to update the schema history.\n  …
+```
+
+CI holds every pull request to it (`scripts/check_migrations.py`): it fails where a migration of the base of the pull request was changed, renamed or deleted, or where a new one has a version that is not above the last of its directory in the base, which a database made anew would apply and one that has the base applied would refuse. **What it does not see is a migration that a branch brings and changes before it is merged**, which is allowed. So a database migrated from a branch is made again when the branch changes one of its migrations, and the lake with it, since the coordination database keeps the commits of every table of the lake:
+
+```bash
+docker compose -f docker/docker-compose.yml down -v       # deletes the data of the control plane
+mv ~/lakehouse-data/lake ~/lakehouse-data/lake.old && mkdir ~/lakehouse-data/lake   # the lake of the profile
+docker compose -f docker/docker-compose.yml up -d --wait
+```
+
+Then run `migrate`. Where the change was of comments alone, the data can be kept instead: as `ingest_migrator`, give the row of that version in `<schema>.flyway_schema_history` the checksum that the error says was resolved locally. That is what Flyway's `repair` does, which the command does not have; after any other change it would leave the database saying that it ran a migration that it never ran.
+
 **The schemas are migrated with every run stopped.** Stop every process of the application, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and one of the old version checked the schema as it started.
 
 `migrate` sees to it, where there is anything to apply ([ADR-0003](../adr/0003-control-plane-in-postgresql.md)):
