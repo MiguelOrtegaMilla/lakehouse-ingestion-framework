@@ -170,6 +170,27 @@ object CommitMetadata {
       } yield Compaction(whole, underLeases, commit = None)
     }
 
+  /**
+   * What the two commits of a vacuum say of themselves (ADR-0034), each of them: the run that
+   * vacuums, the source that asked for it and the regular sequence of that source in its layer,
+   * beside whose runs the vacuum is seen, and that it is a vacuum. They say no batch, as they are
+   * of none. What the vacuum was to delete and deleted is theirs to count, and is not here.
+   */
+  def vacuum(run: RunId, source: SourceId, sequence: TxnAppId): String =
+    said(run, source, sequence, None, Seq(changed(TableChange.Vacuum)))
+
+  /**
+   * Whether a commit says that it is of a vacuum of `run`, as the engine writes it. It is asked
+   * of the commits that a run made under its own lease, to find its own among them.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def ofTheVacuum(text: String, run: RunId): Boolean =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).exists { said =>
+      said.get[String]("run_id").toOption.contains(run.toString) &&
+      said.get[String]("table_change").toOption.contains(TableChange.Vacuum.name)
+    }
+
   /** What a commit of the engine says, whatever it is: these names, in this order. */
   private def said(
       run: RunId,

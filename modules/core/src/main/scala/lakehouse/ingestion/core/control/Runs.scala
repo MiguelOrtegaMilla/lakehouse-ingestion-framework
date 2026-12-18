@@ -192,6 +192,13 @@ final case class RunStart(
       .map(_.lease)
       .orElse(vacuums.map(_.lease))
       .getOrElse(backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _)))
+
+  /**
+   * Whether the lease that it holds is of a table, and not of a sequence: a compaction, and a
+   * vacuum. Such a run plans no batch and commits none, and a batch of its sequence is of a run
+   * of its source.
+   */
+  def holdsATable: Boolean = compacts.nonEmpty || vacuums.nonEmpty
 }
 
 /**
@@ -251,9 +258,10 @@ object Compaction {
  *
  * @param retentionMillis for how long its table keeps a file that it has no longer, which is
  *   what the vacuum went by
- * @param horizon the moment before which a file was old enough to delete, by the clock of the
- *   process that ran the vacuum. Its run says it; none, of a vacuum whose commits another found
- *   in the log, which does not say it
+ * @param horizon the moment from which its table kept its files when the vacuum looked for the
+ *   runs in flight that write it, by the clock of the control plane, which is the clock that
+ *   says when each of them started. Its run says it; none, of a vacuum whose commits another
+ *   found in the log, which do not say it
  * @param start what the commit of its start says; none where it made none: it failed before, or
  *   it deleted nothing for a run in flight
  * @param end what the commit of its end says; none where it made none. With a start, the vacuum

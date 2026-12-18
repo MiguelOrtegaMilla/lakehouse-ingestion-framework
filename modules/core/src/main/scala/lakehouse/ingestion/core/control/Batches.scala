@@ -93,8 +93,15 @@ object TableChange {
    */
   case object Compaction extends TableChange("compaction")
 
+  /**
+   * The files that a table has no longer, and those that no commit of it names, deleted by a
+   * vacuum once they are older than the table keeps them (ADR-0034): two commits of a run of
+   * its own, before it deletes and after, and of no batch.
+   */
+  case object Vacuum extends TableChange("vacuum")
+
   val All: Seq[TableChange] =
-    Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied, Compaction)
+    Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied, Compaction, Vacuum)
 
   def parse(name: String): Either[String, TableChange] =
     All.find(_.name == name).toRight(s"'$name' is no change of a table")

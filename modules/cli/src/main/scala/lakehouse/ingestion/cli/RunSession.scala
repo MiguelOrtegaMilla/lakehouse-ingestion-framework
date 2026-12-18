@@ -28,7 +28,9 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - what a batch keeps of the rows of a read, on the local disk of Spark, compressed
  *    (`Profile.EngineSpark.RddCompress`);
  *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
- *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`);
+ *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`), and no `VACUUM`
+ *    that reads what to delete from the log alone, and leaves the files that no commit names
+ *    (`VacuumLite`; ADR-0034);
  *  - no compaction by Delta after a write, whatever the table says, and no `VACUUM` that keeps
  *    the files of a table for less than the table says (`Profile.EngineSpark.AutoCompact`,
  *    `RetentionCheck`; ADR-0031 §3, §4);
@@ -113,6 +115,7 @@ object RunSession {
       Profile.EngineSpark.FilesInChecksum -> "false",
       Profile.EngineSpark.RddCompress -> "true",
       Profile.EngineSpark.VacuumLogged -> "true",
+      Profile.EngineSpark.VacuumLite -> "false",
       Profile.EngineSpark.AutoCompact -> "false",
       Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName

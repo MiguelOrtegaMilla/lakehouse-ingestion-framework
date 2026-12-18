@@ -8,7 +8,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, TableLocation}
+import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.engine.connector.FileRegistry
@@ -258,6 +258,69 @@ final class LeasedRun private (
   @throws[LeaseLostException]
   def found(of: RunId, compacted: Option[Compaction], lookedFrom: Long): Boolean =
     holding(CompactionsFound.found(_, of, start.id, compacted, lookedFrom))
+
+  /**
+   * Records the version that the table of this vacuum has when the run looks at it to vacuum it,
+   * the first time: every commit of the run is after it, and a vacuum that comes after one that
+   * ended with no end said looks for its commits from there (`VacuumsFound`). From here on the
+   * control plane has the run as a vacuum that may have deleted.
+   *
+   * @return the version that the run looks from: `version`, or the one that it had recorded
+   *   already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def vacuumingFrom(version: Long): Long = holding { connection =>
+    Runs.vacuumsFrom(connection, start.id, version).getOrElse {
+      throw new IllegalStateException(
+        s"the run ${start.id} holds the lease of ${start.leaseKey}, and is no vacuum that is " +
+          "running"
+      )
+    }
+  }
+
+  /**
+   * The vacuums of the table of this one that ended with no end said, abandoned or failed,
+   * having looked at it, and whose commits nobody has looked for yet (`VacuumsFound.unsaid`).
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def unsaidVacuums(): Seq[VacuumsFound.Unsaid] =
+    holding(VacuumsFound.unsaid(_, start.leaseKey))
+
+  /**
+   * Writes what this vacuum found, in the log of its table, of one that ended with no end said:
+   * what its commits say, or that it made none. Its to say once its epoch is announced, after
+   * which no commit of that run can come.
+   *
+   * @param lookedFrom the first version of the log that was read for it
+   * @return false if it was said already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def foundOfAVacuum(of: RunId, vacuumed: Option[Vacuum], lookedFrom: Long): Boolean =
+    holding(VacuumsFound.found(_, of, start.id, vacuumed, lookedFrom))
+
+  /**
+   * What keeps this vacuum from deleting, as the control plane has it now (`VacuumGuard`): the
+   * horizon of a table that keeps its files for `retention`, and the run in flight that writes
+   * the table for one of `sources`, in the layer of this run, since before the horizon and
+   * `margin`, if there is one.
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def guarded(
+      sources: Seq[SourceId],
+      retention: FiniteDuration,
+      margin: FiniteDuration
+  ): VacuumGuard.Looked =
+    holding(VacuumGuard.look(_, sources, start.layer, retention, margin))
 
   /**
    * The files of `directory` with these names that batches of the source have taken: what a
@@ -572,8 +635,9 @@ final class LeasedRun private (
    *   stays `RUNNING` and its lease expires: the next run of the source takes it over
    * @throws java.lang.IllegalStateException if it is to end as succeeded with a batch of its
    *   sequence planned and not committed: the only way past a batch is `commit`. Nothing was
-   *   changed, and the lease is no longer renewed. Not for a compaction, which holds the lease
-   *   of its table and not that of the sequence: the batch is of a run of its source
+   *   changed, and the lease is no longer renewed. Not for a compaction nor for a vacuum, which
+   *   hold the lease of their table and not that of the sequence: the batch is of a run of its
+   *   source
    * @throws java.lang.Exception a failure that may pass, once a run that succeeds could not
    *   learn within its budget whether the transaction was committed
    */
@@ -610,8 +674,9 @@ final class LeasedRun private (
       val held = Leases.holds(connection, start.leaseKey, start.id, epoch)
       // A compaction holds the lease of its table, and not that of the sequence that it is seen
       // beside (ADR-0031 §1): a batch that a run of its source has planned there is that run's
-      // to commit, and is in the way of no compaction.
-      if (held && end.status == RunStatus.Succeeded && start.compacts.isEmpty)
+      // to commit, and is in the way of no compaction. Nor of a vacuum, which holds that lease
+      // too (ADR-0034).
+      if (held && end.status == RunStatus.Succeeded && !start.holdsATable)
         Batches.planned(connection, start.txnAppId).foreach { batch =>
           throw new IllegalStateException(
             s"the run ${start.id} cannot end as succeeded: the batch ${batch.id} is planned and " +

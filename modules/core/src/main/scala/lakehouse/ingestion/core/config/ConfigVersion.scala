@@ -131,6 +131,11 @@ object ConfigVersion {
     // bounds a claim, and nothing of what is written.
     "logstore" -> some(Option(profile.logStore).filter(_ != Profile.LogStore.Default))(logStore =>
       Json.obj("claim_idle" -> duration(logStore.claimIdle))
+    ),
+    // The same: said only where it is not the default. It says what a vacuum takes the clocks to
+    // differ by, and nothing of what is written.
+    "vacuum" -> some(Option(profile.vacuum).filter(_ != Profile.Vacuum.Default))(vacuum =>
+      Json.obj("guard_margin" -> duration(vacuum.guardMargin))
     )
   )
 

@@ -218,6 +218,10 @@ jobs:
       # step took more than 1,119 seconds, the second's, on a runner where its suites took 980
       # seconds, where they had taken 805 at their longest; the fourth, the sixth and the
       # seventh, with 780, 824 and 765 seconds of step, had the most room.
+      #
+      # The vacuum (P12.3). The suite of its engine goes to the seventh, whose job took 771
+      # seconds in the build of b81e84c1, the least of the ten, where the first took 1,185: it
+      # takes some four minutes on the machine that it was written on.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -287,6 +291,7 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
+        lakehouse.ingestion.it.vacuum.VacuumSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec

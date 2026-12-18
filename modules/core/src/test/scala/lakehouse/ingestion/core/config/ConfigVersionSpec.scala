@@ -539,6 +539,23 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     breaking(version(), last = shorter) shouldBe empty
   }
 
+  test("the margin of the guard of a vacuum changes the hash, and breaks nothing") {
+    def vacuum(section: String): String = ProfileText + s"vacuum: $section\n"
+
+    // The profiles of before the field, and one that says its default, keep their hash.
+    version().text should not include "vacuum"
+    version(profile = vacuum("{}")).hash shouldBe version().hash
+    version(profile = vacuum("{ guard_margin: 5m }")).hash shouldBe version().hash
+
+    // Another value is another configuration, which a run records.
+    val wider = version(profile = vacuum("{ guard_margin: 15m }"))
+    wider.hash should not be version().hash
+    wider.text should include(""""vacuum":{"guard_margin":"15m"}""")
+    // It says what a vacuum takes the clocks to differ by, and nothing of what is written.
+    breaking(wider) shouldBe empty
+    breaking(version(), last = wider) shouldBe empty
+  }
+
   test("from how many rows a batch of Silver stages them changes the hash, and breaks nothing") {
     def staging(fromRows: Long): String =
       ProfileText + s"silver: { staging: { from_rows: $fromRows } }\n"

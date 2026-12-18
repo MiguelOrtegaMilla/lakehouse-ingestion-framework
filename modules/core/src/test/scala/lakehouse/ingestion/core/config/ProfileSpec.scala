@@ -409,6 +409,12 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "the rows of a read, apart from their source, is kept on the local disk of Spark, and " +
         "compressed in every session of a run"
     )
+    settings("spark.databricks.delta.vacuum.lite.enabled") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.vacuum.lite.enabled is set by the " +
+        "engine: a vacuum deletes the files that no commit of its table names too, those of a " +
+        "write that died before its commit, and one that reads what to delete from the log " +
+        "alone leaves them for good (ADR-0034)"
+    )
     settings("spark.databricks.delta.vacuum.logging.enabled") shouldBe Seq(
       s"$File: spark.settings.spark.databricks.delta.vacuum.logging.enabled is set by the " +
         "engine: a VACUUM says in the log of its table what it is about to delete before it " +
@@ -614,6 +620,28 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
     }
     errorsOf(compacting("{ attempts: 5 }")).head should
       startWith(s"$File: compaction.attempts is not a field that is known here")
+  }
+
+  test("the margin of the guard of a vacuum is five minutes unless said") {
+    def vacuum(section: String): String = Valid + s"vacuum: $section\n"
+    def of(text: String): Profile.Vacuum = Profile.load(File, text).value.value.vacuum
+
+    // A judgment, and no measurement: what the clocks of a deployment are taken to differ by.
+    Profile.Vacuum.Default shouldBe Profile.Vacuum(guardMargin = 5.minutes)
+    of(Valid) shouldBe Profile.Vacuum.Default
+    of(vacuum("{}")) shouldBe Profile.Vacuum.Default
+    of(vacuum("{ guard_margin: 30s }")) shouldBe Profile.Vacuum(30.seconds)
+    of(vacuum("{ guard_margin: 1s }")) shouldBe Profile.Vacuum(1.second)
+    of(vacuum("{ guard_margin: 1d }")) shouldBe Profile.Vacuum(1.day)
+
+    errorsOf(vacuum("{ guard_margin: 500ms }")).head shouldBe
+      s"$File: vacuum.guard_margin is 500ms, and the shortest it may be is 1s"
+    errorsOf(vacuum("{ guard_margin: 2d }")).head shouldBe
+      s"$File: vacuum.guard_margin is 2d, and the longest it may be is 1d"
+    errorsOf(vacuum("{ guard_margin: 300 }")).head shouldBe
+      s"$File: vacuum.guard_margin has no unit: write it as 500ms, 30s, 10m, 2h or 7d"
+    errorsOf(vacuum("{ retention: 30s }")).head should
+      startWith(s"$File: vacuum.retention is not a field that is known here")
   }
 
   test("how long a claim of the LogStore may wait for its process is five minutes unless said") {
