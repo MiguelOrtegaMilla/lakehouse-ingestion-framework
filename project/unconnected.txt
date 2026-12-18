@@ -17,3 +17,6 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
+lakehouse.ingestion.engine.control.Runs#vacuumsFrom  The control plane of the vacuum (P12.3 b): the engine that runs one is the next step of the phase (P12.3 c).
+lakehouse.ingestion.engine.control.VacuumsFound  As above: what the next vacuum of a table finds of one that ended with no end said.
+lakehouse.ingestion.core.control.Vacuum#filesLeft  As above: what the engine asks of a vacuum that completed, to say that it left files (P12.3 c).

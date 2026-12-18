@@ -6,7 +6,7 @@ import io.circe.{Json, JsonObject}
 
 import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.{Application, CompactionsFound, Runs}
+import lakehouse.ingestion.engine.control.{Application, CompactionsFound, Runs, VacuumsFound}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -348,6 +348,244 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     find(first.id).value.status shouldBe RunStatus.Abandoned
     find(failed.id).value.compaction shouldBe Some(tried)
     find(failed.id).value.status shouldBe RunStatus.Failed
+  }
+
+  /** A vacuum of `table`, a table of the lake by its name, by a source of its own. */
+  private def vacuuming(table: String, layer: Layer): RunStart =
+    starting(source(newSourceId().value), layer).copy(
+      kind = RunKind.Vacuum,
+      vacuums = Some(
+        VacuumedTable(
+          RelativePath.stored(table).value,
+          LeaseKey.compaction(s"file:/srv/lake/$table").value
+        )
+      )
+    )
+
+  private val Week = 7L * 24 * 3600 * 1000
+  private val Horizon = java.time.Instant.parse("2026-12-11T08:00:00Z")
+
+  /** What a vacuum says that it did, with the commits of its start and of its end where said. */
+  private def vacuumed(start: Option[Long], ended: Boolean = true): Vacuum =
+    Vacuum(
+      Week,
+      Some(Horizon),
+      start.map(Vacuum.Start(_, filesToDelete = 40, bytesToDelete = 4096)),
+      start.filter(_ => ended).map(at => Vacuum.End(at + 1, 40, directories = 3, completed = true))
+    )
+
+  test("a vacuum says its table and its lease when it starts, and what it did when it ends") {
+    val start = vacuuming("silver/sales/orders", Layer.Silver)
+    database.run(Runs.open(_, start, epoch(2)))
+
+    // ADR-0034: a run of its source and layer, of their regular sequence, with no batch, under
+    // the lease of the compaction of its table.
+    val opened = find(start.id).value
+    opened.start shouldBe start
+    opened.start.leaseKey.value shouldBe "compaction:file:/srv/lake/silver/sales/orders"
+    opened.start.compacts shouldBe None
+    opened.txnAppId.value shouldBe s"${start.source}/silver"
+    opened.batch shouldBe None
+    (opened.vacuum, opened.vacuumFrom, opened.keptFor) shouldBe ((None, None, None))
+
+    // The version that its table has when the run looks at it to vacuum it, written once: told
+    // another, as a run that is tried again after a lost answer is, it keeps the first.
+    database.run(Runs.vacuumsFrom(_, start.id, 11)) shouldBe Some(11)
+    database.run(Runs.vacuumsFrom(_, start.id, 14)) shouldBe Some(11)
+    find(start.id).value.vacuumFrom shouldBe Some(11)
+    // Of a vacuum, and of no other run: nor of a compaction, which looks from a version of its
+    // own, and a vacuum from none of that.
+    val compaction = compacting("silver/sales/orders", Layer.Silver)
+    database.run(Runs.open(_, compaction, epoch(1)))
+    database.run(Runs.vacuumsFrom(_, compaction.id, 11)) shouldBe None
+    database.run(Runs.lookedFrom(_, start.id, 11)) shouldBe None
+    find(compaction.id).value.vacuumFrom shouldBe None
+    find(start.id).value.compactionFrom shouldBe None
+
+    val did = vacuumed(start = Some(12))
+    database.run(Runs.end(_, start.id, RunEnd.Succeeded(vacuum = Some(did)))) shouldBe true
+    val ended = find(start.id).value
+    ended.status shouldBe RunStatus.Succeeded
+    ended.vacuum shouldBe Some(did)
+    ended.vacuumFrom shouldBe Some(11)
+    ended.compaction shouldBe None
+    // And one that ended looks from no other version: nothing is changed.
+    database.run(Runs.vacuumsFrom(_, start.id, 20)) shouldBe None
+    find(start.id).value.vacuumFrom shouldBe Some(11)
+
+    // One that was denied the delete of two files says so in its counts, and nowhere else.
+    val denied = vacuuming("silver/sales/orders", Layer.Silver)
+    database.run(Runs.open(_, denied, epoch(3)))
+    database.run(Runs.vacuumsFrom(_, denied.id, 13)) shouldBe Some(13)
+    val left = did.copy(
+      start = Some(Vacuum.Start(14, 40, 4096)),
+      end = Some(Vacuum.End(15, filesDeleted = 38, directories = 3, completed = true))
+    )
+    database.run(
+      Runs.end(_, denied.id, RunEnd.Failed(FailureClass.Permanent, "2 left", vacuum = Some(left)))
+    ) shouldBe true
+    find(denied.id).value.vacuum.value.filesLeft shouldBe Some(2L)
+  }
+
+  test("a vacuum that deleted nothing for a run in flight says which, and by what horizon") {
+    val table = s"bronze/sales/${newSourceId()}"
+    val inFlight = starting(source(newSourceId().value))
+    database.run(Runs.open(_, inFlight, epoch(1)))
+    val start = vacuuming(table, Layer.Bronze)
+    database.run(Runs.open(_, start, epoch(1)))
+
+    // ADR-0034: it made no commit, and had not looked at its table to vacuum it.
+    val end = RunEnd.Failed(
+      FailureClass.Transient,
+      s"the run ${inFlight.id} writes the table since before its horizon",
+      vacuum = Some(vacuumed(start = None)),
+      keptFor = Some(inFlight.id)
+    )
+    database.run(Runs.end(_, start.id, end)) shouldBe true
+
+    val ended = find(start.id).value
+    ended.status shouldBe RunStatus.Failed
+    ended.keptFor shouldBe Some(inFlight.id)
+    ended.vacuum shouldBe Some(Vacuum(Week, Some(Horizon), None, None))
+    ended.vacuumFrom shouldBe None
+    // It left nothing that another is to look for.
+    database.run(VacuumsFound.unsaid(_, start.leaseKey)) shouldBe Nil
+  }
+
+  test(
+    "what a vacuum that ended with no end said had done is said once, by one that came " +
+      "after, of each that looked at its table and of no other"
+  ) {
+    val table = s"silver/sales/${newSourceId()}"
+    val lease = LeaseKey.compaction(s"file:/srv/lake/$table").value
+    def opened(under: Long, from: Option[Long]): RunStart = {
+      val start = vacuuming(table, Layer.Silver)
+      database.run(Runs.open(_, start, epoch(under)))
+      from.foreach(version => database.run(Runs.vacuumsFrom(_, start.id, version)))
+      start
+    }
+    def ended(start: RunStart, end: RunEnd): RunStart = {
+      database.run(Runs.end(_, start.id, end)) shouldBe true
+      start
+    }
+    def unsaid = database.run(VacuumsFound.unsaid(_, lease))
+    // What the commits of a run say, as whoever reads them in the log says it: no horizon.
+    def foundAt(start: Long, ended: Boolean): Vacuum =
+      vacuumed(Some(start), ended).copy(horizon = None)
+
+    // Three that held the lease of the table one after another: one that died before it looked
+    // at the table, and two that died after.
+    val blind = opened(under = 1, from = None)
+    val first = opened(under = 2, from = Some(7))
+    val second = opened(under = 3, from = Some(9))
+    // None is looked for while it runs: what the log says of it may not be all yet.
+    unsaid shouldBe Nil
+    Seq(blind, first, second).foreach(dead => database.run(Runs.abandon(_, dead.id)) shouldBe true)
+    // Two that failed: one that had looked at the table, and says by what it went and no
+    // commit, which its VACUUM may have made all the same; and one that had not looked.
+    val failed = ended(
+      opened(under = 4, from = Some(9)),
+      RunEnd.Failed(FailureClass.Transient, "it lost its lease", vacuum = Some(vacuumed(None)))
+    )
+    val failedBlind =
+      ended(opened(under = 5, from = None), RunEnd.Failed(FailureClass.Permanent, "no table"))
+    // One that ended well said both its commits; one that failed and says the commit of its
+    // end said all that there is; and one of another table is another's, as a compaction of
+    // this one is.
+    val vacuumedWell = ended(
+      opened(under = 6, from = Some(10)),
+      RunEnd.Succeeded(vacuum = Some(vacuumed(Some(11))))
+    )
+    val saidItsEnd = ended(
+      opened(under = 7, from = Some(12)),
+      RunEnd.Failed(FailureClass.Permanent, "2 left", vacuum = Some(vacuumed(Some(13))))
+    )
+    val elsewhere = vacuuming(s"silver/sales/${newSourceId()}", Layer.Silver)
+    database.run(Runs.open(_, elsewhere, epoch(1)))
+    database.run(Runs.vacuumsFrom(_, elsewhere.id, 3))
+    database.run(Runs.abandon(_, elsewhere.id)) shouldBe true
+    val compaction = compacting(table, Layer.Silver)
+    database.run(Runs.open(_, compaction, epoch(8)))
+    database.run(Runs.lookedFrom(_, compaction.id, 14))
+    database.run(Runs.abandon(_, compaction.id)) shouldBe true
+
+    // Those that looked at the table and said no end, the first to run first, each with how it
+    // ended and from where it looked.
+    unsaid shouldBe Seq(
+      VacuumsFound.Unsaid(first.id, RunStatus.Abandoned, 7),
+      VacuumsFound.Unsaid(second.id, RunStatus.Abandoned, 9),
+      VacuumsFound.Unsaid(failed.id, RunStatus.Failed, 9)
+    )
+    // And the compaction that died is what the next compaction looks for, and not a vacuum.
+    database.run(CompactionsFound.unsaid(_, lease)).map(_.run) shouldBe Seq(compaction.id)
+
+    val next = opened(under = 9, from = None)
+    // One that died between its two commits: how many it was to delete, and no more.
+    database.run(
+      VacuumsFound.found(_, first.id, next.id, Some(foundAt(8, ended = false)), 8)
+    ) shouldBe true
+    unsaid.map(_.run) shouldBe Seq(second.id, failed.id)
+    // One that committed nothing is said too, and is looked for no more.
+    database.run(VacuumsFound.found(_, second.id, next.id, None, 10)) shouldBe true
+    // And one that failed after both its commits, as one that died after them.
+    database.run(
+      VacuumsFound.found(_, failed.id, next.id, Some(foundAt(10, ended = true)), 10)
+    ) shouldBe true
+    unsaid shouldBe Nil
+    def foundOf(run: RunStart) = database.run { c =>
+      query(
+        c,
+        "SELECT found_by_run::text, coalesce(vacuumed::text, 'none'), " +
+          "looked_from_version::text FROM control.vacuum_found WHERE run_id = ?",
+        run.id.uuid
+      )
+    }
+    foundOf(first) shouldBe Seq(
+      Seq(
+        next.id.toString,
+        """{"start": {"version": 8, "bytes_to_delete": 4096, "files_to_delete": 40}, """ +
+          """"retention_ms": 604800000}""",
+        "8"
+      )
+    )
+    // With the first version of the log that was read for it.
+    foundOf(second) shouldBe Seq(Seq(next.id.toString, "none", "10"))
+    foundOf(failed).map(_.head) shouldBe Seq(next.id.toString)
+
+    // Once: said again, by whoever, nothing is written.
+    database.run(VacuumsFound.found(_, first.id, next.id, None, 8)) shouldBe false
+    database.run(
+      VacuumsFound.found(_, second.id, next.id, Some(foundAt(10, ended = true)), 10)
+    ) shouldBe false
+    // And of a vacuum that looked at its table and said no end alone: not of one that had not
+    // looked, that said its end, that runs, or that is no vacuum.
+    Seq(blind, failedBlind, vacuumedWell, saidItsEnd, next, compaction).foreach { other =>
+      withClue(s"${other.id}: ") {
+        database.run(
+          VacuumsFound.found(_, other.id, next.id, Some(foundAt(15, ended = false)), 0)
+        ) shouldBe false
+      }
+    }
+    // What is said to be found has the commit of a start, and no horizon, which no commit says.
+    val third = opened(under = 10, from = Some(15))
+    database.run(Runs.abandon(_, third.id)) shouldBe true
+    Seq(vacuumed(None).copy(horizon = None), vacuumed(Some(16))).foreach { notFound =>
+      intercept[IllegalArgumentException] {
+        database.run(VacuumsFound.found(_, third.id, next.id, Some(notFound), 16))
+      }
+    }
+    // And it is found by a vacuum of the table: the table itself holds both to one.
+    intercept[SQLException] {
+      database.run(
+        VacuumsFound.found(_, third.id, elsewhere.id, Some(foundAt(16, ended = false)), 16)
+      )
+    }.getSQLState shouldBe "23503"
+    intercept[SQLException] {
+      database.run(
+        VacuumsFound.found(_, third.id, compaction.id, Some(foundAt(16, ended = false)), 16)
+      )
+    }.getSQLState shouldBe "23503"
+    unsaid.map(_.run) shouldBe Seq(third.id)
   }
 
   test("a compaction that made no commit says how it tried, and one with no table says nothing") {

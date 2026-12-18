@@ -171,6 +171,70 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
       "the compaction of its table, and sales.orders/silver is that of a sequence"
   }
 
+  test("a vacuum is a run of its source and layer that holds the lease of its table") {
+    val orders = SourceId.parse("sales.orders").value
+    def table(name: String): VacuumedTable =
+      VacuumedTable(
+        RelativePath.stored(name).value,
+        LeaseKey.compaction(s"file:/srv/lake/$name").value
+      )
+    val ofSilver = table("silver/sales/orders")
+    def vacuuming(
+        vacuums: Option[VacuumedTable],
+        kind: RunKind = RunKind.Vacuum,
+        layer: Layer = Layer.Silver,
+        request: Option[OperatorRequest] = None,
+        backfill: Option[BackfillId] = None,
+        compacts: Option[CompactedTable] = None
+    ) =
+      RunStart(
+        RunId.generate(),
+        orders,
+        layer,
+        kind,
+        InstanceId.of("host", 1, started),
+        "0.1.0",
+        "0" * 64,
+        request,
+        backfill,
+        compacts,
+        vacuums
+      )
+
+    // ADR-0034: under the lease of the compaction of its table, and none of its own, so that
+    // one run of the two has the table at a time; and of the regular sequence of its source,
+    // beside whose runs it is seen, though it plans no batch of it.
+    val start = vacuuming(Some(ofSilver))
+    start.leaseKey.value shouldBe "compaction:file:/srv/lake/silver/sales/orders"
+    start.txnAppId.value shouldBe "sales.orders/silver"
+    // Of Bronze as of Silver, and of the quarantine of the source in either.
+    val quarantine = vacuuming(Some(table("_quarantine/bronze/sales.orders")), layer = Layer.Bronze)
+    quarantine.leaseKey.value shouldBe "compaction:file:/srv/lake/_quarantine/bronze/sales.orders"
+    quarantine.txnAppId.value shouldBe "sales.orders/bronze"
+
+    // It says its table, and no other run says one: nor a compaction, which says its own.
+    val none = the[IllegalArgumentException] thrownBy vacuuming(None)
+    none.getMessage shouldBe "requirement failed: a run of the kind vacuum says the table " +
+      "that it vacuums exactly when it is a vacuum"
+    an[IllegalArgumentException] should be thrownBy
+      vacuuming(Some(ofSilver), kind = RunKind.Regular)
+    val compacted = CompactedTable(ofSilver.name, ofSilver.lease)
+    an[IllegalArgumentException] should be thrownBy
+      vacuuming(Some(ofSilver), kind = RunKind.Compact, compacts = Some(compacted))
+    an[IllegalArgumentException] should be thrownBy
+      vacuuming(Some(ofSilver), compacts = Some(compacted))
+    // It is no action of an operator, and it is of no backfill.
+    an[IllegalArgumentException] should be thrownBy
+      vacuuming(Some(ofSilver), request = Some(asked))
+    an[IllegalArgumentException] should be thrownBy
+      vacuuming(Some(ofSilver), backfill = Some(history))
+    // And its lease is that of a table: that of a sequence is its runs'.
+    val ofASequence = the[IllegalArgumentException] thrownBy
+      VacuumedTable(ofSilver.name, LeaseKey.of(orders, Layer.Silver))
+    ofASequence.getMessage shouldBe "requirement failed: a vacuum runs under the lease of the " +
+      "compaction of its table, and sales.orders/silver is that of a sequence"
+  }
+
   test("a run of a backfill takes the lease and the sequence of its backfill") {
     val chunk = starting(RunKind.Backfill, Some(asked), Some(history))
     chunk.backfill shouldBe Some(history)
@@ -270,6 +334,44 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
     RunEnd.Succeeded().compaction shouldBe None
     RunEnd.Failed(FailureClass.Transient, "").compaction shouldBe None
     an[IllegalArgumentException] should be thrownBy commit.copy(filesAdded = -1)
+  }
+
+  test("a vacuum says what it did when it ends: by what it went, and its commits") {
+    val horizon = Instant.parse("2026-12-11T08:00:00Z")
+    val start = Vacuum.Start(version = 12, filesToDelete = 40, bytesToDelete = 4000)
+    val end = Vacuum.End(version = 13, filesDeleted = 40, directories = 3, completed = true)
+    val week = 7L * 24 * 3600 * 1000
+    val did = Vacuum(week, Some(horizon), Some(start), Some(end))
+    RunEnd.Succeeded(vacuum = Some(did)).vacuum.value shouldBe did
+    did.filesLeft shouldBe None
+    // One that was denied the delete of a file completed all the same, and its counts say it.
+    did.copy(end = Some(end.copy(filesDeleted = 38))).filesLeft shouldBe Some(2L)
+    // One that died between its two commits says how many it was to delete, and no more.
+    did.copy(end = None).filesLeft shouldBe None
+
+    // The commit of an end is of a vacuum that started, and comes after that of its start.
+    an[IllegalArgumentException] should be thrownBy did.copy(start = None)
+    an[IllegalArgumentException] should be thrownBy did.copy(end = Some(end.copy(version = 12)))
+    an[IllegalArgumentException] should be thrownBy did.copy(retentionMillis = -1)
+    an[IllegalArgumentException] should be thrownBy start.copy(filesToDelete = -1)
+    an[IllegalArgumentException] should be thrownBy end.copy(directories = -1)
+
+    // One that deleted nothing for a run in flight says by what horizon it went, which run it
+    // was, and no commit.
+    val inFlight = RunId.generate()
+    val kept = RunEnd.Failed(
+      FailureClass.Transient,
+      "a run that writes the table started before its horizon",
+      vacuum = Some(Vacuum(week, Some(horizon), None, None)),
+      keptFor = Some(inFlight)
+    )
+    kept.keptFor shouldBe Some(inFlight)
+    an[IllegalArgumentException] should be thrownBy kept.copy(vacuum = Some(did))
+    an[IllegalArgumentException] should be thrownBy kept.copy(vacuum = None)
+    // And a run that is no vacuum says none of it.
+    RunEnd.Succeeded().vacuum shouldBe None
+    RunEnd.Succeeded().keptFor shouldBe None
+    RunEnd.Failed(FailureClass.Transient, "").vacuum shouldBe None
   }
 
   test("a count that nothing counted is missing, which is not zero") {
