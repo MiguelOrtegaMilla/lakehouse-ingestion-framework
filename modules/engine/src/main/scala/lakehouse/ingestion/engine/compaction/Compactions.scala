@@ -473,8 +473,8 @@ final class Compactions(
     private def sayOfTheOthers(): Unit =
       leased.unsaid().foreach { other =>
         val looked = tables.lookedFor(table, other.run, other.from)
-        if (leased.found(other.run, looked.compaction, looked.from)) {
-          val did = looked.compaction.flatMap(_.commit) match {
+        if (leased.found(other.run, looked.found, looked.from)) {
+          val did = looked.found.flatMap(_.commit) match {
             case Some(commit) =>
               s"had compacted it at version ${commit.version}: ${files(commit.filesRemoved)} " +
                 s"(${commit.bytesRemoved} bytes) written again as ${files(commit.filesAdded)} " +

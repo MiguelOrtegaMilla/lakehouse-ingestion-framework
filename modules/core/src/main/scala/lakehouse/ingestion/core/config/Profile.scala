@@ -27,7 +27,8 @@ final case class Profile(
     masks: Profile.Masks,
     silver: Profile.Silver,
     compaction: Profile.Compaction,
-    logStore: Profile.LogStore
+    logStore: Profile.LogStore,
+    vacuum: Profile.Vacuum
 )
 
 object Profile {
@@ -209,6 +210,42 @@ object Profile {
   }
 
   /**
+   * How a vacuum is kept from the file of a write that has not committed yet (ADR-0034), which is
+   * of the place and not of a source.
+   *
+   * A `VACUUM` deletes a file that no commit of its table names once it is older than the table
+   * keeps a file that it has no longer, by the time that the storage says the file was written
+   * and the clock of the process that vacuums. A write that takes longer than that has its file
+   * deleted before its commit, which then names a file that is not there. So a vacuum deletes
+   * nothing while a run that writes its table is in flight and started before the moment that
+   * the table keeps its files from, the horizon, by the clock of the control plane; and the
+   * three clocks are not one.
+   *
+   * @param guardMargin how far after the horizon a run in flight may have started and still
+   *   keep a vacuum from deleting anything: what the clocks of the control plane, of the process
+   *   that vacuums and of the storage may differ by, with the time that a vacuum takes from the
+   *   moment it looks for those runs to the moment its `VACUUM` reads its clock, which it holds
+   *   to half of this. A table that keeps its files for less than this is vacuumed by no run: a
+   *   run that started after the vacuum looked would not be safe from it
+   */
+  final case class Vacuum(guardMargin: FiniteDuration)
+
+  object Vacuum {
+
+    /**
+     * Five minutes are a judgment, and no measurement: far above what clocks that are kept in
+     * step differ by, and above what a vacuum takes to start, and far below the week that a
+     * table keeps its files for unless it says otherwise, beside which it changes nothing. A
+     * deployment whose clocks are not kept in step says more.
+     */
+    val Default: Vacuum = Vacuum(guardMargin = 5.minutes)
+
+    /** The shortest and the longest that a profile may say. */
+    val ShortestGuardMargin: FiniteDuration = 1.second
+    val LongestGuardMargin: FiniteDuration = 1.day
+  }
+
+  /**
    * How the LogStore commits, besides how it reaches its database (`databases.coordination`, a
    * connection of the one shape that every connection has).
    *
@@ -326,6 +363,13 @@ object Profile {
           _.orElse("claim_idle", LogStore.Default.claimIdle)(
             _.duration(LogStore.ShortestClaimIdle, LogStore.LongestClaimIdle)
           ).map(LogStore.apply)
+        )
+      ),
+      top.orElse("vacuum", Vacuum.Default)(
+        _.obj(
+          _.orElse("guard_margin", Vacuum.Default.guardMargin)(
+            _.duration(Vacuum.ShortestGuardMargin, Vacuum.LongestGuardMargin)
+          ).map(Vacuum.apply)
         )
       )
     ).mapN(Profile.apply)
@@ -477,6 +521,16 @@ object Profile {
      * LogStore sees, and delete the files that the run after it had not committed yet.
      */
     val VacuumLogged = "spark.databricks.delta.vacuum.logging.enabled"
+
+    /**
+     * Whether a `VACUUM` that does not say which it is reads what to delete from the log of its
+     * table alone, as a `VACUUM LITE` does, and lists no file of it
+     * (`DeltaSQLConf.DELTA_VACUUM_LITE_ENABLED`). It is off in every session of the engine, as
+     * it is by default: a vacuum of the engine deletes the files that no commit names too, which
+     * a write that died before its commit left, and one that goes by the log leaves them where
+     * they are for good, with nothing to say that it did (`DeltaVacuumContractSpec`).
+     */
+    val VacuumLite = "spark.databricks.delta.vacuum.lite.enabled"
 
     /**
      * Whether a session tells the names of columns apart by their case. It is off in every
@@ -665,6 +719,12 @@ object Profile {
         "is set by the engine: what a batch keeps of the rows of a read, apart from their " +
           "source, is kept on the local disk of Spark, and compressed in every session of a run"
       )
+    else if (is(EngineSpark.VacuumLite))
+      Some(
+        "is set by the engine: a vacuum deletes the files that no commit of its table names " +
+          "too, those of a write that died before its commit, and one that reads what to " +
+          "delete from the log alone leaves them for good (ADR-0034)"
+      )
     else if (is(EngineSpark.VacuumLogged))
       Some(
         "is set by the engine: a VACUUM says in the log of its table what it is about to " +
@@ -697,7 +757,7 @@ object Profile {
 
   /** The errors and the warnings of a profile whose every field is valid by itself. */
   private[config] def rules(profile: Profile): (Chain[Problem], Chain[Problem]) = {
-    val Profile(lake, landing, databases, retries, leases, spark, _, _, _, _) = profile
+    val Profile(lake, landing, databases, retries, leases, spark, _, _, _, _, _) = profile
     val local = lake.uri.isLocal
     val cluster = lake.deployment == Deployment.Cluster
     val clusterMaster = spark.master match {

@@ -50,9 +50,10 @@ ALTER TABLE control.ingestion_run
 --
 --  - retention_ms: for how long its table keeps a file that it has no longer, in milliseconds,
 --    which is what the vacuum went by: it is given no other;
---  - horizon_ms: the moment before which a file was old enough to delete, in milliseconds
---    since 1970, by the clock of the process that ran the vacuum. Said by the run itself, and
---    not of one whose commits another found: a commit does not say it;
+--  - horizon_ms: the moment from which its table kept its files when the vacuum looked for the
+--    runs in flight that write it, in milliseconds since 1970, by the clock of this database,
+--    which says when each of them started. Said by the run itself, and not of one whose
+--    commits another found: a commit does not say it;
 --  - start: what the commit of its start says, where it made one: the version of the table
 --    that it made, and the files that the vacuum was to delete, with their bytes;
 --  - end: what the commit of its end says, where it made one: the version, the files that it

@@ -130,6 +130,46 @@ object CompactionPoint {
   val All: Seq[CompactionPoint] = Seq(WithItsLease, WithTheLeasesOfItsWriters, AfterItsCommit)
 }
 
+/**
+ * A point of a vacuum (ADR-0034) where a test makes it stop or fail, as `CompactionPoint` is of
+ * a compaction: a vacuum plans no batch, and its points are of its own run. Its `VACUUM` makes
+ * two commits, one before it deletes anything and one after, and each has the points of the
+ * LogStore inside it, as that of any writer (`lakehouse.ingestion.logstore.FaultPoint`): a
+ * vacuum that is stopped inside the first has deleted nothing, and one that is stopped between
+ * the two is stopped at the second.
+ *
+ * @param name what a test, and the launcher of the tests, name it by
+ */
+sealed abstract class VacuumPoint(val name: String) {
+  override def toString: String = name
+}
+
+object VacuumPoint {
+
+  /**
+   * The run holds the lease of its table, and has announced its epoch: no vacuum and no
+   * compaction that held the lease before commits from here on. It has asked the table nothing.
+   * A run gets here each time that it is tried again.
+   */
+  case object WithItsLease extends VacuumPoint("WithItsLease")
+
+  /**
+   * The run has looked for the runs in flight that write its table, found none that keeps it
+   * from deleting, and written down the version that it looks at its table from: the control
+   * plane has it as a vacuum that may have deleted. Its `VACUUM` has not started.
+   */
+  case object BeforeItsVacuum extends VacuumPoint("BeforeItsVacuum")
+
+  /**
+   * The `VACUUM` has ended: its two commits are in the table, what it deleted is deleted, and
+   * the control plane does not know.
+   */
+  case object AfterItsVacuum extends VacuumPoint("AfterItsVacuum")
+
+  /** Those of a vacuum, in the order that it reaches them. */
+  val All: Seq[VacuumPoint] = Seq(WithItsLease, BeforeItsVacuum, AfterItsVacuum)
+}
+
 /** What a run does when it reaches a fault point. Outside tests: nothing. */
 trait FaultHooks {
 
@@ -159,6 +199,13 @@ trait FaultHooks {
    * @param run the compaction that is there
    */
   def compacting(point: CompactionPoint, run: RunStart): Unit = ()
+
+  /**
+   * What a vacuum does when it reaches a point of its own: it has no batch.
+   *
+   * @param run the vacuum that is there
+   */
+  def vacuuming(point: VacuumPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

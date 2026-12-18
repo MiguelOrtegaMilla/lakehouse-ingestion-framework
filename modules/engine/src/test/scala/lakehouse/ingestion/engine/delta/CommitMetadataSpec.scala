@@ -304,6 +304,34 @@ final class CommitMetadataSpec
     ) shouldBe Some(TableChange.StagingEmptied)
   }
 
+  test("the two commits of a vacuum say its run and that they are of one, and are of no batch") {
+    // ADR-0034: of the source that asked for it and of the regular sequence of that source in
+    // its layer, beside whose runs it is seen.
+    val sequence = TxnAppId.of(source, Layer.Bronze)
+    val said = CommitMetadata.vacuum(run, source, sequence)
+    said shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","table_change":"vacuum"}"""
+    TableChange.parse("vacuum") shouldBe Right(TableChange.Vacuum)
+    CommitMetadata.runOf(said) shouldBe Some(run)
+
+    // They are found by their run, among the commits that it made.
+    CommitMetadata.ofTheVacuum(said, run) shouldBe true
+    CommitMetadata.ofTheVacuum(said, RunId.generate()) shouldBe false
+    // No other commit of the engine is taken for one, nor what is no commit of the engine.
+    Seq(
+      CommitMetadata(run, source, batch).text,
+      CommitMetadata(run, source, batch, tableChange = Some(TableChange.TypeWidening)).text,
+      CommitMetadata.compaction(run, source, sequence, whole = true, underLeases = false),
+      CommitMetadata.emptiedStaging(run, source, batch.app, Some(batch.seq)),
+      "a vacuum",
+      s"""{"run_id":"$run"}"""
+    ).foreach(other => withClue(other)(CommitMetadata.ofTheVacuum(other, run) shouldBe false))
+    // And they are of no batch: nothing that asks a table what was changed for one takes them.
+    CommitMetadata.tableChangeOf(said, batch) shouldBe None
+    CommitMetadata.compactionOf(said, run) shouldBe None
+  }
+
   test(
     "the commit of a compaction says its run, that it is one and how it compacted, and is of " +
       "no batch"

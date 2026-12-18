@@ -27,7 +27,8 @@ import org.apache.hadoop.conf.Configuration
  * A compaction announces the epoch of its own lease, of its table, and, at its last attempt, that
  * of each lease of a writer that it takes (ADR-0033 §1): under the key of that lease, as the run
  * of the source that takes it would, so that a run that lost it to the compaction commits nothing
- * after.
+ * after. A vacuum announces the epoch of its own lease, which is that of the compaction of its
+ * table (ADR-0034): the one that lost it, a compaction or a vacuum, commits nothing after.
  */
 private[engine] object EpochAnnouncement {
 
@@ -76,6 +77,6 @@ private[engine] object EpochAnnouncement {
   /** What takes a lease, again and again: the runs that are refused with it. */
   private def refusedOf(start: RunStart, ofAWriter: Boolean): String =
     if (ofAWriter) "run of that sequence, and every compaction that takes its lease,"
-    else if (start.compacts.isEmpty) "run of the source"
-    else "compaction of the table"
+    else if (start.holdsATable) "compaction of the table, and every vacuum of it,"
+    else "run of the source"
 }
