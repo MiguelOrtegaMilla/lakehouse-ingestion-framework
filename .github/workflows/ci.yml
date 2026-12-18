@@ -224,7 +224,12 @@ jobs:
       # takes some four minutes on the machine that it was written on. That of its command, a
       # minute and a half there, goes to the fifth (873 seconds of job in that build), and that
       # of its views, a minute, to the second (861). That of a vacuum beside the runs of its
-      # table, a minute and a quarter, goes to the sixth.
+      # table, a minute and a quarter, goes to the sixth. By the times of the runner in the
+      # build of 255d23ec, where a suite takes less than half of what it does on that machine,
+      # the fourth had the most room, with 787 seconds of step, and then the seventh, with 837:
+      # the faults of a vacuum, five minutes there, go to the fourth, and the cell of every
+      # build of a vacuum killed with -9, a minute, to the seventh. The ninth, which had room
+      # when the phase was planned, has none: its step took 1,146 seconds.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -272,6 +277,7 @@ jobs:
         lakehouse.ingestion.it.compaction.CompactionViewsSpec
         lakehouse.ingestion.it.silver.SilverCountsHeldSpec
         lakehouse.ingestion.it.silver.SilverLateChangesSpec
+        lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
       PART_5: >-
         lakehouse.ingestion.it.cli.RunCommandSpec
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
@@ -298,6 +304,7 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
         lakehouse.ingestion.it.vacuum.VacuumSpec
+        lakehouse.ingestion.it.vacuum.KilledVacuumSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec

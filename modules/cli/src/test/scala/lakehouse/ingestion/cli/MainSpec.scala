@@ -1762,6 +1762,16 @@ final class MainSpec
     RunSession.foreign(waiting, waiting) shouldBe empty
     // The same settings from anywhere else are refused, as they were: the guard of a profile holds.
     RunSession.foreign(waiting, RunSession.engine(profile, id)).map(_._1) shouldBe Seq(key, table)
+
+    // The first commits of the table may wait for nothing: the session is told how many.
+    val after = s"spark.hadoop.${FaultHooks.AfterKey}"
+    waiting.keySet should not contain after
+    val later = RunSession.engine(profile, id, Some(waits.copy(after = 1)))
+    later(after) shouldBe "1"
+    (later - after) shouldBe waiting
+    RunSession.foreign(later, later) shouldBe empty
+    RunSession.foreign(later, RunSession.engine(profile, id)).map(_._1) should contain(after)
+    Profile.refusedSparkSetting(after) should not be empty
   }
 
   test("run: a setting from outside the profile that a profile could not set is found") {

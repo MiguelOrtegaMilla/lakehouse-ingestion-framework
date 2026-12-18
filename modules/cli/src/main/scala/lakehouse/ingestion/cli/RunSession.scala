@@ -122,7 +122,8 @@ object RunSession {
     ) ++ LogStoreSettings
       .hadoop(profile.databases.coordination, profile.logStore.claimIdle)
       .map { case (key, value) => s"spark.hadoop.$key" -> value } ++ waits.toSeq.flatMap { in =>
-      (s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) +:
+      Seq(s"spark.hadoop.${FaultHooks.TableKey}" -> in.table) ++
+        Option.when(in.after > 0)(s"spark.hadoop.${FaultHooks.AfterKey}" -> in.after.toString) ++
         in.at.toSeq.map { case (point, wait) =>
           s"spark.hadoop.${FaultHooks.delayKey(point)}" -> wait.toMillis.toString
         }
@@ -135,8 +136,11 @@ object RunSession {
    *
    * @param table where the table is, however it is spelled
    * @param at how long a writer waits at each of the points that it waits at
+   * @param after how many times a writer passes each of those points, in the commits of the
+   *   table, before one waits there: none, unless the command commits to its table more than
+   *   once and is held inside a commit that is not its first, as a vacuum inside its second
    */
-  final case class WaitsIn(table: String, at: Map[FaultPoint, FiniteDuration])
+  final case class WaitsIn(table: String, at: Map[FaultPoint, FiniteDuration], after: Int = 0)
 
   /** The waits of the writers of the LogStore of a session, if they wait at all. */
   type LogStoreWaits = Option[WaitsIn]
