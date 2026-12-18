@@ -38,10 +38,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A pull request is checked out as the commit that merges it into its base, and the
+          # first parent of that commit is the base: the check of the migrations reads both.
+          fetch-depth: 2
       # Before anything is downloaded: every class, member and test that the table of decisions of
       # the discovery names is in the repository (section 22, scripts/check_decisions.py).
       - name: Table of decisions
         run: python3 -I scripts/check_decisions.py
+      # No migration of the base is changed, renamed or deleted, and a new one comes after the
+      # last of its directory there: a database that has the base applied would refuse either
+      # (scripts/check_migrations.py). A push to main has no base to be held to.
+      - name: Migrations of the base
+        if: github.event_name == 'pull_request'
+        run: python3 -I scripts/check_migrations.py HEAD^1 HEAD
+      # In this job, which the gate requires: a script of CI that is broken fails the pull request.
+      - name: Test the scripts
+        run: python3 -I -B -m unittest discover -s scripts
       # The JDK, sbt, and the cache of what sbt downloads. This job is the one that saves it: it
       # resolves the whole build, compiles every module with its tests (checkUnconnected reads
       # both), and is the one that fetches scalafmt, which `update` does not.
@@ -354,8 +366,6 @@ jobs:
       # The same setup, and the same cache, as the jobs of the build. It reads the cache and does
       # not save it: the job of the checks saves it, whole.
       - uses: ./.github/actions/setup-build
-      - name: Test the scripts
-        run: python3 -I -B -m unittest discover -s scripts
       # One manifest for the whole build: per-project manifests all point at build.sbt, and
       # dependency review then saw unchanged libraries as removed and added
       # (scripts/merge_dependency_manifests.py). The script resolves the build, and tries again

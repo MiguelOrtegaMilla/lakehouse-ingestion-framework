@@ -182,6 +182,39 @@ final class MigrateCommandSpec
     )
   }
 
+  test("a migration that changed after it was applied is refused in 4, by its version") {
+    // What a database migrated from a branch meets when the branch changes a migration that it
+    // had applied, if only in a comment: Flyway keeps a checksum of each, and its file has
+    // another. The guide says what to do (running-a-source.md), and quotes this.
+    val kept = as(Migrator)(c =>
+      query(
+        c,
+        "SELECT checksum::text FROM control.flyway_schema_history WHERE version = ?",
+        Control.toString
+      )
+    ).head.head
+    def checksum(to: String): Int = as(Migrator)(c =>
+      update(
+        c,
+        s"UPDATE control.flyway_schema_history SET checksum = $to WHERE version = ?",
+        Control.toString
+      )
+    )
+
+    try {
+      checksum("checksum # 1") shouldBe 1
+
+      val ran = migrateAs(Migrator, pg.password(Migrator))
+
+      withClue(ran.err)(ran.exit shouldBe Main.Exit.Permanent)
+      ran.errors.head should startWith("error: the schema control was not migrated: ")
+      ran.err should include(s"Migration checksum mismatch for migration version $Control")
+      // The checksum of the file, which a change of its comments alone may be given (the guide).
+      ran.err should include(s"-> Resolved locally    : $kept")
+      ran.out shouldBe empty
+    } finally (checksum(kept) shouldBe 1): Unit
+  }
+
   test("the engine refuses a schema that is behind it, and one that is ahead of it") {
     def at(version: Int): Either[String, Unit] = {
       as(Migrator)(c =>
