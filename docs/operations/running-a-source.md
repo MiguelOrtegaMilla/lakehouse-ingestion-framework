@@ -71,7 +71,7 @@ mv ~/lakehouse-data/lake ~/lakehouse-data/lake.old && mkdir ~/lakehouse-data/lak
 docker compose -f docker/docker-compose.yml up -d --wait
 ```
 
-Then run `migrate`. Where the change was of comments alone, the data can be kept instead: as `ingest_migrator`, give the row of that version in `<schema>.flyway_schema_history` the checksum that the error says was resolved locally. That is what Flyway's `repair` does, which the command does not have; after any other change it would leave the database saying that it ran a migration that it never ran.
+Then run `migrate`. Where the change was of comments alone, the data can be kept instead: as `ingest_migrator`, give the row of that version in `<schema>.flyway_schema_history` the checksum that the error says was resolved locally. That is what Flyway's `repair` does, which the command does not have; after any other change it would leave the database saying that it ran a migration that it never ran. **It is for a database of development alone, never for a real one:** a real database is migrated from `main`, whose migrations do not change, so a checksum that it refuses is a change to a migration that is to be undone, and not one to be copied into its history.
 
 **The schemas are migrated with every run stopped.** Stop every process of the application, on every machine, apply `migrate`, and start them again at the version that the migration is for. Not one machine at a time: a process of the new version refuses the schema at the old one, and one of the old version checked the schema as it started.
 
