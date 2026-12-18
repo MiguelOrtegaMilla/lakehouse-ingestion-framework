@@ -212,9 +212,12 @@ jobs:
       # does not write again (41), its writer (36) and what Delta keeps of the values of a file
       # (32) from the eighth. By those times no part has more than some 950 seconds of suites,
       # and none more than some 1,110 of step, on a slow runner and with the four minutes that
-      # the eighth costs besides. The second, the sixth and the ninth, at 805, 754 and 850, are
-      # where the suites of the commands that P12 adds are to be listed when they are written,
-      # and not left to the eighth, which is how it filled.
+      # the eighth costs besides. The suites of the commands that P12 adds are to be listed when
+      # they are written, in the parts with most room by the last times of the runners, and not
+      # left to the eighth, which is how it filled. In the first build of the ten (e6922a68) no
+      # step took more than 1,119 seconds, the second's, on a runner where its suites took 980
+      # seconds, where they had taken 805 at their longest; the fourth, the sixth and the
+      # seventh, with 780, 824 and 765 seconds of step, had the most room.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
