@@ -302,13 +302,21 @@ object Leases {
         lease(row).awaited.filter(_ => row.getBoolean("awaited"))
       }
     }
+    // The source has been paused since the first of the marks that kept it out with no gap:
+    // that of a mark in force, which this one replaces, or that of the compaction that holds
+    // the lease, which it took as the run that waited for it, kept, and keeps it out with. A
+    // compaction that died holding it keeps it until the lease runs out, and this mark waits
+    // for that. One that took it with its mark run out, after a run of the source, has kept the
+    // source out since it took it (P12.2 c).
     if (other.isEmpty)
       Using.resource(
         connection.prepareStatement(
           s"""UPDATE control.source_lease
              |   SET waiting_run_id = ?, waiting_epoch = ?,
              |       waiting_until = now() + (? * interval '1 millisecond'),
-             |       marked_at = CASE WHEN $InForce THEN marked_at ELSE now() END
+             |       marked_at = CASE WHEN $InForce THEN marked_at
+             |                        WHEN $HeldByACompaction THEN coalesce(marked_at, acquired_at)
+             |                        ELSE now() END
              | WHERE lease_key = ?""".stripMargin
         )
       ) { statement =>
@@ -358,16 +366,19 @@ object Leases {
    * been committed with its answer lost, and then the run has neither the epoch nor the word of
    * it. A run holds a lease once, and waits for it once, so its name is condition enough.
    *
+   * Since when the source has been paused goes with the mark, unless a compaction holds the
+   * lease: that one goes on keeping the source out, since the same moment (P12.2 c).
+   *
    * @return whether it held the lease, and whether it had a mark on it
    */
   @throws[SQLException]
   def letGoOf(connection: Connection, key: LeaseKey, run: RunId): (Boolean, Boolean) = {
     val unmarked = Using.resource(
       connection.prepareStatement(
-        """UPDATE control.source_lease
-          |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
-          |       marked_at = NULL
-          | WHERE lease_key = ? AND waiting_run_id = ?""".stripMargin
+        s"""UPDATE control.source_lease
+           |   SET waiting_run_id = NULL, waiting_epoch = NULL, waiting_until = NULL,
+           |       marked_at = CASE WHEN $HeldByACompaction THEN marked_at END
+           | WHERE lease_key = ? AND waiting_run_id = ?""".stripMargin
       )
     ) { statement =>
       statement.setString(1, key.value)
@@ -430,6 +441,18 @@ object Leases {
 
   /** Whether a row has a mark that has not run out, by the clock of the database. */
   private val InForce = "(waiting_run_id IS NOT NULL AND waiting_until >= now())"
+
+  /**
+   * Whether a row is held, in force, by a compaction: one that has kept the source out since
+   * the moment that the row keeps, of its mark or of a mark before it with no gap, or since it
+   * took the lease if the row keeps none. A lease that a run of the sequence holds may keep the
+   * moment of a mark that ran out, which paused nothing after it.
+   */
+  private val HeldByACompaction =
+    """(holder_run_id IS NOT NULL AND expires_at >= now()
+      |  AND EXISTS (SELECT 1 FROM control.ingestion_run r
+      |               WHERE r.run_id = source_lease.holder_run_id
+      |                 AND r.run_kind = 'compact'))""".stripMargin
 
   /** The instance of a run that waits for a lease: a run that exists, as the table sees to. */
   private def instanceOf(connection: Connection, run: RunId): InstanceId =

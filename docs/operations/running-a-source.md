@@ -39,7 +39,7 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```text
 control: version 14, 14 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 5, 5 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A volume made before P11.5 has neither the schema `observability` nor the role `ingest_reader`**, which the bootstrap makes, and `migrate` refuses it (`the schema observability was not migrated`). Run `scripts/dev-secrets.sh` again, which makes the secret of the role, and either recreate the volume (`down -v`, then `up` and `migrate`), which deletes its data, or make both as the superuser, keeping the data:
