@@ -2,9 +2,10 @@ package lakehouse.ingestion.it.silver
 
 import scala.collection.mutable.ArrayBuffer
 
-import lakehouse.ingestion.core.config.Source
+import lakehouse.ingestion.core.config.{EngineColumns, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
+import lakehouse.ingestion.engine.delta.TableShape
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
@@ -17,6 +18,7 @@ import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
 import lakehouse.ingestion.it.support.{AnotherProcess, Died}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.CommitInfo
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -54,8 +56,9 @@ import org.scalatest.matchers.should.Matchers
  * the run that took the lease announced refuses the marks of the other at the LogStore, alone.
  * And a run that dies inside a commit, at each point
  * of the LogStore: to its table of Silver, for every kind; to its quarantine; and to each of the
- * two commits of the rebuild that gives its table another partitioning, the one that writes
- * every row again and the one of its rows (ADR-0028 §9).
+ * four commits of the rebuild that gives its table another partitioning: the two that have the
+ * table say other statistics, before and after the one that writes every row again, and the
+ * one of its rows (ADR-0028 §9, ADR-0035).
  *
  * The lease of a run that died is made to run out in the database, as in `FaultMatrixSpec`.
  */
@@ -187,8 +190,12 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
   /**
    * A table of one source, made by a batch and then given another partitioning by the
    * configuration, with the state of the source in Silver reset: the next run makes the rows
-   * again, in two commits, one that writes every row of the table again with the partitioning
-   * of now, under no transaction, and then that of its rows (ADR-0028 §9).
+   * again, in four commits (ADR-0028 §9, ADR-0035). The table is partitioned by what the
+   * engine says of a source and is to be partitioned by its key, and Delta has no table say
+   * the statistics of a column that it is partitioned by: so one commit has the table say
+   * those of its key no longer, one writes every row of the table again with the partitioning
+   * of now, under no transaction, one has the table say those of the column that it was
+   * partitioned by, and then comes that of its rows.
    */
   private def repartitioning(): Cell = {
     val was = orders()
@@ -214,33 +221,73 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
   private def partitioningOf(of: Source): Seq[String] =
     DeltaLog.forTable(spark, silver(of).uri).update().metadata.partitionColumns
 
-  // The commit that gives the table its partitioning is none of the batch: a run that dies in
-  // it leaves a batch that its table does not have, whether the commit is durable or not, and
-  // the next run makes the batch again, on the table as that commit left it.
-  for (point <- LogPoint.All) {
+  /** What the table of a source says that it keeps statistics of, as it names each column. */
+  private def statisticsOf(of: Source): Seq[String] =
+    TableShape
+      .statisticsIn(DeltaLog.forTable(spark, silver(of).uri).update().metadata.configuration)
+      .value
+
+  /** The operation of each commit of the table of a source from a version on, in their order. */
+  private def operationsFrom(of: Source, version: Long): Seq[String] =
+    DeltaLog
+      .forTable(spark, silver(of).uri)
+      .getChanges(version)
+      .map(_._2.collectFirst { case info: CommitInfo => info.operation }.value)
+      .toSeq
+
+  /** The changes of the table that the batch of such a rebuild records, whichever run made each. */
+  private def changesOf(of: Source, first: Long): Vector[BatchTableChange] = {
+    val table = of.targets.silver.value.table
+    Vector(
+      BatchTableChange(table, first + 1, TableChange.Statistics),
+      BatchTableChange(table, first + 2, TableChange.Partitioning),
+      BatchTableChange(table, first + 3, TableChange.Statistics)
+    )
+  }
+
+  // The three commits before that of the rows are none of the batch: a run that dies in one of
+  // them leaves a batch that its table does not have, whether the commit is durable or not, and
+  // the next run makes what is left of them and then the batch, on the table as the one that
+  // died left it. The table ends partitioned as the configuration says, saying the statistics
+  // of the column that it was partitioned by and not of the one that it is, in four commits.
+  for (commit <- BeforeItsRows; point <- LogPoint.All) {
     test(
-      s"a rebuild that gives its table another partitioning: a run that dies at $point of the " +
-        s"commit that writes every row again ${Finish.Replayed.left}"
+      s"a rebuild that gives its table another partitioning: a run that dies at $point of " +
+        s"${commit.name} ${Finish.Replayed.left}"
     ) {
       val cell = repartitioning()
       val first = versionAt(silver(cell.source))
+      val durable = point != LogPoint.BeforeInsert
 
-      val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 1))
+      val dead =
+        diesInside(cell, point)(theCommit(silver(cell.source).uri, first + commit.version))
+
+      // As the run that died left the table: with the partitioning of before until the commit
+      // that writes every row again is durable, and saying no statistics of the column that it
+      // is to be partitioned by once the first commit is.
+      val repartitioned = commit.version > Repartitions.version ||
+        (commit == Repartitions && durable)
+      partitioningOf(cell.source) shouldBe
+        (if (repartitioned) Seq("id") else Seq(EngineColumns.SourceId))
 
       val next = cell.next()
       assertFinished(cell, Finish.Replayed, dead, next, wentOn = false)
       partitioningOf(cell.source) shouldBe Seq("id")
-      // One commit that wrote every row again, by the run that died or by the one after it,
-      // and that of the rows of the batch.
-      versionAt(silver(cell.source)) shouldBe first + 2
-      // The run that gave the table its partitioning says so: the one after it, where that
-      // commit of the one that died was not durable.
-      ingested(next).changed.repartitioned.isDefined shouldBe (point == LogPoint.BeforeInsert)
+      statisticsOf(cell.source) should contain(TableShape.statisticsName(EngineColumns.SourceId))
+      statisticsOf(cell.source) should not contain TableShape.statisticsName("id")
+      // Each of the four once, by the run that died or by the one after it.
+      versionAt(silver(cell.source)) shouldBe first + 4
+      operationsFrom(cell.source, first + 1) shouldBe
+        Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
+      batchOf(cell.batch).tableChanges shouldBe Some(changesOf(cell.source, first))
+      // The run that gave the table its partitioning says so: the one after, where the commit
+      // of the one that died was not durable or it died before it.
+      ingested(next).changed.repartitioned.isDefined shouldBe !repartitioned
     }
   }
 
-  // The commit of its rows comes after the table has its partitioning: it is as that of any
-  // rebuild of the table of one source.
+  // The commit of its rows comes after the table has its partitioning and says its statistics:
+  // it is as that of any rebuild of the table of one source.
   for (point <- LogPoint.All) {
     val finish = finishAt(Kind.Whole, recoveryInside(LogTable.Bronze, point))
     test(
@@ -250,11 +297,17 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
       val cell = repartitioning()
       val first = versionAt(silver(cell.source))
 
-      val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 2))
+      val dead = diesInside(cell, point)(theCommit(silver(cell.source).uri, first + 4))
 
       partitioningOf(cell.source) shouldBe Seq("id")
       assertFinished(cell, finish, dead, cell.next(), wentOn = false)
-      versionAt(silver(cell.source)) shouldBe first + 2
+      partitioningOf(cell.source) shouldBe Seq("id")
+      statisticsOf(cell.source) should contain(TableShape.statisticsName(EngineColumns.SourceId))
+      statisticsOf(cell.source) should not contain TableShape.statisticsName("id")
+      versionAt(silver(cell.source)) shouldBe first + 4
+      operationsFrom(cell.source, first + 1) shouldBe
+        Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
+      batchOf(cell.batch).tableChanges shouldBe Some(changesOf(cell.source, first))
     }
   }
 
@@ -360,6 +413,31 @@ object SilverFaultMatrixSpec {
 
     val All: Seq[Kind] = Seq(Whole, Shared, Range, Reconciled, ReconciledBeforeARun)
   }
+
+  /**
+   * A commit of the rebuild that gives its table another partitioning which is none of its
+   * rows, by how many versions after the table as the rebuild found it.
+   */
+  sealed abstract class BeforeTheRows(val name: String, val version: Int)
+
+  case object SaysNoStatisticsOfItsKey
+      extends BeforeTheRows(
+        "the commit that has the table say no statistics of the column that it is to be " +
+          "partitioned by",
+        1
+      )
+
+  case object Repartitions extends BeforeTheRows("the commit that writes every row again", 2)
+
+  case object SaysTheStatisticsOfWhatItWasPartitionedBy
+      extends BeforeTheRows(
+        "the commit that has the table say the statistics of the column that it was " +
+          "partitioned by",
+        3
+      )
+
+  val BeforeItsRows: Seq[BeforeTheRows] =
+    Seq(SaysNoStatisticsOfItsKey, Repartitions, SaysTheStatisticsOfWhatItWasPartitionedBy)
 
   /** What the run after it does with the batch that a run left planned. */
   sealed abstract class Finish(val left: String, val taker: String)
