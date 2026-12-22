@@ -164,6 +164,42 @@ final class RunCommandLogsSpec
       .mkString("\n")
   }
 
+  /**
+   * The names and the amounts of the rows that the table of Bronze of each source holds, read
+   * from its files of data by a session of the test, after what is heard has ended.
+   */
+  private def valuesOf(sources: Seq[Source]): Seq[(Seq[String], Seq[String])] = {
+    val scratch = Files.createTempDirectory("run-command-logs-read-")
+    val session = LocalSparkSuite
+      .baseConf(scratch, "run-command-logs-read")
+      .foldLeft(SparkSession.builder()) { case (builder, (key, value)) =>
+        builder.config(key, value)
+      }
+      .getOrCreate()
+    try
+      sources.map { of =>
+        val rows = session.read
+          .option("recursiveFileLookup", "true")
+          .option("pathGlobFilter", "*.parquet")
+          .parquet(files.lake.resolve(s"bronze/${of.id.value.replace('.', '/')}").toString)
+        def column(name: String): Seq[String] =
+          if (rows.columns.contains(name))
+            rows
+              .select(name)
+              .collect()
+              .toSeq
+              .flatMap(row => Option(row.get(0)))
+              .map(_.toString)
+              .sorted
+          else Nil
+        column("name") -> column("amount")
+      }
+    finally {
+      RunSession.close(session)
+      LocalSparkSuite.deleteRecursively(scratch)
+    }
+  }
+
   test("a run says no value of what its source holds, and none is logged, at any level") {
     val (csv, json, parquet, table) = (ofCsv(), ofJson(), ofParquet(), ofATable())
 
@@ -208,13 +244,22 @@ final class RunCommandLogsSpec
         heard.lowest(prefix).exists(_.isLessSpecificThan(level)) shouldBe true
       )
     }
-    // And the values were there to be logged: they are in Bronze, and in the statistics that
-    // Delta keeps of each file in its commit, which it would log with its snapshots.
-    commitsOf(csv) should include(InCsv.start)
-    commitsOf(json) should include(InJson.start)
-    commitsOf(parquet) should include(InParquet.start)
-    commitsOf(table) should include(InATable.start)
-    commitsOf(table) should include(s"${Amount}1")
+    // And the values were there to be logged: they are in the rows of Bronze, which the runs
+    // wrote in this JVM.
+    val held = Seq(csv -> InCsv, json -> InJson, parquet -> InParquet, table -> InATable)
+    val (names, amounts) = valuesOf(held.map(_._1)).unzip
+    // As many as each run wrote: two rows, and one of the source of JSON.
+    held.zip(names).map { case ((_, value), inBronze) =>
+      inBronze.count(_.startsWith(value.start))
+    } shouldBe Seq(2, 1, 2, 2)
+    amounts.last shouldBe Seq(s"${Amount}1", s"${Amount}2")
+    // And in no commit of their tables: a table keeps the least and the greatest value of the
+    // columns that it says, in its log, which Delta logs with its snapshots, and a table of
+    // the engine says none of these (ADR-0035).
+    held.foreach { case (of, value) =>
+      withClue(s"${of.id}: ")(commitsOf(of) should not include value.start)
+    }
+    commitsOf(table) should not include Amount
     Seq(csv, json, parquet, table).foreach(assertLedger(_))
   }
 

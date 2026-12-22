@@ -84,15 +84,18 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     val rebuilt = ingested(toSilver(byKey))
 
     // A commit that writes every row again with the partitioning of now, and then the rows of
-    // the rebuild.
+    // the rebuild. And one before each, which has the table say other statistics (ADR-0035):
+    // none of its key, which it is to be partitioned by and Delta lets no table say then, and
+    // those of the column that it was partitioned by.
     DeltaLog.forTable(spark, silver(byKey).uri).update().metadata.partitionColumns shouldBe
       Seq("id")
-    operations(byKey) shouldBe Seq("WRITE", "WRITE", "WRITE")
+    operations(byKey) shouldBe
+      Seq("WRITE", "SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
     // The run says it, with what the table was partitioned by before.
     rebuilt.changed.repartitioned shouldBe
       Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
     rebuilt.changed.schema.isEmpty shouldBe true
-    versionAt(silver(byKey)) shouldBe 2L
+    versionAt(silver(byKey)) shouldBe 4L
     silverRows(byKey) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
   }
 
