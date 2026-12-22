@@ -992,6 +992,24 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       Seq("columns.amount.silver.type", "columns.day.silver.mask", "columns.email.silver.mask")
   }
 
+  test("a source that says nothing of the statistics of a column keeps its hash") {
+    // ADR-0035: `false` is what every column was, and is not written.
+    val said = merged("  amount: { statistics: true }\n")
+    val unsaid = merged("  amount: {}\n")
+    version(merged("  amount: { statistics: false }\n")).hash shouldBe version(unsaid).hash
+    version(said).hash should not be version(unsaid).hash
+    version(said).content.noSpaces should include("\"amount\":{\"statistics\":true}")
+    version(unsaid).content.noSpaces should not include "statistics"
+    // Read back, it is the column that it was; and it breaks nothing that was written: a table
+    // is told at its next write.
+    val back = source(
+      version(said).content.hcursor.downField("source").focus.map(_.noSpaces).getOrElse(fail())
+    )
+    back.columns("amount") shouldBe ColumnSpec(None, None, statistics = true)
+    breaking(version(said), version(unsaid)) shouldBe empty
+    ofSilver(version(said), version(unsaid)) shouldBe empty
+  }
+
   test("what a source says of a column that is nothing to Silver changes as it likes") {
     val before = version(merged("  email: { pii: email, silver: { mask: hmac } }\n"))
 

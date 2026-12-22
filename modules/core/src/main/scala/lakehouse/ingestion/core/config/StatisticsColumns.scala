@@ -1,0 +1,67 @@
+package lakehouse.ingestion.core.config
+
+import java.util.Locale
+
+/**
+ * The columns that the tables of a source keep statistics of (ADR-0035).
+ *
+ * A table of Delta writes in its log, for each of its files, the least and the greatest value
+ * of its columns, which is what lets a read that filters by a column skip the files that cannot
+ * have its rows. Left to itself it does so of the first thirty-two columns of a table, whatever
+ * they hold: two values of each column for each file, as they are, in a log that a `VACUUM`
+ * does not clean, and that a mask of Silver does not reach.
+ *
+ * So the engine says which columns, and they are the ones that it needs and the ones that
+ * whoever owns the source says:
+ *
+ *  - '''the columns of the engine''', which hold nothing of a row of the source: but for the
+ *    one that keeps what a row had and its table has no column for (`_rescued_data`), which is
+ *    values of the source;
+ *  - '''the keys and the watermark column of the source''', which the engine reads its tables
+ *    by;
+ *  - '''the columns that the source says''' (`columns.<name>.statistics`): a date, an amount, a
+ *    category, which a query filters by.
+ *
+ * '''And none that the source says is of a person, or hides''' (`pii`, `silver.mask`), whichever
+ * of the three it is. Safe unless said, and files skipped where the owner of the source allows
+ * it.
+ *
+ * What is given here is names, as the configuration has them. Which of them a table has, under
+ * which type, and which it is partitioned by, a write sees.
+ */
+object StatisticsColumns {
+
+  /** The columns of the engine that a table keeps statistics of, in Bronze and in Silver. */
+  val OfTheEngine: Seq[String] =
+    EngineColumns.All.filterNot(_ == EngineColumns.RescuedData) ++ EngineColumns.OfSilver
+
+  /** The columns of the table of Bronze of a source, by the names that they have there. */
+  def ofBronze(source: Source): Seq[String] = distinct(OfTheEngine ++ ofTheSource(source))
+
+  /** The columns of the table of Silver of a source, by the names that Silver gives them. */
+  def ofSilver(source: Source): Seq[String] =
+    distinct(OfTheEngine ++ ofTheSource(source).map(SilverName.of))
+
+  /** The columns of the source itself, by their names in Bronze, in the order that it says them. */
+  private def ofTheSource(source: Source): Seq[String] = {
+    val watermark = source.load match {
+      case Load.Incremental(watermark, _) => Seq(watermark.column.value)
+      case _ => Nil
+    }
+    val said = source.columns.toSeq.sortBy(_._1).collect {
+      case (name, spec) if spec.statistics => name
+    }
+    val personal = source.columns.collect {
+      case (name, spec) if spec.personal => caseAside(name)
+    }.toSet
+    (source.keys.map(_.value) ++ watermark ++ said).filterNot(name => personal(caseAside(name)))
+  }
+
+  // A name is matched with another case aside, as Spark and Delta tell columns apart.
+  private def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
+
+  private def distinct(names: Seq[String]): Seq[String] =
+    names.foldLeft(Vector.empty[String]) { (kept, name) =>
+      if (kept.exists(caseAside(_) == caseAside(name))) kept else kept :+ name
+    }
+}

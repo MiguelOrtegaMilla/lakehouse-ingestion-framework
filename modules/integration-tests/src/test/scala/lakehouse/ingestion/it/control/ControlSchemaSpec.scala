@@ -436,7 +436,11 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         s"UPDATE control.ingestion_batch SET $Committed, committed_by_run = ?, " +
           "table_changes = ?::jsonb WHERE txn_app_id = ? AND batch_seq = 1",
         run.uuid,
-        s"""[$one, {"table": "bronze/t", "version": 4, "change": "change_data"}]""",
+        // Each of the changes that a batch makes of its table before its rows: the columns that
+        // the table keeps statistics of among them, since V17 (ADR-0035).
+        s"""[$one, {"table": "bronze/t", "version": 4, "change": "change_data"},
+           | {"table": "bronze/t", "version": 5, "change": "statistics"},
+           | {"table": "bronze/t", "version": 6, "change": "partitioning"}]""".stripMargin,
         s"$source/bronze"
       ) shouldBe 1
 
@@ -461,6 +465,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "a change that is none" -> """[{"table": "bronze/t", "version": 3, "change": "drop"}]""",
         "a change that no table of a batch is made" ->
           """[{"table": "bronze/t", "version": 3, "change": "staging_emptied"}]""",
+        "a change under another case" ->
+          """[{"table": "bronze/t", "version": 3, "change": "Statistics"}]""",
         "a list of one entry that is none" -> s"""[$one, {"table": "bronze/t"}]""",
         // A list is no entry, no version and no change, whatever is in it.
         "an entry that is a list of an entry" -> s"[[$one]]",

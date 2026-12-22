@@ -25,9 +25,18 @@ import lakehouse.ingestion.core.config.{
   SchemaPolicy,
   SourceId,
   SqlIdentifier,
+  StatisticsColumns,
   TableLocation
 }
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
+  FailureClass,
+  Layer,
+  RunId,
+  TableChange,
+  TxnAppId
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
@@ -37,14 +46,15 @@ import lakehouse.ingestion.engine.delta.{
   CommitMetadata,
   DeltaTableTransactions,
   Lake,
-  SchemaChange
+  SchemaChange,
+  TableShape
 }
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{Metadata, SetTransaction}
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, SetTransaction}
 import org.apache.spark.sql.types.{
   DataType,
   DateType,
@@ -1374,7 +1384,8 @@ final class BronzeWriterSpec
       target: TableLocation,
       held: BronzeBatch,
       heldRows: DataFrame,
-      policy: SchemaPolicy = SchemaPolicy.Default
+      policy: SchemaPolicy = SchemaPolicy.Default,
+      keeps: Seq[String] = Nil
   )(
       meanwhile: => Any
   ): Either[Throwable, BatchWrite.Result] = {
@@ -1382,7 +1393,15 @@ final class BronzeWriterSpec
     val thread = Executors.newSingleThreadExecutor()
     try {
       val writing = Future(
-        write(target, held, heldRows.withColumn("id", Gate.passing(col("id"))), policy)
+        new BronzeWriter(lake, delta, CommitContext.forRun(held.run.uuid), statistics = keeps)
+          .write(
+            target,
+            held,
+            heldRows.withColumn("id", Gate.passing(col("id"))),
+            policy,
+            Map.empty,
+            Vector.empty
+          )
       )(
         ExecutionContext.fromExecutor(thread)
       )
@@ -1645,7 +1664,8 @@ final class BronzeWriterSpec
       target: TableLocation,
       held: BronzeBatch,
       heldRows: DataFrame,
-      policy: SchemaPolicy = SchemaPolicy.Default
+      policy: SchemaPolicy = SchemaPolicy.Default,
+      keeps: Seq[String] = Nil
   )(meanwhile: => Any): Either[Throwable, BatchWrite.Result] = {
     var shapes = 0
     val writer = new BronzeWriter(
@@ -1655,7 +1675,8 @@ final class BronzeWriterSpec
       afterShape = () => {
         shapes += 1
         if (shapes == 1) meanwhile: Unit
-      }
+      },
+      statistics = keeps
     )
     scala.util.Try(writer.write(target, held, heldRows, policy, Map.empty, Vector.empty)).toEither
   }
@@ -1773,6 +1794,209 @@ final class BronzeWriterSpec
     refused.getMessage should include("has type widening set off")
     typeWideningOf(target) shouldBe Some("false")
     read(target).schema("v").dataType shouldBe ShortType
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The columns that a table keeps statistics of (ADR-0035)
+  // ---------------------------------------------------------------------------------------------
+
+  /** What a source wants statistics of: the columns of the engine, and these of its own. */
+  private def wanting(columns: String*): Seq[String] = StatisticsColumns.OfTheEngine ++ columns
+
+  private def keeping(
+      target: TableLocation,
+      batch: BronzeBatch,
+      rows: DataFrame,
+      columns: Seq[String]
+  ): BatchWrite.Result =
+    new BronzeWriter(lake, delta, CommitContext.forRun(batch.run.uuid), statistics = columns)
+      .write(target, batch, rows, policy(), Map.empty, Vector.empty)
+
+  /** The columns that a table says it keeps statistics of, as it says them. */
+  private def saidBy(target: TableLocation): Option[Seq[String]] =
+    TableShape.statisticsIn(DeltaLog.forTable(spark, target.uri).update().metadata.configuration)
+
+  /** The columns of the engine that a table of these tests has, as a table is told them. */
+  private def ofTheEngineIn(target: TableLocation): Seq[String] =
+    StatisticsColumns.OfTheEngine.filter(read(target).columns.contains).map(name => s"`$name`")
+
+  /** The columns whose least value the files that a commit added say. */
+  private def keptAt(target: TableLocation, version: Long): Set[String] =
+    DeltaLog
+      .forTable(spark, target.uri)
+      .getChanges(version)
+      .next()
+      ._2
+      .collect { case added: AddFile => added.stats }
+      .flatMap(stats => strictly(stats).path("minValues").fieldNames().asScala)
+      .toSet
+
+  private def noted(id: String, amount: String, note: String): DataFrame = {
+    val session = spark
+    import session.implicits._
+    Seq((id, amount, note)).toDF("id", "amount", "note")
+  }
+
+  test("a table that a batch makes says the columns that it keeps statistics of, and no other") {
+    val target = table("bronze/shop/statistics-made")
+
+    // What the source wants and the rows have, under the name that the rows have it by: in the
+    // commit that makes the table, and no other.
+    keeping(target, batch(orders, 1), rows("1" -> "10"), wanting("ID", "later")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+    ofTheEngineIn(target) should contain allOf ("`_run_id`", "`_batch_seq`", "`_source_id`")
+    saidBy(target).value shouldBe ofTheEngineIn(target) :+ "`id`"
+    keptAt(target, 0) should (contain("id") and contain("_source_id") and not contain "amount")
+
+    // A batch after it finds the table saying them, and changes nothing of it.
+    keeping(target, batch(orders, 2), rows("2" -> "20"), wanting("ID", "later")) shouldBe
+      Written(1, conflicts = 0, rows = Some(1))
+    changedTheMetadata(target, 1) shouldBe false
+    keptAt(target, 1) should (contain("id") and not contain "amount")
+  }
+
+  test("a column that a table takes later is said by the next write, in a commit of its own") {
+    val target = table("bronze/shop/statistics-later")
+    val wanted = wanting("id", "note")
+    keeping(target, batch(orders, 1), rows("1" -> "10"), wanted)
+
+    // The rows bring the column to the table: Delta refuses a table that names a column that it
+    // does not have, and the file of these rows says nothing of it.
+    keeping(target, batch(orders, 2), noted("2", "20", "a note"), wanted) match {
+      case done: Written =>
+        (done.version, done.change.added.map(_.name)) shouldBe ((1L, Seq("note")))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    saidBy(target).value shouldBe ofTheEngineIn(target) :+ "`id`"
+    keptAt(target, 1) should not contain "note"
+
+    // The next write says it: version 2, by the run, for the batch, with no transaction, and
+    // version 3 the rows, each named against the version that it was shaped against.
+    val third = batch(orders, 3)
+    keeping(target, third, noted("3", "30", "another"), wanted) shouldBe
+      Written(3, conflicts = 0, rows = Some(1))
+    saidBy(target).value shouldBe ofTheEngineIn(target) ++ Seq("`id`", "`note`")
+    changedTheMetadata(target, 2) shouldBe true
+    transactionsIn(target, 2) shouldBe empty
+    says(target, 2) shouldBe
+      CommitMetadata(third.run, orders, third.id, tableChange = Some(TableChange.Statistics)).text
+    entry(target.uri, 2).runId shouldBe Some(third.run.uuid)
+    (entry(target.uri, 2).basedOn, entry(target.uri, 3).basedOn) shouldBe ((Some(1L), Some(2L)))
+    delta.changesWithin(target, third.id, 0L, 2L) shouldBe Vector(2L -> TableChange.Statistics)
+    keptAt(target, 3) should (contain("note") and not contain "amount")
+
+    // Written again, nothing is done: the table has the batch.
+    keeping(target, third, noted("3", "30", "another"), wanted) shouldBe AlreadyThere(Some(3L))
+    idsOf(target) shouldBe Seq("1", "2", "3")
+  }
+
+  test("a table that said nothing says the columns of its source from its next write on") {
+    // A table of before the engine said any: it keeps statistics of its first columns, whatever
+    // they hold.
+    val target = table("bronze/shop/statistics-unsaid")
+    write(target, batch(orders, 1), rows("1" -> "10"))
+    saidBy(target) shouldBe None
+    keptAt(target, 0) should (contain("id") and contain("amount"))
+
+    val second = batch(orders, 2)
+    keeping(target, second, rows("2" -> "20"), wanting("id")) shouldBe
+      Written(2, conflicts = 0, rows = Some(1))
+    saidBy(target).value shouldBe ofTheEngineIn(target) :+ "`id`"
+    says(target, 1) shouldBe
+      CommitMetadata(second.run, orders, second.id, tableChange = Some(TableChange.Statistics)).text
+    // The file of before says what it said, and those of from here on say no value of a column
+    // that nobody said.
+    keptAt(target, 2) should (contain("id") and not contain "amount")
+    read(target).where("amount = '10'").count() shouldBe 1L
+
+    // A writer that says no column leaves the table as it is: what is no table of a source.
+    write(target, batch(orders, 3), rows("3" -> "30")) shouldBe
+      Written(3, conflicts = 0, rows = Some(1))
+    saidBy(target).value shouldBe ofTheEngineIn(target) :+ "`id`"
+  }
+
+  test("what a table said stays: a source adds its columns, and says none that is said") {
+    val target = table("bronze/shop/statistics-shared")
+    keeping(target, batch(orders, 1), rows("o1" -> "1"), wanting("id"))
+    // An operator adds a column, written with no grave accents and in another case.
+    val operators = (saidBy(target).value :+ "AMOUNT").mkString(",")
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${target.uri}` SET TBLPROPERTIES " +
+          s"('${TableShape.StatisticsProperty}' = '$operators')"
+      )
+      .collect()
+
+    // Another source of the table wants what is said already, by the first and by the operator.
+    keeping(target, batch(returns, 1), rows("r1" -> "5"), wanting("amount", "Id")) shouldBe
+      Written(2, conflicts = 0, rows = Some(1))
+    saidBy(target).value.mkString(",") shouldBe operators
+    changedTheMetadata(target, 2) shouldBe false
+  }
+
+  test("a column of a type that keeps no statistics, or that the rows lack, is not said") {
+    val target = table("bronze/shop/statistics-typed")
+    val typed = rows("1" -> "10")
+      .withColumn("flag", lit(true))
+      .withColumn("bytes", lit(Array[Byte](1, 2)))
+      .withColumn("with.dot", lit("a"))
+    keeping(target, batch(orders, 1), typed, wanting("flag", "bytes", "with.dot", "gone"))
+    // And a name with a dot is said as a name, not as a field within a column.
+    saidBy(target).value shouldBe ofTheEngineIn(target) :+ "`with.dot`"
+    keptAt(target, 0) should contain("with.dot")
+    keptAt(target, 0) should contain noneOf ("flag", "bytes", "id", "amount")
+
+    // And so a table that is there is told, in a text of SQL, whatever the name has in it.
+    val odd = Seq("it's", "back\\slash", "t`ick", "Ünï côde".replace(' ', '-'))
+    val named = odd.foldLeft(typed)((rows, name) => rows.withColumn(name, lit("x")))
+    val another = table("bronze/shop/statistics-named")
+    write(another, batch(orders, 1), named)
+    // Whatever the session says of how a text of SQL is read, which a profile may set: it is
+    // left as it was.
+    val textsAsWritten = "spark.sql.parser.escapedStringLiterals"
+    spark.conf.set(textsAsWritten, "true")
+    try {
+      keeping(another, batch(orders, 2), named, wanting(odd: _*)) shouldBe
+        Written(2, conflicts = 0, rows = Some(1))
+      spark.conf.get(textsAsWritten) shouldBe "true"
+    } finally spark.conf.unset(textsAsWritten)
+    saidBy(another).value.flatMap(TableShape.statisticsPath) shouldBe
+      ofTheEngineIn(another).flatMap(TableShape.statisticsPath) ++ odd
+    keptAt(another, 2) should contain allElementsOf odd
+  }
+
+  test("two sources that make one table at the same moment leave it saying the columns of both") {
+    val target = table("bronze/shop/statistics-made-twice")
+
+    val loser =
+      whileWriting(target, batch(orders, 1), rows("o1" -> "1"), keeps = wanting("id")) {
+        keeping(target, batch(returns, 1), rows("r1" -> "1"), wanting("amount")) shouldBe
+          Written(0, conflicts = 0, rows = Some(1))
+      }
+
+    // The one that lost the making of the table found it saying the columns of the other: it
+    // said its own in a commit, and wrote its rows.
+    loser.value shouldBe Written(2, conflicts = 1, rows = Some(1))
+    saidBy(target).value shouldBe ofTheEngineIn(target) ++ Seq("`amount`", "`id`")
+    idsOf(target) shouldBe Seq("o1", "r1")
+    (0L to 2L).map(entry(target.uri, _).complete) shouldBe Seq(true, true, true)
+  }
+
+  test("columns that another writer says after the shape are looked at again, and said once") {
+    val target = table("bronze/shop/statistics-after-shape")
+    keeping(target, batch(orders, 1), rows("o1" -> "1"), wanting("id"))
+
+    // Another source says `amount` after these rows were shaped against version 0: the commit
+    // that would say it again names a base that the table has changed since, and is refused.
+    val held = shapedThen(target, batch(returns, 1), rows("r1" -> "5"), keeps = wanting("amount")) {
+      keeping(target, batch(orders, 2), rows("o2" -> "2"), wanting("id", "amount")) shouldBe
+        Written(2, conflicts = 0, rows = Some(1))
+    }
+
+    held.value shouldBe Written(3, conflicts = 1, rows = Some(1))
+    saidBy(target).value shouldBe ofTheEngineIn(target) ++ Seq("`id`", "`amount`")
+    (1L to 3L).map(changedTheMetadata(target, _)) shouldBe Seq(true, false, false)
+    idsOf(target) shouldBe Seq("o1", "o2", "r1")
   }
 
   test("a commit after the shape that says nothing of what it changed refuses the write once") {

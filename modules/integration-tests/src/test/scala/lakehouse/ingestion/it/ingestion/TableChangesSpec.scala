@@ -9,7 +9,7 @@ import java.time.temporal.ChronoUnit
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{CommitMetadata, TableShape}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.support.Died
 import org.apache.spark.sql.DataFrame
@@ -114,19 +114,108 @@ final class TableChangesSpec
     assertLedger(orders)
   }
 
+  /** The columns that the table of Bronze of a source says it keeps statistics of. */
+  private def statisticsOf(of: Source): Option[Seq[String]] =
+    TableShape
+      .statisticsIn(DeltaLog.forTable(spark, bronze(of).uri).update().metadata.configuration)
+      .map(_.flatMap(TableShape.statisticsPath))
+
+  test("a table of Bronze says the columns of its source, and a batch records what it adds") {
+    // ADR-0035: made saying the columns of the engine, and no column of the source, which has
+    // no key: no value of a row is in the log of the table.
+    val alone = fileSource()
+    drop(alone, "a.csv", "id,amount\n1,10\n")
+    val first = ingested(launch(alone))
+    batchOf(first.batch).tableChanges shouldBe None
+    val ofTheEngine = statisticsOf(alone).value
+    ofTheEngine should contain allOf ("_run_id", "_batch_seq", "_source_id", "_source_file")
+    ofTheEngine should contain noneOf ("id", "amount", "_rescued_data")
+
+    // The source is given a key, and says a column that is of no person: the table is told
+    // both, in a commit of its own before the rows, which the batch records.
+    val keyed = Source
+      .load(
+        s"${alone.id}.yaml",
+        s"""id: ${alone.id}
+           |connector: { type: file, path: ${alone.id.value.replace('.', '_')}, format: csv }
+           |load: { mode: new_files }
+           |keys: [id]
+           |columns:
+           |  amount: { statistics: true }
+           |targets:
+           |  bronze: { table: ${alone.targets.bronze.table.value} }
+           |""".stripMargin
+      )
+      .value
+      .value
+    drop(keyed, "b.csv", "id,amount\n2,20\n")
+    val second = ingested(launch(keyed))
+    second.outputs.map(_.version) shouldBe Seq(Some(2L))
+    batchOf(second.batch).tableChanges shouldBe
+      Some(Vector(changed(keyed, 1L, TableChange.Statistics)))
+    saidAt(keyed, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
+    statisticsOf(keyed).value shouldBe ofTheEngine ++ Seq("id", "amount")
+
+    // The batch after it finds the table saying them, and records nothing.
+    drop(keyed, "c.csv", "id,amount\n3,30\n")
+    val third = ingested(launch(keyed))
+    third.outputs.map(_.version) shouldBe Seq(Some(3L))
+    batchOf(third.batch).tableChanges shouldBe None
+    assertLedger(keyed, alone)
+  }
+
+  test("a run that died after it told its table the columns leaves it to the next to record") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id,amount\n1,10\n")
+    ingested(launch(orders))
+    // As a table of before the engine said any: it says none.
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${bronze(orders).uri}` " +
+          s"UNSET TBLPROPERTIES ('${TableShape.StatisticsProperty}')"
+      )
+      .collect()
+    statisticsOf(orders) shouldBe None
+
+    // Its rows shaped once, before the table was told, and once after: it dies there.
+    drop(orders, "b.csv", "id,amount\n2,20\n")
+    intercept[Died](launch(orders, service(diesAtShape(times = 2))))
+    val planned = batchOf(batchId(orders, 2))
+    planned.status shouldBe BatchStatus.Planned
+    tableVersion(orders) shouldBe 2L
+    saidAt(orders, 2L).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
+    statisticsOf(orders).value should contain("_source_id")
+
+    // The next finds the table saying its columns, writes the rows, and records the commit of
+    // the run that died.
+    expire(orders)
+    val finished = ingested(launch(orders))
+    finished.batch shouldBe batchId(orders, 2)
+    finished.outputs.map(_.version) shouldBe Seq(Some(3L))
+    batchOf(finished.batch).tableChanges shouldBe
+      Some(Vector(changed(orders, 2L, TableChange.Statistics)))
+    assertLedger(orders)
+  }
+
   test("a batch that turns change data on, for a layer that follows the table, records it") {
     val alone = fileSource()
     drop(alone, "a.csv", "id,amount\n1,10\n")
     ingested(launch(alone))
 
     // The source is given a table of Silver: its next batch of Bronze turns change data on.
+    // And a key with it, which its table is told that it keeps statistics of (ADR-0035), in the
+    // commit after.
     val followed = withSilver(alone)
     drop(followed, "b.csv", "id,amount\n2,20\n")
     val second = ingested(launch(followed))
 
-    second.outputs.map(_.version) shouldBe Seq(Some(2L))
-    batchOf(second.batch).tableChanges shouldBe
-      Some(Vector(changed(followed, 1L, TableChange.ChangeData)))
+    second.outputs.map(_.version) shouldBe Seq(Some(3L))
+    batchOf(second.batch).tableChanges shouldBe Some(
+      Vector(
+        changed(followed, 1L, TableChange.ChangeData),
+        changed(followed, 2L, TableChange.Statistics)
+      )
+    )
     assertLedger(followed, alone)
   }
 
@@ -167,12 +256,20 @@ final class TableChangesSpec
     tableVersion(followed) shouldBe 1L
     saidAt(followed, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
 
+    // The next run finds change data on, tells the table the key that the source was given
+    // (ADR-0035), writes the rows, and records both commits: that of the run that died, and
+    // its own.
     expire(followed)
     val finished = ingested(launch(followed))
     finished.batch shouldBe batchId(followed, 2)
-    finished.outputs.map(_.version) shouldBe Seq(Some(2L))
-    batchOf(finished.batch).tableChanges shouldBe
-      Some(Vector(changed(followed, 1L, TableChange.ChangeData)))
+    finished.outputs.map(_.version) shouldBe Seq(Some(3L))
+    batchOf(finished.batch).tableChanges shouldBe Some(
+      Vector(
+        changed(followed, 1L, TableChange.ChangeData),
+        changed(followed, 2L, TableChange.Statistics)
+      )
+    )
+    saidAt(followed, 2L).flatMap(CommitMetadata.runOf) shouldBe Some(finished.run)
     assertLedger(followed, alone)
   }
 
@@ -197,14 +294,19 @@ final class TableChangesSpec
     DeltaLog.clearCache()
 
     // A new source of the table, with a table of Silver: its first batch turns change data on,
-    // and the log is read after the version that the table had when the batch was planned.
+    // and tells the table its key (ADR-0035), and the log is read after the version that the
+    // table had when the batch was planned.
     val newcomer = withSilver(fileSource(table = Some(shared)))
     drop(newcomer, "a.csv", "id,amount\n9,90\n")
     val first = ingested(launch(newcomer))
-    first.outputs.map(_.version) shouldBe Seq(Some(4L))
+    first.outputs.map(_.version) shouldBe Seq(Some(5L))
     batchOf(first.batch).plannedAtVersion shouldBe Some(2L)
-    batchOf(first.batch).tableChanges shouldBe
-      Some(Vector(changed(newcomer, 3L, TableChange.ChangeData)))
+    batchOf(first.batch).tableChanges shouldBe Some(
+      Vector(
+        changed(newcomer, 3L, TableChange.ChangeData),
+        changed(newcomer, 4L, TableChange.Statistics)
+      )
+    )
   }
 
   test("a commit that says it changed the table for a batch before its plan is not taken for it") {

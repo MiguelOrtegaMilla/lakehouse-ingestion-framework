@@ -722,8 +722,9 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
     val orders = newSource()
     val table = orders.targets.bronze.table
     val changes = Vector(
-      BatchTableChange(table, 3L, TableChange.ChangeData),
-      BatchTableChange(table, 4L, TableChange.TypeWidening)
+      BatchTableChange(table, 2L, TableChange.ChangeData),
+      BatchTableChange(table, 3L, TableChange.TypeWidening),
+      BatchTableChange(table, 4L, TableChange.Statistics)
     )
 
     // The first batch of a source, whose table is not there yet: no version.

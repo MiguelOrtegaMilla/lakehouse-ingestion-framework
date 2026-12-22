@@ -87,7 +87,8 @@ final class BronzeWriter(
     context: CommitContext,
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
-    warnings: TableWarnings = TableWarnings.InTheLogAlone
+    warnings: TableWarnings = TableWarnings.InTheLogAlone,
+    statistics: Seq[String] = Nil
 ) {
   import BronzeWriter._
 
@@ -142,7 +143,8 @@ final class BronzeWriter(
         case Right(adjustment) =>
           BatchWrite.Shaped(
             withEngineColumns(adjusted(rows, adjustment), batch),
-            adjustment.change
+            adjustment.change,
+            statistics = statistics
           )
       }
     }

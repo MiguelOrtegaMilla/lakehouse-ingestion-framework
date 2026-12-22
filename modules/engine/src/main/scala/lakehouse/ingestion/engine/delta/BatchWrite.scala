@@ -402,16 +402,24 @@ final class BatchWrite(
       // that is not there is made with it. Delta takes the option for a table that the write
       // makes, and for no other.
       val feed = now.filter(_ => changeData).map(changeDataFor(table, batch, shaped, _))
+      // A table that the write makes is made with the columns that it keeps statistics of
+      // said, where the rows say any (ADR-0035): those of them that the rows have.
+      val keeping =
+        TableShape.statisticsOf(shaped.statistics, shaped.rows.schema, way.partitionedBy)
+      val withStatistics =
+        if (now.nonEmpty || keeping.isEmpty) properties
+        else
+          properties + (TableShape.StatisticsProperty -> TableShape.statisticsWith(None, keeping))
       val made =
-        if (!changeData || now.nonEmpty) properties
-        else if (named.isEmpty) properties + (TableShape.ChangeDataProperty -> "true")
+        if (!changeData || now.nonEmpty) withStatistics
+        else if (named.isEmpty) withStatistics + (TableShape.ChangeDataProperty -> "true")
         else {
           log.info(
             s"the table at ${table.uri} is made by ${batch.id} without change data, which its " +
               s"source has a layer for: its rows have ${columns(named)}, under a name that " +
               "change data takes, and the layer reads the table whole"
           )
-          properties
+          withStatistics
         }
       // Type widening is turned on only for rows that widen a column, which needs a table, and
       // that do not give the table their schema. Not where turning change data on lost to another
@@ -422,10 +430,18 @@ final class BatchWrite(
           now
             .filter(_ => shaped.change.widens && !shaped.change.replacesSchema)
             .map(typeWideningFor(table, batch, shaped, _))
+      // The columns that a table which is there keeps statistics of are said, or more of them,
+      // after change data and type widening, and before the table is given another partitioning,
+      // which Delta refuses of a table that says a column that it would be partitioned by.
+      val statistics =
+        if (Seq(feed, widening).flatten.forall(_ == Turning.AsItIs))
+          now.map(statisticsFor(table, batch, shaped, way, _))
+        else None
       // A table that an overwrite of the whole table finds partitioned another way is given the
       // partitioning of the write first, after every other change of its own.
       val repartitioning = way match {
-        case whole: Way.Whole if Seq(feed, widening).flatten.forall(_ == Turning.AsItIs) =>
+        case whole: Way.Whole
+            if Seq(feed, widening, statistics).flatten.forall(_ == Turning.AsItIs) =>
           now
             .filterNot(there =>
               TableShape.samePartitioning(there.partitionColumns, whole.partitionBy)
@@ -434,6 +450,18 @@ final class BatchWrite(
         case _ => None
       }
       (feed, widening, repartitioning) match {
+        case _ if statistics.contains(Turning.TurnedOn) =>
+          attempts(
+            table,
+            batch,
+            shape,
+            properties,
+            shapedAgainstTheTable,
+            way,
+            changeData,
+            conflicts,
+            turned
+          )
         // Turned on by this write, in a commit of its own: the rows are shaped again against the
         // table that it left. Named against the version before it, their commit would be refused
         // for the change that this one made.
@@ -478,7 +506,7 @@ final class BatchWrite(
             })
           )
         case _ =>
-          val lost = Seq(feed, widening, repartitioning).flatten.collectFirst {
+          val lost = Seq(feed, widening, repartitioning, statistics).flatten.collectFirst {
             case Turning.Lost(conflict) => conflict
           }
           lost.orElse(attempt(table, batch, shaped, against, base, made, way)) match {
@@ -745,6 +773,93 @@ final class BatchWrite(
   }
 
   /**
+   * Has a table that is there say the columns that it keeps statistics of, where the rows of a
+   * source want them of a column that the table has and does not say (ADR-0035): by the
+   * property of the table, in a commit of its own, inside the context of the run, as type
+   * widening is turned on (`typeWideningFor`), and named against the version of `shape`
+   * (ADR-0026).
+   *
+   * What the table said stays, and the columns are added to it. A table is written by more than
+   * one source, each with its keys and the columns that it says; and what an operator added is
+   * the operator's. A table that said nothing kept statistics of its first columns, whatever
+   * they held, and from here on keeps them of these alone: the files that it has keep the ones
+   * that they were written with, until they are written again.
+   *
+   * A column that the rows bring to the table with this write is not one that the table has
+   * yet, and Delta refuses a table that names it: the next write to the table says it.
+   *
+   * An overwrite of the whole table may leave it without a column that it says, or with the
+   * column under a type that Delta keeps no statistics of, or partitioned by it, and Delta
+   * refuses the overwrite then (`DeltaErasureContractSpec`). So what the table said and could
+   * not say after the write is taken out of what it says here, before it, and no column is
+   * added that the table could not say after it.
+   */
+  private def statisticsFor(
+      table: TableLocation,
+      batch: Batch,
+      shaped: Shaped,
+      way: Way,
+      shape: TableShape
+  ): Turning =
+    if (shaped.statistics.isEmpty) Turning.AsItIs
+    else {
+      // The table as the write leaves it, where it is not as it is: its partitioning, and its
+      // schema where the rows give it theirs.
+      val after = way match {
+        case whole: Way.Whole =>
+          Some(
+            (if (shaped.change.replacesSchema) shaped.rows.schema else shape.schema) ->
+              whole.partitionBy
+          )
+        case _ => None
+      }
+      def saidAfter(entry: String): Boolean = after.forall { case (schema, partitionedBy) =>
+        TableShape.canSayStatisticsOf(entry, schema, partitionedBy)
+      }
+      val kept = shape.statistics.map(_.filter(saidAfter))
+      val added = TableShape
+        .statisticsNotSaid(
+          shape.statistics,
+          TableShape.statisticsOf(shaped.statistics, shape.schema, shape.partitionColumns)
+        )
+        .filter(column => saidAfter(TableShape.statisticsName(column)))
+      val dropped = shape.statistics.toSeq.flatten.filterNot(saidAfter)
+      if (added.isEmpty && dropped.isEmpty) Turning.AsItIs
+      else
+        try {
+          context.basedOn(table.uri, shape.version) {
+            set(
+              table,
+              batch,
+              shaped,
+              TableShape.StatisticsProperty,
+              TableShape.statisticsWith(kept, added),
+              TableChange.Statistics
+            )
+          }
+          val drops = Option.when(dropped.nonEmpty)(
+            s"says no longer that it keeps statistics of ${columns(dropped)}, which it could " +
+              s"not say once ${batch.id} has overwritten it whole"
+          )
+          val adds = Option.when(added.nonEmpty)(
+            s"keeps statistics of ${columns(added)} from here on" +
+              shape.statistics.fold(
+                ", and of no other column: it said none, and kept them of its first columns"
+              )(_ => s", besides the ${kept.fold(0)(_.size)} that it said")
+          )
+          log.info(
+            s"the table at ${table.uri} ${(drops ++ adds).mkString(", and ")}. Said by the " +
+              s"run ${batch.run}, for ${batch.id}"
+          )
+          Turning.TurnedOn
+        } catch {
+          case e @ (_: ProtocolChangedException | _: MetadataChangedException) =>
+            Turning.Lost(e)
+          case e: Exception if changedSinceBase(e) => Turning.Lost(e)
+        }
+    }
+
+  /**
    * The columns and the fields within them that a change widens, each from its type to the other:
    * names and types only, with nothing in them that ends a line.
    */
@@ -773,14 +888,32 @@ final class BatchWrite(
       shaped: Shaped,
       property: String,
       change: TableChange
+  ): Unit = set(table, batch, shaped, property, "true", change)
+
+  /** As `setOn`, for a property that is given a value: a text, written as SQL writes one. */
+  private def set(
+      table: TableLocation,
+      batch: Batch,
+      shaped: Shaped,
+      property: String,
+      value: String,
+      change: TableChange
   ): Unit = {
     val session = shaped.rows.sparkSession
     val said = CommitMetadata(batch.run, batch.source, batch.id, tableChange = Some(change)).text
-    inTheSession(session, Seq(SaidByCommits -> said), s"${batch.id} sets $property on") {
-      session
-        .sql(s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES ('$property' = 'true')")
-        .collect(): Unit
-    }
+    // A text of SQL with a backslash before each backslash and each quote of its own, read by
+    // a session that is told to read it so for the statement alone, whatever its profile says:
+    // the session is of one run, and of one write of it at a time.
+    val text = value.replace("\\", "\\\\").replace("'", "\\'")
+    val before = session.conf.getOption(TextsAsWritten)
+    session.conf.set(TextsAsWritten, "false")
+    try
+      inTheSession(session, Seq(SaidByCommits -> said), s"${batch.id} sets $property on") {
+        session
+          .sql(s"ALTER TABLE delta.${quoted(table.uri)} SET TBLPROPERTIES ('$property' = '$text')")
+          .collect(): Unit
+      }
+    finally before.fold(session.conf.unset(TextsAsWritten))(session.conf.set(TextsAsWritten, _))
   }
 
   /**
@@ -1121,6 +1254,13 @@ object BatchWrite {
   private val TransactionVersion = Profile.EngineSpark.MergeTransactionVersion
   private val SaidByCommits = Profile.EngineSpark.CommitUserMetadata
 
+  /**
+   * The setting of a session that says whether a text of SQL is read as it is written, a
+   * backslash in it a character as any other, and no quote within it: off, unless a profile
+   * sets it.
+   */
+  private val TextsAsWritten = "spark.sql.parser.escapedStringLiterals"
+
   /** How the rows of a write come to be in its table. */
   sealed private trait Way {
 
@@ -1129,6 +1269,9 @@ object BatchWrite {
      * the writer expects, unless the way says otherwise.
      */
     def counted(expected: CommitContext.Expected): CommitContext.Expected = expected
+
+    /** What a table that this way makes is partitioned by. */
+    def partitionedBy: Seq[String] = Nil
   }
 
   private object Way {
@@ -1157,6 +1300,8 @@ object BatchWrite {
      * @param partitionBy what a table that this write makes is partitioned by
      */
     final case class InPlaceOfItsSource(partitionBy: Seq[String]) extends ByWriter {
+      override def partitionedBy: Seq[String] = partitionBy
+
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
         writer
           .mode("overwrite")
@@ -1184,6 +1329,8 @@ object BatchWrite {
      * @param refusal what the write is refused with where the table has a row of another source
      */
     final case class Whole(partitionBy: Seq[String], refusal: String) extends ByWriter {
+      override def partitionedBy: Seq[String] = partitionBy
+
       override def of(writer: DataFrameWriter[Row], source: SourceId): DataFrameWriter[Row] =
         inPlaceOfEveryRow(writer).partitionBy(partitionBy: _*)
     }
@@ -1340,6 +1487,10 @@ object BatchWrite {
    *   say it: that of the staging of a batch (`CommitMetadata.plan`)
    * @param notAfter how many of the rows are not after the row that the table has of their key,
    *   at the version that they were shaped against, where the shape of a merge counted them
+   * @param statistics the columns that the source of the rows wants the table to keep
+   *   statistics of, by their names in the table (`StatisticsColumns`): the table is made saying
+   *   those that the rows have, and one that is there is told the ones that it has and does not
+   *   say. None, and the table is left as it is: what is no table of a source
    */
   /**
    * What the commit of the rows of a write is held to (ADR-0032): a count of its operation, which
@@ -1363,7 +1514,8 @@ object BatchWrite {
       change: SchemaChange = SchemaChange.Unchanged,
       sourceClock: Option[Instant] = None,
       plan: Option[String] = None,
-      notAfter: Option[NotAfter] = None
+      notAfter: Option[NotAfter] = None,
+      statistics: Seq[String] = Nil
   )
 
   /**

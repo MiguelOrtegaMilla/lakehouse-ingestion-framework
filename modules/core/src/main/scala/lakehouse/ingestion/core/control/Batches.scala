@@ -81,6 +81,13 @@ object TableChange {
   /** Type widening turned on, for rows that widen a column of the table. */
   case object TypeWidening extends TableChange("type_widening")
 
+  /**
+   * The columns that the table keeps statistics of said, or more of them said, for the source
+   * of a batch (ADR-0035): those whose least and greatest value each file written after it has
+   * in the log of the table.
+   */
+  case object Statistics extends TableChange("statistics")
+
   /** Every row of the table written again, under the partitioning of a batch of it whole. */
   case object Partitioning extends TableChange("partitioning")
 
@@ -101,7 +108,7 @@ object TableChange {
   case object Vacuum extends TableChange("vacuum")
 
   val All: Seq[TableChange] =
-    Seq(ChangeData, TypeWidening, Partitioning, StagingEmptied, Compaction, Vacuum)
+    Seq(ChangeData, TypeWidening, Statistics, Partitioning, StagingEmptied, Compaction, Vacuum)
 
   def parse(name: String): Either[String, TableChange] =
     All.find(_.name == name).toRight(s"'$name' is no change of a table")
