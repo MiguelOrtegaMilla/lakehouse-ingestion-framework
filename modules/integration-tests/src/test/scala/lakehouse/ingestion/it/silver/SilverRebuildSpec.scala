@@ -144,7 +144,9 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     drop(after, "b.csv", "id,amount\n2,20\n", anHourAgo.plusSeconds(60))
     val turning = ingested(launch(after))
 
-    // In a commit of its own before that of its rows, which its run says.
+    // In a commit of its own before that of its rows, which its run says. And one more before
+    // them: the source has a key now, which the table is told that it keeps statistics of
+    // (ADR-0035).
     changeDataOf(bronze(after)) shouldBe Some("true")
     turning.changed shouldBe
       Outcome.TableChanged(
@@ -152,7 +154,7 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
         typeWideningTurnedOn = false,
         changeDataTurnedOn = true
       )
-    turning.outputs shouldBe Vector(BatchOutput(after.targets.bronze.table, Some(2L)))
+    turning.outputs shouldBe Vector(BatchOutput(after.targets.bronze.table, Some(3L)))
     // Once: the batch after it is its rows alone.
     drop(after, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
     ingested(launch(after)).changed shouldBe Outcome.TableChanged.Nothing

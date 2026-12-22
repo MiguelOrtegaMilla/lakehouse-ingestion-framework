@@ -62,7 +62,8 @@ final class LineageViewsSpec
 
   test("the commits that changed a table for a batch are versions of it, and of the LogStore") {
     // A source with no Silver makes its table of Bronze without change data; given a table of
-    // Silver, its next batch turns change data on, in a commit of its own.
+    // Silver, its next batch turns change data on, in a commit of its own, and in another has
+    // the table say that it keeps statistics of the key that the source has now (ADR-0035).
     val alone = fileSource()
     drop(alone, "a.csv", "id,amount\n1,10\n")
     val first = ingested(launch(alone))
@@ -78,7 +79,8 @@ final class LineageViewsSpec
     ) shouldBe Seq(
       Seq("0", "rows", "1"),
       Seq("1", "change_data", "2"),
-      Seq("2", "rows", "2")
+      Seq("2", "statistics", "2"),
+      Seq("3", "rows", "2")
     )
     read(
       "SELECT DISTINCT table_path FROM observability.table_versions WHERE source_id = ?",
@@ -93,7 +95,8 @@ final class LineageViewsSpec
     ) shouldBe Seq(
       Seq("0", first.run.toString, "regular", s"${followed.id}/bronze", "1", "SUCCEEDED", "true"),
       Seq("1", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true"),
-      Seq("2", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true")
+      Seq("2", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true"),
+      Seq("3", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true")
     )
   }
 
