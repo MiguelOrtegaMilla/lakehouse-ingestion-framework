@@ -234,6 +234,17 @@ final class SilverStaging(
   }
 
   /**
+   * How many files the directory of a staging holds, but for its log and what is hidden: none,
+   * where there is no directory. After a sweep, what a directory with no table has had for less
+   * than the time that the sweep keeps a file for (`swept`).
+   */
+  def left(table: TableLocation): Long = {
+    val directory = new Path(table.uri)
+    val files = directory.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!files.exists(directory)) 0L else leftIn(files, directory).size.toLong
+  }
+
+  /**
    * What is in the directory of a table but for its log and what is hidden, as Delta tells the
    * files of a table from what it keeps apart: what a `VACUUM` deletes, where the table does not
    * have it.

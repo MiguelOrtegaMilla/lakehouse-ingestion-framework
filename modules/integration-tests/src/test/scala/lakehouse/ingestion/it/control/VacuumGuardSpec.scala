@@ -258,6 +258,24 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     vacuum.finish(RunEnd.Succeeded()) shouldBe true
   }
 
+  test("an erasure of a source is no run that reads a version of its tables") {
+    val ours = newSource()
+    // It holds the lease of the sequence of its source into Bronze, as a run that writes does,
+    // and reads the table as it is: the file that it takes away is no file that it needs.
+    val erasure = opened(
+      starting(ours).copy(
+        kind = RunKind.Erase,
+        request = OperatorRequest.of("dpo", "a request").toOption,
+        erases = Some(Erasure(keys = 1, keepsRejectedMillis = 1000L))
+      ),
+      ours
+    )
+
+    old(Seq(ours)) shouldBe None
+    old(Seq(ours), Layer.Silver) shouldBe None
+    erasure.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
   test("a table is written by one source at the least") {
     intercept[IllegalArgumentException] {
       database.run(VacuumGuard.look(_, Nil, Layer.Bronze, None, 1.hour, 1.second))

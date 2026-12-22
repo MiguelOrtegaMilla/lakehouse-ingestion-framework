@@ -91,25 +91,34 @@ object Leases {
      * @param expires the quarantine that the holder deletes the old records of, by that name,
      *   where the holder is an expiry: the lease is then that of the compaction of that
      *   quarantine, the only one that an expiry holds (ADR-0035)
+     * @param erases whether the holder is an erasure, which holds the lease of every sequence
+     *   that writes the tables that it deletes from, and that of the compaction of each
+     *   (ADR-0035)
      */
     final case class Busy(
         holder: Holder,
         compacts: Option[RelativePath],
         vacuums: Option[RelativePath] = None,
-        expires: Option[RelativePath] = None
+        expires: Option[RelativePath] = None,
+        erases: Boolean = false
     ) extends Acquisition
 
     /**
-     * Nobody holds the lease, or who held it let it expire, and a compaction waits for it: it
-     * is that compaction's to take, and busy for every other run (ADR-0033 §1). Nothing was
+     * Nobody holds the lease, or who held it let it expire, and a compaction waits for it, or
+     * an erasure: it is that run's to take, and busy for every other (ADR-0033 §1). Nothing was
      * changed.
      *
      * @param instance the instance of the run that waits
      * @param compacts the table that the run that waits compacts, by the name that its source
-     *   gives it: that of a compaction, which is what marks a lease
+     *   gives it, where it is a compaction
+     * @param erases whether the run that waits is an erasure (ADR-0035)
      */
-    final case class Awaited(by: Mark, instance: InstanceId, compacts: Option[RelativePath])
-        extends Acquisition
+    final case class Awaited(
+        by: Mark,
+        instance: InstanceId,
+        compacts: Option[RelativePath],
+        erases: Boolean = false
+    ) extends Acquisition
   }
 
   /**
@@ -170,14 +179,11 @@ object Leases {
 
     (found.holder, found.awaited) match {
       case (Some(other), _) if !free =>
-        val (compacts, vacuums, expires) = tablesOf(connection, other.run)
-        Acquisition.Busy(other, compacts, vacuums, expires)
+        val (compacts, vacuums, expires, erases) = tablesOf(connection, other.run)
+        Acquisition.Busy(other, compacts, vacuums, expires, erases)
       case (_, Some(mark)) if awaited =>
-        Acquisition.Awaited(
-          mark,
-          instanceOf(connection, mark.run),
-          compactedBy(connection, mark.run)
-        )
+        val (compacts, _, _, erases) = tablesOf(connection, mark.run)
+        Acquisition.Awaited(mark, instanceOf(connection, mark.run), compacts, erases)
       case (previous, _) =>
         Using.resource(
           connection.prepareStatement(
@@ -483,25 +489,19 @@ object Leases {
       |                 AND r.run_kind = 'compact'))""".stripMargin
 
   /**
-   * The table that a run that holds a lease, or waits for it, compacts, if it is a compaction:
-   * a run that exists, as the table sees to, and that says its table from its start to its end.
-   */
-  private def compactedBy(connection: Connection, run: RunId): Option[RelativePath] =
-    tablesOf(connection, run)._1
-
-  /**
    * The table that a run that holds a lease compacts, if it is a compaction, the table that it
    * vacuums, if it is a vacuum, and the quarantine that it deletes the old records of, if it is
-   * an expiry: one of the three at the most, as the table of the runs sees to.
+   * an expiry: one of the three at the most, as the table of the runs sees to. And whether it
+   * is an erasure, which is of the tables of its source and says none.
    */
   private def tablesOf(
       connection: Connection,
       run: RunId
-  ): (Option[RelativePath], Option[RelativePath], Option[RelativePath]) =
+  ): (Option[RelativePath], Option[RelativePath], Option[RelativePath], Boolean) =
     Using.resource(
       connection.prepareStatement(
-        "SELECT compaction_table, vacuum_table, expire_table FROM control.ingestion_run " +
-          "WHERE run_id = ?"
+        "SELECT compaction_table, vacuum_table, expire_table, run_kind = 'erase' AS erases " +
+          "FROM control.ingestion_run WHERE run_id = ?"
       )
     ) { statement =>
       statement.setObject(1, run.uuid)
@@ -520,7 +520,12 @@ object Leases {
                 identity
               )
           }
-        (table("compaction_table"), table("vacuum_table"), table("expire_table"))
+        (
+          table("compaction_table"),
+          table("vacuum_table"),
+          table("expire_table"),
+          row.getBoolean("erases")
+        )
       }
     }
 

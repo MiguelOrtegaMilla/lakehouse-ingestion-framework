@@ -218,6 +218,18 @@ object CommitMetadata {
       said.get[String](Deletes).isRight
     }
 
+  /**
+   * Whether a commit says that it is of a run that deletes rows, as the engine writes it,
+   * whichever run: an erasure, or the expiry of a quarantine. Such a commit takes rows away and
+   * adds none that a batch wrote.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def ofADeletion(text: String): Boolean =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).exists { said =>
+      said.get[String]("run_id").isRight && said.get[String](Deletes).isRight
+    }
+
   private val Deletes = "deletes"
 
   /** What a commit of the engine says, whatever it is: these names, in this order. */

@@ -24,6 +24,44 @@ import lakehouse.ingestion.core.control._
  */
 object Batches {
 
+  /**
+   * The batches of the sequences of `source` that are planned and not committed, of whatever
+   * layer and of whatever backfill, in the order of their sequences: what an erasure asks
+   * before it deletes anything (ADR-0035), since a batch that is planned may have read the
+   * rows that it is to delete, and is finished by a run that comes after it.
+   */
+  @throws[SQLException]
+  def plannedOf(connection: Connection, source: SourceId): Vector[BatchId] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT txn_app_id, batch_seq FROM control.ingestion_batch
+          | WHERE source_id = ? AND status = 'PLANNED'
+          | ORDER BY txn_app_id, batch_seq""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      Using.resource(statement.executeQuery()) { rows =>
+        def known[A](column: String, parsed: Either[String, A]): A =
+          parsed.fold(
+            reason =>
+              throw new IllegalStateException(
+                s"control.ingestion_batch.$column '${rows.getString(column)}' $reason"
+              ),
+            identity
+          )
+        Iterator
+          .continually(rows)
+          .takeWhile(_.next())
+          .map { row =>
+            BatchId(
+              known("txn_app_id", TxnAppId.parse(row.getString("txn_app_id"))),
+              known("batch_seq", BatchSeq.of(row.getLong("batch_seq")))
+            )
+          }
+          .toVector
+      }
+    }
+
   private val Columns =
     """txn_app_id, batch_seq, source_id, layer, run_kind, plan::text AS plan, status,
       |planned_by_run, planned_at, committed_by_run, committed_at, outputs::text AS outputs,

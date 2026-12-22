@@ -67,10 +67,10 @@ import org.slf4j.LoggerFactory
  * is for commits nothing (`DeltaErasureContractSpec`). A run of the source that sets records
  * apart meanwhile makes it fail, as an append under a `DELETE` does whatever it deletes by and
  * whether it takes whole files away or writes one again: a conflict, which is tried again
- * within the budget of the profile. Then the files in which a
- * deletion vector hides a row are written again without it (`REORG … APPLY (PURGE)`), which
- * commits nothing where there is none: a quarantine that the engine made has no vectors, and
- * one that somebody gave them would otherwise keep each record in its file for ever.
+ * within the budget of the profile. Then, where a file of the quarantine has a deletion vector,
+ * the files in which one hides a row are written again without it (`REORG … APPLY (PURGE)`): a
+ * quarantine that the engine made has no vectors, and one that somebody gave them would
+ * otherwise keep each record in its file for ever.
  *
  * '''The records are then in the files that the quarantine had''', until a vacuum of it that
  * comes after the time that it keeps them for (`vacuum --quarantine`), which also cleans its
@@ -329,7 +329,9 @@ final class Expirations(
             inItsCommits(turn)(
               _.delete(col(Quarantine.QuarantinedAt) < lit(Timestamp.from(before)))
             )
-          if (did.purge.isEmpty) inItsCommits(turn)(purged)
+          // Asked of a table that has a vector alone: a purge is not nothing in every table
+          // that has none (`DeltaErasureContractSpec`).
+          if (did.purge.isEmpty && tables.hidesRows(table)) inItsCommits(turn)(purged)
           hooks.expiring(ExpiryPoint.AfterItsDelete, start)
           done(looked, before, did)
       }
@@ -337,8 +339,7 @@ final class Expirations(
 
     /**
      * Writes again, without them, the files in which a deletion vector hides a row
-     * (`DeltaErasureContractSpec`): one that commits nothing where there is none, which is every
-     * quarantine that the engine made and nobody gave vectors to.
+     * (`DeltaErasureContractSpec`).
      */
     private def purged(asked: DeltaTable): Unit =
       // Of SQL alone. The location is the engine's own, of the profile and of the name of a

@@ -215,6 +215,56 @@ object ExpiryPoint {
   val All: Seq[ExpiryPoint] = Seq(WithItsLease, BeforeItsDelete, AfterItsDelete)
 }
 
+/**
+ * A point of an erasure (ADR-0035) at which a test may do something: its own. It deletes from
+ * each of the tables of its source in a commit, with the points of the LogStore inside it, and
+ * where a table deletes rows by vectors a second commit writes their files again.
+ *
+ * @param name what a test, and the launcher of the tests, name it by
+ */
+sealed abstract class ErasurePoint(val name: String) {
+  override def toString: String = name
+}
+
+object ErasurePoint {
+
+  /**
+   * The run holds its lease and those of the compaction of its tables, and has announced their
+   * epochs. It has asked for the lease of no other sequence, and asked its tables nothing. A
+   * run gets here each time that it is tried again.
+   */
+  case object WithItsLeases extends ErasurePoint("WithItsLeases")
+
+  /**
+   * The run holds the lease of every sequence that writes its tables, and has found nothing in
+   * the way: no batch of its source planned, and Silver with every row that Bronze has of it.
+   * It has looked at no table to delete from it.
+   */
+  case object BeforeItsDeletes extends ErasurePoint("BeforeItsDeletes")
+
+  /**
+   * The rows are deleted from the table of Silver of the source, where it has one, and the
+   * control plane does not know: those of Bronze are there still.
+   */
+  case object AfterSilver extends ErasurePoint("AfterSilver")
+
+  /**
+   * The rows are deleted from the table of Bronze too: what Silver set apart of them, and the
+   * staging of the source, are as they were.
+   */
+  case object AfterBronze extends ErasurePoint("AfterBronze")
+
+  /**
+   * Everything is deleted, every table has its checkpoint, and the staging is swept: the
+   * control plane does not know.
+   */
+  case object AfterItsDeletes extends ErasurePoint("AfterItsDeletes")
+
+  /** Those of an erasure, in the order that it reaches them. */
+  val All: Seq[ErasurePoint] =
+    Seq(WithItsLeases, BeforeItsDeletes, AfterSilver, AfterBronze, AfterItsDeletes)
+}
+
 trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
@@ -256,6 +306,12 @@ trait FaultHooks {
    * run that expires.
    */
   def expiring(point: ExpiryPoint, run: RunStart): Unit = ()
+
+  /**
+   * Called when an erasure reaches a point of its own (`ErasurePoint`), with the run that
+   * erases.
+   */
+  def erasing(point: ErasurePoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

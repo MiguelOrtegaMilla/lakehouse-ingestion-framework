@@ -1261,4 +1261,177 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
       another.writers(Seq(silverOf(orders), silverOf(orders)))
     Seq(compaction, another).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // A run that is started with the leases of its tables: an erasure (ADR-0035)
+  // ---------------------------------------------------------------------------------------------
+
+  private def tableOf(of: Source, layer: String): LeaseKey =
+    LeaseKey.compaction(s"file:/srv/lake/$layer/${of.id.value.replace('.', '/')}").value
+
+  private def erasing(of: Source): RunStart =
+    starting(of, Layer.Bronze).copy(
+      kind = RunKind.Erase,
+      request = OperatorRequest.of("dpo", "a request").toOption,
+      erases = Some(Erasure(keys = 1, keepsRejectedMillis = 7.days.toMillis))
+    )
+
+  private def erasure(
+      start: RunStart,
+      of: Source,
+      tables: Seq[LeaseKey],
+      timing: LeaseTiming = Long
+  ): Either[LeasedRun.Skipped, LeasedRun] =
+    LeasedRun.open(database, start, versionOf(of), timing, TakenAtItsWord, tables)
+
+  private def held(key: LeaseKey): Option[Leases.Lease] = database.run(Leases.find(_, key))
+
+  test("a run that is started with the leases of its tables holds them all, and gives them up") {
+    val orders = newSource()
+    val tables = Seq(tableOf(orders, "silver"), tableOf(orders, "bronze"))
+
+    val leased = erasure(erasing(orders), orders, tables).value
+
+    // Each under its first epoch, in the order of their keys, and its own after them.
+    leased.tables.map(table => (table.key, table.epoch, table.tookOver)) shouldBe
+      tables.sortBy(_.value).map(key => (key, epoch(1), None))
+    (tables :+ leased.start.leaseKey).foreach { key =>
+      held(key).value.holder.value.run shouldBe leased.start.id
+    }
+    // A compaction of one of them is skipped for it, and is told that it is an erasure.
+    val compaction = LeasedRun
+      .open(
+        database,
+        starting(orders, Layer.Silver).copy(
+          kind = RunKind.Compact,
+          compacts = Some(CompactedTable(RelativePath.parse("silver/t").value, tables.head))
+        ),
+        versionOf(orders),
+        Long,
+        TakenAtItsWord
+      )
+      .left
+      .value
+    (compaction.holder, compaction.erases, compaction.holderOfTheTable) shouldBe
+      ((leased.start.id, true, LeasedRun.TableHolder.Erasure))
+
+    leased.finish(RunEnd.Succeeded()) shouldBe true
+    (tables :+ leased.start.leaseKey).foreach(key => held(key).value.holder shouldBe None)
+    run(leased.start.id).status shouldBe RunStatus.Succeeded
+  }
+
+  test("a run that one of its tables is held from takes no lease, and says which it was") {
+    val orders = newSource()
+    // The second of its tables by its key is held, and the first is free.
+    val tables = Seq(tableOf(orders, "bronze"), tableOf(orders, "silver"))
+    val another = newSource()
+    val holder = erasure(erasing(another), another, Seq(tables.last)).value
+    val start = erasing(orders)
+
+    val skipped = erasure(start, orders, tables).left.value
+
+    (skipped.holder, skipped.lease, skipped.busy, skipped.erases) shouldBe
+      ((holder.start.id, Some(tables.last), tables.last, true))
+    held(tables.head) shouldBe None
+    held(start.leaseKey) shouldBe None
+    val record = run(start.id)
+    (record.status, record.skippedFor) shouldBe ((RunStatus.SkippedLocked, Some(holder.start.id)))
+    // Asked again, the answer lost: skipped as it was, for the same lease, and nothing taken.
+    val again = erasure(start, orders, tables).left.value
+    (again.holder, again.busy, again.until) shouldBe ((skipped.holder, tables.last, skipped.until))
+    holder.finish(RunEnd.Succeeded()) shouldBe true
+    erasure(start, orders, tables).left.value.holder shouldBe holder.start.id
+    (tables :+ start.leaseKey).flatMap(held(_).flatMap(_.holder)) shouldBe Nil
+
+    // And one whose own lease is held gives up those of its tables, which it took before it.
+    val running = open(orders).value
+    val other = erasure(erasing(orders), orders, tables).left.value
+    (other.holder, other.lease, other.busy) shouldBe
+      ((running.start.id, None, running.start.leaseKey))
+    tables.flatMap(held(_).flatMap(_.holder)) shouldBe Nil
+    running.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a run that was given the leases of its tables, the answer lost, is given them again") {
+    val orders = newSource()
+    val tables = Seq(tableOf(orders, "bronze"), tableOf(orders, "silver"))
+    val start = erasing(orders)
+    val unheard = erasure(start, orders, tables).value
+    unheard.close()
+
+    val again = erasure(start, orders, tables).value
+
+    again.epoch shouldBe unheard.epoch
+    again.tables.map(table => table.key -> table.epoch) shouldBe
+      unheard.tables.map(table => table.key -> table.epoch)
+    tables.foreach(key => held(key).value.epoch shouldBe 1L)
+    again.finish(RunEnd.Succeeded()) shouldBe true
+    (tables :+ start.leaseKey).flatMap(held(_).flatMap(_.holder)) shouldBe Nil
+  }
+
+  test("the heartbeat of a run renews the leases of its tables with its own") {
+    val orders = newSource()
+    val tables = Seq(tableOf(orders, "bronze"), tableOf(orders, "silver"))
+    val leased = erasure(erasing(orders), orders, tables, Short).value
+    val first = tables.map(held(_).value.holder.value.expiresAt)
+
+    // For longer than a lease lives: none of them runs out.
+    Thread.sleep(3000)
+
+    tables.map(held(_).value.holder.value.expiresAt).zip(first).foreach { case (now, then) =>
+      now should be > then
+    }
+    tables.foreach(key => held(key).value.holder.value.run shouldBe leased.start.id)
+    leased.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a run whose lease of a table was taken over has lost its lease, and gives up the rest") {
+    val orders = newSource()
+    val tables = Seq(tableOf(orders, "bronze"), tableOf(orders, "silver"))
+    val leased = erasure(erasing(orders), orders, tables, Short).value
+    // One of them is taken from under it, as a run that was frozen past its lease finds it.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' WHERE lease_key = ?",
+        tables.head.value
+      ) shouldBe 1
+    }
+    val next = LeasedRun
+      .open(
+        database,
+        starting(orders, Layer.Bronze).copy(
+          kind = RunKind.Compact,
+          compacts = Some(CompactedTable(RelativePath.parse("bronze/t").value, tables.head))
+        ),
+        versionOf(orders),
+        Long,
+        TakenAtItsWord
+      )
+      .value
+    next.tookOver shouldBe Some(leased.start.id)
+    run(leased.start.id).status shouldBe RunStatus.Abandoned
+
+    // Within one renewal of its own lease, which renews them all.
+    val deadline = System.nanoTime() + 5.seconds.toNanos
+    while (leased.lost.isEmpty && System.nanoTime() < deadline) Thread.sleep(20)
+    leased.lost shouldBe Some(LeaseLoss.TakenOver)
+    a[LeaseLostException] should be thrownBy leased.verify()
+
+    // What it still holds it gives up, though its run is ended already.
+    leased.finish(RunEnd.Failed(FailureClass.Transient, "it lost a lease")) shouldBe false
+    held(tables.last).value.holder shouldBe None
+    held(leased.start.leaseKey).value.holder shouldBe None
+    held(tables.head).value.holder.value.run shouldBe next.start.id
+    next.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a run is started with the leases of other tables than its own, each once") {
+    val orders = newSource()
+    val table = tableOf(orders, "bronze")
+    an[IllegalArgumentException] should be thrownBy
+      erasure(erasing(orders), orders, Seq(table, table))
+    an[IllegalArgumentException] should be thrownBy
+      erasure(erasing(orders), orders, Seq(LeaseKey.of(orders.id, Layer.Silver)))
+  }
 }

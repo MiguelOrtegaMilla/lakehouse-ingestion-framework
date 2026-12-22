@@ -479,6 +479,12 @@ final class ControlSchemaUpgradeSpec
           "(SELECT count(*) FROM pg_constraint " +
           "WHERE conname = 'found_says_nothing_of_the_log')::text"
       ) shouldBe Seq(Seq("0", "1"))
+      // V19: the lease of any sequence may be waited for, and that of no compaction.
+      query(
+        c,
+        "SELECT conname::text FROM pg_constraint WHERE conname LIKE 'waited_for_of_%' " +
+          "ORDER BY conname"
+      ) shouldBe Seq(Seq("waited_for_of_a_sequence"))
       // And the compaction that died under version 13 is the compaction that it was: the next
       // compaction of its table looks for its commit, and a vacuum of the table, which runs
       // under the same lease, looks for nothing of it.

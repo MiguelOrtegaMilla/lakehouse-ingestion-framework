@@ -6,7 +6,10 @@ import lakehouse.ingestion.core.control.{Epoch, LeaseKey, LeaseTiming, RunId, Ru
 
 /**
  * The leases of the sequences that write what a compaction compacts, as its last attempt takes
- * them (ADR-0033 §1): those of the runs of its sources into Silver.
+ * them (ADR-0033 §1): those of the runs of its sources into Silver. And those of the sequences
+ * that write the tables that an erasure deletes from, as it takes them before it deletes
+ * anything (ADR-0035): every other sequence of its source, and those of the other sources of
+ * its tables, into Bronze, of their backfills and into Silver.
  *
  * '''Marked first, every one, and then taken as they come free''' (`ask`). The marks are set in
  * the order of the keys, each in a transaction of its own, and none is set past a lease that
@@ -98,10 +101,9 @@ final class WriterLeases private[control] (
             // It held the lease and let it expire: it ended halfway, and said nothing.
             acquired.tookOver.foreach(Runs.abandon(connection, _))
             Right(Held(key, acquired.epoch, acquired.tookOver))
-          case Leases.Acquisition.Busy(holder, _, _, _) =>
-            Left(Waiting.ForItsHolder(key, holder.run))
-          // The mark of this run ran out, and another compaction set its own.
-          case Leases.Acquisition.Awaited(by, _, _) => Left(Waiting.ForAMark(key, by))
+          case busy: Leases.Acquisition.Busy => Left(Waiting.ForItsHolder(key, busy.holder.run))
+          // The mark of this run ran out, and another run set its own.
+          case awaited: Leases.Acquisition.Awaited => Left(Waiting.ForAMark(key, awaited.by))
         }
       }
       asked match {

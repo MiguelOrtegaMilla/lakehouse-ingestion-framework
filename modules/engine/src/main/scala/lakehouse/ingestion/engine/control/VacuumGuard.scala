@@ -168,7 +168,7 @@ object VacuumGuard {
            |        WHERE run.status = 'RUNNING'
            |          AND run.layer = ?
            |          AND ($among OR planned.target_table = ?)
-           |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire')
+           |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire', 'erase')
            |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')
            |        ORDER BY run.started_at, run.run_id
            |        LIMIT 1) writer ON true""".stripMargin

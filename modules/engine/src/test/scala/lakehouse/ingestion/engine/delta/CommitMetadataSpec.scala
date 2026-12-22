@@ -359,7 +359,17 @@ final class CommitMetadataSpec
       CommitMetadata.emptiedStaging(run, source, batch.app, Some(batch.seq)),
       "deletes",
       s"""{"run_id":"$run"}"""
-    ).foreach(other => withClue(other)(CommitMetadata.ofTheDeletion(other, run) shouldBe false))
+    ).foreach { other =>
+      withClue(other) {
+        CommitMetadata.ofTheDeletion(other, run) shouldBe false
+        // Nor for that of a deletion of whichever run, which a commit of either kind is.
+        CommitMetadata.ofADeletion(other) shouldBe false
+      }
+    }
+    CommitMetadata.ofADeletion(said) shouldBe true
+    CommitMetadata.ofADeletion(
+      CommitMetadata.deletion(RunId.generate(), source, sequence, RunKind.Erase)
+    ) shouldBe true
     // And they are of no batch, no vacuum and no compaction.
     CommitMetadata.tableChangeOf(said, batch) shouldBe None
     CommitMetadata.ofTheVacuum(said, run) shouldBe false

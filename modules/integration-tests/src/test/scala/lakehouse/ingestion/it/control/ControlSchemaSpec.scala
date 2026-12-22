@@ -3351,13 +3351,10 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // Set whole, it says nothing of who holds the lease, nor of its epoch.
       val whole =
         "waiting_epoch = 7, waiting_until = now() + interval '2 minutes', marked_at = now()"
-      // Only the lease of the runs of a source into Silver is waited for (ADR-0033 §1; P11.10
-      // c): not that of its runs into Bronze, of a backfill, or of the compaction of a table.
-      Seq(
-        s"$source/bronze",
-        s"$source/bronze/backfill/history-2024",
-        "compaction:file:/srv/lake/silver/sales/orders"
-      ).foreach { other =>
+      // The lease of a sequence is waited for, whichever (V19, ADR-0035: an erasure waits for
+      // those of the runs into Bronze and of the backfills of the sources of its tables, as a
+      // compaction for those into Silver, ADR-0033 §1): that of the compaction of a table is not.
+      Seq("compaction:file:/srv/lake/silver/sales/orders").foreach { other =>
         update(c, "INSERT INTO control.source_lease (lease_key) VALUES (?)", other) shouldBe 1
         withClue(s"a mark on the lease of $other: ") {
           violated(
@@ -3367,7 +3364,18 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
               waiting.uuid,
               other
             )
-          ) shouldBe "waited_for_of_the_runs_of_a_source_into_silver"
+          ) shouldBe "waited_for_of_a_sequence"
+        }
+      }
+      Seq(s"$source/bronze", s"$source/bronze/backfill/history-2024").foreach { other =>
+        update(c, "INSERT INTO control.source_lease (lease_key) VALUES (?)", other) shouldBe 1
+        withClue(s"a mark on the lease of $other: ") {
+          update(
+            c,
+            s"UPDATE control.source_lease SET waiting_run_id = ?, $whole WHERE lease_key = ?",
+            waiting.uuid,
+            other
+          ) shouldBe 1
         }
       }
       update(
