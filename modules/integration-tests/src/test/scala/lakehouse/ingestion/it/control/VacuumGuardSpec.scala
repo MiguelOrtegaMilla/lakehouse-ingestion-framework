@@ -2,7 +2,8 @@ package lakehouse.ingestion.it.control
 
 import scala.concurrent.duration._
 
-import lakehouse.ingestion.core.config.Source
+import io.circe.Json
+import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{LeasedRun, Runs, VacuumGuard}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -12,8 +13,8 @@ import org.scalatest.matchers.should.Matchers
 
 /**
  * What keeps a vacuum from deleting (ADR-0034), asked of a real PostgreSQL: the runs in flight
- * that write a table, by the sources that write it and its layer, and since when. What a vacuum
- * does with the answer is `VacuumSpec`'s.
+ * that write a table, by the sources that write it and its layer, or by the batch that is
+ * planned for it, and since when. What a vacuum does with the answer is `VacuumSpec`'s.
  *
  * A run starts when the test opens it, so a run that started before the horizon is one of a
  * table that keeps its files for a second, with a margin of an hour, and a run that started
@@ -51,10 +52,23 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
   }
 
   /** What a vacuum of a table that `sources` write is told, where every run in flight counts. */
-  private def old(sources: Seq[Source], layer: Layer = Layer.Bronze): Option[VacuumGuard.InFlight] =
-    database
-      .run(VacuumGuard.look(_, sources.map(_.id), layer, retention = 1.second, margin = 1.hour))
-      .inFlight
+  private def old(
+      sources: Seq[Source],
+      layer: Layer = Layer.Bronze,
+      table: Option[TableLocation] = None
+  ): Option[VacuumGuard.InFlight] =
+    database.run {
+      VacuumGuard.look(_, sources.map(_.id), layer, table.map(_.uri), 1.second, margin = 1.hour)
+    }.inFlight
+
+  private def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
+    update(
+      c,
+      "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+        "WHERE lease_key = ?",
+      key.value
+    ) shouldBe 1: Unit
+  }
 
   test(
     "a run in flight of a source that writes the table, in its layer, keeps a vacuum from " +
@@ -101,7 +115,7 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     val ours = newSource()
     val running = regular(ours)
     def looked(retention: FiniteDuration, margin: FiniteDuration) =
-      database.run(VacuumGuard.look(_, Seq(ours.id), Layer.Bronze, retention, margin))
+      database.run(VacuumGuard.look(_, Seq(ours.id), Layer.Bronze, None, retention, margin))
 
     // A table that keeps its files for an hour: the run started long after its horizon.
     val before = databaseNow()
@@ -127,14 +141,7 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     val ours = newSource()
     val frozen = regular(ours)
     frozen.close()
-    asSuperuser { c =>
-      update(
-        c,
-        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
-          "WHERE lease_key = ?",
-        LeaseKey.of(ours.id, Layer.Bronze).value
-      ) shouldBe 1
-    }
+    runsOut(LeaseKey.of(ours.id, Layer.Bronze))
 
     // Nothing took its lease over: no later epoch is announced, and it may commit yet.
     val found = old(Seq(ours)).value
@@ -146,6 +153,98 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     (now.run, now.leaseRanOut) shouldBe ((next.start.id, false))
     next.finish(RunEnd.Succeeded()) shouldBe true
     old(Seq(ours)) shouldBe None
+  }
+
+  test(
+    "a run of a source that the table is not given to counts while the sequence whose lease " +
+      "it holds has a batch planned for the table, whichever run planned it"
+  ) {
+    val (ours, theirs) = (newSource(), newSource())
+    val (table, elsewhere) = (targetOf(ours.id), targetOf(theirs.id))
+    val plan = Json.obj("from" -> Json.fromInt(0), "to" -> Json.fromInt(10))
+    val gaveUp = RunEnd.Failed(FailureClass.Transient, "its files changed")
+    def ofTheTable(at: TableLocation = table) = old(Seq(ours), table = Some(at))
+
+    // In flight with no batch: it has written no file, there or anywhere.
+    val first = regular(theirs)
+    ofTheTable() shouldBe None
+    // Its batch is planned for the table: the configuration that it runs with gives it to it,
+    // whatever that of the vacuum says.
+    val planned = first.plan(plan, table).id
+    val found = ofTheTable().value
+    (found.run, found.source, found.lease) shouldBe
+      ((first.start.id, theirs.id, LeaseKey.of(theirs.id, Layer.Bronze)))
+    (found.planned, found.byItsBatchAlone) shouldBe ((Some(planned.seq), true))
+    // For that table and no other; and a table that no batch is planned for, a quarantine, is
+    // written by the runs of its sources alone.
+    ofTheTable(elsewhere) shouldBe None
+    old(Seq(ours)) shouldBe None
+    // Its batch is said of a run that counts by its source, too.
+    val byItsSource = old(Seq(ours, theirs), table = Some(table)).value
+    (byItsSource.run, byItsSource.planned, byItsSource.byItsBatchAlone) shouldBe
+      ((first.start.id, Some(planned.seq), false))
+    old(Seq(theirs)).value.planned shouldBe Some(planned.seq)
+
+    // It dies, and its lease runs out: it counts still. The run that takes the lease over
+    // finds the batch planned, and is the one that writes the table from then on.
+    first.close()
+    runsOut(LeaseKey.of(theirs.id, Layer.Bronze))
+    val dead = ofTheTable().value
+    (dead.run, dead.leaseRanOut, dead.planned) shouldBe
+      ((first.start.id, true, Some(planned.seq)))
+    val next = regular(theirs)
+    val taken = ofTheTable().value
+    (taken.run, taken.leaseRanOut, taken.planned, taken.byItsBatchAlone) shouldBe
+      ((next.start.id, false, Some(planned.seq), true))
+
+    // The batch is given up, and its run ends with it. A run of the source after that has no
+    // batch planned for the table: the one that was given up is none.
+    next.abandon(planned, "its files changed", None, gaveUp) shouldBe true
+    ofTheTable() shouldBe None
+    val last = regular(theirs)
+    ofTheTable() shouldBe None
+    old(Seq(theirs), table = Some(table)).value.planned shouldBe None
+    last.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test("a run in flight says how it is ended if it has died, by the sequence that it holds") {
+    val (ours, theirs) = (newSource(), newSource())
+    val bronze = regular(ours)
+    val silver = regular(ours, Layer.Silver)
+    val history = backfill(theirs)
+    val batch = bronze.plan(Json.obj("from" -> Json.fromInt(0)), targetOf(ours.id)).id.seq
+
+    val ofBronze = old(Seq(ours)).value
+    ofBronze.writes shouldBe "writes the table"
+    ofBronze.wayOn shouldBe
+      s"It holds the lease of ${ours.id}/bronze. If it has died, its lease runs out, and it " +
+      s"is ended then by a run of its sequence (run --source ${ours.id}), which takes the " +
+      s"lease over, ends it and finishes its batch $batch, or by giving that batch up " +
+      s"(abandon-batch --source ${ours.id} --batch $batch --reason <text>)"
+    ofBronze.copy(leaseRanOut = true, planned = None).wayOn shouldBe
+      s"Its lease, of ${ours.id}/bronze, ran out, and no run has taken it over: it may have " +
+      s"died. It is ended by a run of its sequence (run --source ${ours.id}), which takes " +
+      "the lease over and ends it"
+    ofBronze.copy(byItsBatchAlone = true).writes shouldBe
+      s"writes the table, which its batch $batch was planned for, though the configuration " +
+      s"does not give the table to ${ours.id} now"
+
+    // Each by the command of its sequence, and its batch by the option that names it.
+    val ofSilver = old(Seq(ours), Layer.Silver).value
+    ofSilver.wayOn should include(s"(run --source ${ours.id} --layer silver), which")
+    ofSilver.copy(planned = Some(BatchSeq.First)).wayOn should include(
+      s"(abandon-batch --source ${ours.id} --batch 1 --reason <text> --layer silver)"
+    )
+    val ofTheBackfill = old(Seq(theirs)).value
+    ofTheBackfill.wayOn should include(
+      s"(backfill --source ${theirs.id} --backfill $History, with the range that it was " +
+        "created with), which"
+    )
+    ofTheBackfill.copy(planned = Some(BatchSeq.First)).wayOn should include(
+      s"(abandon-batch --source ${theirs.id} --batch 1 --reason <text> --backfill $History)"
+    )
+    Seq(silver, history).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
+    bronze.close()
   }
 
   test("neither a compaction nor a vacuum of a table is a run that writes it") {
@@ -161,7 +260,7 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
 
   test("a table is written by one source at the least") {
     intercept[IllegalArgumentException] {
-      database.run(VacuumGuard.look(_, Nil, Layer.Bronze, 1.hour, 1.second))
+      database.run(VacuumGuard.look(_, Nil, Layer.Bronze, None, 1.hour, 1.second))
     }
   }
 }

@@ -9,7 +9,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 import lakehouse.ingestion.core.config.SourceId
-import lakehouse.ingestion.core.control.{Layer, LeaseKey, RunId, RunKind}
+import lakehouse.ingestion.core.control.{BatchSeq, Layer, LeaseKey, RunId, RunKind}
 
 /**
  * What keeps a vacuum from deleting the file of a write that has not committed yet (ADR-0034).
@@ -27,6 +27,16 @@ import lakehouse.ingestion.core.control.{Layer, LeaseKey, RunId, RunKind}
  * the horizon''', the moment from which the table keeps its files, may have written a file that
  * is older than that, and the vacuum deletes nothing while it is there. A run writes a file
  * only after it started, so the file of one that started after the horizon is younger than it.
+ *
+ * '''The sources that write a table are those that the configuration gives it to, and whichever
+ * has a batch planned for it.''' The configuration is that of the vacuum, as it is now; a run
+ * goes by the one that it started with, which may have given the table to a source that has
+ * another now, or that is no longer there. So a run counts as well if the sequence whose lease
+ * it holds has a batch that is planned for the table: the plan of a batch says where the batch
+ * writes, as the run that planned it had it (`ingestion_batch.target_table`), and it is written
+ * before anything of the batch is (ADR-0005), so no run has a file in a table with no batch
+ * planned for it. The quarantine of a source is no table of a batch: it is written by the runs
+ * of its source alone, by its id, whatever the configuration says.
  *
  * '''A run whose lease ran out counts for as long as it is running.''' Nothing has taken its
  * lease over, so nothing has announced a later epoch, and a process that was stopped for as long
@@ -50,6 +60,10 @@ object VacuumGuard {
    *
    * @param lease the lease that it holds: that of its sequence
    * @param leaseRanOut whether its lease ran out, with no run taking it over: it may have died
+   * @param planned the batch of its sequence that is planned, whichever run planned it: the one
+   *   that it is writing, or that it would be
+   * @param byItsBatchAlone whether it counts for that batch alone, which was planned for the
+   *   table: its source is none of those that the vacuum was told write it
    */
   final case class InFlight(
       run: RunId,
@@ -57,8 +71,51 @@ object VacuumGuard {
       kind: RunKind,
       startedAt: Instant,
       lease: LeaseKey,
-      leaseRanOut: Boolean
-  )
+      leaseRanOut: Boolean,
+      planned: Option[BatchSeq] = None,
+      byItsBatchAlone: Boolean = false
+  ) {
+
+    /** What it has to do with the table. */
+    def writes: String = planned match {
+      case Some(batch) if byItsBatchAlone =>
+        s"writes the table, which its batch $batch was planned for, though the configuration " +
+          s"does not give the table to $source now"
+      case _ => "writes the table"
+    }
+
+    /**
+     * What it holds, and how it is ended where it has died, so that a vacuum deletes: by a run
+     * of its sequence, which takes its lease over, or by giving its batch up. The commands are
+     * said but for where their profile and their sources are.
+     */
+    def wayOn: String = {
+      val (again, ofItsSequence) = lease.sequence match {
+        case Some((_, _, Some(backfill))) =>
+          (
+            s"backfill --source $source --backfill $backfill, with the range that it was " +
+              "created with",
+            s" --backfill $backfill"
+          )
+        case Some((_, Layer.Silver, None)) =>
+          (s"run --source $source --layer silver", " --layer silver")
+        case _ => (s"run --source $source", "")
+      }
+      val ended = planned match {
+        case Some(batch) =>
+          s"a run of its sequence ($again), which takes the lease over, ends it and finishes " +
+            s"its batch $batch, or by giving that batch up (abandon-batch --source $source " +
+            s"--batch $batch --reason <text>$ofItsSequence)"
+        case None => s"a run of its sequence ($again), which takes the lease over and ends it"
+      }
+      if (leaseRanOut)
+        s"Its lease, of $lease, ran out, and no run has taken it over: it may have died. It " +
+          s"is ended by $ended"
+      else
+        s"It holds the lease of $lease. If it has died, its lease runs out, and it is ended " +
+          s"then by $ended"
+    }
+  }
 
   /**
    * What the control plane said.
@@ -72,8 +129,12 @@ object VacuumGuard {
   final case class Looked(horizon: Instant, inFlight: Option[InFlight])
 
   /**
-   * @param sources the sources that write the table
+   * @param sources the sources that write the table, as whoever asks has it
    * @param layer the layer of the table: a run of another layer of a source does not write it
+   * @param table where the table is, as the plan of a batch that writes it says it
+   *   (`TableLocation.uri`): a run of another source counts if the sequence whose lease it
+   *   holds has a batch planned for it. None, for a table that no batch is planned for: a
+   *   quarantine
    * @param retention for how long the table keeps a file that it has no longer
    * @param margin how far after the horizon a run may have started, and count
    */
@@ -82,10 +143,12 @@ object VacuumGuard {
       connection: Connection,
       sources: Seq[SourceId],
       layer: Layer,
+      table: Option[String],
       retention: FiniteDuration,
       margin: FiniteDuration
   ): Looked = {
     require(sources.nonEmpty, "a table is written by one source at the least")
+    val among = s"run.source_id IN (${sources.map(_ => "?").mkString(", ")})"
     Using.resource(
       connection.prepareStatement(
         s"""WITH asked AS (SELECT now() - (? * interval '1 millisecond') AS horizon)
@@ -93,24 +156,32 @@ object VacuumGuard {
            |  FROM asked
            |  LEFT JOIN LATERAL (
            |       SELECT run.run_id, run.source_id, run.run_kind, run.started_at,
-           |              held.lease_key, held.expires_at < now() AS ran_out
+           |              held.lease_key, held.expires_at < now() AS ran_out,
+           |              planned.batch_seq AS planned, NOT ($among) AS by_its_batch
            |         FROM control.ingestion_run run
            |         JOIN control.source_lease held ON held.holder_run_id = run.run_id
+           |         LEFT JOIN control.ingestion_batch planned
+           |           ON planned.txn_app_id = held.lease_key AND planned.status = 'PLANNED'
            |        WHERE run.status = 'RUNNING'
            |          AND run.layer = ?
-           |          AND run.source_id IN (${sources.map(_ => "?").mkString(", ")})
+           |          AND ($among OR planned.target_table = ?)
            |          AND run.run_kind NOT IN ('compact', 'vacuum')
            |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')
            |        ORDER BY run.started_at, run.run_id
            |        LIMIT 1) writer ON true""".stripMargin
       )
     ) { statement =>
+      // The sources are given twice: to say whether a run is of one of them, and to find it.
+      val given = sources.map(_.value)
       statement.setLong(1, retention.toMillis)
-      statement.setString(2, layer.name)
-      sources.zipWithIndex.foreach { case (source, at) =>
-        statement.setString(3 + at, source.value)
+      given.zipWithIndex.foreach { case (source, at) => statement.setString(2 + at, source) }
+      statement.setString(2 + given.size, layer.name)
+      given.zipWithIndex.foreach { case (source, at) =>
+        statement.setString(3 + given.size + at, source)
       }
-      statement.setLong(3 + sources.size, margin.toMillis)
+      // No batch is planned for no table: a comparison with NULL is of no row.
+      statement.setString(3 + 2 * given.size, table.orNull)
+      statement.setLong(4 + 2 * given.size, margin.toMillis)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next()) throw new IllegalStateException("the control plane said no horizon")
         def known[A](column: String, parsed: Either[String, A]): A = parsed.fold(
@@ -127,7 +198,17 @@ object VacuumGuard {
             known("run_kind", RunKind.parse(row.getString("run_kind"))),
             row.getObject("started_at", classOf[OffsetDateTime]).toInstant,
             known("lease_key", LeaseKey.parse(row.getString("lease_key"))),
-            row.getBoolean("ran_out")
+            row.getBoolean("ran_out"),
+            Option(row.getObject("planned", classOf[java.lang.Long])).map { batch =>
+              BatchSeq
+                .of(batch)
+                .fold(
+                  reason =>
+                    throw new IllegalStateException(s"control.ingestion_batch.batch_seq $reason"),
+                  identity
+                )
+            },
+            row.getBoolean("by_its_batch")
           )
         }
         Looked(horizon, inFlight)

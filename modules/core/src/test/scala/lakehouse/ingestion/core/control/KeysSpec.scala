@@ -107,6 +107,12 @@ final class KeysSpec extends AnyFunSuite with Matchers with EitherValues {
       .backfill(orders, Layer.Bronze, BackfillId.parse("history-2024").value)
       .ofACompaction shouldBe false
     TxnAppId.parse(key.value).isLeft shouldBe true
+    // And the lease of a sequence says which: its source, its layer and, of a backfill, its id.
+    key.sequence shouldBe None
+    LeaseKey.of(orders, Layer.Silver).sequence shouldBe Some((orders, Layer.Silver, None))
+    val history = BackfillId.parse("history-2024").value
+    LeaseKey.backfill(orders, Layer.Bronze, history).sequence shouldBe
+      Some((orders, Layer.Bronze, Some(history)))
 
     LeaseKey.compaction("").left.value shouldBe
       "names no table: the lease of a compaction is that of its table"

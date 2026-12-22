@@ -76,6 +76,13 @@ final class LeaseKey private (val value: String) extends AnyVal {
   /** Whether it is the lease of the compaction of a table, and not that of a sequence. */
   def ofACompaction: Boolean = value.startsWith(Keys.Compaction)
 
+  /**
+   * The sequence that it is the lease of: its source, its layer and, for that of a backfill, its
+   * id. None, for the lease of the compaction of a table.
+   */
+  def sequence: Option[(SourceId, Layer, Option[BackfillId])] =
+    if (ofACompaction) None else Keys.sequence(value).toOption
+
   override def toString: String = value
 }
 

@@ -27,7 +27,8 @@ import lakehouse.ingestion.engine.vacuum.Vacuums.{DryRun, Outcome}
  *
  * The sources that write the table are those that the configuration gives it to
  * (`Configuration.writingTheBronzeOf`, `writingTheSilverOf`): a run in flight of any of them
- * may keep the vacuum from deleting.
+ * may keep the vacuum from deleting, and so may one of any other source with a batch planned
+ * for the table, which the control plane says whatever this configuration does (`VacuumGuard`).
  *
  * With `--dry-run` it is no run (`Vacuums.wouldVacuum`): it reads the table and the control
  * plane, writes to neither, and gives each path that a vacuum would delete on a line of the
@@ -171,13 +172,10 @@ private[cli] object VacuumCommand {
           s"is less than vacuum.guard_margin, ${Durations.render(margin)}."
       } ++ found.keptFor.map { writer =>
         s"warning: a vacuum would delete nothing now: the run ${writer.run} of " +
-          s"${writer.source.value} (${writer.kind}) writes the table, and has been in flight " +
+          s"${writer.source.value} (${writer.kind}) ${writer.writes}, and has been in flight " +
           s"since ${writer.startedAt}, which is not after the moment from which the table " +
           s"keeps its files, ${found.horizon}, by more than vacuum.guard_margin. " +
-          (if (writer.leaseRanOut)
-             s"Its lease, of ${writer.lease}, ran out, and no run has taken it over: a run of " +
-               "that sequence does, and so does an action of an operator on it."
-           else s"It holds the lease of ${writer.lease}.")
+          s"${writer.wayOn}."
       }
   }
 

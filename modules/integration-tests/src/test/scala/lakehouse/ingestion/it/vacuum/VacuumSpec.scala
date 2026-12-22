@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{RunEnded, VacuumPoint}
@@ -205,6 +206,11 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     kept.message should include(s"the run ${writer.start.id} of ${orders.id} (regular)")
     kept.message should include("vacuum.guard_margin, 2s")
     kept.message should include(s"It holds the lease of ${LeaseKey.of(orders.id, Layer.Bronze)}")
+    // And how that run is ended, should it have died: a vacuum is kept back until it is.
+    kept.message should include(
+      s"If it has died, its lease runs out, and it is ended then by a run of its sequence " +
+        s"(run --source ${orders.id}), which takes the lease over and ends it"
+    )
     // Nothing of it is in the table, and every file is where it was.
     vacuumsIn(table) shouldBe empty
     dataFilesIn(table) should have size 4
@@ -231,6 +237,10 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     val stillKept = keptBack(vacuum(orders, Layer.Bronze))
     stillKept.writer.leaseRanOut shouldBe true
     stillKept.message should include("ran out, and no run has taken it over: it may have died")
+    stillKept.message should include(
+      s"It is ended by a run of its sequence (run --source ${orders.id}), which takes the " +
+        "lease over and ends it"
+    )
     dataFilesIn(table) should have size 4
 
     // A run of the source takes the lease over, ends it, and ends: the vacuum deletes.
@@ -273,6 +283,45 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     keeps(table, 1.hour)
     vacuumed(vacuum(orders, Layer.Bronze, others = Seq(theirs.id)))
     (others :+ writer).foreach(_.finish(RunEnd.Succeeded()) shouldBe true)
+  }
+
+  test(
+    "a run with a batch planned for the table keeps a vacuum from deleting, though the " +
+      "configuration gives the table to its source no longer, and the vacuum says how to end it"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    // A source that the table was given to when its run started, and its batch was planned;
+    // the configuration that the vacuum is asked with gives the table to the other alone.
+    val theirs = fileSource()
+    val writer = openedBy(starting(theirs, Layer.Bronze), theirs)
+    val planned = writer.plan(Json.obj("files" -> Json.arr()), table).id
+    inFlightFor(writer.start.id, Keeps - Margin + 500.millis)
+
+    val kept = keptBack(vacuum(orders, Layer.Bronze))
+
+    kept.writer.run shouldBe writer.start.id
+    (kept.writer.planned, kept.writer.byItsBatchAlone) shouldBe ((Some(planned.seq), true))
+    kept.message should include(
+      s"the run ${writer.start.id} of ${theirs.id} (regular) writes the table, which its " +
+        s"batch ${planned.seq} was planned for, though the configuration does not give the " +
+        s"table to ${theirs.id} now, and started at"
+    )
+    kept.message should include(
+      s"finishes its batch ${planned.seq}, or by giving that batch up (abandon-batch --source " +
+        s"${theirs.id} --batch ${planned.seq} --reason <text>)"
+    )
+    runOf(kept.run).keptFor shouldBe Some(writer.start.id)
+    dataFilesIn(table) should have size 4
+    // The quarantine of the source is not the table of that batch: its own runs write it.
+    vacuumed(vacuum(orders, Layer.Bronze, quarantine = true))
+
+    // The batch is given up, and its run ends with it: the vacuum deletes.
+    val gaveUp = RunEnd.Failed(FailureClass.Transient, "its files changed")
+    writer.abandon(planned, "its files changed", None, gaveUp) shouldBe true
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
+    dataFilesIn(table) should have size 1
   }
 
   test(
