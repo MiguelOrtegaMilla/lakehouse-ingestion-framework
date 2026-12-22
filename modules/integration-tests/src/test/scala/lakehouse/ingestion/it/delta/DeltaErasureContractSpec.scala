@@ -32,6 +32,9 @@ import org.scalatest.matchers.should.Matchers
  *  - a table that is made with no property has no deletion vectors: a `MERGE` that deletes a row
  *    writes its file again without it, and the file that had it stays on disk. With deletion
  *    vectors the row stays in its file, which the table still has, and no `VACUUM` deletes it;
+ *    a `REORG` that purges then writes the file again without the row, in a commit that changes
+ *    no row and that an append does not fail, and a `VACUUM` deletes the file, its vector and
+ *    the file of changes once the table keeps them no longer;
  *  - the commit of a `DELETE` says the value that it deletes by. That of a `MERGE` that is given
  *    its keys as rows says the condition that it joins them by, and no key; and no line of a log
  *    has one, at any level;
@@ -128,6 +131,63 @@ final class DeltaErasureContractSpec
     personsIn(path, first) shouldBe Seq(person(1), person(2), person(3))
     holding(path, 2) shouldBe Seq(first)
     again.stats should (include(person(1)) and include(person(3)))
+  }
+
+  test("a REORG that purges writes the file of a row deleted by a vector again, without it") {
+    val path =
+      made("purged", Vectors -> "true", ChangeData -> "true", KeepsFilesFor -> "interval 0 hours")
+    val (first, second) = (addedIn(path, 0L).loneElement, addedIn(path, 1L).loneElement)
+    deleted(spark, path, 2)
+    // The row is in its file, which the table has, and in the file of changes of the MERGE.
+    holding(path, 2) should (have size 2 and contain(first))
+    vectorsOnDisk(path) should have size 1
+
+    spark.sql(s"REORG TABLE delta.`$path` APPLY (PURGE)"): Unit
+
+    val purge = commits(path).last
+    info(s"it is a commit of ${purge.operation.value}, which says ${purge.parameters}")
+    purge.operation shouldBe Some("REORG")
+    purge.parameter("applyPurge") shouldBe Some("true")
+    // The file with the vector is taken away, and one is written of the rows that it had left:
+    // the commit changes no row, and says so. A file with no vector is left as it is.
+    purge.removed.map(_.path) shouldBe Seq(first)
+    val written = purge.added.loneElement
+    Option(written.deletionVector) shouldBe None
+    (purge.added.map(_.dataChange) ++ purge.removed.map(_.dataChange)).distinct shouldBe Seq(false)
+    personsIn(path, written.path) shouldBe Seq(person(1), person(3))
+    snapshot(path).allFiles.collect().map(_.path).toSeq.sorted shouldBe
+      Seq(second, written.path).sorted
+    snapshot(path).allFiles.collect().flatMap(file => Option(file.deletionVector)) shouldBe empty
+    personsOf(path) shouldBe Seq(person(1), person(3), person(4))
+    // The file that had the row is on disk until a VACUUM, as one that a MERGE wrote again is,
+    // and goes with its vector and the file of changes once the table keeps them no longer.
+    holding(path, 2) should (have size 2 and contain(first))
+    vacuum(path)
+    holding(path, 2) shouldBe Nil
+    vectorsOnDisk(path) shouldBe Nil
+    filesOnDisk(path) shouldBe Seq(second, written.path).sorted
+    personsOf(path) shouldBe Seq(person(1), person(3), person(4))
+  }
+
+  test("a REORG that purges a table with no row deleted by a vector commits nothing") {
+    val path = made("nothing-to-purge", Vectors -> "true")
+    spark.sql(s"REORG TABLE delta.`$path` APPLY (PURGE)"): Unit
+    snapshot(path).version shouldBe 1L
+  }
+
+  test("an append under a REORG that purges does not fail it") {
+    val path = made("purged-beside", Vectors -> "true")
+    deleted(spark, path, 2) // 2
+
+    val outcome = HeldCommit.under(3L) {
+      spark.sql(s"REORG TABLE delta.`$path` APPLY (PURGE)"): Unit
+    }(append(spark, path, 9))
+
+    outcome.isSuccess shouldBe true
+    snapshot(path).version shouldBe 4L
+    commits(path).last.operation shouldBe Some("REORG")
+    snapshot(path).allFiles.collect().flatMap(file => Option(file.deletionVector)) shouldBe empty
+    personsOf(path) shouldBe Seq(1, 3, 4, 9).map(person)
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -513,7 +573,20 @@ final class DeltaErasureContractSpec
       .execute(): Unit
   }
 
-  private def vacuum(path: String): Unit = DeltaTable.forPath(spark, path).vacuum(): Unit
+  /**
+   * A `VACUUM` by what the table says, once every file of the table is two seconds old. One of
+   * a table that keeps a file for no time deletes what is older than the moment at which it
+   * starts, and a file or a commit of that very moment, or of after it by a clock that was set
+   * back meanwhile, is kept: it is waited for, so that the test says what a `VACUUM` deletes and
+   * not when.
+   */
+  private def vacuum(path: String): Unit = {
+    val latest = Using.resource(Files.walk(directoryOf(path))) {
+      _.iterator.asScala.map(Files.getLastModifiedTime(_).toMillis).max
+    }
+    while (System.currentTimeMillis() < latest + 2000L) Thread.sleep(100L)
+    DeltaTable.forPath(spark, path).vacuum(): Unit
+  }
 
   /** A checkpoint of the table as it is, which is when Delta cleans its log. */
   private def checkpoint(path: String): Unit = {
@@ -558,6 +631,16 @@ final class DeltaErasureContractSpec
         .filterNot(_.getFileName.toString.startsWith("."))
         .map(file => directoryOf(path).relativize(file).toString)
         .filterNot(_.startsWith("_delta_log"))
+        .toSeq
+        .sorted
+    }
+
+  /** The files of deletion vectors under a table, whatever its log says. */
+  private def vectorsOnDisk(path: String): Seq[String] =
+    Using.resource(Files.walk(directoryOf(path))) {
+      _.iterator.asScala
+        .map(_.getFileName.toString)
+        .filter(name => name.startsWith("deletion_vector") && name.endsWith(".bin"))
         .toSeq
         .sorted
     }
