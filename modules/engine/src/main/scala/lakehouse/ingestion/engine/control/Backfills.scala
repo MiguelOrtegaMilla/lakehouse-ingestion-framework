@@ -53,6 +53,43 @@ object Backfills {
       }
     }
 
+  /**
+   * The leases of the backfills of a source that a run is in flight for, by what the control
+   * plane has of its runs: a run of a backfill holds the lease of its sequence from before the
+   * backfill is created, and one that is new is in `open` only once its first run has created
+   * it. An erasure asks for both (ADR-0035).
+   */
+  @throws[SQLException]
+  def inFlight(connection: Connection, source: SourceId): Vector[LeaseKey] =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT DISTINCT txn_app_id FROM control.ingestion_run
+          | WHERE source_id = ? AND run_kind = 'backfill' AND status = 'RUNNING'
+          | ORDER BY txn_app_id""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      Using.resource(statement.executeQuery()) { rows =>
+        Iterator
+          .continually(rows)
+          .takeWhile(_.next())
+          .map { row =>
+            val sequence = row.getString("txn_app_id")
+            // The lease of a sequence is named as the sequence is.
+            LeaseKey
+              .parse(sequence)
+              .fold(
+                reason =>
+                  throw new IllegalStateException(
+                    s"control.ingestion_run.txn_app_id of a backfill of $source $reason"
+                  ),
+                identity
+              )
+          }
+          .toVector
+      }
+    }
+
   /** The backfill of a source in a layer by its id, if there is one. */
   @throws[SQLException]
   def find(
