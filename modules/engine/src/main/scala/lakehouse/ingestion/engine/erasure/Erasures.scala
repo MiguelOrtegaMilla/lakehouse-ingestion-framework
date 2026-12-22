@@ -482,6 +482,9 @@ final class Erasures(
     // The leases of the other sequences that write its tables, once it has asked for them:
     // asked for once, whichever attempt, and held from one attempt to the next.
     private var writers = Option.empty[WriterLeases]
+    // Those of them whose epoch the run has announced to the coordination store: a lease that
+    // was taken as an attempt failed is held by the next, which is not told of it again.
+    private var announced = Set.empty[WriterEpoch]
     // The tables whose log the run has read for the commits of the runs before it that said
     // nothing of what they did there.
     private var saidOfTheOthers = Set.empty[LeaseKey]
@@ -605,14 +608,23 @@ final class Erasures(
                 s"; it expired for the run $previous, which ended halfway and is marked ABANDONED"
               )
           )
-          // Before a table is asked anything under it: a run of the sequence that lost its
-          // lease to this one commits nothing from here on (ADR-0019).
-          val announced = WriterEpoch(one.key.value, one.epoch.value)
-          EpochAnnouncement.announce(hadoop, start, announced, ofAWriter = true) match {
-            case Left(refused) => throw RunFailedException.permanent(refused)
-            case Right(()) => ()
-          }
         }
+        // Every lease that it holds and has not announced, and not those alone that this
+        // asking took: one that was taken as an attempt failed, before its epoch was
+        // announced or as another was asked for, is held from then on and taken no more, and
+        // a commit held to an epoch that is not in force is refused. Before a table is asked
+        // anything under it: a run of the sequence that lost its lease to this one commits
+        // nothing from here on (ADR-0019).
+        progress.held
+          .map(one => WriterEpoch(one.key.value, one.epoch.value))
+          .filterNot(announced)
+          .foreach { epoch =>
+            hooks.erasing(ErasurePoint.WithAWritersLease, start)
+            EpochAnnouncement.announce(hadoop, start, epoch, ofAWriter = true) match {
+              case Left(refused) => throw RunFailedException.permanent(refused)
+              case Right(()) => announced += epoch
+            }
+          }
         if (progress.waiting.isEmpty) answer = Some(Right(progress.held))
         else {
           val waited = (System.nanoTime() - since).nanos

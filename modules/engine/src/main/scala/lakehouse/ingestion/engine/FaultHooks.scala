@@ -236,6 +236,15 @@ object ErasurePoint {
   case object WithItsLeases extends ErasurePoint("WithItsLeases")
 
   /**
+   * The run has taken the lease of another sequence that writes its tables, and has not
+   * announced its epoch: the coordination store has the epoch of the run that held it before
+   * in force. A run gets here once for each lease that it takes, and once more for one that it
+   * holds from an attempt that failed before it announced it; with a source that no other
+   * sequence writes the tables of, never.
+   */
+  case object WithAWritersLease extends ErasurePoint("WithAWritersLease")
+
+  /**
    * The run holds the lease of every sequence that writes its tables, and has found nothing in
    * the way: no batch of its source planned, and Silver with every row that Bronze has of it.
    * It has looked at no table to delete from it.
@@ -262,7 +271,14 @@ object ErasurePoint {
 
   /** Those of an erasure, in the order that it reaches them. */
   val All: Seq[ErasurePoint] =
-    Seq(WithItsLeases, BeforeItsDeletes, AfterSilver, AfterBronze, AfterItsDeletes)
+    Seq(
+      WithItsLeases,
+      WithAWritersLease,
+      BeforeItsDeletes,
+      AfterSilver,
+      AfterBronze,
+      AfterItsDeletes
+    )
 }
 
 trait FaultHooks {
