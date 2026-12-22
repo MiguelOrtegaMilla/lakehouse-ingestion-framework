@@ -1,0 +1,21 @@
+# The table of Silver is partitioned by columns whose values are a person's: one that holds
+# personal data, and one that Silver masks. A value of a partition is in the name of a directory
+# and in every commit of the log of the table, where no erasure reaches it.
+id: sales.orders
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/sales"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: orders
+load: { mode: incremental, watermark: { column: updated_at } }
+keys: [order_id]
+columns:
+  email: { pii: email }
+  Customer: { silver: { mask: hmac } }
+  region: { silver: { type: string } }
+targets:
+  bronze: { table: bronze/sales/orders }
+  silver: { table: silver/sales/orders, partition_by: [region, email, customer] }

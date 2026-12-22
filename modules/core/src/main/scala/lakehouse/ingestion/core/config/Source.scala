@@ -957,7 +957,26 @@ object Source {
             )
         }
 
-    masks ++ marks ++ names ++ taken
+    // A value of a column that partitions a table is in the name of a directory of the table
+    // and in every commit of its log that adds or removes a file there: a mask of the column
+    // hides the values of before from neither, and no erasure takes one from them
+    // (ADR-0035). By the name of the column case aside, as Delta tells columns apart.
+    val personal = silver.partitionBy.zipWithIndex.flatMap { case (column, index) =>
+      source.columns.collectFirst {
+        case (name, spec) if is(name, column) && (spec.pii.nonEmpty || spec.mask.nonEmpty) =>
+          val why = spec.pii
+            .map(kind => s"holds personal data (columns.$name.pii is $kind)")
+            .getOrElse(s"is masked in Silver (columns.$name.silver.mask)")
+          Problem(
+            s"targets.silver.partition_by[$index]",
+            s"is $column, which $why: the values of a column that partitions a table are in " +
+              "the names of its directories and in its log, which a mask does not hide and " +
+              "an erasure does not reach. Partition by a column that says nothing of a person"
+          )
+      }
+    }
+
+    masks ++ marks ++ names ++ taken ++ personal
   }
 
   /**

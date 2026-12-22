@@ -1,16 +1,16 @@
 package lakehouse.ingestion.it.silver
 
-import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Secret, Source}
+import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.delta.{BatchWrite, SchemaChange}
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.silver.MaskKey
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.scalatest.Assertion
+import org.scalatest.exceptions.TestFailedException
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -118,23 +118,24 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     silverRows(source) shouldBe Seq(("1", "10", first, 2L), ("2", "10", second, 2L))
   }
 
-  test("a mask declared on the column that partitions the table hides it from the rebuild on") {
-    val key = MaskKey.of(new Secret("k" * 32)).value
+  test("a mask declared on the column that partitions the table is refused by the configuration") {
+    // Until P12.4 it was taken, and the rebuild after it wrote the tokens in partitions of
+    // their own: the addresses of before stayed in the names of the directories of the table,
+    // and in its log, where no erasure reaches them (ADR-0035).
     val plain = orders(partitionBy = "[email]")
-    val first = toBronze(plain, "a.csv", "id,amount,email\n1,10,ana@example.com\n")
+    toBronze(plain, "a.csv", "id,amount,email\n1,10,ana@example.com\n"): Unit
     ingested(toSilver(plain))
-    val masked = orders(
-      id = plain.id.value,
-      columns = "email: { silver: { mask: hmac } }",
-      partitionBy = "[email]"
-    )
-    failed(toSilver(masked, Some(key))).failure shouldBe FailureClass.Permanent
-    reset(masked)
 
-    dynamically(ingested(toSilver(masked, Some(key))))
+    val refused = intercept[TestFailedException] {
+      orders(
+        id = plain.id.value,
+        columns = "email: { silver: { mask: hmac } }",
+        partitionBy = "[email]"
+      )
+    }
 
-    // The token alone: the address, in a partition of its own, is not left there.
-    silverRows(masked, "email") shouldBe Seq(("1", key.token("ana@example.com"), first, 2L))
+    refused.getMessage should (include("targets.silver.partition_by[0] is email") and
+      include("which is masked in Silver (columns.email.silver.mask)"))
   }
 
   test("a type and a partitioning that the configuration changes are given in any session") {
