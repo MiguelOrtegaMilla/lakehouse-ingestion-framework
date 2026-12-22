@@ -693,6 +693,23 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       .isRight shouldBe true
   }
 
+  test("a quarantine keeps a record for a week, or for what its source says, and never for ever") {
+    // ADR-0035: a record that was rejected is kept as it came, and goes by its age.
+    def policyOf(text: String): QuarantinePolicy = Source.load(File, text).value.value.quarantine
+    policyOf(Jdbc) shouldBe QuarantinePolicy(7.days)
+    policyOf(Jdbc) shouldBe QuarantinePolicy.Default
+    policyOf(Jdbc + "quarantine: {}\n") shouldBe QuarantinePolicy.Default
+    policyOf(Jdbc + "quarantine: { retention: 36h }\n") shouldBe QuarantinePolicy(36.hours)
+
+    errorsOf(Jdbc + "quarantine: { retention: 0s }\n").map(_.take(File.length + 23)) shouldBe
+      Seq(s"$File: quarantine.retention ")
+    errorsOf(Jdbc + "quarantine: { retention: forever }\n").map(_.take(File.length + 23)) shouldBe
+      Seq(s"$File: quarantine.retention ")
+    errorsOf(Jdbc + "quarantine: { retention: 7d, keep: all }\n") shouldBe
+      Seq(s"$File: quarantine.keep is not a field that is known here")
+    an[IllegalArgumentException] should be thrownBy QuarantinePolicy(Duration.Zero)
+  }
+
   test("a column keeps statistics where its source says so, and none of a person does") {
     // ADR-0035: said by whoever owns the source, of a column that is of no person.
     columnsOf(Jdbc + "columns:\n  amount: { statistics: true }\n  note: {}\n") shouldBe Map(

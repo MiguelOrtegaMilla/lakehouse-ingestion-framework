@@ -241,6 +241,9 @@ final class MainSpec
       "a vacuum that has not started stops; one that has started goes on to its end"
     Main.onASignal(Seq("vacuum", "--source", "s.o", "--dry-run")) shouldBe
       "the command goes on to its end"
+    // An expiry of a quarantine asks before it starts too (ADR-0035).
+    Main.onASignal(Seq("expire-quarantine", "--source", "s.o")) shouldBe
+      "an expiry that has not started stops; one that has started goes on to its end"
     // No other command asks.
     Seq(
       "validate",
@@ -860,7 +863,7 @@ final class MainSpec
     usage should include("--quarantine compact, vacuum: the quarantine of the source in the layer")
     usage should include(
       "or a compaction waits for it or holds it, or another compaction holds that of the " +
-        "table, or a vacuum of it does: nothing was done"
+        "table, or a vacuum of it does, or an expiry of its records: nothing was done"
     )
   }
 
@@ -946,6 +949,93 @@ final class MainSpec
     SparkSession.getDefaultSession shouldBe empty
   }
 
+  test("expire-quarantine: a source and its layer, or the command line is not one") {
+    def expire(more: String*): Ran =
+      run(Seq("expire-quarantine", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    expire().errors.head shouldBe "error: --source must be given"
+    expire("--source", "sales.orders", "--layer", "gold").errors.head shouldBe
+      "error: --layer 'gold' must be one of bronze, silver"
+    // For how long a record is kept is the source's (quarantine.retention), and no command
+    // line says another; and it deletes from the quarantine, which it need not be told.
+    expire("--source", "sales.orders", "--retention", "0s").errors.head shouldBe
+      "error: '--retention' is not an option of this command"
+    expire("--source", "sales.orders", "--quarantine").errors.head shouldBe
+      "error: '--quarantine' is not an option of this command"
+    // What it would delete is what `quarantine` shows: it has no dry run.
+    expire("--source", "sales.orders", "--dry-run").errors.head shouldBe
+      "error: '--dry-run' is not an option of this command"
+    expire("--source", "sales.orders", "--reason", "x").errors.head shouldBe
+      "error: '--reason' is not an option of this command"
+    Seq(
+      expire(),
+      expire("--source", "sales.orders", "--layer", "gold"),
+      expire("--source", "sales.orders", "--dry-run")
+    ).foreach { ran =>
+      ran.exit shouldBe Main.Exit.Usage
+      ran.out shouldBe empty
+    }
+    // The command goes on to its profile, which is not there.
+    expire("--source", "sales.orders", "--layer", "silver").exit should not be Main.Exit.Usage
+    usage should include(
+      "lakehouse-ingestion expire-quarantine --profile <file> --sources <directory> " +
+        "--source <id> [--layer <layer>]"
+    )
+    usage should include(
+      "or the records that a quarantine had kept long enough were deleted, or it had none"
+    )
+    usage should include("or a vacuum of it does, or an expiry of its records: nothing was done")
+  }
+
+  test(
+    "expire-quarantine: a source with no table of Silver has no quarantine of Silver: 4, " +
+      "before any database"
+  ) {
+    // The databases of the profile are nowhere: a command that connected would end in 3.
+    val profile = runProfile("expire")
+    val sources = runSources("expire")
+    val ran = run(
+      "expire-quarantine",
+      "--profile",
+      profile.toString,
+      "--sources",
+      sources.toString,
+      "--source",
+      "sales.returns",
+      "--layer",
+      "silver"
+    )
+
+    ran.exit shouldBe Main.Exit.Permanent
+    ran.errors.filterNot(_.startsWith("warning: ")) shouldBe Seq(
+      "error: the source sales.returns has no table of Silver (targets.silver): there is no " +
+        "quarantine of its Silver to expire",
+      "Nothing was deleted."
+    )
+    ran.out shouldBe empty
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test("expire-quarantine: each way an expiry ends has its code") {
+    import lakehouse.ingestion.engine.control.LeasedRun
+    import lakehouse.ingestion.engine.expiry.Expirations.{Outcome => Expiry}
+    val run = RunId.generate()
+    val table = Quarantine.table(SourceId.parse("sales.orders").value, Layer.Bronze)
+
+    ExpireQuarantineCommand.exitOf(Expiry.Done(run, None, "said")) shouldBe Main.Exit.Ok
+    ExpireQuarantineCommand.exitOf(
+      Expiry.Skipped(run, table, RunId.generate(), Instant.EPOCH, LeasedRun.TableHolder.Vacuum)
+    ) shouldBe Main.Exit.SkippedLocked
+    Seq(
+      FailureClass.Transient -> Main.Exit.Transient,
+      FailureClass.Conflict -> Main.Exit.Transient,
+      FailureClass.Permanent -> Main.Exit.Permanent,
+      FailureClass.Internal -> Main.Exit.Internal
+    ).foreach { case (failure, code) =>
+      ExpireQuarantineCommand.exitOf(Expiry.Failed(run, failure, "said")) shouldBe code
+    }
+  }
+
   test(
     "vacuum: each way a vacuum ends has its code, and one kept back that of a run to make again"
   ) {
@@ -964,9 +1054,10 @@ final class MainSpec
     )
 
     VacuumCommand.exitOf(Vacuumed.Done(run, None, "nothing to vacuum")) shouldBe 0
-    Seq(true, false).foreach { vacuums =>
+    import lakehouse.ingestion.engine.control.LeasedRun.TableHolder
+    Seq(TableHolder.Compaction, TableHolder.Vacuum, TableHolder.Expiry).foreach { holder =>
       VacuumCommand.exitOf(
-        Vacuumed.Skipped(run, table, RunId.generate(), Instant.EPOCH, vacuums)
+        Vacuumed.Skipped(run, table, RunId.generate(), Instant.EPOCH, holder)
       ) shouldBe 2
     }
     // Nothing deleted for a run in flight: the vacuum is asked for again once it has ended.
@@ -979,7 +1070,9 @@ final class MainSpec
     ).foreach { case (failure, code) =>
       VacuumCommand.exitOf(Vacuumed.Failed(run, failure, "it failed")) shouldBe code
     }
-    usage should include("Or vacuum was, before it started: nothing was deleted")
+    usage should include(
+      "Or vacuum or expire-quarantine was, before it started: nothing was deleted"
+    )
   }
 
   test("vacuum --dry-run: what it says of what it found, and of what would keep a vacuum back") {

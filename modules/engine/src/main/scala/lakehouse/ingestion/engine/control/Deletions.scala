@@ -65,6 +65,19 @@ object Deletions {
    */
   final case class Unsaid(run: RunId, ended: RunStatus, from: Long)
 
+  /**
+   * The moment that the control plane says it is: that of the transaction that asks. The
+   * expiry of a quarantine says which records are old by it, as a vacuum says its horizon.
+   */
+  @throws[SQLException]
+  def clock(connection: Connection): Instant =
+    Using.resource(connection.prepareStatement("SELECT now()")) { statement =>
+      Using.resource(statement.executeQuery()) { row =>
+        row.next()
+        row.getObject(1, classOf[OffsetDateTime]).toInstant
+      }
+    }
+
   private val Columns =
     """deletion.table_name, deletion.lease_key, deletion.from_version, deletion.keeps_files_ms,
       |deletion.keeps_log_ms, deletion.deletion_vectors, deletion.rejected_before,

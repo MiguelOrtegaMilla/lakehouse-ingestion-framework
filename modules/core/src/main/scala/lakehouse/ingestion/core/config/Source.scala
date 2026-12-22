@@ -34,7 +34,8 @@ final case class Source(
     columns: SortedMap[String, ColumnSpec],
     quality: Quality,
     targets: Targets,
-    freshnessSla: Option[FiniteDuration]
+    freshnessSla: Option[FiniteDuration],
+    quarantine: QuarantinePolicy = QuarantinePolicy.Default
 )
 
 /**
@@ -363,6 +364,25 @@ object Quality {
   val Default: Quality = Quality(maxRejectedRatio = 0.0)
 }
 
+/**
+ * What a source does with the records that it rejected, once they are in its quarantines
+ * (ADR-0035).
+ *
+ * @param retention for how long a quarantine of the source keeps a record: `expire-quarantine`
+ *   deletes those that were rejected longer ago. A record that was rejected is kept whole, as it
+ *   came, with whatever it has of a person, and nothing of the engine reads it by a key: it goes
+ *   by its age, so a source keeps none for ever
+ */
+final case class QuarantinePolicy(retention: FiniteDuration) {
+  require(retention >= 1.second, s"a quarantine keeps a record for some time: $retention")
+}
+
+object QuarantinePolicy {
+
+  /** A week, unless a source says otherwise: what a table keeps a file for that it has no longer. */
+  val Default: QuarantinePolicy = QuarantinePolicy(retention = 7.days)
+}
+
 /** Where a source goes: always to Bronze, and to Silver if it says so. */
 final case class Targets(bronze: Targets.Bronze, silver: Option[Targets.Silver])
 
@@ -451,7 +471,14 @@ object Source {
           )
         ),
         top.required("targets")(_.obj(targets)),
-        top.optional("freshness_sla")(_.duration(1.second, Durations.Max))
+        top.optional("freshness_sla")(_.duration(1.second, Durations.Max)),
+        top.orElse("quarantine", QuarantinePolicy.Default)(
+          _.obj(
+            _.orElse("retention", QuarantinePolicy.Default.retention)(
+              _.duration(1.second, Durations.Max)
+            ).map(QuarantinePolicy.apply)
+          )
+        )
       ).mapN {
         (
             id,
@@ -465,7 +492,8 @@ object Source {
             columns,
             quality,
             targets,
-            sla
+            sla,
+            quarantine
         ) =>
           val (config, kind) = connector
           (
@@ -481,7 +509,8 @@ object Source {
               SortedMap.from(columns),
               quality,
               targets,
-              sla
+              sla,
+              quarantine
             ),
             kind
           )

@@ -45,6 +45,9 @@ import org.slf4j.LoggerFactory
  *    them: a run of its own kind, under the lease of the compaction of the table, which
  *    deletes nothing while a write of the table may have a file that old; or, with
  *    `--dry-run`, says what it would delete and is no run (ADR-0034; `VacuumCommand`);
+ *  - `expire-quarantine` deletes from the quarantine of a source the records that it has kept
+ *    for longer than the source says: a run of its own kind, under the lease of the compaction
+ *    of the quarantine (ADR-0035; `ExpireQuarantineCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -138,6 +141,8 @@ object Main {
        |                               [--layer <layer>] [--quarantine | --lease-hold <duration>]
        |       lakehouse-ingestion vacuum --profile <file> --sources <directory> --source <id>
        |                               [--layer <layer>] [--quarantine] [--dry-run]
+       |       lakehouse-ingestion expire-quarantine --profile <file> --sources <directory>
+       |                               --source <id> [--layer <layer>]
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id> | --layer <layer>]
@@ -206,6 +211,14 @@ object Main {
        |              is no run: it deletes nothing, records nothing, and says what it would
        |              delete. Started as run is, at the pace that the storage of the table
        |              needs.
+       |  expire-quarantine  Deletes from the quarantine of a source in a layer the records
+       |              that it rejected longer ago than the source keeps one
+       |              (quarantine.retention, a week unless it says another). A run of its
+       |              own, under the lease of the compaction of the quarantine: an expiry, a
+       |              vacuum and a compaction of it run one at a time. What it deletes is in
+       |              the files that the quarantine had until a vacuum of it
+       |              (vacuum --quarantine) that comes after the time that the table keeps a
+       |              file for. Started as run is, before that vacuum.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -253,7 +266,7 @@ object Main {
        |  --profile   the file of the profile, as conf/app/local.yaml
        |  --sources   the directory of the sources, one .yaml file for each, as conf/sources
        |  --source    the id of the source to run, as sales.returns
-       |  --layer     run, quarantine, abandon-batch, reset-state, compact, vacuum: the layer, one of ${Layer.All
+       |  --layer     run, quarantine, abandon-batch, reset-state, compact, vacuum, expire-quarantine: the layer, one of ${Layer.All
         .map(_.name)
         .mkString(", ")};
        |              bronze unless said
@@ -314,10 +327,12 @@ object Main {
        |              the table was maintained, or what was asked of a quarantine was shown,
        |              were it nothing, or the table was compacted, had nothing to put together,
        |              or is not there yet, or it was vacuumed, had nothing to delete, or what a
-       |              vacuum would delete was shown;
+       |              vacuum would delete was shown, or the records that a quarantine had kept
+       |              long enough were deleted, or it had none;
        |            2 another run holds the lease of the source, or of the backfill, or a
        |              compaction waits for it or holds it, or another compaction holds that of
-       |              the table, or a vacuum of it does: nothing was done;
+       |              the table, or a vacuum of it does, or an expiry of its records:
+       |              nothing was done;
        |            3 a database could not be reached, the run lost its lease, its batch was
        |              given up, a table could not be read, a table is being written while it
        |              is maintained, or a compaction did not come to hold the leases of the
@@ -330,7 +345,8 @@ object Main {
        |              none is planned, another is, or its table has it, or the backfill named
        |              is not there, or the state was not reset: a batch is planned, the source
        |              has no state, or no such watermark, or the source has no table of Silver
-       |              that an action, a compaction or a vacuum of --layer silver is on, or the
+       |              that an action, a compaction, a vacuum or an expiry of --layer silver is
+       |              on, or the
        |              table keeps its files for less than vacuum.guard_margin and is not
        |              vacuumed, or the batch was not reprocessed: it
        |              was not committed, read no files, or another is planned, or the backfill
@@ -348,8 +364,8 @@ object Main {
        |              its first run: nothing was run. One stopped after a run ends in the code
        |              of its last. Or compact was, before it started or while it waited for
        |              the leases of the sources that write what it compacts: nothing was
-       |              compacted, and it holds none of them. Or vacuum was, before it started:
-       |              nothing was deleted""".stripMargin
+       |              compacted, and it holds none of them. Or vacuum or expire-quarantine
+       |              was, before it started: nothing was deleted""".stripMargin
 
   def main(args: Array[String]): Unit =
     sys.exit(
@@ -368,7 +384,7 @@ object Main {
    * ask before each run of their chain (P6.10); `compact` asks before it starts and while it
    * waits for the leases of the sources that write its table, and nowhere else (ADR-0033 §2);
    * `vacuum` asks before it starts, and one that has started goes on (ADR-0034), while its dry
-   * run does not ask; no other command asks.
+   * run does not ask, and so does `expire-quarantine` (ADR-0035); no other command asks.
    */
   def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
     case Some("run" | "backfill" | "reconcile-deletes") =>
@@ -379,6 +395,8 @@ object Main {
         "commit"
     case Some("vacuum") if !commandLine.contains("--dry-run") =>
       "a vacuum that has not started stops; one that has started goes on to its end"
+    case Some("expire-quarantine") =>
+      "an expiry that has not started stops; one that has started goes on to its end"
     case _ => "the command goes on to its end"
   }
 
@@ -582,6 +600,32 @@ object Main {
             layer,
             quarantine,
             dryRun,
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits,
+            hooks
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "expire-quarantine" :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources", "--source"),
+          optional = Set("--layer")
+        )
+        source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+        layer <- layerOf(found.get("--layer"))
+      } yield (found("--profile"), found("--sources"), source, layer)
+      asked match {
+        case Right((profile, sources, source, layer)) =>
+          ExpireQuarantineCommand.run(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            layer,
             SecretResolver(environment),
             out,
             err,

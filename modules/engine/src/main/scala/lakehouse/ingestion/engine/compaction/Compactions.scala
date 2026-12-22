@@ -328,7 +328,7 @@ final class Compactions(
             nameOf(start),
             skipped.holder,
             skipped.until,
-            holderVacuums = skipped.vacuums.nonEmpty
+            holderIs = skipped.holderOfTheTable
           )
       }
     catch {
@@ -1098,18 +1098,18 @@ object Compactions {
         extends Outcome
 
     /**
-     * Another compaction of the table holds its lease, or a vacuum of it (ADR-0034): nothing
-     * was done, and the run is recorded.
+     * Another compaction of the table holds its lease, or a vacuum of it (ADR-0034), or, of a
+     * quarantine, an expiry of its records (ADR-0035): nothing was done, and the run is
+     * recorded.
      *
-     * @param holderVacuums whether the run that holds the lease is a vacuum, and not a
-     *   compaction
+     * @param holderIs what the run that holds the lease is
      */
     final case class Skipped(
         run: RunId,
         table: RelativePath,
         holder: RunId,
         until: Instant,
-        holderVacuums: Boolean = false
+        holderIs: LeasedRun.TableHolder = LeasedRun.TableHolder.Compaction
     ) extends Outcome
 
     /** It compacted nothing, for the reason given, of the class that says what running again does. */

@@ -8,6 +8,7 @@ import lakehouse.ingestion.core.control.{
   Compaction,
   Layer,
   RunId,
+  RunKind,
   TableChange,
   TxnAppId
 }
@@ -329,6 +330,39 @@ final class CommitMetadataSpec
     ).foreach(other => withClue(other)(CommitMetadata.ofTheVacuum(other, run) shouldBe false))
     // And they are of no batch: nothing that asks a table what was changed for one takes them.
     CommitMetadata.tableChangeOf(said, batch) shouldBe None
+    CommitMetadata.compactionOf(said, run) shouldBe None
+  }
+
+  test(
+    "the commits of a run that deletes rows say its run and what it is, an expiry or an " +
+      "erasure, and nothing of what they delete"
+  ) {
+    // ADR-0035: of the source that asked for it and of the regular sequence of that source in
+    // its layer, beside whose runs it is seen.
+    val sequence = TxnAppId.of(source, Layer.Bronze)
+    val said = CommitMetadata.deletion(run, source, sequence, RunKind.Expire)
+    said shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","deletes":"expire"}"""
+    CommitMetadata.deletion(run, source, sequence, RunKind.Erase) should
+      endWith(""""deletes":"erase"}""")
+    CommitMetadata.runOf(said) shouldBe Some(run)
+
+    // They are found by their run, among the commits that it made.
+    CommitMetadata.ofTheDeletion(said, run) shouldBe true
+    CommitMetadata.ofTheDeletion(said, RunId.generate()) shouldBe false
+    // No other commit of the engine is taken for one, nor what is no commit of the engine.
+    Seq(
+      CommitMetadata(run, source, batch).text,
+      CommitMetadata.vacuum(run, source, sequence),
+      CommitMetadata.compaction(run, source, sequence, whole = true, underLeases = false),
+      CommitMetadata.emptiedStaging(run, source, batch.app, Some(batch.seq)),
+      "deletes",
+      s"""{"run_id":"$run"}"""
+    ).foreach(other => withClue(other)(CommitMetadata.ofTheDeletion(other, run) shouldBe false))
+    // And they are of no batch, no vacuum and no compaction.
+    CommitMetadata.tableChangeOf(said, batch) shouldBe None
+    CommitMetadata.ofTheVacuum(said, run) shouldBe false
     CommitMetadata.compactionOf(said, run) shouldBe None
   }
 

@@ -88,11 +88,15 @@ object Leases {
      * @param vacuums the table that the holder vacuums, by that name, where the holder is a
      *   vacuum: the lease is then that of the compaction of its table, the only one that a
      *   vacuum holds (ADR-0034)
+     * @param expires the quarantine that the holder deletes the old records of, by that name,
+     *   where the holder is an expiry: the lease is then that of the compaction of that
+     *   quarantine, the only one that an expiry holds (ADR-0035)
      */
     final case class Busy(
         holder: Holder,
         compacts: Option[RelativePath],
-        vacuums: Option[RelativePath] = None
+        vacuums: Option[RelativePath] = None,
+        expires: Option[RelativePath] = None
     ) extends Acquisition
 
     /**
@@ -166,8 +170,8 @@ object Leases {
 
     (found.holder, found.awaited) match {
       case (Some(other), _) if !free =>
-        val (compacts, vacuums) = tablesOf(connection, other.run)
-        Acquisition.Busy(other, compacts, vacuums)
+        val (compacts, vacuums, expires) = tablesOf(connection, other.run)
+        Acquisition.Busy(other, compacts, vacuums, expires)
       case (_, Some(mark)) if awaited =>
         Acquisition.Awaited(
           mark,
@@ -486,17 +490,18 @@ object Leases {
     tablesOf(connection, run)._1
 
   /**
-   * The table that a run that holds a lease compacts, if it is a compaction, and the table
-   * that it vacuums, if it is a vacuum: one of the two at the most, as the table of the runs
-   * sees to.
+   * The table that a run that holds a lease compacts, if it is a compaction, the table that it
+   * vacuums, if it is a vacuum, and the quarantine that it deletes the old records of, if it is
+   * an expiry: one of the three at the most, as the table of the runs sees to.
    */
   private def tablesOf(
       connection: Connection,
       run: RunId
-  ): (Option[RelativePath], Option[RelativePath]) =
+  ): (Option[RelativePath], Option[RelativePath], Option[RelativePath]) =
     Using.resource(
       connection.prepareStatement(
-        "SELECT compaction_table, vacuum_table FROM control.ingestion_run WHERE run_id = ?"
+        "SELECT compaction_table, vacuum_table, expire_table FROM control.ingestion_run " +
+          "WHERE run_id = ?"
       )
     ) { statement =>
       statement.setObject(1, run.uuid)
@@ -515,7 +520,7 @@ object Leases {
                 identity
               )
           }
-        (table("compaction_table"), table("vacuum_table"))
+        (table("compaction_table"), table("vacuum_table"), table("expire_table"))
       }
     }
 

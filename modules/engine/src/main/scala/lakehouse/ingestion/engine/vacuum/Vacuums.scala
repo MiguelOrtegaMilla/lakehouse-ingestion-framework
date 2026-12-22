@@ -396,7 +396,7 @@ final class Vacuums(
             nameOf(start),
             skipped.holder,
             skipped.until,
-            holderVacuums = skipped.vacuums.nonEmpty
+            holderIs = skipped.holderOfTheTable
           )
       }
     catch {
@@ -987,18 +987,18 @@ object Vacuums {
     final case class Done(run: RunId, vacuum: Option[Vacuum], message: String) extends Outcome
 
     /**
-     * A compaction of the table holds its lease, or another vacuum of it: nothing was done, and
-     * the run is recorded.
+     * A compaction of the table holds its lease, or another vacuum of it, or, of a
+     * quarantine, an expiry of its records (ADR-0035): nothing was done, and the run is
+     * recorded.
      *
-     * @param holderVacuums whether the run that holds the lease is a vacuum, and not a
-     *   compaction
+     * @param holderIs what the run that holds the lease is
      */
     final case class Skipped(
         run: RunId,
         table: RelativePath,
         holder: RunId,
         until: Instant,
-        holderVacuums: Boolean
+        holderIs: LeasedRun.TableHolder
     ) extends Outcome
 
     /**

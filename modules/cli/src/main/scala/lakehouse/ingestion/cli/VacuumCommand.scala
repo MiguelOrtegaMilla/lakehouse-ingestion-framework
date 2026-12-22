@@ -8,6 +8,7 @@ import lakehouse.ingestion.core.config.{Configuration, Durations, SecretResolver
 import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.{Failures, FaultHooks}
 import lakehouse.ingestion.engine.vacuum.Vacuums
+import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.vacuum.Vacuums.{DryRun, Outcome}
 
 /**
@@ -134,14 +135,16 @@ private[cli] object VacuumCommand {
             val outcome = vacuums.vacuum(ready.source, ready.config, layer, quarantine, others)
             outcome match {
               case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
-              case Outcome.Skipped(run, table, holder, until, holderVacuums) =>
+              case Outcome.Skipped(run, table, holder, until, holderIs) =>
                 out.println(
-                  s"The run $run of ${id.value} was skipped: the run $holder, a " +
-                    s"${if (holderVacuums) "vacuum" else "compaction"} of the table, holds " +
+                  s"The run $run of ${id.value} was skipped: the run $holder, " +
+                    s"${holderIs.named} of the table, holds " +
                     s"the lease of the compaction of $table until $until, unless it is " +
                     "renewed. A vacuum and a compaction of a table run one at a time, and so " +
-                    "do two vacuums of it, whichever of its sources asked for them. Nothing " +
-                    "was deleted."
+                    "do two vacuums of it, whichever of its sources asked for them" +
+                    (if (holderIs == LeasedRun.TableHolder.Expiry)
+                       ", and so do a vacuum of a quarantine and an expiry of its records"
+                     else "") + ". Nothing was deleted."
                 )
               case Outcome.KeptBack(_, _, message) =>
                 err.println(s"error: ${Text.printable(message)}")

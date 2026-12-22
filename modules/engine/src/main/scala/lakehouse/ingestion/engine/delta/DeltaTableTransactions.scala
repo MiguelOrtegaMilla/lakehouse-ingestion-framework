@@ -9,6 +9,7 @@ import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.{
   BatchId,
   Compaction,
+  Deleted,
   RunId,
   TableChange,
   TableTransactions,
@@ -21,6 +22,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, FileAction, SetTransaction}
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 
 /**
  * What a Delta table says of the batches that were written to it, read from its log (ADR-0005
@@ -292,6 +294,70 @@ final class DeltaTableTransactions(
     current(table).map { case (_, snapshot) =>
       Kept(snapshot.version, DeltaLog.tombstoneRetentionMillis(snapshot.metadata).millis)
     }
+
+  /**
+   * How a table stands for a run that is to delete rows from it (ADR-0035): the version that
+   * it has, for how long it keeps a file that it has no longer and its log, as it says now, and
+   * whether it deletes rows by vectors; none, if there is no table there.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def standing(table: TableLocation): Option[Standing] =
+    current(table).map { case (log, snapshot) =>
+      Standing(
+        snapshot.version,
+        DeltaLog.tombstoneRetentionMillis(snapshot.metadata).millis,
+        log.deltaRetentionMillis(snapshot.metadata).millis,
+        DeletionVectorUtils.deletionVectorsWritable(snapshot)
+      )
+    }
+
+  /**
+   * What a run that deletes rows did in `table` after version `after`, as its commits say it
+   * (`CommitMetadata.deletion`): the one that deleted the rows, with how many it says that it
+   * deleted, and the one that wrote again the files that a deletion vector hid a row in, with
+   * the version and the moment of each; and how far back the log was read for them, for
+   * whoever looks for the commits of a run that ended without saying what it did.
+   *
+   * @param after the version that the table had before the run deleted anything
+   * @return in `found`, what its commits say; none, if the commits that were read have none
+   *   of it
+   * @throws IllegalStateException for a commit that deletes and does not count its rows as
+   *   Delta has one count them (`DeltaErasureContractSpec`)
+   */
+  def deletedBy(table: TableLocation, run: RunId, after: Long): Looked[Deleted] = {
+    val log = DeltaLog.forTable(spark, new Path(table.uri))
+    val last = log.update().version
+    if (last <= after) Looked(None, from = after + 1, after)
+    else {
+      val commits = log.history.getHistory(after + 1, Some(last))
+      val from = commits.flatMap(_.version.map(_.toLong)).minOption.getOrElse(last + 1)
+      val ofTheRun = commits
+        .filter(_.userMetadata.exists(CommitMetadata.ofTheDeletion(_, run)))
+        .flatMap(commit => commit.version.map(_.toLong -> commit))
+        .sortBy(_._1)
+      val delete = ofTheRun.collectFirst {
+        case (version, commit) if commit.operation != Reorg =>
+          val counted = commit.operationMetrics.getOrElse(Map.empty)
+          val rows = RowsDeleted.flatMap(counted.get).flatMap(_.toLongOption).headOption
+          Deleted.Delete(
+            version,
+            rows.getOrElse {
+              throw new IllegalStateException(
+                s"the commit $version of the run $run in ${table.uri}, a ${commit.operation}, " +
+                  s"does not say how many rows it deleted (${RowsDeleted.mkString(", ")})"
+              )
+            },
+            commit.timestamp.toInstant
+          )
+      }
+      val purge = ofTheRun.reverseIterator.collectFirst {
+        case (version, commit) if commit.operation == Reorg =>
+          Deleted.Purge(version, commit.timestamp.toInstant)
+      }
+      Looked(Some(Deleted(delete, purge)).filter(_ != Deleted.Nothing), from, after)
+    }
+  }
 
   /**
    * Writes a checkpoint of a table at the version that it has, whether it has one of that
@@ -634,6 +700,31 @@ object DeltaTableTransactions {
    * @param version the version of the snapshot that says it
    */
   final case class Kept(version: Long, retention: FiniteDuration)
+
+  /**
+   * How a table stood at a version, for a run that deletes rows from it.
+   *
+   * @param keepsFiles for how long it keeps a file that it has no longer
+   *   (`delta.deletedFileRetentionDuration`): a row that is deleted is in such a file until a
+   *   vacuum that comes after that
+   * @param keepsLog for how long it keeps its log (`delta.logRetentionDuration`)
+   * @param deletionVectors whether a `DELETE` of it leaves a row in its file, hidden by a
+   *   vector, until the file is written again
+   */
+  final case class Standing(
+      version: Long,
+      keepsFiles: FiniteDuration,
+      keepsLog: FiniteDuration,
+      deletionVectors: Boolean
+  )
+
+  /**
+   * The operation of the commit that writes again the files in which a deletion vector hides a
+   * row (`REORG TABLE … APPLY (PURGE)`), and what a commit that deletes rows counts them in: a
+   * `DELETE`, and a `MERGE` that deletes (`DeltaErasureContractSpec`).
+   */
+  private val Reorg = "REORG"
+  private val RowsDeleted = Seq("numDeletedRows", "numTargetRowsDeleted")
 
   /**
    * The two commits of a `VACUUM`, by the operation that each says, and what each says of it
