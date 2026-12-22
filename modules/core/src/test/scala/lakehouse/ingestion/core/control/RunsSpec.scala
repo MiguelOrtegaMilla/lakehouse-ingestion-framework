@@ -493,6 +493,16 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
     an[IllegalArgumentException] should be thrownBy start.copy(filesToDelete = -1)
     an[IllegalArgumentException] should be thrownBy end.copy(directories = -1)
 
+    // What it left of the log of its table, after its end: a checkpoint of a version that has
+    // the commit of its end, and the commits from one that is no later.
+    val left = Vacuum.Log(checkpoint = 13, firstCommit = 9, tempsRemoved = 14, tempsKept = 1)
+    did.copy(log = Some(left)).log.value shouldBe left
+    did.copy(log = Some(left.copy(checkpoint = 20, firstCommit = 20))).log should not be empty
+    an[IllegalArgumentException] should be thrownBy did.copy(log = Some(left.copy(checkpoint = 12)))
+    an[IllegalArgumentException] should be thrownBy did.copy(end = None, log = Some(left))
+    an[IllegalArgumentException] should be thrownBy left.copy(firstCommit = 14)
+    an[IllegalArgumentException] should be thrownBy left.copy(tempsRemoved = -1)
+
     // One that deleted nothing for a run in flight says by what horizon it went, which run it
     // was, and no commit.
     val inFlight = RunId.generate()

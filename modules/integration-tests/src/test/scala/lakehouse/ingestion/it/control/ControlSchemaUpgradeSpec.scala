@@ -472,6 +472,13 @@ final class ControlSchemaUpgradeSpec
           "(pg_get_constraintdef(oid) LIKE '%\"change_data\"%')::text FROM pg_constraint " +
           "WHERE conname = 'ingestion_batch_table_changes_check'"
       ) shouldBe Seq(Seq("true", "true"))
+      // V18: a vacuum of before said nothing of the log of its table, and nothing found says it.
+      query(
+        c,
+        "SELECT (SELECT count(*) FROM control.ingestion_run WHERE vacuumed -> 'log' IS NOT NULL)::text, " +
+          "(SELECT count(*) FROM pg_constraint " +
+          "WHERE conname = 'found_says_nothing_of_the_log')::text"
+      ) shouldBe Seq(Seq("0", "1"))
       // And the compaction that died under version 13 is the compaction that it was: the next
       // compaction of its table looks for its commit, and a vacuum of the table, which runs
       // under the same lease, looks for nothing of it.

@@ -320,12 +320,16 @@ object Compaction {
  *   it deleted nothing for a run in flight
  * @param end what the commit of its end says; none where it made none. With a start, the vacuum
  *   died or failed between the two, and how many files it deleted is not known
+ * @param log what it left of the log of its table, once its `VACUUM` had ended (ADR-0035):
+ *   said by its run alone, of a vacuum that got that far. No commit says it, so none, of a
+ *   vacuum whose commits another found in the log
  */
 final case class Vacuum(
     retentionMillis: Long,
     horizon: Option[Instant],
     start: Option[Vacuum.Start],
-    end: Option[Vacuum.End]
+    end: Option[Vacuum.End],
+    log: Option[Vacuum.Log] = None
 ) {
   require(retentionMillis >= 0, s"a table keeps a file for no time below none: $this")
   require(
@@ -335,6 +339,10 @@ final case class Vacuum(
   require(
     end.forall(ended => start.exists(_.version < ended.version)),
     s"the commit of the end of a vacuum comes after that of its start: $this"
+  )
+  require(
+    log.forall(left => end.exists(_.version <= left.checkpoint)),
+    s"a vacuum looks at the log of its table once the commit of its end is in it: $this"
   )
 
   /**
@@ -351,6 +359,33 @@ final case class Vacuum(
 }
 
 object Vacuum {
+
+  /**
+   * What a vacuum left of the log of its table (ADR-0035). A commit of a table says the least
+   * and greatest value of the columns of each file that it adds, and stays in the log after
+   * the file is deleted; and the LogStore keeps a copy of each commit in a temporary file. So a
+   * vacuum writes a checkpoint of its table, at which Delta takes out of the log the commits
+   * that the table keeps no longer (`delta.logRetentionDuration`), and collects the temporary
+   * files that nothing needs.
+   *
+   * @param checkpoint the version of the table that the checkpoint is of
+   * @param firstCommit the first version whose commit the log still has, after it
+   * @param tempsRemoved the temporary files of commits that it removed: of a commit that is
+   *   published, or that Delta took out of the log, or of no commit, and older than the moment
+   *   from which the table keeps its files
+   * @param tempsKept those that it left: of a commit that is not finished, or that is its only
+   *   copy, or of no commit and not that old
+   */
+  final case class Log(checkpoint: Long, firstCommit: Long, tempsRemoved: Long, tempsKept: Long) {
+    require(
+      Seq(checkpoint, firstCommit, tempsRemoved, tempsKept).forall(_ >= 0),
+      s"what a vacuum left of a log counts nothing below zero: $this"
+    )
+    require(
+      firstCommit <= checkpoint,
+      s"the log of a table has the commits from its last checkpoint on: $this"
+    )
+  }
 
   /**
    * The commit of the start of a vacuum, made before it deletes anything.

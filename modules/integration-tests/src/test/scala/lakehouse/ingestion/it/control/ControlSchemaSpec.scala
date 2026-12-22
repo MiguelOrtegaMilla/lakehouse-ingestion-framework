@@ -1894,6 +1894,10 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     """"end": {"version": 13, "files_deleted": 40, "directories": 3, "completed": true}"""
   private val WentBy = """"retention_ms": 604800000, "horizon_ms": 1797000000000"""
 
+  /** What a vacuum left of the log of its table, after the commit of its end at 13 (V18). */
+  private val LogLeft =
+    """"log": {"checkpoint": 13, "first_commit": 9, "temps_removed": 14, "temps_kept": 1}"""
+
   test(
     "what a vacuum did is written with its end: by what it went, and each commit that it made"
   ) {
@@ -1926,6 +1930,15 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         c,
         "SUCCEEDED",
         s"{$WentBy, $VacuumStart, ${VacuumEnd.replace("\"files_deleted\": 40", "\"files_deleted\": 38")}}"
+      ) shouldBe 1
+      // One that looked at the log of its table after its VACUUM says what it left of it
+      // (V18, ADR-0035): where its checkpoint is, from which commit the log goes on, and the
+      // temporary files of its commits; a checkpoint may be of a version after that of its end.
+      ended(c, "SUCCEEDED", s"{$WentBy, $VacuumStart, $VacuumEnd, $LogLeft}") shouldBe 1
+      ended(
+        c,
+        "SUCCEEDED",
+        s"{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.replace("\"checkpoint\": 13", "\"checkpoint\": 15").replace("9", "15")}}"
       ) shouldBe 1
       // One that failed says by what it went, and no commit; and one whose end says that it
       // failed says so.
@@ -1991,7 +2004,20 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "an end that says so with a text" ->
           s"""{$WentBy, $VacuumStart, ${VacuumEnd.replace("true", "\"COMPLETED\"")}}""",
         "an end with a field more" ->
-          s"""{$WentBy, $VacuumStart, ${VacuumEnd.dropRight(1)}, "status": "COMPLETED"}}"""
+          s"""{$WentBy, $VacuumStart, ${VacuumEnd.dropRight(1)}, "status": "COMPLETED"}}""",
+        // What it left of a log is said whole, of a vacuum whose VACUUM ended, after its end.
+        "a log with no commit of an end" -> s"{$WentBy, $VacuumStart, $LogLeft}",
+        "a log that is a number" -> s"""{$WentBy, $VacuumStart, $VacuumEnd, "log": 13}""",
+        "a log with a checkpoint before its end" ->
+          s"{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.replace("\"checkpoint\": 13", "\"checkpoint\": 12")}}",
+        "a log whose first commit is after its checkpoint" ->
+          s"{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.replace("\"first_commit\": 9", "\"first_commit\": 14")}}",
+        "a log with a count missing" ->
+          s"{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.replace(""", "temps_kept": 1""", "")}}",
+        "a log with a count below zero" ->
+          s"{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.replace("\"temps_removed\": 14", "\"temps_removed\": -1")}}",
+        "a log with a field more" ->
+          s"""{$WentBy, $VacuumStart, $VacuumEnd, ${LogLeft.dropRight(1)}, "names": []}}"""
       )
       notDocuments.foreach { case (what, document) =>
         withClue(s"$what: ") {
@@ -2248,6 +2274,10 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         "SELECT coalesce(vacuumed::text, 'none') FROM control.vacuum_found WHERE run_id = ?",
         before.uuid
       ) shouldBe Seq(Seq("none"))
+
+      // No commit says what a vacuum left of the log of its table: nothing found says it.
+      violated(found(c, died(), next, s"${both.dropRight(1)}, $LogLeft}")) shouldBe
+        "found_says_nothing_of_the_log"
 
       // Once: a vacuum that died has one row, whoever looks again.
       sqlState(found(c, between, next, both)) shouldBe UniqueViolation

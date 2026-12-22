@@ -17,6 +17,7 @@ import lakehouse.ingestion.logstore.coordination.{
   TableUri
 }
 import lakehouse.ingestion.logstore.storage.LogStorage
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 
 /**
@@ -134,7 +135,7 @@ final class TableMaintenance(
    */
   @throws[IOException]
   def firstCommitId(tablePath: Path, fs: FileSystem): Option[String] = {
-    val first = new Target(tablePath, fs).commitFile(0L)
+    val first = targetOf(tablePath, fs).commitFile(0L)
     try
       Using.resource(fs.open(first)) { in =>
         DeltaTableId.in(new String(in.readAllBytes(), UTF_8).linesIterator.toSeq)
@@ -155,7 +156,7 @@ final class TableMaintenance(
       deltaTableId: Option[String],
       request: MaintenanceRequest
   ): Adoption = {
-    val target = new Target(tablePath, fs)
+    val target = targetOf(tablePath, fs)
     val latest = target.latestCommit.getOrElse {
       refuse(s"there is no table to adopt at ${target.table}: its log holds no commit")
     }
@@ -179,7 +180,7 @@ final class TableMaintenance(
       deltaTableId: Option[String],
       request: MaintenanceRequest
   ): Readopted = {
-    val target = new Target(tablePath, fs)
+    val target = targetOf(tablePath, fs)
     val table = target.table
     val noTable = s"there is no table to adopt at $table: its log holds no commit. " +
       "If the table was dropped, reset its registry"
@@ -224,7 +225,7 @@ final class TableMaintenance(
    */
   @throws[IOException]
   def reset(tablePath: Path, fs: FileSystem, request: MaintenanceRequest): Unit = {
-    val target = new Target(tablePath, fs)
+    val target = targetOf(tablePath, fs)
     val table = target.table
 
     // As in `readopt`: the registry is reset only if its unfinished entries are the ones looked
@@ -286,19 +287,85 @@ final class TableMaintenance(
       request: MaintenanceRequest,
       orphansOlderThan: FiniteDuration = DefaultOrphanAge
   ): Map[String, TempFate] = {
-    val target = new Target(tablePath, fs)
+    val target = targetOf(tablePath, fs)
     if (!registry.mayRecord())
       refuse(
         s"the temporary files of ${target.table} are not collected: the role that this runs as " +
           "cannot write the maintenance log, and a collection is recorded. Nothing was removed"
       )
-    val now = System.currentTimeMillis()
-    def isOld(temp: FileStatus): Boolean =
-      now - temp.getModificationTime >= orphansOlderThan.toMillis
+    val fates = collect(target, System.currentTimeMillis() - orphansOlderThan.toMillis)
+    registry.collected(target.table, request, fates.map { case (name, fate) => name -> fate.name })
+    fates.toMap
+  }
+
+  private def targetOf(tablePath: Path, fs: FileSystem): Target =
+    new Target(tablePath, fs, storageOf, registry.entry)
+}
+
+object TableMaintenance {
+
+  /** A day: the age below which a temporary file without an entry is left alone. */
+  val DefaultOrphanAge: FiniteDuration = 1.day
+
+  /** The temporary file of a commit: `<digits>.json.<unique>`. */
+  private val TempOfCommit = """(\d+)\.json\..+""".r
+
+  /** Delta's pointer to the last checkpoint of a table, in its `_delta_log`. */
+  private val LastCheckpointFile = "_last_checkpoint"
+
+  /**
+   * The version in that pointer. The module has no JSON parser and needs none for this: Delta
+   * writes `version` as the first field. A pointer of any other shape gives no version.
+   */
+  private val LastCheckpointVersion = """(?s)^\{"version":(\d+)[,}].*""".r
+
+  /**
+   * How many times a table is examined before the operation gives up: its entries changed
+   * under every one of them, which is a table that is being written.
+   */
+  private val Examinations = 3
+
+  private def beingWritten(table: TableUri, operation: String): String =
+    s"$table is being written while it is $operation: its entries changed each of the " +
+      s"$Examinations times they were examined. Stop its writers first"
+
+  private def refuse(why: String): Nothing = throw new MaintenanceRefusedException(why)
+
+  /**
+   * Collects the temporary files of a table for a run that maintains it, as the engine's vacuum
+   * does once the guard of its table has let it delete: with the rules of `collectTemps`, by
+   * the registry as the commit path reaches it, and with no record here. The run says what
+   * became of the files in its own record, with its end: it is no operator, and the role that
+   * it commits as writes nothing to the maintenance log.
+   *
+   * A file is old, for a commit that Delta took out of the log and for a file that no entry
+   * points at, where the storage says that it was last written at `oldBefore` or before: the
+   * moment from which the table keeps its files, which a writer that could still take a
+   * version for such a file would have started before, and the guard of the run has looked for
+   * such writers. The file of a commit that is taken and not finished stays, however old.
+   *
+   * @param conf the Hadoop configuration that Delta hands the LogStore: that of the session
+   * @param oldBefore in milliseconds since 1970, by the clock that the storage dates a file by
+   * @return what became of every temporary file, by its name
+   */
+  @throws[IOException]
+  def collectTempsOfARun(
+      conf: Configuration,
+      tablePath: Path,
+      oldBefore: Long
+  ): Map[String, TempFate] = {
+    val store = PostgresLogStore.sharedCoordination(conf)
+    val target = new Target(tablePath, tablePath.getFileSystem(conf), LogStorage.of, store.entry)
+    collect(target, oldBefore).toMap
+  }
+
+  /** What becomes of each temporary file of a table, removing those that nothing needs. */
+  private def collect(target: Target, oldBefore: Long): Seq[(String, TempFate)] = {
+    def isOld(temp: FileStatus): Boolean = temp.getModificationTime <= oldBefore
     // Read once, before the files: a checkpoint written meanwhile only makes this cautious.
     val lastCheckpoint = target.lastCheckpoint
 
-    val fates = target.temps.map { temp =>
+    target.temps.map { temp =>
       val name = temp.getPath.getName
       val fate = target.entryPointingAt(name) match {
         case Some(entry) if !entry.complete => TempFate.KeptUnfinished
@@ -306,7 +373,7 @@ final class TableMaintenance(
           val commit = target.commitFile(entry.version)
           val expired = lastCheckpoint.exists(entry.version < _) && isOld(temp)
           if (target.sameContent(temp.getPath, commit)) TempFate.RemovedPublished
-          else if (expired && !fs.exists(commit)) TempFate.RemovedExpired
+          else if (expired && !target.isInLog(entry)) TempFate.RemovedExpired
           else TempFate.KeptOnlyCopy
         case None =>
           if (isOld(temp)) TempFate.RemovedOrphan else TempFate.KeptRecent
@@ -314,12 +381,19 @@ final class TableMaintenance(
       if (fate.removed) target.storage.discard(temp.getPath)
       name -> fate
     }
-    registry.collected(target.table, request, fates.map { case (name, fate) => name -> fate.name })
-    fates.toMap
   }
 
-  /** A table as an operation looks at it: its key, and its log on the storage. */
-  final private class Target(tablePath: Path, fs: FileSystem) {
+  /**
+   * A table as an operation looks at it: its key, and its log on the storage.
+   *
+   * @param entryOf the entry of a version of a table in the registry, as whoever asks reaches it
+   */
+  final private class Target(
+      tablePath: Path,
+      fs: FileSystem,
+      storageOf: FileSystem => LogStorage,
+      entryOf: (TableUri, Long) => Option[CommitEntry]
+  ) {
     // First of all: a location the LogStore cannot write to has nothing to maintain.
     val storage: LogStorage = storageOf(fs)
     val table: TableUri = TableIdentity.of(tablePath, fs)
@@ -352,7 +426,7 @@ final class TableMaintenance(
       val tempPath = s"${CommitProtocol.TempDirectory}/$name"
       name match {
         case TempOfCommit(digits) =>
-          digits.toLongOption.flatMap(registry.entry(table, _)).filter(_.tempPath == tempPath)
+          digits.toLongOption.flatMap(entryOf(table, _)).filter(_.tempPath == tempPath)
         case _ => None
       }
     }
@@ -379,34 +453,4 @@ final class TableMaintenance(
       try fs.listStatus(directory).toSeq
       catch { case _: FileNotFoundException => Nil }
   }
-}
-
-object TableMaintenance {
-
-  /** A day: the age below which a temporary file without an entry is left alone. */
-  val DefaultOrphanAge: FiniteDuration = 1.day
-
-  /** The temporary file of a commit: `<digits>.json.<unique>`. */
-  private val TempOfCommit = """(\d+)\.json\..+""".r
-
-  /** Delta's pointer to the last checkpoint of a table, in its `_delta_log`. */
-  private val LastCheckpointFile = "_last_checkpoint"
-
-  /**
-   * The version in that pointer. The module has no JSON parser and needs none for this: Delta
-   * writes `version` as the first field. A pointer of any other shape gives no version.
-   */
-  private val LastCheckpointVersion = """(?s)^\{"version":(\d+)[,}].*""".r
-
-  /**
-   * How many times a table is examined before the operation gives up: its entries changed
-   * under every one of them, which is a table that is being written.
-   */
-  private val Examinations = 3
-
-  private def beingWritten(table: TableUri, operation: String): String =
-    s"$table is being written while it is $operation: its entries changed each of the " +
-      s"$Examinations times they were examined. Stop its writers first"
-
-  private def refuse(why: String): Nothing = throw new MaintenanceRefusedException(why)
 }

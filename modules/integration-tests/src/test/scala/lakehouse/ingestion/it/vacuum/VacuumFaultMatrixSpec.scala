@@ -376,6 +376,7 @@ object VacuumFaultMatrixSpec {
     case VacuumPoint.WithItsLease => Left.NotLooked
     case VacuumPoint.BeforeItsVacuum => Left.Nothing
     case VacuumPoint.AfterItsVacuum => Left.Ended
+    case VacuumPoint.AfterItsLog => Left.Ended
   }
 
   /**

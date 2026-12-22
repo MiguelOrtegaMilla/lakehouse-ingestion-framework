@@ -445,6 +445,14 @@ object Runs {
             "directories" -> Json.fromLong(end.directories),
             "completed" -> Json.fromBoolean(end.completed)
           )
+        } ++
+        vacuum.log.map { log =>
+          "log" -> Json.obj(
+            "checkpoint" -> Json.fromLong(log.checkpoint),
+            "first_commit" -> Json.fromLong(log.firstCommit),
+            "temps_removed" -> Json.fromLong(log.tempsRemoved),
+            "temps_kept" -> Json.fromLong(log.tempsKept)
+          )
         }
     )
 
@@ -483,10 +491,28 @@ object Runs {
               .map(_ => "does not say whether its end completed")
           } yield Vacuum.End(version, files, directories, completed)
         }
-        vacuum <- Either.cond(
+        log <- there("log") { left =>
+          for {
+            checkpoint <- count(left, "checkpoint")
+            first <- count(left, "first_commit")
+            removed <- count(left, "temps_removed")
+            kept <- count(left, "temps_kept")
+            log <- Either.cond(
+              first <= checkpoint,
+              Vacuum.Log(checkpoint, first, removed, kept),
+              "says a first commit of its log after its checkpoint"
+            )
+          } yield log
+        }
+        _ <- Either.cond(
           end.forall(ended => start.exists(_.version < ended.version)),
-          Vacuum(retention, horizon, start, end),
+          (),
           "says the commit of an end that is not after that of a start"
+        )
+        vacuum <- Either.cond(
+          log.forall(left => end.exists(_.version <= left.checkpoint)),
+          Vacuum(retention, horizon, start, end, log),
+          "says what it left of a log before the commit of an end"
         )
       } yield vacuum
     }

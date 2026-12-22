@@ -166,8 +166,16 @@ object VacuumPoint {
    */
   case object AfterItsVacuum extends VacuumPoint("AfterItsVacuum")
 
+  /**
+   * The run has looked at the log of its table after its `VACUUM` (ADR-0035): the checkpoint is
+   * written, the commits that the table keeps no longer are out of its log, the temporary
+   * files that nothing needs are collected, and the control plane does not know. No commit says
+   * any of it: the next vacuum of the table looks at the log again.
+   */
+  case object AfterItsLog extends VacuumPoint("AfterItsLog")
+
   /** Those of a vacuum, in the order that it reaches them. */
-  val All: Seq[VacuumPoint] = Seq(WithItsLease, BeforeItsVacuum, AfterItsVacuum)
+  val All: Seq[VacuumPoint] = Seq(WithItsLease, BeforeItsVacuum, AfterItsVacuum, AfterItsLog)
 }
 
 /** What a run does when it reaches a fault point. Outside tests: nothing. */
