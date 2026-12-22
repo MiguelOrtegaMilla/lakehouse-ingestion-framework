@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
@@ -252,6 +253,41 @@ final class PostgresLogStoreEndToEndSpec
     Files.exists(temporary) shouldBe false
     DeltaLog.clearCache()
     idsOf(path) shouldBe (0L until 30L)
+  }
+
+  test("a collection keeps the temporary file of a commit that is taken and not published") {
+    val path = create("unfinished")
+    (1L to 2L).foreach(batch => append(path, batch * 10L, batch * 10L + 10L))
+    dieAfterTaking(path, version = 3, Seq(EmptyCommit))
+    entry(path, 3).complete shouldBe false
+    val unfinished = logOf(path).resolve(entry(path, 3).tempPath)
+    // However old it is, and however young a file may be and still be collected.
+    Files.setLastModifiedTime(unfinished, FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS)))
+
+    val fates = maintenance.collectTemps(new Path(path), fs, asked, 0.seconds)
+
+    def fateOf(version: Long): TempFate = fates(entry(path, version).tempPath.stripPrefix(".tmp/"))
+    fateOf(3) shouldBe TempFate.KeptUnfinished
+    Files.exists(unfinished) shouldBe true
+    // What it removed is of commits that are published whole: each is in the log, under its
+    // name, and its entry says so.
+    (0L to 2L).map(fateOf) shouldBe Seq.fill(3)(TempFate.RemovedPublished)
+    (0L to 2L).foreach { version =>
+      entry(path, version).complete shouldBe true
+      Files.exists(commitFile(path, version)) shouldBe true
+    }
+    Files.exists(commitFile(path, 3)) shouldBe false
+
+    // Whoever reads the table next finishes the commit, from that file: it is the commit.
+    DeltaLog.clearCache()
+    versionOf(path) shouldBe 3L
+    Files.exists(commitFile(path, 3)) shouldBe true
+    entry(path, 3).complete shouldBe true
+    maintenance.collectTemps(new Path(path), fs, asked, 0.seconds) shouldBe
+      Map(unfinished.getFileName.toString -> TempFate.RemovedPublished)
+    tempsOf(path) shouldBe empty
+    append(path, 30L, 40L)
+    idsOf(path) shouldBe (0L until 40L)
   }
 
   // ---------------------------------------------------------------------------------------------
