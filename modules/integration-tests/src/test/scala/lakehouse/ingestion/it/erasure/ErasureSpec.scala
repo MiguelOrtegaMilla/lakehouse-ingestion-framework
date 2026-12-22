@@ -3,21 +3,17 @@ package lakehouse.ingestion.it.erasure
 import java.nio.file.Files
 
 import scala.concurrent.duration._
-import scala.jdk.CollectionConverters._
 
-import lakehouse.ingestion.core.config.{Secret, Source, TableLocation}
+import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.{ErasurePoint, FaultHooks, FaultPoint, RunEnded}
+import lakehouse.ingestion.engine.{ErasurePoint, FaultPoint, RunEnded}
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.{Deletions, LeasedRun, Leases}
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.erasure.Erasures
 import lakehouse.ingestion.engine.silver.MaskKey
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, Died, TakenAtItsWord}
-import lakehouse.ingestion.it.vacuum.VacuumSuite
 import org.apache.logging.log4j.Level
-import org.apache.spark.sql.SparkSession
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -33,161 +29,7 @@ import org.scalatest.matchers.should.Matchers
  * The keys of these tests are texts that nothing else writes, so that a test can look for one
  * wherever it should not be.
  */
-final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with VacuumSuite {
-
-  // An erasure takes away rows that a batch counted: each test asks the ledger of its sources
-  // before it erases, and not after.
-  override protected def asksTheLedgerItself: Boolean = true
-
-  private val Week = 7.days.toMillis
-  private val Month = 30.days.toMillis
-
-  private val Anna = "anna-7f3a9c"
-  private val Bob = "bob-51e0d2"
-  private val Carl = "carl-c94b7e"
-
-  private val request = OperatorRequest.of("dpo", "the request 2026-118 of a customer").value
-
-  /** For how long an erasure of these tests waits for the leases of the other sequences. */
-  private val Waits = 3.seconds
-
-  private def erasuresOn(
-      session: SparkSession = spark,
-      hooks: FaultHooks = FaultHooks.Off,
-      waits: FiniteDuration = Waits
-  ): Erasures = new Erasures(database, session, lakeRoot, timing, retries, waits, hooks)
-
-  /** Hooks that do `action` when an erasure reaches `where`, and nothing anywhere else. */
-  private def erasingAt(where: ErasurePoint)(action: RunStart => Unit): FaultHooks =
-    new FaultHooks {
-      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
-      override def erasing(point: ErasurePoint, run: RunStart): Unit =
-        if (point == where) action(run)
-    }
-
-  private def erase(
-      of: Source,
-      keys: Seq[String],
-      hooks: FaultHooks = FaultHooks.Off,
-      sharing: Seq[Source] = Nil,
-      maskKey: Option[MaskKey] = None
-  ): Erasures.Outcome =
-    erasuresOn(hooks = hooks).erase(
-      of,
-      versionOf(of),
-      request,
-      Erasures.Keys.of(of, keys.map(Seq(_))).value,
-      sharing,
-      maskKey
-    )
-
-  private def erased(outcome: Erasures.Outcome): Erasures.Outcome.Done = outcome match {
-    case done: Erasures.Outcome.Done => done
-    case other => fail(s"nothing was erased: $other")
-  }
-
-  private def notErased(outcome: Erasures.Outcome): Erasures.Outcome.Failed = outcome match {
-    case failed: Erasures.Outcome.Failed => failed
-    case other => fail(s"the erasure did not fail: $other")
-  }
-
-  private def deletionsOf(run: RunId): Seq[Deletions.Record] = database.run(Deletions.of(_, run))
-
-  /** What the commits of an erasure of a source say of themselves. */
-  private def saidOfItsCommits(run: RunId, of: Source): Option[String] =
-    Some(CommitMetadata.deletion(run, of.id, TxnAppId.of(of.id, Layer.Bronze), RunKind.Erase))
-
-  /** The rows of a table of a source, each by its key and one value, in their order. */
-  private def rowsIn(table: TableLocation, value: String = "amount"): Seq[(String, String)] =
-    spark.read
-      .format("delta")
-      .load(table.uri)
-      .select("id", value)
-      .collect()
-      .toSeq
-      .map(row => String.valueOf(row.get(0)) -> String.valueOf(row.get(1)))
-      .sorted
-
-  /** What Silver set apart of the rows of a source: the rows of Bronze, as text. */
-  private def setApartOf(of: Source): Seq[String] =
-    spark.read
-      .format("delta")
-      .load(silverQuarantine(of).uri)
-      .select(Quarantine.RawRecord)
-      .collect()
-      .toSeq
-      .map(_.getString(0))
-      .sorted
-
-  /** Every line of the log of a table that a commit after `version` wrote, and its checkpoints. */
-  private def writtenAfter(table: TableLocation, version: Long): Seq[String] = {
-    val log = directoryOf(table).resolve("_delta_log")
-    val files = Files.list(log).iterator().asScala.toVector
-    def versionOf(name: String): Option[Long] = name.takeWhile(_.isDigit).toLongOption
-    val commits = files.filter { file =>
-      val name = file.getFileName.toString
-      name.endsWith(".json") && versionOf(name).exists(_ > version)
-    }
-    val checkpoints = files.filter { file =>
-      val name = file.getFileName.toString
-      name.contains(".checkpoint") && name.endsWith(".parquet") && versionOf(name).exists(
-        _ > version
-      )
-    }
-    commits.flatMap(Files.readAllLines(_).asScala) ++
-      checkpoints.flatMap(file => spark.read.parquet(file.toUri.toString).toJSON.collect().toSeq)
-  }
-
-  /** Lands the rows as one file of Parquet of a source, with the types that they have. */
-  private def dropParquet(of: Source, name: String, rows: org.apache.spark.sql.DataFrame): Unit = {
-    val written = Files.createTempDirectory("parquet-")
-    rows.coalesce(1).write.mode("overwrite").parquet(written.toString)
-    val part = Files.list(written).filter(_.toString.endsWith(".parquet")).findFirst().get
-    val target = landingDirectory.resolve(of.id.value.replace('.', '_')).resolve(name)
-    Files.copy(part, target)
-    Files.setLastModifiedTime(target, java.nio.file.attribute.FileTime.from(anHourAgo)): Unit
-  }
-
-  private def hasACheckpointAt(table: TableLocation, version: Long): Boolean =
-    Files
-      .list(directoryOf(table).resolve("_delta_log"))
-      .iterator()
-      .asScala
-      .map(_.getFileName.toString)
-      .exists(name => name.startsWith(f"$version%020d.checkpoint"))
-
-  private def epochOf(key: LeaseKey): Long = database.run(Leases.find(_, key)).fold(0L)(_.epoch)
-
-  /**
-   * A source with a table of Silver whose amounts are whole numbers, with two batches in
-   * Bronze and in Silver: three people, one of them in both batches, and two rows that Silver
-   * set apart, for an amount that is no number, one of them of that person.
-   */
-  private def threePeople(silverTable: Option[String] = None, id: Option[String] = None): Source = {
-    val ours = id.fold(
-      orders(
-        columns = "amount: { silver: { type: int } }",
-        rejected = "0.9",
-        silverTable = silverTable
-      )
-    )(
-      orders(
-        _,
-        columns = "amount: { silver: { type: int } }",
-        rejected = "0.9",
-        silverTable = silverTable
-      )
-    )
-    toBronze(ours, "a1.csv", s"id,amount\n$Anna,10\n$Bob,20\n$Anna,no number\n")
-    ingested(toSilver(ours))
-    toBronze(ours, "a2.csv", s"id,amount\n$Anna,11\n$Carl,30\n$Carl,none\n", later)
-    ingested(toSilver(ours))
-    rowsIn(silver(ours)) shouldBe Seq(Anna -> "11", Bob -> "20", Carl -> "30")
-    setApartOf(ours) should have size 2
-    assertSilverLedger(ours)
-    assertLedger(ours)
-    ours
-  }
+final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with ErasureSuite {
 
   // ---------------------------------------------------------------------------------------------
   // What it deletes, and what its commits and its run say

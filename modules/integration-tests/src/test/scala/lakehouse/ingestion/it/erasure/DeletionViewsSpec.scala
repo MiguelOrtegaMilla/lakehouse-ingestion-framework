@@ -10,11 +10,9 @@ import scala.collection.mutable.ArrayBuffer
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{ErasurePoint, ExpiryPoint, FaultHooks, FaultPoint}
-import lakehouse.ingestion.engine.erasure.Erasures
 import lakehouse.ingestion.engine.expiry.Expirations
 import lakehouse.ingestion.it.control.ReadsTheViews
 import lakehouse.ingestion.it.support.Died
-import lakehouse.ingestion.it.vacuum.VacuumSuite
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -33,38 +31,8 @@ final class DeletionViewsSpec
     extends AnyFunSuite
     with Matchers
     with LoneElement
-    with VacuumSuite
+    with ErasureSuite
     with ReadsTheViews {
-
-  /** The rows that an erasure deletes are gone from a count of the ledger: each test asks it. */
-  override protected def asksTheLedgerItself: Boolean = true
-
-  private val Anna = "anna-7f3a9c"
-  private val Bob = "bob-51e0d2"
-
-  private val request = OperatorRequest.of("dpo", "the request 2026-118 of a customer").value
-
-  private def hooksAt(where: ErasurePoint)(action: RunStart => Unit): FaultHooks =
-    new FaultHooks {
-      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
-      override def erasing(point: ErasurePoint, run: RunStart): Unit =
-        if (point == where) action(run)
-    }
-
-  private def erase(of: Source, hooks: FaultHooks = FaultHooks.Off): Erasures.Outcome =
-    new Erasures(database, spark, lakeRoot, timing, retries, Keeps, hooks).erase(
-      of,
-      versionOf(of),
-      request,
-      Erasures.Keys.of(of, Seq(Seq(Anna))).value,
-      Nil,
-      None
-    )
-
-  private def erased(outcome: Erasures.Outcome): Erasures.Outcome.Done = outcome match {
-    case done: Erasures.Outcome.Done => done
-    case other => fail(s"nothing was erased: $other")
-  }
 
   /** A source with a row of each of two people, in Bronze and in Silver. */
   private def twoPeople(): Source = {
@@ -110,7 +78,8 @@ final class DeletionViewsSpec
     val done = erased(
       erase(
         ours,
-        hooksAt(ErasurePoint.BeforeItsDeletes) { _ =>
+        Seq(Anna),
+        erasingAt(ErasurePoint.BeforeItsDeletes) { _ =>
           seen += read(
             "SELECT run_id::text, layer, run_kind FROM observability.runs_in_flight " +
               "WHERE source_id = ?",
@@ -223,7 +192,9 @@ final class DeletionViewsSpec
     val ours = twoPeople()
     val ofSilver = ours.targets.silver.value.table.value
 
-    intercept[Died](erase(ours, hooksAt(ErasurePoint.AfterSilver)(_ => throw new Died)))
+    intercept[Died](
+      erase(ours, Seq(Anna), erasingAt(ErasurePoint.AfterSilver)(_ => throw new Died))
+    )
 
     val dead = holderOf(ours).value
     said(dead) shouldBe Seq(Seq(ofSilver, "erase", "RUNNING", "unknown", "-", "1", "-", "-", "-"))
@@ -232,7 +203,7 @@ final class DeletionViewsSpec
     (Seq(silver(ours), bronze(ours), silverQuarantine(ours)).map(leaseOf) ++
       Seq(LeaseKey.of(ours.id, Layer.Bronze), silverKey(ours))).foreach(runsOut)
 
-    val done = erased(erase(ours))
+    val done = erased(erase(ours, Seq(Anna)))
 
     said(dead) shouldBe
       Seq(Seq(ofSilver, "erase", "ABANDONED", "yes", "1", "1", done.run.toString, "-", "-"))
