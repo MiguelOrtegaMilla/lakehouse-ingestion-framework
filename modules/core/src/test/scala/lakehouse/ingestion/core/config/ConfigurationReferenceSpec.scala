@@ -141,7 +141,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  renames: { cust_mail: customer_email }
       |columns:
       |  customer_email: { pii: email, silver: { mask: hmac } }
-      |  order_day: { silver: { type: date, format: dd/MM/yyyy } }
+      |  order_day: { statistics: true, silver: { type: date, format: dd/MM/yyyy } }
       |quality: { max_rejected_ratio: 0.01 }
       |targets:
       |  bronze: { table: bronze/sales/orders }
@@ -219,6 +219,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       "columns.customer_email.silver.mask",
       "columns.order_day.silver.type",
       "columns.order_day.silver.format",
+      "columns.order_day.statistics",
       "targets.silver.partition_by",
       "targets.silver.columns",
       "freshness_sla",
