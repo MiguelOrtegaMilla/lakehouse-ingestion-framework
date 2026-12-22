@@ -159,7 +159,8 @@ final class VacuumCommandSpec
     nothing.lines.loneLine should fullyMatch regex
       s"The run \\S+ found nothing to delete in ${nameOf(of)}, at file:\\S+: it has no file " +
       "that it has not had for 7d, which is what it keeps one for; its commits are the " +
-      "versions 3 and 4\\."
+      "versions 3 and 4\\. Its log has a checkpoint of version 4 and the commits from " +
+      "version 0 on, and \\d+ temporary files of its commits were collected\\."
     operationsOf(table) shouldBe before ++ Seq("VACUUM START", "VACUUM END")
     dataFilesIn(table) should have size 3
     // A quarantine that is not there has nothing to vacuum, and no run of it is left running.
@@ -207,7 +208,8 @@ final class VacuumCommandSpec
     vacuumed.lines.loneLine should fullyMatch regex
       s"The run \\S+ vacuumed ${nameOf(of)}, at file:\\S+: 2 files \\(\\d+ bytes\\) deleted, " +
       "which the table had not had for 2s, which is what it keeps one for; its commits are " +
-      "the versions \\d+ and \\d+\\."
+      "the versions \\d+ and \\d+\\. Its log has a checkpoint of version \\d+ and the " +
+      "commits from version 0 on, and \\d+ temporary files of its commits were collected\\."
     dataFilesIn(table) should have size 1
     operationsOf(table).takeRight(2) shouldBe Seq("VACUUM START", "VACUUM END")
     vacuumsOf(of) shouldBe Seq(
