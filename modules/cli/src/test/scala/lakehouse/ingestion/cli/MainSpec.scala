@@ -1026,12 +1026,23 @@ final class MainSpec
       s"warning: a vacuum would delete nothing now: the run ${writer.run} of sales.orders " +
       "(backfill) writes the table, and has been in flight since 2026-12-01T08:00:00Z, which " +
       "is not after the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by " +
-      "more than vacuum.guard_margin. It holds the lease of sales.orders/bronze."
+      "more than vacuum.guard_margin. It holds the lease of sales.orders/bronze. If it has " +
+      "died, its lease runs out, and it is ended then by a run of its sequence (run --source " +
+      "sales.orders), which takes the lease over and ends it."
+    // One that may have died, with how it is ended: by a run of its sequence, or by giving
+    // its batch up; and one of a source that the configuration gives the table to no longer.
+    val dead = writer.copy(leaseRanOut = true, planned = Some(BatchSeq.of(7).value))
+    VacuumCommand.would(orders, found(3, keptFor = Some(dead)))(1) should endWith(
+      "Its lease, of sales.orders/bronze, ran out, and no run has taken it over: it may have " +
+        "died. It is ended by a run of its sequence (run --source sales.orders), which takes " +
+        "the lease over, ends it and finishes its batch 7, or by giving that batch up " +
+        "(abandon-batch --source sales.orders --batch 7 --reason <text>)."
+    )
     VacuumCommand
-      .would(orders, found(3, keptFor = Some(writer.copy(leaseRanOut = true))))(1) should
-      endWith(
-        "Its lease, of sales.orders/bronze, ran out, and no run has taken it over: a run of " +
-          "that sequence does, and so does an action of an operator on it."
+      .would(orders, found(3, keptFor = Some(dead.copy(byItsBatchAlone = true))))(1) should
+      include(
+        "(backfill) writes the table, which its batch 7 was planned for, though the " +
+          "configuration does not give the table to sales.orders now, and has been in flight"
       )
     VacuumCommand.would(orders, found(3, 1.minute, below = Some(5.minutes)))(1) shouldBe
       "warning: no vacuum deletes anything in this table as it is: it keeps a file for 1m " +

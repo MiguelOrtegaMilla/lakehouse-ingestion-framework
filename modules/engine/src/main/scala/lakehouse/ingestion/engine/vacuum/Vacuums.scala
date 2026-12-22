@@ -64,9 +64,11 @@ import org.slf4j.LoggerFactory
  *
  * '''It deletes nothing while a run that writes the table may have a file older than that'''
  * (`VacuumGuard`): a run in flight of a source that writes the table, in its layer, that
- * started before the horizon and the margin of the profile (`vacuum.guard_margin`). The vacuum
- * then ends as one that failed for a reason that passes, and says the run. Two things hold the
- * margin to what it is for:
+ * started before the horizon and the margin of the profile (`vacuum.guard_margin`). A source
+ * writes the table if the configuration gives it to it, or if it has a batch planned for it,
+ * whatever the configuration says now. The vacuum then ends as one that failed for a reason
+ * that passes, and says the run, and how that run is ended if it has died. Two things hold
+ * the margin to what it is for:
  *
  *  - ''A table that keeps its files for less than the margin is vacuumed by no run.'' A run
  *    that starts after the vacuum looked is safe from it only by the time that the table keeps
@@ -148,6 +150,7 @@ final class Vacuums(
     val name = named(source, layer, quarantine)
     val table = locator.locate(name)
     val writers = writersOf(source, quarantine, others)
+    val batchesFor = plannedFor(table, quarantine)
     leaseOf(table) match {
       // Before anything is opened: there is no lease to ask for, and no run to record.
       case Left(refused) =>
@@ -164,7 +167,7 @@ final class Vacuums(
           config.hash,
           vacuums = Some(VacuumedTable(name, lease))
         )
-        LogContext.ofRun(start, spark.sparkContext)(held(start, config, table, writers))
+        LogContext.ofRun(start, spark.sparkContext)(held(start, config, table, writers, batchesFor))
     }
   }
 
@@ -208,6 +211,7 @@ final class Vacuums(
             _,
             writersOf(source, quarantine, others),
             layer,
+            plannedFor(table, quarantine),
             kept.retention,
             settings.guardMargin
           )
@@ -258,6 +262,14 @@ final class Vacuums(
     if (quarantine) Seq(source.id) else (source.id +: others).distinct
 
   /**
+   * The table as the plan of a batch that writes it says it: a run with such a batch writes
+   * it, whatever the configuration says of its source now. None, for a quarantine, which no
+   * batch is planned for.
+   */
+  private def plannedFor(table: TableLocation, quarantine: Boolean): Option[String] =
+    Option.unless(quarantine)(table.uri)
+
+  /**
    * The lease that a vacuum of a table runs under, which is that of its compaction: by the key
    * that the commits of the table are coordinated under, which is one however its path is
    * spelled (ADR-0011).
@@ -284,7 +296,8 @@ final class Vacuums(
       start: RunStart,
       config: ConfigVersion,
       table: TableLocation,
-      writers: Seq[SourceId]
+      writers: Seq[SourceId],
+      batchesFor: Option[String]
   ): Outcome = {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
     opened(start, config, retried) match {
@@ -296,7 +309,7 @@ final class Vacuums(
           leased.onLost { loss =>
             jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
           }
-          val attempt = new Attempt(leased, retried, table, writers)
+          val attempt = new Attempt(leased, retried, table, writers, batchesFor)
           try
             jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
               val turn = WriterEpoch(start.leaseKey.value, leased.epoch.value)
@@ -406,12 +419,15 @@ final class Vacuums(
    * The attempts of one vacuum that holds the lease of its table.
    *
    * @param writers the sources that write the table
+   * @param batchesFor the table as the plan of a batch that writes it says it; none, for a
+   *   quarantine
    */
   final private class Attempt(
       leased: LeasedRun,
       retried: RunRetries,
       table: TableLocation,
-      writers: Seq[SourceId]
+      writers: Seq[SourceId],
+      batchesFor: Option[String]
   ) {
     private val start = leased.start
     private val name = nameOf(start)
@@ -474,7 +490,7 @@ final class Vacuums(
     private def guarded(turn: WriterEpoch, kept: DeltaTableTransactions.Kept): Outcome = {
       // Before the control plane is asked: its clock reads after this.
       val askedAt = System.nanoTime()
-      val looked = leased.guarded(writers, kept.retention, settings.guardMargin)
+      val looked = leased.guarded(writers, batchesFor, kept.retention, settings.guardMargin)
       went = Some(Vacuum(kept.retention.toMillis, Some(looked.horizon), start = None, end = None))
       looked.inFlight match {
         case Some(writer) => keptBack(writer, looked.horizon, kept.retention)
@@ -574,28 +590,23 @@ final class Vacuums(
      * the table keeps its files from. The first time that the run looks, it has not looked at
      * its table to vacuum it, and says the run that it deleted nothing for; one that had, at an
      * attempt before, may have deleted then, and says by what it went and no more, as any that
-     * fails having looked.
+     * fails having looked. Either says how the run in flight is ended, if it has died: a
+     * vacuum is kept back by it for as long as it is running, whether its lease ran out or not.
      */
     private def keptBack(
         writer: VacuumGuard.InFlight,
         horizon: Instant,
         retention: FiniteDuration
     ): Outcome = {
-      val itsLease =
-        if (writer.leaseRanOut)
-          s"Its lease, of ${writer.lease}, ran out, and no run has taken it over: it may have " +
-            s"died. A run of that sequence takes the lease over and ends it, and so does an " +
-            "action of an operator on it"
-        else s"It holds the lease of ${writer.lease}"
       val message =
         s"the run ${start.id} deleted nothing in $name, at ${table.uri}: the run ${writer.run} " +
-          s"of ${writer.source} (${writer.kind}) writes the table, and started at " +
+          s"of ${writer.source} (${writer.kind}) ${writer.writes}, and started at " +
           s"${writer.startedAt}, which is not after the moment from which the table keeps " +
           s"its files, $horizon (it keeps them for ${Durations.render(retention)}), by more " +
           s"than vacuum.guard_margin, ${Durations.render(settings.guardMargin)}. A file of " +
           "its write that no commit names yet may be older than the table keeps one for, " +
-          s"and a VACUUM would delete it. $itsLease. A vacuum that is asked for once that " +
-          "run has ended deletes what there is to delete"
+          s"and a VACUUM would delete it. ${writer.wayOn}. A vacuum that is asked for once " +
+          "that run has ended deletes what there is to delete"
       def end = RunEnd.Failed(
         FailureClass.Transient,
         message,
