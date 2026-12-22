@@ -236,9 +236,15 @@ jobs:
       # The erasure (P12.4). What Delta keeps of a row that is deleted, a minute and a half on
       # the machine that it was written on, goes to the third, whose step was the shortest of
       # the ten in the build of d7f04ae8, where the ninth took 1,155 seconds. The expiry of a
-      # quarantine (P12.4 d), three minutes there, goes to the tenth, whose step took 799
-      # seconds in the build of 680b1e01, the least of the ten, and its command, a minute and a
-      # half, to the sixth (901): the eighth, of every other suite, took 1,173.
+      # quarantine (P12.4 d) and its command go to the sixth, whose step took 928, 901 and 900
+      # seconds in three builds (969f18f5, 680b1e01, 4f6e3013), the last with the command: the
+      # expiry had gone to the tenth, the shortest of the build before, and took it to 1,302
+      # seconds of step on a runner where its other suites took a quarter more than they had.
+      # The rebuild of Silver that gives its table another partitioning makes four commits and
+      # not two since the tables say their statistics, and the matrix of the faults of Silver
+      # has six cells more for them, in the third, whose step took 1,097 seconds in that build:
+      # what Delta keeps of a row that is deleted, 82 seconds there and longer with each fact
+      # of the erasure, goes from the third to the ninth (863).
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -278,7 +284,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
-        lakehouse.ingestion.it.delta.DeltaErasureContractSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -311,6 +316,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideRunsSpec
         lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
+        lakehouse.ingestion.it.expiry.ExpirationSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
@@ -326,6 +332,7 @@ jobs:
         lakehouse.ingestion.it.silver.KilledSilverRunSpec
         lakehouse.ingestion.it.delta.DeltaMergeContractSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
+        lakehouse.ingestion.it.delta.DeltaErasureContractSpec
       PART_10: >-
         lakehouse.ingestion.it.compaction.CompactionUnderLeasesSpec
         lakehouse.ingestion.it.ingestion.FanInSpec
@@ -336,7 +343,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverWriterSpec
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
-        lakehouse.ingestion.it.expiry.ExpirationSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
