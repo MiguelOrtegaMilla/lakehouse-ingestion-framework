@@ -11,7 +11,7 @@ import org.apache.logging.log4j.core.{LogEvent, Logger => CoreLogger}
 import org.apache.logging.log4j.{Level, LogManager}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
-import org.slf4j.MDC
+import org.slf4j.{LoggerFactory, MDC}
 
 /**
  * What the line that ends the log of a run says of how it ended (`RunEnded`, discovery §15): for
@@ -22,6 +22,13 @@ final class RunEndedSpec extends AnyFunSuite with Matchers {
 
   import EventOutcome._
   import FailureClass._
+
+  // slf4j binds to its provider the first time that a logger is asked for, and until it has,
+  // the context of a thread is kept by a stand-in that no event of log4j reads: a suite that
+  // put the run there as another suite of the same JVM was making slf4j start found its lines
+  // with no run, some of the times that the suites ran together. The CLI asks for its logger
+  // before any run starts; so does this suite, before it puts anything there.
+  LoggerFactory.getILoggerFactory: Unit
 
   test("a run that ended well, or was skipped, says so with the status of its row") {
     RunEnded.of(None, Learned.Ended(RunStatus.Succeeded)) shouldBe
