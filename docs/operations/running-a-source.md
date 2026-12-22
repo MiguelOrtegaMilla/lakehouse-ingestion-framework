@@ -37,9 +37,9 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 14, 14 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 15, 15 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 7, 7 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A volume made before P11.5 has neither the schema `observability` nor the role `ingest_reader`**, which the bootstrap makes, and `migrate` refuses it (`the schema observability was not migrated`). Run `scripts/dev-secrets.sh` again, which makes the secret of the role, and either recreate the volume (`down -v`, then `up` and `migrate`), which deletes its data, or make both as the superuser, keeping the data:
@@ -159,8 +159,14 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
   SELECT source_id, layer, phase, paused_for, compaction_run, compaction_table, waits_for_run
     FROM observability.paused_sources ORDER BY paused_since;
   ```
+- **What a vacuum did** (from P12.3): `vacuums`, each one with its table, for how long the table kept a file and from which moment (`retention`, `horizon`, by the clock of the control plane), its two commits (`start_version`, `end_version`), what it was to delete (`files_to_delete`, `bytes_to_delete`) and what it deleted (`files_deleted`), and the run in flight that kept it from deleting (`kept_for_run`). `deleted` is `yes`, `no` or `unknown`. A vacuum that died or failed says no commit in its own row, and may have deleted: the next vacuum of its table looks for its commits in the log, and the view shows what it found, with who looked (`found_by_run`) and from which version (`found_from_version`). It is `unknown` until then, and stays so where the commit of its start is there and that of its end is not, or says that it failed: some of `files_to_delete` were deleted, and how many is not known. `runs` says of a vacuum its table, `vacuum_deleted` and `kept_for_run`, and `runs_in_flight` shows one that is running, with its table.
 
-`LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
+  ```sql
+  SELECT started_at, source_id, table_path, status, deleted, files_to_delete, files_deleted, kept_for_run
+    FROM observability.vacuums ORDER BY started_at DESC LIMIT 10;
+  ```
+
+`LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `VacuumViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
 
 ## Running a source
 
@@ -578,7 +584,7 @@ Its codes are those of `run`, with 2 for the lease of the backfill, which no reg
 
 ### Compacting a table: `compact`
 
-A table that is written often gathers small files: a batch writes one or more, and a run of a few rows writes a file of a few rows. `compact` puts the files of the table of a source together (from P11.8; [ADR-0031](../adr/0031-a-compaction-beside-ingestion.md), [ADR-0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md)), beside the runs that write it, which go on. It changes no row: Delta writes the same rows again in fewer files, in a commit that says the run of the compaction. What deletes the files that it took away is a `VACUUM`, which the engine does not run yet (P12). When to run it is whoever schedules the sources': after a number of batches, or at night.
+A table that is written often gathers small files: a batch writes one or more, and a run of a few rows writes a file of a few rows. `compact` puts the files of the table of a source together (from P11.8; [ADR-0031](../adr/0031-a-compaction-beside-ingestion.md), [ADR-0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md)), beside the runs that write it, which go on. It changes no row: Delta writes the same rows again in fewer files, in a commit that says the run of the compaction. What deletes the files that it took away is `vacuum` ([below](#deleting-what-a-table-has-no-longer-vacuum)). When to run it is whoever schedules the sources': after a number of batches, or at night.
 
 ```bash
 sbt "cli/run compact --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
@@ -623,9 +629,60 @@ The run 01a2… compacted the table bronze/sales/returns, at file:/…/lake/bron
 
 `CompactionSpec`, `CompactionUnderLeasesSpec`, `CompactionFoundSpec` and `CompactCommandSpec` test it; `CompactionFaultMatrixSpec` and `KilledCompactionSpec` kill it at each point.
 
+### Deleting what a table has no longer: `vacuum`
+
+A compaction writes the rows of a table again and leaves the files that it took away on disk, and so does each `MERGE` of Silver; a write that died leaves files that no commit names. `vacuum` deletes them (from P12.3; [ADR-0034](../adr/0034-the-vacuum-of-the-tables-of-the-engine.md)): the files that the table of a source has not had for the time that it keeps them, those as old that no commit of it names, and the directories that they leave empty. It changes no row, and pauses no source. When to run it is whoever schedules the sources': after the compactions of a table, once a day or once a week.
+
+```bash
+sbt "cli/run vacuum --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
+sbt "cli/run vacuum --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+sbt "cli/run vacuum --profile conf/app/local.yaml --sources conf/sources --source sales.returns --quarantine"
+sbt "cli/run vacuum --profile conf/app/local.yaml --sources conf/sources --source sales.returns --dry-run"
+```
+
+```text
+The run 01a2… vacuumed bronze/sales/returns, at file:/…/lake/bronze/sales/returns: 3 files (… bytes) deleted, which the table had not had for 7d, which is what it keeps one for; its commits are the versions 4 and 5.
+```
+
+- **One table for each invocation.** The table of the source in its layer, `--layer bronze` unless said, whole, whichever of its sources asks; with `--quarantine`, the quarantine of the source in that layer. It vacuums the table of a source that is disabled too. There is no option for every table: go through the sources. The staging of Silver is not vacuumed by it: the batch that fills it empties it.
+- **By the time that the table keeps its files for, and by no other** (`delta.deletedFileRetentionDuration`, seven days unless the table says otherwise). No option of the command and no setting of the profile gives another, and Delta would not hear one. Whoever owns the table sets it ([above](#a-source-into-silver-run---layer-silver), with what a longer one costs). A table with nothing that old ends well, with its two commits all the same: a `VACUUM` of Delta makes one before it deletes and one after, always.
+- **One vacuum or one compaction of a table at a time**, whichever of its sources asked: both run under the lease of the compaction of the table, and the second is skipped, in 2, and says which of the two holds it. The runs of the sources hold other leases: a vacuum keeps none of them out, and no command of an operator is skipped for it.
+
+  ```text
+  The run 01a2…7f of sales.returns was skipped: the run 01a2…3c, a compaction of the table, holds the lease of the compaction of bronze/sales/returns until 2026-12-22T10:43:04.536324Z, unless it is renewed. A vacuum and a compaction of a table run one at a time, and so do two vacuums of it, whichever of its sources asked for them. Nothing was deleted.
+  ```
+- **It deletes nothing while a write of the table may have a file older than the table keeps.** The file of a write that has not committed is named by no commit, and a `VACUUM` deletes it once it is that old: a run that takes longer than its table keeps a file for would commit a file that is gone. So a vacuum first asks the control plane for the runs in flight that write its table, in its layer: those of the sources that the configuration gives the table to, and any run with a batch planned for the table, whatever the configuration says of its source now. While one of them started before the moment from which the table keeps its files, and `vacuum.guard_margin` after it (five minutes, [reference](../configuration/reference.md#the-profile)), the vacuum deletes nothing, ends in 3 and names it. With seven days that is a run that has been in flight for a week.
+
+  ```text
+  error: the run 01a2…9d deleted nothing in bronze/sales/returns, at file:/…/lake/bronze/sales/returns: the run 01a2…4b of sales.returns (regular) writes the table, and started at 2026-12-22T09:12:44.103Z, which is not after the moment from which the table keeps its files, 2026-12-22T09:20:07.512Z (it keeps them for 1h), by more than vacuum.guard_margin, 5m. A file of its write that no commit names yet may be older than the table keeps one for, and a VACUUM would delete it. Its lease, of sales.returns/bronze, ran out, and no run has taken it over: it may have died. It is ended by a run of its sequence (run --source sales.returns), which takes the lease over, ends it and finishes its batch 12, or by giving that batch up (abandon-batch --source sales.returns --batch 12 --reason <text>). A vacuum that is asked for once that run has ended deletes what there is to delete
+  ```
+
+  - **A run that holds its lease** is at work: run the vacuum again once it has ended.
+  - **A run whose lease ran out counts too, for as long as it is running**: nothing took its lease, so if its process was only stopped it commits when it comes back. If it died, it keeps every vacuum of the table back until it is ended, and **the message says how**: run its source again, with the command that it gives (`run`, `run --layer silver`, or `backfill` with the id of its backfill), which takes the lease over and finishes its batch; or give its batch up, with the `abandon-batch` that it gives ([below](#when-a-source-is-stuck-abandon-batch)). For a source that the configuration no longer has, put it back first: its commands need it.
+  - **A table that keeps its files for less than `vacuum.guard_margin` is vacuumed by no run**, in 4: a run that starts after the vacuum looked is safe from it by that time alone. Lower the margin with the retention, and no lower than the clocks of the control plane, of the machine that vacuums and of the storage may differ by.
+  - A `VACUUM` that would start more than half the margin after the vacuum looked is not started, and the vacuum looks again within its budget. What that leaves is a process that is stopped inside Delta itself for longer than half the margin, on a table that keeps its files for little more than the margin ([open items](../architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions)).
+- **`--dry-run` says what a vacuum would delete now, and deletes nothing.** It is no run: it takes no lease, records nothing in the control plane and makes no commit, so it may be asked beside a compaction or a vacuum. Each path goes to the standard output, on a line of its own, and nowhere else: **a path of a partitioned table says the values of its partition columns, which are of its source**, and the log has how many there were and none of them. What it says of them goes to the error output: how many, and a warning where a run in flight would keep a vacuum from deleting them, or where the table keeps its files for less than the margin. Under sbt, run it with `-error` to have the paths alone in a file, as for `quarantine --records` ([above](#what-a-source-had-set-apart-quarantine)).
+- **A signal** (`SIGTERM`, `SIGINT`) before it starts ends it in 128 + n, with no run. One that comes after lets it go on to its end: a `VACUUM` stopped halfway has deleted some of its files and says less of it. A second ends the process.
+- **A vacuum that loses its lease** deletes nothing if it had not started its `VACUUM`: the commit that says what it is about to delete is refused, for its epoch. One that loses it between its two commits has its jobs stopped, and ends in 3.
+- **A vacuum that dies** says nothing of what it did, and whatever it deleted was to be deleted. The next vacuum of the table looks in its log for the commits of one that died, or failed, records what it finds, and deletes what is left (`vacuums`, [above](#lineage-and-observability-the-views)).
+- **What the storage does not let it delete** is said by two counts and nothing else: the vacuum ends in 3 and says how many files are still there. Look at whether the process that vacuums may delete in every directory of the table.
+- **Silver, which reads Bronze by versions, loses nothing to it.** A vacuum of Bronze deletes no file of the table as it is, and what a compaction took away only once Delta refuses to read that version anyway; a batch of Silver that meets a file that is gone is given up, and the next reads Bronze whole ([below](#a-file-of-bronze-that-is-gone)). A reader of your own that has been reading one version of a table for longer than the table keeps a file for fails on a file that is gone.
+
+| Code | Meaning |
+|---|---|
+| 0 | The table was vacuumed, had nothing to delete, or is not there yet. `--dry-run`: what it would delete was said |
+| 2 | A compaction or another vacuum of the table holds its lease: nothing was done |
+| 3 | A database did not answer, the lease was lost, a run in flight that writes the table kept it from deleting, or the storage did not let it delete all. Run it again later, or as its message says |
+| 4 | Something that running again does not mend: a table that keeps its files for less than `vacuum.guard_margin`; `--layer silver` for a source with no table of Silver |
+| 64 | The command line is not one |
+| 70 | A mistake of the application, which nothing classified. Alert |
+| 128 + n | The signal n came before it started: nothing was deleted |
+
+`VacuumSpec`, `VacuumGuardSpec`, `VacuumCommandSpec` and `VacuumViewsSpec` test it, `VacuumBesideRunsSpec` and `VacuumBesideAProcessSpec` beside the runs of its table, and `VacuumFaultMatrixSpec`, `KilledVacuumSpec` and `VacuumControlPlaneFaultSpec` kill it at each point and cut it off from its control plane; `DeltaVacuumContractSpec` pins what Delta does.
+
 ### A file of Bronze that is gone
 
-A batch of Silver reads, of Bronze, the files that the commits of its range added. A compaction of Bronze takes them away, written again, and they stay on disk until a `VACUUM` deletes them, which a `VACUUM` by the retention of the table does only once that retention is past, and Delta refuses then to read the range at all. **A `VACUUM` with less retention than the table's** deletes them sooner: no session of the engine runs one, and Delta refuses one unless its session turns the check off (`spark.databricks.delta.retentionDurationCheck.enabled`, which a profile may not set). Do not run one on a table of the lake.
+A batch of Silver reads, of Bronze, the files that the commits of its range added. A compaction of Bronze takes them away, written again, and they stay on disk until a `VACUUM` deletes them, which a `VACUUM` by the retention of the table does only once that retention is past, and Delta refuses then to read the range at all: `vacuum` is such a one ([above](#deleting-what-a-table-has-no-longer-vacuum)). **A `VACUUM` with less retention than the table's** deletes them sooner: no session of the engine runs one, and Delta refuses one unless its session turns the check off (`spark.databricks.delta.retentionDurationCheck.enabled`, which a profile may not set). Do not run one on a table of the lake.
 
 - **A file that the table no longer has**, taken away by a commit after the one that added it: its rows are in the table still, in the files that were written in its place. The next batch of Silver reads Bronze whole, and its plan says why, `files_gone`, with a warning that names the file and the version that took it away. A batch planned before is given up, with the file in what it says, and the next is the rebuild ([views](#lineage-and-observability-the-views), `rebuild_why`).
 - **A file that the table has, as it is, and that is not on disk**: the table has lost it, and a rebuild would read the same table. The batch fails for good, in 4, and stays planned, at every run, with what to do in its message. Delta OSS has no `FSCK REPAIR TABLE`, and no statement of it takes a file out of a table:
