@@ -1,12 +1,14 @@
 package lakehouse.ingestion.it.erasure
 
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 
 import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{ErasurePoint, FaultPoint, RunEnded}
+import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.engine.erasure.Erasures
@@ -640,6 +642,34 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
   // ---------------------------------------------------------------------------------------------
   // What is left by one that ended halfway
   // ---------------------------------------------------------------------------------------------
+
+  test(
+    "an erasure that fails, for a reason that passes, once it has taken the lease of another " +
+      "sequence and before it has announced its epoch, announces it when it is tried again, " +
+      "and deletes"
+  ) {
+    val ours = threePeople()
+    val reached = new AtomicInteger
+    // The lease of Silver is its own by then, and the coordination store has the epoch of
+    // the run that held it before in force: a commit held to the new one is refused there
+    // until it is announced.
+    val hooks = erasingAt(ErasurePoint.WithAWritersLease) { _ =>
+      if (reached.getAndIncrement() == 0)
+        throw RunFailedException.transient("the coordination store gave no answer")
+    }
+
+    val done = erased(erase(ours, Seq(Anna), hooks))
+
+    // It took the lease once, and got to announce it twice: the second time as one that it
+    // held already.
+    reached.get shouldBe 2
+    done.erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+    val record = runOf(done.run)
+    (record.status, record.counts.retries) shouldBe ((RunStatus.Succeeded, Some(1)))
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Bob, Carl)
+    leasesOf(ours).map(key => database.run(Leases.find(_, key)).flatMap(_.holder)) shouldBe
+      Seq.fill(5)(None)
+  }
 
   test(
     "what an erasure that died had deleted is said by the next one, which deletes the rest"
