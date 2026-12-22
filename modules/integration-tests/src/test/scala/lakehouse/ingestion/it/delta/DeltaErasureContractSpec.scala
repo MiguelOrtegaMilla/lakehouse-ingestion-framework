@@ -689,6 +689,50 @@ final class DeltaErasureContractSpec
     personsOf(vectors) shouldBe Seq(1, 3, 4).map(person)
   }
 
+  test("a MERGE that deletes says in its commit how many rows, and what its session says") {
+    val path = made("merge-says")
+    val own = spark.newSession()
+    own.conf.set("spark.databricks.delta.commitInfo.userMetadata", """{"run":"a run"}""")
+    // What it is given is rows that are fixed: Delta is told to make no copy of them.
+    own.conf.set("spark.databricks.delta.merge.materializeSource", "none")
+
+    deleted(own, path, 2, 4)
+
+    val merge = commits(path).last
+    (merge.version, merge.operation, merge.userMetadata) shouldBe
+      ((2L, Some("MERGE"), Some("""{"run":"a run"}""")))
+    (merge.metric("numTargetRowsDeleted"), merge.metric("numSourceRows")) shouldBe
+      ((Some("2"), Some("2")))
+    personsOf(path) shouldBe Seq(1, 3).map(person)
+
+    // One that no row is for commits nothing, as a DELETE that no row is for.
+    deleted(own, path, 9)
+    snapshot(path).version shouldBe 2L
+  }
+
+  test("a REORG that purges writes again what a MERGE wrote in a table with change data") {
+    // With no deletion vector in the table, a purge is not nothing where the table keeps
+    // change data: so it is asked only of a table that has a vector.
+    val plain = made("purge-after-merge")
+    deleted(spark, plain, 2, 4)
+    spark.sql(s"REORG TABLE delta.`$plain` APPLY (PURGE)"): Unit
+    info(s"with no change data: ${commits(plain).map(_.operation.value).mkString(", ")}")
+    commits(plain).last.operation shouldBe Some("MERGE")
+
+    val path = made("purge-after-merge-with-changes", ChangeData -> "true")
+    deleted(spark, path, 2, 4)
+    spark.sql(s"REORG TABLE delta.`$path` APPLY (PURGE)"): Unit
+    val last = commits(path).last
+    info(
+      s"with change data: ${commits(path).map(_.operation.value).mkString(", ")}; " +
+        s"${last.removed.size} files taken away and ${last.added.size} added"
+    )
+    last.operation shouldBe Some("REORG")
+    (last.added.map(_.dataChange) ++ last.removed.map(_.dataChange)).distinct shouldBe Seq(false)
+    snapshot(path).allFiles.collect().flatMap(file => Option(file.deletionVector)) shouldBe empty
+    personsOf(path) shouldBe Seq(1, 3).map(person)
+  }
+
   test("an append under a DELETE or a MERGE that deletes fails it, whatever it deletes by") {
     // Each with the row that it deletes.
     val deletes: Seq[(String, Int, String => Unit)] = Seq(

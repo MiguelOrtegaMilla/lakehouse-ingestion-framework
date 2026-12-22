@@ -5,7 +5,7 @@ import java.io.FileNotFoundException
 import scala.annotation.tailrec
 
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
-import lakehouse.ingestion.engine.delta.TableShape
+import lakehouse.ingestion.engine.delta.{CommitMetadata, TableShape}
 import lakehouse.ingestion.engine.silver.SilverPlan.Unreadable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkThrowable
@@ -17,6 +17,7 @@ import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
   AddFile,
+  CommitInfo,
   FileAction,
   Metadata,
   RemoveFile
@@ -125,6 +126,30 @@ final class BronzeRanges(spark: SparkSession) {
       catch {
         case _: FileNotFoundException => Read.not(Unreadable.LogCleaned)
       }
+    }
+
+  /**
+   * How many rows of `source` the commits of a table after `from`, up to `to`, added to it, as
+   * each says of itself (`rowsOf`); or why that is not known: a commit that changes rows and is
+   * of no run of the engine, a file that does not say its records, or a log that no longer
+   * keeps one of those commits. It reads no file of rows, and asks nothing of whether the
+   * versions can be read as change data: it is what tells whether the sequence of Silver of a
+   * source, at a cursor, has every row that Bronze has of it (ADR-0035).
+   */
+  def rowsAfter(
+      table: TableLocation,
+      source: SourceId,
+      from: Long,
+      to: Long
+  ): Either[String, Long] =
+    if (to <= from) Right(0L)
+    else {
+      val gone = s"the log of the table no longer keeps every commit after version $from"
+      try
+        walked(DeltaLog.forTable(spark, new Path(table.uri)), from + 1, to, Some(source))
+          .toRight(gone)
+          .flatMap(_.rows)
+      catch { case _: FileNotFoundException => Left(gone) }
     }
 
   /**
@@ -429,6 +454,9 @@ object BronzeRanges {
    *  - A commit of a batch of the engine (`BronzeVersions.saidBy`) appends the rows of its
    *    batch, each with its source: those of the files that it adds, for a batch of `source`,
    *    and none for one of another source of the table.
+   *  - A commit of a run of the engine that deletes rows (`CommitMetadata.deletion`), an
+   *    erasure, has none either: its change data is of the rows that it took away, and the
+   *    rows that it wrote again with the files that had them are no change.
    *  - Any other commit that changes rows is not counted, nor is a file that does not say how
    *    many records it has: what an operator deleted or updated, and what a writer that keeps
    *    no statistics wrote.
@@ -440,7 +468,12 @@ object BronzeRanges {
       case _: AddCDCFile => true
       case _ => false
     }
+    val deletes = actions
+      .collectFirst { case info: CommitInfo => info.userMetadata }
+      .flatten
+      .exists(CommitMetadata.ofADeletion)
     if (added.isEmpty && !takesAway) Right(0L)
+    else if (deletes) Right(0L)
     else
       BronzeVersions.saidBy(actions) match {
         case None => Left("changes rows, and is the commit of no batch of the engine")

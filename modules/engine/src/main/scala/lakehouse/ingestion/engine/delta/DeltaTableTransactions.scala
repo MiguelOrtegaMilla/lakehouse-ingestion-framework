@@ -19,8 +19,9 @@ import lakehouse.ingestion.core.control.{
 import lakehouse.ingestion.engine.failure.RunFailedException
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, FileAction, SetTransaction}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 
@@ -310,6 +311,28 @@ final class DeltaTableTransactions(
         log.deltaRetentionMillis(snapshot.metadata).millis,
         DeletionVectorUtils.deletionVectorsWritable(snapshot)
       )
+    }
+
+  /**
+   * Whether a table cleans its log of what is older than it keeps it for, when it writes a
+   * checkpoint: every table does, unless somebody told it not to
+   * (`delta.enableExpiredLogCleanup`). True, if there is no table there.
+   */
+  def cleansItsLog(table: TableLocation): Boolean =
+    current(table).forall { case (_, snapshot) =>
+      DeltaConfigs.ENABLE_EXPIRED_LOG_CLEANUP.fromMetaData(snapshot.metadata)
+    }
+
+  /**
+   * Whether a file of a table has a deletion vector, as the table is now: a row that the table
+   * has no longer and that is in its file still, which no vacuum takes until the file is
+   * written again. False, if there is no table there.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def hidesRows(table: TableLocation): Boolean =
+    current(table).exists { case (_, snapshot) =>
+      !snapshot.allFiles.filter(col("deletionVector").isNotNull).limit(1).isEmpty
     }
 
   /**

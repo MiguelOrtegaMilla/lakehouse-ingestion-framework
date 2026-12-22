@@ -11,7 +11,15 @@ import io.circe.Json
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.SchemaPolicy.OnTypeChange
 import lakehouse.ingestion.core.config.{EngineColumns, RelativePath, SchemaPolicy, Source}
-import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
+  FailureClass,
+  Layer,
+  RunId,
+  RunKind,
+  TxnAppId
+}
 import lakehouse.ingestion.core.files.LandedFile
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{
@@ -21,7 +29,7 @@ import lakehouse.ingestion.engine.connector.{
   ReadResult,
   SourceChangedException
 }
-import lakehouse.ingestion.engine.delta.{BatchWrite, Lake, TableShape}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake, TableShape}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{
   BronzeAsSource,
@@ -738,6 +746,49 @@ final class BronzeRangesSpec
     logged.map(_.message).filter(_.contains("are not counted before it reads them")) should
       have size 1
     logged.map(_.message).mkString should include(s"the version $last changes rows")
+  }
+
+  test("a commit of a run of the engine that deletes rows adds none to a range, and is counted") {
+    val source = orders()
+    val first = toBronze(source, 1, rows("1" -> "10", "2" -> "20"))
+    toBronze(source, 2, rows("3" -> "30"))
+    val batches = head(source)
+    // An erasure deletes a row, in a commit that says its run and what it is.
+    val erasing = spark.newSession()
+    erasing.conf.set(
+      "spark.databricks.delta.commitInfo.userMetadata",
+      CommitMetadata.deletion(
+        RunId.generate(),
+        source.id,
+        TxnAppId.of(source.id, Layer.Bronze),
+        RunKind.Erase
+      )
+    )
+    DeltaTable.forPath(erasing, bronze(source).uri).delete("id = '1'")
+    val last = head(source)
+    last shouldBe batches + 1
+    val shape = delta.shapeOf(bronze(source)).value
+
+    // The range is read as change data, and has the row of the batch: what the commit of the
+    // erasure took away is no row that the table was given.
+    ranges.read(bronze(source), source.id, first, last, shape) shouldBe
+      BronzeRanges.Read(None, Right(1L))
+    ranges
+      .changesOf(bronze(source), first, last)
+      .where(ofItsSource(source))
+      .where("_change_type = 'insert'")
+      .count() shouldBe 1L
+
+    // The rows after a version, as its commits say them, with no file read: what tells
+    // whether a sequence of Silver at a cursor has every row that Bronze has of its source.
+    ranges.rowsAfter(bronze(source), source.id, first, last) shouldBe Right(1L)
+    ranges.rowsAfter(bronze(source), source.id, batches, last) shouldBe Right(0L)
+    ranges.rowsAfter(bronze(source), source.id, last, last) shouldBe Right(0L)
+    ranges.rowsAfter(bronze(source), orders().id, first, last) shouldBe Right(0L)
+    // And not known, after a commit that changes rows and is of no run of the engine.
+    DeltaTable.forPath(spark, bronze(source).uri).delete("id = '2'")
+    ranges.rowsAfter(bronze(source), source.id, last, head(source)).left.value shouldBe
+      s"the version ${head(source)} changes rows, and is the commit of no batch of the engine"
   }
 
   test("a batch whose files do not say how many records they have is not counted") {

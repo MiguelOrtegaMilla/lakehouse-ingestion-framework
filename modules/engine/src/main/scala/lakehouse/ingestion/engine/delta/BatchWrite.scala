@@ -1231,10 +1231,10 @@ object BatchWrite {
      * reads it: `auto`, unless it is set, copies all but what reads tables of Delta alone, by
      * steps that are deterministic and with no function of a user (`DeltaMergeContractSpec`).
      */
-    private[delta] val Copies = "spark.databricks.delta.merge.materializeSource"
+    private[engine] val Copies = "spark.databricks.delta.merge.materializeSource"
 
     /** What it says for rows that are fixed: no copy. */
-    private[delta] val NoCopy = "none"
+    private[engine] val NoCopy = "none"
 
     /**
      * What a row given is compared with the row of its key by: every column of the rows given,

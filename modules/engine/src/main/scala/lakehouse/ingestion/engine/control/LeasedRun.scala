@@ -30,6 +30,9 @@ import org.slf4j.LoggerFactory
  *   (ADR-0022 §6): `commit`, `abandon`, `reset`, and `finish` of a run that succeeds
  * @param renewedWith what the heartbeat renews with the lease, in one transaction, once the run
  *   says so (`writers`)
+ * @param tables the leases of the compaction of the tables that the run was started with,
+ *   besides its own, each under its epoch: those of an erasure (ADR-0035), taken with its own
+ *   or not at all, renewed with it and given up with it. None, for every other run
  */
 final class LeasedRun private (
     database: ControlDatabase,
@@ -39,7 +42,8 @@ final class LeasedRun private (
     heartbeat: LeaseHeartbeat,
     settling: Settling,
     timing: LeaseTiming,
-    renewedWith: AtomicReference[Option[WriterLeases]]
+    renewedWith: AtomicReference[Option[WriterLeases]],
+    val tables: Seq[LeasedRun.Table]
 ) extends AutoCloseable
     with FileRegistry {
 
@@ -352,6 +356,32 @@ final class LeasedRun private (
   @throws[LeaseLostException]
   def foundOfADeletion(of: RunId, lease: LeaseKey, deleted: Deleted, lookedFrom: Long): Boolean =
     holding(Deletions.found(_, of, start.id, lease, deleted, lookedFrom))
+
+  /**
+   * What an erasure asks of the sequences of its source before it deletes anything (ADR-0035),
+   * with the lease of each in its hands: the batches that are planned and not committed, of
+   * whatever sequence, and where the sequence of Silver is, as its state says it.
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def sequencesOf(source: SourceId): LeasedRun.Sequences = holding { connection =>
+    LeasedRun.Sequences(
+      Batches.plannedOf(connection, source),
+      SourceStates.find(connection, source, Layer.Silver).flatMap(_.watermark)
+    )
+  }
+
+  /**
+   * The backfills of `sources` that are not complete: those whose sequences may write still.
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def openBackfills(sources: Seq[SourceId]): Seq[BackfillRecord] =
+    holding(connection => sources.flatMap(Backfills.open(connection, _)))
 
   /**
    * What keeps this vacuum from deleting, as the control plane has it now (`VacuumGuard`): the
@@ -731,7 +761,12 @@ final class LeasedRun private (
       // The lease first, as in every transaction that touches both it and the run. A run that
       // takes the lease over locks the lease and then ends this run; this one, ending itself
       // first and giving the lease up after, would wait for it while it waits for this.
-      val held = Leases.holds(connection, start.leaseKey, start.id, epoch)
+      // Those of its tables before it, as the transaction that took them and its renewal lock
+      // them: every one is asked, so that every one is locked before the run is ended.
+      val ofItsTables =
+        tables.map(table => Leases.holds(connection, table.key, start.id, table.epoch))
+      val held =
+        Leases.holds(connection, start.leaseKey, start.id, epoch) && ofItsTables.forall(identity)
       // A compaction holds the lease of its table, and not that of the sequence that it is seen
       // beside (ADR-0031 §1): a batch that a run of its source has planned there is that run's
       // to commit, and is in the way of no compaction. Nor of a vacuum, which holds that lease
@@ -753,7 +788,9 @@ final class LeasedRun private (
         Deletions.said(connection, start.id, lease, did): Unit
       }
       val done = Runs.end(connection, start.id, end)
-      if (held) Leases.release(connection, start.leaseKey, start.id, epoch): Unit
+      // Each on condition that it is the run's still: one that another run took is that run's.
+      tables.foreach(table => Leases.release(connection, table.key, start.id, table.epoch): Unit)
+      Leases.release(connection, start.leaseKey, start.id, epoch): Unit
       done
     }
 
@@ -818,6 +855,11 @@ object LeasedRun {
    *   the compaction of its table, and no other (ADR-0034)
    * @param expires the quarantine that `holder` deletes the old records of, where it is an
    *   expiry: it holds the lease of the compaction of that quarantine, and no other (ADR-0035)
+   * @param erases whether `holder` is an erasure, which holds the leases of the sequences that
+   *   write the tables that it deletes from, or waits for them, and those of the compaction of
+   *   each (ADR-0035)
+   * @param lease the lease that `holder` holds, where it is not that of the run itself but
+   *   that of the compaction of one of the tables that the run was started with
    */
   final case class Skipped(
       start: RunStart,
@@ -827,7 +869,9 @@ object LeasedRun {
       awaited: Boolean = false,
       compacts: Option[RelativePath] = None,
       vacuums: Option[RelativePath] = None,
-      expires: Option[RelativePath] = None
+      expires: Option[RelativePath] = None,
+      erases: Boolean = false,
+      lease: Option[LeaseKey] = None
   ) {
 
     /**
@@ -837,8 +881,34 @@ object LeasedRun {
     def holderOfTheTable: TableHolder =
       if (vacuums.nonEmpty) TableHolder.Vacuum
       else if (expires.nonEmpty) TableHolder.Expiry
+      else if (erases) TableHolder.Erasure
       else TableHolder.Compaction
+
+    /** The lease that the run was skipped for. */
+    def busy: LeaseKey = lease.getOrElse(start.leaseKey)
   }
+
+  /**
+   * The sequences of a source, for an erasure of it.
+   *
+   * @param planned the batches of them that are planned and not committed
+   * @param silver the state of the sequence of Silver; none, before its first batch and after
+   *   a reset
+   */
+  final case class Sequences(planned: Vector[BatchId], silver: Option[Json])
+
+  /**
+   * The lease of the compaction of a table that a run was started with, besides its own.
+   *
+   * @param tookOver the run that held it and let it expire, if one did: it ended halfway, and
+   *   is marked `ABANDONED`
+   */
+  final case class Table(key: LeaseKey, epoch: Epoch, tookOver: Option[RunId] = None) {
+    require(key.ofACompaction, s"$key is the lease of a sequence, and of no table")
+  }
+
+  /** What the transaction that starts a run took: its lease, and those of its tables. */
+  final private case class Taken(own: Leases.Acquisition.Acquired, tables: Seq[Table])
 
   /** A run that holds the lease of the compaction of a table, by what it does there. */
   sealed abstract class TableHolder(val named: String)
@@ -849,6 +919,9 @@ object LeasedRun {
 
     /** Of the records that a quarantine has kept long enough (ADR-0035). */
     case object Expiry extends TableHolder("an expiry")
+
+    /** Of the rows of the keys that it was given, in the tables of its source (ADR-0035). */
+    case object Erasure extends TableHolder("an erasure")
   }
 
   /**
@@ -859,8 +932,9 @@ object LeasedRun {
       connection: Connection,
       start: RunStart,
       written: RunRecord,
-      timing: LeaseTiming
-  ): Either[Skipped, Leases.Acquisition.Acquired] = {
+      timing: LeaseTiming,
+      tables: Seq[LeaseKey]
+  ): Either[Skipped, Taken] = {
     def lease = Leases
       .find(connection, start.leaseKey)
       .getOrElse(throw new IllegalStateException(s"the lease ${start.leaseKey} has no row"))
@@ -868,6 +942,16 @@ object LeasedRun {
       case RunStatus.Running =>
         val epoch = written.epoch.getOrElse {
           throw new IllegalStateException(s"the run ${start.id} is running under no epoch")
+        }
+        // Those of its tables first, as they were taken, under the epoch that each has for
+        // the run: one that is another run's by now is a lease that the run has lost.
+        val ofItsTables = tables.map { key =>
+          val under = Leases
+            .find(connection, key)
+            .filter(_.holder.exists(_.run == start.id))
+            .flatMap(found => Epoch.of(found.epoch).toOption)
+            .filter(Leases.renew(connection, key, start.id, _, timing.ttl))
+          Table(key, under.getOrElse(throw new LeaseLostException(key.value, LeaseLoss.TakenOver)))
         }
         // Locked, and renewed: the lease is good for its time to live from this asking, which
         // is what the run that is given it counts from.
@@ -880,7 +964,7 @@ object LeasedRun {
               "it, and the answer was lost"
           )
           val expiresAt = lease.holder.fold(Instant.EPOCH)(_.expiresAt)
-          Right(Leases.Acquisition.Acquired(epoch, expiresAt, tookOver = None))
+          Right(Taken(Leases.Acquisition.Acquired(epoch, expiresAt, tookOver = None), ofItsTables))
         } else throw new LeaseLostException(start.leaseKey.value, LeaseLoss.TakenOver)
       case RunStatus.SkippedLocked =>
         val busyFor = written.skippedFor.getOrElse {
@@ -890,11 +974,18 @@ object LeasedRun {
           .find(connection, busyFor)
           .map(_.start)
           .getOrElse(throw new IllegalStateException(s"the run $busyFor has no row"))
+        // The lease that it was skipped for: the first of those that it asked for that the
+        // other run holds by now, or waits for. None, where that run is gone from them all, and
+        // its own then has no row if no run ever took it: a run that is skipped for the lease
+        // of a table takes none.
+        val asked = (tables.sortBy(_.value) :+ start.leaseKey).flatMap(Leases.find(connection, _))
+        val now = asked.find { one =>
+          one.holder.exists(_.run == busyFor) || one.awaited.exists(_.run == busyFor)
+        }
         // Until when, as the lease says it now; where that run is gone from it, the moment at
         // which this one was skipped.
-        val now = lease
-        val held = now.holder.filter(_.run == busyFor).map(_.expiresAt)
-        val waited = now.awaited.filter(_.run == busyFor).map(_.until)
+        val held = now.flatMap(_.holder).filter(_.run == busyFor).map(_.expiresAt)
+        val waited = now.flatMap(_.awaited).filter(_.run == busyFor).map(_.until)
         val awaited = held.isEmpty && waited.nonEmpty
         Left(
           Skipped(
@@ -905,7 +996,9 @@ object LeasedRun {
             awaited,
             compacts = other.compacts.map(_.name),
             vacuums = other.vacuums.map(_.name),
-            expires = other.expires.map(_.name)
+            expires = other.expires.map(_.name),
+            erases = other.kind == RunKind.Erase,
+            lease = now.map(_.key).filter(_ != start.leaseKey)
           )
         )
       // Ended by the run that took its lease over, between the two askings.
@@ -937,6 +1030,12 @@ object LeasedRun {
    * @param config the configuration that `start` names by its hash
    * @param settling how the run settles a transaction that ends it and gives no answer: its
    *   retries, within their budget
+   * @param tables the leases of the compaction of the tables that the run is started with,
+   *   besides its own: those of the tables that an erasure deletes from (ADR-0035). They are
+   *   taken with its own, all or none: where one of them is another run's, or waited for, the
+   *   run takes none, its own neither, and is skipped for that run. They are asked for before
+   *   its own, in the order of their keys, and locked so by every transaction of the run that
+   *   has them and its own, so that no two runs that ask for one table wait for each other
    * @throws LeaseLostException for a run that was opened, with its answer lost, and whose lease
    *   another run took over before it was asked for again
    */
@@ -946,8 +1045,16 @@ object LeasedRun {
       start: RunStart,
       config: ConfigVersion,
       timing: LeaseTiming,
-      settling: Settling
+      settling: Settling,
+      tables: Seq[LeaseKey] = Nil
   ): Either[Skipped, LeasedRun] = {
+    require(
+      tables.forall(_.ofACompaction) && tables.distinct == tables &&
+        !tables.contains(start.leaseKey),
+      s"a run is started with the leases of the compaction of other tables than its own, each " +
+        s"once: ${tables.mkString(", ")}"
+    )
+    val inOrder = tables.sortBy(_.value)
     require(
       start.configHash == config.hash,
       "the run names another configuration than the one given"
@@ -966,57 +1073,104 @@ object LeasedRun {
       // A run that has a row was opened already, by this very transaction, made before with
       // its answer lost: whoever asks again is told what that one did, and nothing is written.
       Runs.find(connection, start.id) match {
-        case Some(written) => heard(connection, start, written, timing)
+        case Some(written) => heard(connection, start, written, timing, inOrder)
         case None =>
-          Leases.acquire(connection, start.leaseKey, start.id, start.instance, timing.ttl) match {
-            case acquired: Leases.Acquisition.Acquired =>
-              // It held the lease and let it expire: it ended halfway, and said nothing.
-              acquired.tookOver.foreach(Runs.abandon(connection, _))
-              Runs.open(connection, start, acquired.epoch)
-              Right(acquired)
-            case Leases.Acquisition.Busy(holder, compacts, vacuums, expires) =>
-              Runs.skip(connection, start, holder.run)
-              Left(
-                Skipped(
-                  start,
-                  holder.run,
-                  holder.instance,
-                  holder.expiresAt,
-                  compacts = compacts,
-                  vacuums = vacuums,
-                  expires = expires
-                )
-              )
-            case Leases.Acquisition.Awaited(by, instance, compacts) =>
-              Runs.skip(connection, start, by.run)
-              Left(Skipped(start, by.run, instance, by.until, awaited = true, compacts))
+          // What is taken before a lease that is busy is not taken: the leases, and the end of
+          // the runs that had let them expire. The migrations are kept out from before it, so
+          // that the run that is skipped is written with them kept out still.
+          MigrationLock.enter(connection)
+          val before = connection.setSavepoint()
+          def busy(skipped: Skipped): Left[Skipped, Taken] = {
+            connection.rollback(before)
+            Runs.skip(connection, start, skipped.holder)
+            Left(skipped)
           }
+          def of(key: LeaseKey): Option[LeaseKey] = Some(key).filter(_ != start.leaseKey)
+          @scala.annotation.tailrec
+          def take(left: List[LeaseKey], held: Vector[Table]): Either[Skipped, Taken] = {
+            val key = left.headOption.getOrElse(start.leaseKey)
+            Leases.acquire(connection, key, start.id, start.instance, timing.ttl) match {
+              case acquired: Leases.Acquisition.Acquired =>
+                // It held the lease and let it expire: it ended halfway, and said nothing.
+                acquired.tookOver.foreach(Runs.abandon(connection, _))
+                left match {
+                  case _ :: rest =>
+                    take(rest, held :+ Table(key, acquired.epoch, acquired.tookOver))
+                  case Nil =>
+                    Runs.open(connection, start, acquired.epoch)
+                    Right(Taken(acquired, held))
+                }
+              case Leases.Acquisition.Busy(holder, compacts, vacuums, expires, erases) =>
+                busy(
+                  Skipped(
+                    start,
+                    holder.run,
+                    holder.instance,
+                    holder.expiresAt,
+                    compacts = compacts,
+                    vacuums = vacuums,
+                    expires = expires,
+                    erases = erases,
+                    lease = of(key)
+                  )
+                )
+              case Leases.Acquisition.Awaited(by, instance, compacts, erases) =>
+                busy(
+                  Skipped(
+                    start,
+                    by.run,
+                    instance,
+                    by.until,
+                    awaited = true,
+                    compacts,
+                    erases = erases,
+                    lease = of(key)
+                  )
+                )
+            }
+          }
+          take(inOrder.toList, Vector.empty)
       }
     }
 
     taken.left.foreach { skipped =>
-      // A run that waits for a lease is a compaction, whether or not its table is known.
+      // A run that waits for a lease is a compaction, whether or not its table is known, or an
+      // erasure.
       val compaction = skipped.compacts
         .map(table => s"a compaction of $table, ")
         .orElse(skipped.vacuums.map(table => s"a vacuum of $table, "))
         .orElse(skipped.expires.map(table => s"an expiry of $table, "))
+        .orElse(Option.when(skipped.erases)("an erasure, "))
         .getOrElse(if (skipped.awaited) "a compaction, " else "")
       logger.info(
-        s"the lease of ${start.leaseKey} is ${if (skipped.awaited) "waited for" else "held"} " +
+        s"the lease of ${skipped.busy} is ${if (skipped.awaited) "waited for" else "held"} " +
           s"by ${compaction}the run ${skipped.holder} (${skipped.instance})" +
           s"${if (compaction.isEmpty) "" else ","} until ${skipped.until}, unless it is " +
           s"renewed: the run ${start.id} is skipped"
       )
     }
-    taken.map { acquired =>
+    taken.map { case Taken(acquired, ofItsTables) =>
+      def expired(previous: Option[RunId]): String = previous.fold("")(previous =>
+        s"; it expired for the run $previous, which ended halfway and is marked ABANDONED"
+      )
       logger.info(
         s"the run ${start.id} holds the lease of ${start.leaseKey} under epoch ${acquired.epoch}" +
-          acquired.tookOver.fold("")(previous =>
-            s"; it expired for the run $previous, which ended halfway and is marked ABANDONED"
-          )
+          expired(acquired.tookOver)
       )
-      def renew(connection: Connection): Boolean =
-        Leases.renew(connection, start.leaseKey, start.id, acquired.epoch, timing.ttl)
+      ofItsTables.foreach { table =>
+        logger.info(
+          s"the run ${start.id} holds the lease of ${table.key} under epoch ${table.epoch}" +
+            expired(table.tookOver)
+        )
+      }
+      // Those of its tables first, every one, as the transaction that took them locked them.
+      def renew(connection: Connection): Boolean = {
+        val ofTheTables = ofItsTables.map { table =>
+          Leases.renew(connection, table.key, start.id, table.epoch, timing.ttl)
+        }
+        Leases.renew(connection, start.leaseKey, start.id, acquired.epoch, timing.ttl) &&
+        ofTheTables.forall(identity)
+      }
       // Nothing more than the lease, for every run but a compaction at its last attempt.
       val renewedWith = new AtomicReference(Option.empty[WriterLeases])
       val heartbeat = new LeaseHeartbeat(
@@ -1041,7 +1195,8 @@ object LeasedRun {
         heartbeat,
         settling,
         timing,
-        renewedWith
+        renewedWith,
+        ofItsTables
       )
     }
   }

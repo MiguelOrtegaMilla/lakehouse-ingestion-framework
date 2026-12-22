@@ -33,6 +33,26 @@ object Backfills {
       |progress::text AS progress, last_committed_batch_seq, updated_by_run, updated_at,
       |completed_at""".stripMargin
 
+  /**
+   * The backfills of a source that are not complete, of whatever layer, in the order of their
+   * ids: those whose sequences may write to the table of the source still, which is what an
+   * erasure asks, to hold the lease of each (ADR-0035).
+   */
+  @throws[SQLException]
+  def open(connection: Connection, source: SourceId): Vector[BackfillRecord] =
+    Using.resource(
+      connection.prepareStatement(
+        s"""SELECT $Columns FROM control.backfill
+           | WHERE source_id = ? AND completed_at IS NULL
+           | ORDER BY layer, backfill_id""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      Using.resource(statement.executeQuery()) { rows =>
+        Iterator.continually(rows).takeWhile(_.next()).map(record).toVector
+      }
+    }
+
   /** The backfill of a source in a layer by its id, if there is one. */
   @throws[SQLException]
   def find(
