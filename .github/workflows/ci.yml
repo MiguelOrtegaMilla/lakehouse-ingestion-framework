@@ -232,6 +232,10 @@ jobs:
       # its control plane, two minutes and a quarter. A vacuum beside a run of another process,
       # a minute, goes to the fifth (850). The ninth, which had room when the phase was
       # planned, has none: its step took 1,146 seconds.
+      #
+      # The erasure (P12.4). What Delta keeps of a row that is deleted, a minute and a half on
+      # the machine that it was written on, goes to the third, whose step was the shortest of
+      # the ten in the build of d7f04ae8, where the ninth took 1,155 seconds.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -271,6 +275,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
+        lakehouse.ingestion.it.delta.DeltaErasureContractSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
