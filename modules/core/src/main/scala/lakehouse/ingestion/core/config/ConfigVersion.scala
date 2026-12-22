@@ -209,7 +209,12 @@ object ConfigVersion {
         )
       }
     ),
-    "freshness_sla" -> some(source.freshnessSla)(duration)
+    "freshness_sla" -> some(source.freshnessSla)(duration),
+    // Said only where it is not the default: a source that says nothing of it, as every source
+    // did before it could, keeps its hash.
+    "quarantine" -> some(Option(source.quarantine).filter(_ != QuarantinePolicy.Default)) {
+      policy => Json.obj("retention" -> duration(policy.retention))
+    }
   )
 
   // -------------------------------------------------------------------------------------------

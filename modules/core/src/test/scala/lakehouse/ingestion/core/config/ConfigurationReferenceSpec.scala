@@ -147,6 +147,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  bronze: { table: bronze/sales/orders }
       |  silver: { table: silver/sales/orders, partition_by: [order_day], columns: declared }
       |freshness_sla: 2h
+      |quarantine: { retention: 30d }
       |""".stripMargin
 
   private val FullFileSource =
@@ -223,6 +224,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       "targets.silver.partition_by",
       "targets.silver.columns",
       "freshness_sla",
+      "quarantine.retention",
       "connector.pattern",
       "connector.csv.encoding"
     )

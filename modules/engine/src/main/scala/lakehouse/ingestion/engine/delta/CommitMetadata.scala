@@ -11,6 +11,7 @@ import lakehouse.ingestion.core.control.{
   BatchSeq,
   Compaction,
   RunId,
+  RunKind,
   TableChange,
   TxnAppId
 }
@@ -190,6 +191,34 @@ object CommitMetadata {
       said.get[String]("run_id").toOption.contains(run.toString) &&
       said.get[String]("table_change").toOption.contains(TableChange.Vacuum.name)
     }
+
+  /**
+   * What a commit of a run that deletes rows says of itself (ADR-0035), each of them, that
+   * which deletes the rows and that which writes again the files that a deletion vector hid
+   * them in: the run, its source, the regular sequence of that source in its layer, beside
+   * whose runs it is seen, and what it is, the expiry of a quarantine or the erasure of a
+   * person. They say no batch, as they are of none; and nothing of what they delete, which is
+   * theirs to count.
+   *
+   * @param kind `RunKind.Expire` or `RunKind.Erase`
+   */
+  def deletion(run: RunId, source: SourceId, sequence: TxnAppId, kind: RunKind): String =
+    said(run, source, sequence, None, Seq(Deletes -> Json.fromString(kind.name)))
+
+  /**
+   * Whether a commit says that it is of `run`, and of a run that deletes rows, as the engine
+   * writes it. It is asked of the commits that a run made under its own lease, to find its own
+   * among them.
+   *
+   * @param text the `userMetadata` of a commit
+   */
+  def ofTheDeletion(text: String, run: RunId): Boolean =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor).exists { said =>
+      said.get[String]("run_id").toOption.contains(run.toString) &&
+      said.get[String](Deletes).isRight
+    }
+
+  private val Deletes = "deletes"
 
   /** What a commit of the engine says, whatever it is: these names, in this order. */
   private def said(

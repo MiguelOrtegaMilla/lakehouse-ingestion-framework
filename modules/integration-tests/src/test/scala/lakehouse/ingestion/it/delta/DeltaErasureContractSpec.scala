@@ -53,6 +53,9 @@ import org.scalatest.matchers.should.Matchers
  *  - a table keeps the statistics of the columns that it names, which it must have and may not
  *    be partitioned by; a column that it takes later has none until it is named, and a file
  *    that is written again says what the table says then;
+ *  - a `DELETE` says in its commit how many rows it deleted, whether it writes a file again
+ *    without them or takes a file whole, and what its session says of its commits; one that no
+ *    row is for commits nothing;
  *  - an append under a `DELETE`, or under a `MERGE` that deletes, of a table with no partition
  *    fails it, whatever it deletes by.
  *
@@ -627,6 +630,65 @@ final class DeltaErasureContractSpec
   // A delete beside a write
   // ---------------------------------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------------------------------
+  // A DELETE by a condition that is of no person: what the expiry of a quarantine deletes by
+  // ---------------------------------------------------------------------------------------------
+
+  test("a DELETE says in its commit how many rows it deleted, of a file or a file whole") {
+    val path = made("delete-counts")
+
+    // Two rows of the three of a file: the file is written again with the one that is left.
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id < 3"): Unit
+    val some = commits(path).last
+    (some.version, some.operation) shouldBe ((2L, Some("DELETE")))
+    (some.metric("numDeletedRows"), some.removed.size, some.added.size) shouldBe
+      ((Some("2"), 1, 1))
+
+    // The one row of a file: the file is taken away, and nothing is written.
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id = 4"): Unit
+    val whole = commits(path).last
+    (whole.version, whole.metric("numDeletedRows"), whole.removed.size, whole.added.size) shouldBe
+      ((3L, Some("1"), 1, 0))
+
+    // Every row that the table has, by a condition that all of them meet.
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id > 0"): Unit
+    val every = commits(path).last
+    (every.version, every.metric("numDeletedRows"), every.added.size) shouldBe
+      ((4L, Some("1"), 0))
+    personsOf(path) shouldBe empty
+  }
+
+  test("a DELETE that no row is for commits nothing") {
+    val path = made("delete-of-none")
+
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id > 100"): Unit
+
+    snapshot(path).version shouldBe 1L
+    commits(path).map(_.operation.value) should not contain "DELETE"
+  }
+
+  test("a DELETE says in its commit what its session says of its commits") {
+    val path = made("delete-says")
+    val own = spark.newSession()
+    own.conf.set("spark.databricks.delta.commitInfo.userMetadata", """{"run":"a run"}""")
+
+    own.sql(s"DELETE FROM delta.`$path` WHERE id = 2"): Unit
+
+    commits(path).last.userMetadata shouldBe Some("""{"run":"a run"}""")
+    // And a REORG that purges does, where it has something to purge.
+    val vectors = made("purge-says", "delta.enableDeletionVectors" -> "true")
+    own.sql(s"DELETE FROM delta.`$vectors` WHERE id = 2"): Unit
+    val marked = commits(vectors).last
+    (marked.operation, marked.metric("numDeletedRows"), marked.added.size) shouldBe
+      ((Some("DELETE"), Some("1"), 1))
+    marked.added.map(_.deletionVector != null) shouldBe Seq(true)
+    own.sql(s"REORG TABLE delta.`$vectors` APPLY (PURGE)"): Unit
+    val purged = commits(vectors).last
+    (purged.operation, purged.userMetadata) shouldBe
+      ((Some("REORG"), Some("""{"run":"a run"}""")))
+    personsOf(vectors) shouldBe Seq(1, 3, 4).map(person)
+  }
+
   test("an append under a DELETE or a MERGE that deletes fails it, whatever it deletes by") {
     // Each with the row that it deletes.
     val deletes: Seq[(String, Int, String => Unit)] = Seq(
@@ -916,6 +978,9 @@ object DeltaErasureContractSpec {
     def added: Seq[AddFile] = actions.collect { case a: AddFile => a }
     def removed: Seq[RemoveFile] = actions.collect { case r: RemoveFile => r }
     def parameter(name: String): Option[String] = info.flatMap(_.operationParameters.get(name))
+    def metric(name: String): Option[String] =
+      info.flatMap(_.operationMetrics).flatMap(_.get(name))
+    def userMetadata: Option[String] = info.flatMap(_.userMetadata)
     def parameters: Map[String, String] = info.map(_.operationParameters).getOrElse(Map.empty)
   }
 }

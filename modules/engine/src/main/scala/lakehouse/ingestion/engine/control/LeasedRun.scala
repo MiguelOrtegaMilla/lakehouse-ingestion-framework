@@ -306,6 +306,54 @@ final class LeasedRun private (
     holding(VacuumsFound.found(_, of, start.id, vacuumed, lookedFrom))
 
   /**
+   * Records how a table stood when this run looked at it to delete rows from it, the first
+   * time (ADR-0035): every commit of the run there is after that version, and a run that comes
+   * after one that ended without saying what it did looks for its commits from there
+   * (`Deletions`). A run that is told a table again keeps what it had.
+   *
+   * @param deletion the table as it stands, given the clock of the control plane, which is the
+   *   one that the expiry of a quarantine says its records are old by
+   * @return how the table stood when the run first looked at it
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def deletingFrom(deletion: Instant => Deletion): Deletion = holding { connection =>
+    Deletions.looked(connection, start.id, deletion(Deletions.clock(connection))).getOrElse {
+      throw new IllegalStateException(
+        s"the run ${start.id} holds the lease of ${start.leaseKey}, and is no run that is " +
+          "running"
+      )
+    }
+  }
+
+  /**
+   * The runs that looked at the table of `lease` to delete rows from it, ended without saying
+   * what they did there, abandoned or failed, and whose commits nobody has looked for yet
+   * (`Deletions.unsaid`).
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def unsaidDeletions(lease: LeaseKey): Seq[Deletions.Unsaid] =
+    holding(Deletions.unsaid(_, lease))
+
+  /**
+   * Writes what this run found, in the log of a table that it has looked at to delete from it,
+   * of a run that ended without saying what it did there: what its commits say, or that it made
+   * none. Its to say once its epoch is announced, after which no commit of that run can come.
+   *
+   * @param lookedFrom the first version of the log that was read for it
+   * @return false if it was said already
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def foundOfADeletion(of: RunId, lease: LeaseKey, deleted: Deleted, lookedFrom: Long): Boolean =
+    holding(Deletions.found(_, of, start.id, lease, deleted, lookedFrom))
+
+  /**
    * What keeps this vacuum from deleting, as the control plane has it now (`VacuumGuard`): the
    * horizon of a table that keeps its files for `retention`, and the run in flight that writes
    * the table, in the layer of this run, since before the horizon and `margin`, if there is
@@ -644,11 +692,21 @@ final class LeasedRun private (
    *   learn within its budget whether the transaction was committed
    */
   @throws[SQLException]
-  def finish(end: => RunEnd): Boolean = {
+  def finish(end: => RunEnd): Boolean = finish(end, Nil)
+
+  /**
+   * `finish`, of a run that deleted rows (ADR-0035): what it did in each table that it looked
+   * at is written in the transaction that ends it, before its end, by the lease of the
+   * compaction of the table. A run that ends well says it of every table that it looked at, or
+   * the control plane refuses its end.
+   */
+  @throws[SQLException]
+  def finish(end: => RunEnd, deleted: Seq[(LeaseKey, Deleted)]): Boolean = {
     val ends = end.status
     toEnd()
     ending(ends, asItsRowSays()) {
-      if (ends == RunStatus.Succeeded) settled(ends)(ended(end)) else ended(end)
+      if (ends == RunStatus.Succeeded) settled(ends)(ended(end, deleted))
+      else ended(end, deleted)
     }
   }
 
@@ -668,7 +726,7 @@ final class LeasedRun private (
     catch { case NonFatal(_) => LeasedRun.Learned.NotEnded }
 
   /** The transaction of `finish`. */
-  private def ended(end: RunEnd): Boolean =
+  private def ended(end: RunEnd, deleted: Seq[(LeaseKey, Deleted)]): Boolean =
     database.transaction { connection =>
       // The lease first, as in every transaction that touches both it and the run. A run that
       // takes the lease over locks the lease and then ends this run; this one, ending itself
@@ -690,6 +748,10 @@ final class LeasedRun private (
       // with its answer lost. Before its row, as the run that takes one of them over locks the
       // lease and then ends this run.
       renewedWith.get().foreach(_.letGo(connection))
+      // Of a run that is running still: one that another run ended says nothing.
+      if (held) deleted.foreach { case (lease, did) =>
+        Deletions.said(connection, start.id, lease, did): Unit
+      }
       val done = Runs.end(connection, start.id, end)
       if (held) Leases.release(connection, start.leaseKey, start.id, epoch): Unit
       done
@@ -754,6 +816,8 @@ object LeasedRun {
    *   that holds the lease of its table
    * @param vacuums the table that `holder` vacuums, where it is a vacuum: it holds the lease of
    *   the compaction of its table, and no other (ADR-0034)
+   * @param expires the quarantine that `holder` deletes the old records of, where it is an
+   *   expiry: it holds the lease of the compaction of that quarantine, and no other (ADR-0035)
    */
   final case class Skipped(
       start: RunStart,
@@ -762,8 +826,30 @@ object LeasedRun {
       until: Instant,
       awaited: Boolean = false,
       compacts: Option[RelativePath] = None,
-      vacuums: Option[RelativePath] = None
-  )
+      vacuums: Option[RelativePath] = None,
+      expires: Option[RelativePath] = None
+  ) {
+
+    /**
+     * What `holder` is, for a run that was skipped for the lease of the compaction of a table:
+     * one of the runs that hold that lease, and a compaction where it says nothing else.
+     */
+    def holderOfTheTable: TableHolder =
+      if (vacuums.nonEmpty) TableHolder.Vacuum
+      else if (expires.nonEmpty) TableHolder.Expiry
+      else TableHolder.Compaction
+  }
+
+  /** A run that holds the lease of the compaction of a table, by what it does there. */
+  sealed abstract class TableHolder(val named: String)
+
+  object TableHolder {
+    case object Compaction extends TableHolder("a compaction")
+    case object Vacuum extends TableHolder("a vacuum")
+
+    /** Of the records that a quarantine has kept long enough (ADR-0035). */
+    case object Expiry extends TableHolder("an expiry")
+  }
 
   /**
    * What the transaction that opened `start` did, for whoever did not hear its answer: the run
@@ -818,7 +904,8 @@ object LeasedRun {
             held.orElse(waited).getOrElse(written.startedAt),
             awaited,
             compacts = other.compacts.map(_.name),
-            vacuums = other.vacuums.map(_.name)
+            vacuums = other.vacuums.map(_.name),
+            expires = other.expires.map(_.name)
           )
         )
       // Ended by the run that took its lease over, between the two askings.
@@ -887,7 +974,7 @@ object LeasedRun {
               acquired.tookOver.foreach(Runs.abandon(connection, _))
               Runs.open(connection, start, acquired.epoch)
               Right(acquired)
-            case Leases.Acquisition.Busy(holder, compacts, vacuums) =>
+            case Leases.Acquisition.Busy(holder, compacts, vacuums, expires) =>
               Runs.skip(connection, start, holder.run)
               Left(
                 Skipped(
@@ -896,7 +983,8 @@ object LeasedRun {
                   holder.instance,
                   holder.expiresAt,
                   compacts = compacts,
-                  vacuums = vacuums
+                  vacuums = vacuums,
+                  expires = expires
                 )
               )
             case Leases.Acquisition.Awaited(by, instance, compacts) =>
@@ -911,6 +999,7 @@ object LeasedRun {
       val compaction = skipped.compacts
         .map(table => s"a compaction of $table, ")
         .orElse(skipped.vacuums.map(table => s"a vacuum of $table, "))
+        .orElse(skipped.expires.map(table => s"an expiry of $table, "))
         .getOrElse(if (skipped.awaited) "a compaction, " else "")
       logger.info(
         s"the lease of ${start.leaseKey} is ${if (skipped.awaited) "waited for" else "held"} " +

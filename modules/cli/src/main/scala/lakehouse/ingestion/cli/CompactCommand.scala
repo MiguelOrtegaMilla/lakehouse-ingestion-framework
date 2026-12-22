@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.config.{Configuration, SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
 import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.compaction.Compactions
+import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.compaction.Compactions.Outcome
 
 /**
@@ -109,13 +110,15 @@ private[cli] object CompactCommand {
           )
           outcome match {
             case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
-            case Outcome.Skipped(run, table, holder, until, holderVacuums) =>
+            case Outcome.Skipped(run, table, holder, until, holderIs) =>
+              // A compaction is what holds that lease, where nothing else is said.
+              val another = Option(holderIs).filter(_ != LeasedRun.TableHolder.Compaction)
               out.println(
                 s"The run $run of ${id.value} was skipped: the run $holder" +
-                  s"${if (holderVacuums) ", a vacuum of the table," else ""} holds the lease " +
+                  s"${another.fold("")(it => s", ${it.named} of the table,")} holds the lease " +
                   s"of the compaction of $table until $until, unless it is renewed. One " +
                   "compaction of a table runs at a time, whichever of its sources asked for " +
-                  s"it${if (holderVacuums) ", and none beside a vacuum of it" else ""}. " +
+                  s"it${another.fold("")(it => s", and none beside ${it.named} of it")}. " +
                   "Nothing was compacted."
               )
             case Outcome.Failed(_, _, message) =>

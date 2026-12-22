@@ -134,7 +134,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
       format: String = "csv",
       table: Option[String] = None,
       options: String = "",
-      schema: Option[String] = None
+      schema: Option[String] = None,
+      quarantine: Option[String] = None
   ): Source = {
     Files.createDirectories(directoryOf(id))
     val text =
@@ -146,6 +147,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
         )} } }
          |${rejected.fold("")(share => s"quality: { max_rejected_ratio: $share }")}
          |${schema.fold("")(section => s"schema: { $section }")}
+         |${quarantine.fold("")(section => s"quarantine: { $section }")}
          |""".stripMargin
     Files.write(sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
     Source.load(s"$id.yaml", text) match {

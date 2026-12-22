@@ -440,6 +440,8 @@ A group is the records that one run set apart of one file for one reason, the gr
 
 **The command reads, and writes nothing.** It is no run, takes no lease, and leaves nothing in the control plane; it may be run while the source is, and on a source that is disabled.
 
+**A quarantine keeps a record until an expiry of it deletes it**, once the record is older than its source says ([`expire-quarantine`](#deleting-what-a-quarantine-has-kept-long-enough-expire-quarantine)): the command shows what is there.
+
 **`--records <n>` shows records as they were received, and they may hold personal data.** Up to n of them, from 1 to 1000, the latest first, each as a line of JSON on the standard output, which then has nothing else: the warning, and how many were written, are on the error output.
 
 ```bash
@@ -659,7 +661,7 @@ The run 01a2… vacuumed bronze/sales/returns, at file:/…/lake/bronze/sales/re
   - **It writes a checkpoint of the table**, which is when Delta takes out of a log the commits that the table keeps no longer, and no other moment: by what the table says (`delta.logRetentionDuration`, thirty days unless the table says otherwise), which the engine sets for no table. Delta goes by whole days, and takes a commit out only up to a checkpoint that every commit before it is that old. A table that is to forget what it had sooner says so: ``ALTER TABLE delta.`<table>` SET TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 7 days')``, which Delta refuses where it is less than the table keeps its files for (`delta.deletedFileRetentionDuration`). Seven days for both is what the guide recommends for a table with personal data. What it costs: no version of the table older than that is read, and Silver, where it is further behind Bronze than that, reads Bronze whole ([above](#a-source-into-silver-run---layer-silver)).
   - **It collects the temporary files that nothing needs**: that of a commit that is published, or that Delta took out of the log; and one that no commit is of, as a writer that died before it took its version leaves it, once it is older than the moment from which the table keeps its files, which is the moment that the vacuum looked for the runs in flight from. The file of a commit that is taken and not published stays, however old: it is the commit, and whoever reads the table next publishes it from that file.
   - No commit says either. A vacuum that dies there leaves the log as far as it got, and the next vacuum of the table looks at it again; one that did not delete all that it was to delete does not look at the log.
-- **One vacuum or one compaction of a table at a time**, whichever of its sources asked: both run under the lease of the compaction of the table, and the second is skipped, in 2, and says which of the two holds it. The runs of the sources hold other leases: a vacuum keeps none of them out, and no command of an operator is skipped for it.
+- **One vacuum or one compaction of a table at a time**, whichever of its sources asked: both run under the lease of the compaction of the table, and the second is skipped, in 2, and says which of the two holds it. For a quarantine, an [expiry of its records](#deleting-what-a-quarantine-has-kept-long-enough-expire-quarantine) holds that lease too. The runs of the sources hold other leases: a vacuum keeps none of them out, and no command of an operator is skipped for it.
 
   ```text
   The run 01a2…7f of sales.returns was skipped: the run 01a2…3c, a compaction of the table, holds the lease of the compaction of bronze/sales/returns until 2026-12-22T10:43:04.536324Z, unless it is renewed. A vacuum and a compaction of a table run one at a time, and so do two vacuums of it, whichever of its sources asked for them. Nothing was deleted.
@@ -684,7 +686,7 @@ The run 01a2… vacuumed bronze/sales/returns, at file:/…/lake/bronze/sales/re
 | Code | Meaning |
 |---|---|
 | 0 | The table was vacuumed, had nothing to delete, or is not there yet. `--dry-run`: what it would delete was said |
-| 2 | A compaction or another vacuum of the table holds its lease: nothing was done |
+| 2 | A compaction or another vacuum of the table holds its lease, or an expiry of the records of a quarantine: nothing was done |
 | 3 | A database did not answer, the lease was lost, a run in flight that writes the table kept it from deleting, or the storage did not let it delete all. Run it again later, or as its message says |
 | 4 | Something that running again does not mend: a table that keeps its files for less than `vacuum.guard_margin`; `--layer silver` for a source with no table of Silver |
 | 64 | The command line is not one |
@@ -692,6 +694,41 @@ The run 01a2… vacuumed bronze/sales/returns, at file:/…/lake/bronze/sales/re
 | 128 + n | The signal n came before it started: nothing was deleted |
 
 `VacuumSpec`, `VacuumGuardSpec`, `VacuumCommandSpec` and `VacuumViewsSpec` test it, `VacuumBesideRunsSpec` and `VacuumBesideAProcessSpec` beside the runs of its table, and `VacuumFaultMatrixSpec`, `KilledVacuumSpec` and `VacuumControlPlaneFaultSpec` kill it at each point and cut it off from its control plane; `DeltaVacuumContractSpec` pins what Delta does.
+
+### Deleting what a quarantine has kept long enough: `expire-quarantine`
+
+A record in a quarantine is a record as it was received, and it may be of a person. Nothing reads it again: it is there for whoever looks into why it was rejected, and a week after there is seldom anyone. `expire-quarantine` deletes from the quarantine of a source the records that it rejected longer ago than the source keeps one (from P12.4; [`quarantine.retention`](../configuration/reference.md#a-source), a week unless the source says another).
+
+```bash
+sbt "cli/run expire-quarantine --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
+sbt "cli/run expire-quarantine --profile conf/app/local.yaml --sources conf/sources --source sales.orders --layer silver"
+```
+
+```text
+The run 01a2… deleted 14 records from _quarantine/bronze/sales.returns, at file:/…/lake/_quarantine/bronze/sales.returns, in its version 9: those that were rejected before 2026-12-15T10:41:07.218Z, which is 7d ago, for how long its source keeps one (quarantine.retention). They are in the files that the table had until a vacuum of it (vacuum --quarantine) that comes 7d after this, which is for how long the table keeps a file.
+```
+
+- **Nothing expires by itself.** It is a command that whoever schedules the source runs beside it, as `vacuum` is run, and a quarantine that no expiry is run for keeps every record. One quarantine for each invocation: that of the source in its layer, `--layer bronze` unless said. It goes on for a source that is disabled, and reads no source.
+- **A record is as old as the run that set it apart said** (`quarantined_at`, one moment for the records of a batch), and it is deleted when that is before the moment that the control plane says it is, less what the source keeps one for. The run records that moment, and deletes by it however many times it is tried. A source that says ten years, the most that it may say, keeps every record.
+- **The record is still in the files that the table had**, and whoever reads an earlier version of the table reads it, **until a vacuum of the quarantine**: run `vacuum --quarantine` after it, and the files are deleted once the table has not had them for the time that it keeps one (seven days unless the table says otherwise; [above](#deleting-what-a-table-has-no-longer-vacuum)). So a record is gone from the storage, at the latest, after what its source keeps one for, what its table keeps a file for, and the two intervals that the commands are scheduled at: sixteen days with both at a week and both commands every day. The log of a quarantine says no value of a record: it keeps statistics of the columns that a record is asked for by, and not of the record.
+- **It is a run of its own kind** (`expire`), under the lease of the compaction of the quarantine: **an expiry, a vacuum and a compaction of a quarantine run one at a time**, and the second is skipped, in 2, and says which holds it. The runs of the source hold other leases, and it keeps none of them out. A run of the source that sets records apart while it deletes is no harm: where the two meet, the expiry is tried again within the budget of the profile.
+- **Its commit says its run**, and that it is of an expiry, and names no batch. In a quarantine that somebody has given deletion vectors, which the engine gives none, a second commit writes again the files of the records that it deleted, without them: a vector only hides a row, and the file would keep it.
+- **An expiry that dies** says nothing of what it did, and whatever it deleted was to be deleted. The next expiry of the quarantine looks in its log for the commits of one that died, or failed, records what it finds, and deletes what is left.
+- **A vacuum of the table of the source is not kept back by it**: it writes no file of that table.
+- **A signal** (`SIGTERM`, `SIGINT`) before it starts ends it in 128 + n, with no run. One that comes after lets it go on to its end. A second ends the process.
+- **What it would delete** is what [`quarantine`](#what-a-source-had-set-apart-quarantine) shows with records that old: it has no dry run.
+
+| Code | Meaning |
+|---|---|
+| 0 | The records that the quarantine had kept long enough were deleted, it had none, or it is not there yet |
+| 2 | A vacuum, a compaction or another expiry of the quarantine holds its lease: nothing was done |
+| 3 | A database did not answer, the lease was lost, or a run of the source kept writing the quarantine under it for longer than the budget of the profile. Run it again later |
+| 4 | Something that running again does not mend: `--layer silver` for a source with no table of Silver, or a configuration that is not valid |
+| 64 | The command line is not one |
+| 70 | A mistake of the application, which nothing classified. Alert |
+| 128 + n | The signal n came before it started: nothing was deleted |
+
+`ExpirationSpec` and `ExpireQuarantineCommandSpec` test it; `DeltaErasureContractSpec` pins what Delta does with a `DELETE`.
 
 ### A file of Bronze that is gone
 

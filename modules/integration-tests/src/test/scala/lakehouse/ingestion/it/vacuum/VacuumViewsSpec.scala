@@ -150,11 +150,11 @@ final class VacuumViewsSpec
     val done = vacuumed(
       vacuumsOn(hooks = vacuumingAt(VacuumPoint.BeforeItsVacuum) { _ =>
         skipped += (compact(orders, Layer.Bronze) match {
-          case Compactions.Outcome.Skipped(run, _, _, _, true) => run
+          case Compactions.Outcome.Skipped(run, _, _, _, LeasedRun.TableHolder.Vacuum) => run
           case other => fail(s"the compaction was not skipped for a vacuum: $other")
         })
         skipped += (vacuumElsewhere(orders, Layer.Bronze) match {
-          case Vacuums.Outcome.Skipped(run, _, _, _, true) => run
+          case Vacuums.Outcome.Skipped(run, _, _, _, LeasedRun.TableHolder.Vacuum) => run
           case other => fail(s"the vacuum was not skipped for a vacuum: $other")
         })
       }).vacuum(orders, versionOf(orders), Layer.Bronze)

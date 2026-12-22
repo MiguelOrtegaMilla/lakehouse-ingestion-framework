@@ -45,7 +45,10 @@ import lakehouse.ingestion.core.control.{BatchSeq, Layer, LeaseKey, RunId, RunKi
  * it, and so does an action of an operator on its sequence.
  *
  * '''Neither a compaction nor a vacuum is looked for''': the two hold the lease of the table,
- * which the vacuum that asks holds.
+ * which the vacuum that asks holds. '''Nor is the expiry of a quarantine''' (ADR-0035): it
+ * writes its quarantine and no other table, under the lease of the compaction of the
+ * quarantine, which a vacuum of the quarantine holds; and it is no writer of the table of its
+ * source, which a vacuum of that table asks for.
  *
  * '''All of it is by the clock of the control plane''', which says when a run started. The
  * `VACUUM` goes by the clock of its process and by the time that the storage gives a file, and
@@ -165,7 +168,7 @@ object VacuumGuard {
            |        WHERE run.status = 'RUNNING'
            |          AND run.layer = ?
            |          AND ($among OR planned.target_table = ?)
-           |          AND run.run_kind NOT IN ('compact', 'vacuum')
+           |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire')
            |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')
            |        ORDER BY run.started_at, run.run_id
            |        LIMIT 1) writer ON true""".stripMargin

@@ -235,7 +235,10 @@ jobs:
       #
       # The erasure (P12.4). What Delta keeps of a row that is deleted, a minute and a half on
       # the machine that it was written on, goes to the third, whose step was the shortest of
-      # the ten in the build of d7f04ae8, where the ninth took 1,155 seconds.
+      # the ten in the build of d7f04ae8, where the ninth took 1,155 seconds. The expiry of a
+      # quarantine (P12.4 d), three minutes there, goes to the tenth, whose step took 799
+      # seconds in the build of 680b1e01, the least of the ten, and its command, a minute and a
+      # half, to the sixth (901): the eighth, of every other suite, took 1,173.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -307,6 +310,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.LostExecutorSpec
         lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideRunsSpec
+        lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
@@ -332,6 +336,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverWriterSpec
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
+        lakehouse.ingestion.it.expiry.ExpirationSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

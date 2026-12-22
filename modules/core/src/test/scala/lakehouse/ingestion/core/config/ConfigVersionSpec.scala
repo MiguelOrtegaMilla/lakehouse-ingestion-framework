@@ -992,6 +992,24 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
       Seq("columns.amount.silver.type", "columns.day.silver.mask", "columns.email.silver.mask")
   }
 
+  test("a source that says nothing of how long its quarantine keeps a record keeps its hash") {
+    // ADR-0035: a week is what is written for a source that says nothing, and is not written.
+    val unsaid = merged()
+    val said = merged(more = "quarantine: { retention: 30d }\n")
+    version(merged(more = "quarantine: { retention: 7d }\n")).hash shouldBe version(unsaid).hash
+    version(said).hash should not be version(unsaid).hash
+    version(said).content.noSpaces should include("\"quarantine\":{\"retention\":\"30d\"}")
+    version(unsaid).content.noSpaces should not include "quarantine"
+    // Read back, it is what it was; and it breaks nothing that was written: it is by what an
+    // expiry of the quarantine goes, when one is asked for.
+    val back = source(
+      version(said).content.hcursor.downField("source").focus.map(_.noSpaces).getOrElse(fail())
+    )
+    back.quarantine shouldBe QuarantinePolicy(scala.concurrent.duration.Duration(30, "days"))
+    breaking(version(said), version(unsaid)) shouldBe empty
+    ofSilver(version(said), version(unsaid)) shouldBe empty
+  }
+
   test("a source that says nothing of the statistics of a column keeps its hash") {
     // ADR-0035: `false` is what every column was, and is not written.
     val said = merged("  amount: { statistics: true }\n")

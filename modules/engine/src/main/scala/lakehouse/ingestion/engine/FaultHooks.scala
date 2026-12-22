@@ -179,6 +179,42 @@ object VacuumPoint {
 }
 
 /** What a run does when it reaches a fault point. Outside tests: nothing. */
+/**
+ * A point of the expiry of a quarantine (ADR-0035) at which a test may do something: its own,
+ * as those of a vacuum are. Its `DELETE` is one commit, with the points of the LogStore inside
+ * it; where its quarantine deletes rows by vectors, a second commit writes their files again.
+ *
+ * @param name what a test, and the launcher of the tests, name it by
+ */
+sealed abstract class ExpiryPoint(val name: String) {
+  override def toString: String = name
+}
+
+object ExpiryPoint {
+
+  /**
+   * The run holds the lease of the compaction of its quarantine, and has announced its epoch.
+   * It has asked the table nothing. A run gets here each time that it is tried again.
+   */
+  case object WithItsLease extends ExpiryPoint("WithItsLease")
+
+  /**
+   * The run has written down how its quarantine stands, and before when a record was rejected
+   * for it to be deleted: the control plane has it as a run that may have deleted. It has
+   * deleted nothing.
+   */
+  case object BeforeItsDelete extends ExpiryPoint("BeforeItsDelete")
+
+  /**
+   * The records are deleted, in a commit of the quarantine, and their files written again
+   * where the quarantine deletes by vectors: the control plane does not know.
+   */
+  case object AfterItsDelete extends ExpiryPoint("AfterItsDelete")
+
+  /** Those of an expiry, in the order that it reaches them. */
+  val All: Seq[ExpiryPoint] = Seq(WithItsLease, BeforeItsDelete, AfterItsDelete)
+}
+
 trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
@@ -214,6 +250,12 @@ trait FaultHooks {
    * @param run the vacuum that is there
    */
   def vacuuming(point: VacuumPoint, run: RunStart): Unit = ()
+
+  /**
+   * Called when the expiry of a quarantine reaches a point of its own (`ExpiryPoint`), with the
+   * run that expires.
+   */
+  def expiring(point: ExpiryPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {
