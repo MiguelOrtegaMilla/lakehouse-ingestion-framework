@@ -224,6 +224,36 @@ final class PostgresLogStoreEndToEndSpec
     idsOf(path) shouldBe (0L until 60L)
   }
 
+  test("the temporary file of a commit that Delta cleaned away says what the commit said") {
+    val path = create("expired-copy")
+    (1L to 2L).foreach(batch => append(path, batch * 10L, batch * 10L + 10L))
+    // What a commit says of a file that it adds: the least and the greatest value of its rows.
+    val said = Files.readString(commitFile(path, 1))
+    said should (include("minValues") and include("maxValues"))
+    val temporary = logOf(path).resolve(entry(path, 1).tempPath)
+    Files.readString(temporary) shouldBe said
+
+    val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    (0L to 2L).foreach(version =>
+      Files.setLastModifiedTime(commitFile(path, version), fortyDaysAgo)
+    )
+    val log = DeltaLog.forTable(spark, path)
+    log.checkpoint(log.update())
+
+    // The commit is out of the log, and its other name is where it was, with all that it said:
+    // Delta does not know of it, and nothing of a run removes it.
+    Files.exists(commitFile(path, 1)) shouldBe false
+    Files.readString(temporary) shouldBe said
+
+    // Until the temporary files of the table are collected, which an operator asks for.
+    maintenance.collectTemps(new Path(path), fs, asked)(
+      entry(path, 1).tempPath.stripPrefix(".tmp/")
+    ) shouldBe TempFate.RemovedExpired
+    Files.exists(temporary) shouldBe false
+    DeltaLog.clearCache()
+    idsOf(path) shouldBe (0L until 30L)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Creating a table
   // ---------------------------------------------------------------------------------------------
