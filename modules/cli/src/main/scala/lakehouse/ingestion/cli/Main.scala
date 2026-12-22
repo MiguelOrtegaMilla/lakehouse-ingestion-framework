@@ -48,6 +48,10 @@ import org.slf4j.LoggerFactory
  *  - `expire-quarantine` deletes from the quarantine of a source the records that it has kept
  *    for longer than the source says: a run of its own kind, under the lease of the compaction
  *    of the quarantine (ADR-0035; `ExpireQuarantineCommand`);
+ *  - `erase` deletes the rows of a person from the tables of a source, by the keys that a file
+ *    has: a run of an operator, under the lease of every sequence that writes those tables and
+ *    that of the compaction of each; or, with `--dry-run`, says how many rows it would delete
+ *    and is no run (ADR-0035; `EraseCommand`);
  *  - `abandon-batch`, `reset-state` and `reprocess` are what an operator does to a source that
  *    is stuck, whose configuration changed, or whose files are to be read again; and `backfill`
  *    reads a range of the history of a source on a sequence of its own. Each is a run under a
@@ -143,6 +147,8 @@ object Main {
        |                               [--layer <layer>] [--quarantine] [--dry-run]
        |       lakehouse-ingestion expire-quarantine --profile <file> --sources <directory>
        |                               --source <id> [--layer <layer>]
+       |       lakehouse-ingestion erase --profile <file> --sources <directory> --source <id>
+       |                               --keys-file <file> (--reason <text> | --dry-run)
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
        |                               --source <id> --batch <n> --reason <text>
        |                               [--backfill <id> | --layer <layer>]
@@ -219,6 +225,19 @@ object Main {
        |              the files that the quarantine had until a vacuum of it
        |              (vacuum --quarantine) that comes after the time that the table keeps a
        |              file for. Started as run is, before that vacuum.
+       |  erase       Deletes the rows of a person from the tables of a source: from Silver,
+       |              from Bronze and from what Silver set apart, by the keys of --keys-file.
+       |              It is a run of its own that records who asked for it (the user of the
+       |              process) and why, and how many keys, and never a key. It holds the lease
+       |              of the source, that of the compaction of each of its tables, and those
+       |              of every other sequence that writes them, for which it waits
+       |              (compaction.lease_wait). It deletes nothing while a batch of the source
+       |              is planned or its Silver is behind its Bronze, and says what to run
+       |              first. What it deletes is in the files that each table had until a
+       |              vacuum of it that comes after the time that the table keeps a file for,
+       |              and it says by when for each. The records that Bronze rejected go by
+       |              their age (expire-quarantine). The source is not its to change: a
+       |              source that still has the rows brings them back with its next load.
        |
        |  abandon-batch  Gives up the batch of a source that is planned, if the table it was
        |              planned for does not have it: the next run plans anew from the state of
@@ -274,7 +293,13 @@ object Main {
        |              its table
        |  --dry-run   vacuum: each path that a vacuum would delete now, on a line of the
        |              standard output, and nothing deleted. In a table that is partitioned
-       |              they say values of its source
+       |              they say values of its source. erase: how many rows of the keys each
+       |              table has now, and nothing deleted; no run, and no lease
+       |  --keys-file  erase: the file with the keys, text of UTF-8. Its first line names the
+       |              columns of the key of the source, apart by commas; each line after it
+       |              is a key, with a value for each, as the source has it. A value with a
+       |              comma or a quote is between double quotes, a quote in it written twice.
+       |              A key is never an argument: a list of processes shows those
        |  --lease-hold  compact --layer silver: for how long this compaction may hold the leases
        |              of the sources that write what it compacts, as a configuration writes
        |              it: 45m. compaction.lease_hold of the profile unless said. For a
@@ -292,7 +317,8 @@ object Main {
        |              committed batch whose files are read; quarantine: that of the batch
        |              whose records are asked for, or of the chunk with --backfill
        |  --reason    why, in one line: kept with the run and with the batch, or in the
-       |              maintenance log
+       |              maintenance log. erase: the reference of the request, and never who
+       |              the person is: it is kept for as long as the control plane is
        |  --watermark  the moment that the source is taken to be ingested up to, as
        |              load.watermark.start is written: 2026-03-01T00:00:00Z
        |  --forget-watermark  the next run plans as a source with no watermark does
@@ -328,17 +354,22 @@ object Main {
        |              were it nothing, or the table was compacted, had nothing to put together,
        |              or is not there yet, or it was vacuumed, had nothing to delete, or what a
        |              vacuum would delete was shown, or the records that a quarantine had kept
-       |              long enough were deleted, or it had none;
-       |            2 another run holds the lease of the source, or of the backfill, or a
-       |              compaction waits for it or holds it, or another compaction holds that of
-       |              the table, or a vacuum of it does, or an expiry of its records:
-       |              nothing was done;
+       |              long enough were deleted, or it had none, or the rows of the keys of an
+       |              erasure were deleted, or its tables had none, or how many they have was
+       |              shown;
+       |            2 another run holds the lease of the source, or of the backfill, or an
+       |              erasure holds a lease that the run asked for, or a compaction waits for
+       |              it or holds it, or another compaction holds that of the table, or a
+       |              vacuum of it does, or an expiry of its records: nothing was done;
        |            3 a database could not be reached, the run lost its lease, its batch was
        |              given up, a table could not be read, a table is being written while it
        |              is maintained, or a compaction did not come to hold the leases of the
        |              writers of its table in time, or did not fit in the time that it has
        |              under them, or a vacuum deleted nothing for a run in flight that
-       |              writes its table, or the storage did not let it delete a file, and
+       |              writes its table, or the storage did not let it delete a file, or an
+       |              erasure deleted nothing for a batch of its source that is planned, for
+       |              a Silver that is behind its Bronze, or for the leases of the sequences
+       |              that write its tables, which it did not come to hold in time, and
        |              running again later may do;
        |            4 the configuration is not valid, a database refused, the run failed for a
        |              reason that running again does not mend, the batch was not given up:
@@ -355,7 +386,10 @@ object Main {
        |              in a way that it cannot follow, or the table was not maintained: its log
        |              or its registry is not in the state that the operation is for, or it is
        |              not in the lake, or the quarantine was not read: the source has no such
-       |              run, or no such batch;
+       |              run, or no such batch, or nothing was erased: the file of the keys is
+       |              not one, a key is no value of its column, the configuration changed in
+       |              a way that what was ingested cannot follow, or the key of the masks is
+       |              another;
        |            5 more records were rejected than the source allows: nothing committed;
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
@@ -365,7 +399,9 @@ object Main {
        |              of its last. Or compact was, before it started or while it waited for
        |              the leases of the sources that write what it compacts: nothing was
        |              compacted, and it holds none of them. Or vacuum or expire-quarantine
-       |              was, before it started: nothing was deleted""".stripMargin
+       |              was, before it started: nothing was deleted. Or erase was, before it
+       |              started or while it waited for the leases of the sequences that write
+       |              its tables: nothing was deleted""".stripMargin
 
   def main(args: Array[String]): Unit =
     sys.exit(
@@ -384,7 +420,9 @@ object Main {
    * ask before each run of their chain (P6.10); `compact` asks before it starts and while it
    * waits for the leases of the sources that write its table, and nowhere else (ADR-0033 §2);
    * `vacuum` asks before it starts, and one that has started goes on (ADR-0034), while its dry
-   * run does not ask, and so does `expire-quarantine` (ADR-0035); no other command asks.
+   * run does not ask, and so does `expire-quarantine` (ADR-0035); `erase` asks before it
+   * starts and while it waits for the leases of the sequences that write its tables, and its
+   * dry run does not ask; no other command asks.
    */
   def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
     case Some("run" | "backfill" | "reconcile-deletes") =>
@@ -397,6 +435,9 @@ object Main {
       "a vacuum that has not started stops; one that has started goes on to its end"
     case Some("expire-quarantine") =>
       "an expiry that has not started stops; one that has started goes on to its end"
+    case Some("erase") if !commandLine.contains("--dry-run") =>
+      "an erasure that has not started, or that waits for the leases of the sequences that " +
+        "write its tables, stops, and deletes nothing; one that deletes goes on to its end"
     case _ => "the command goes on to its end"
   }
 
@@ -626,6 +667,41 @@ object Main {
             Paths.get(sources),
             source,
             layer,
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits,
+            hooks
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "erase" :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources", "--source", "--keys-file"),
+          optional = Set("--reason"),
+          flags = Set("--dry-run")
+        )
+        source <- SourceId.parse(found("--source")).left.map(reason => s"--source $reason")
+        // A dry run is no run, and nobody's to record: it says no reason.
+        request <- (found.get("--reason"), found.contains("--dry-run")) match {
+          case (Some(reason), false) => OperatorRequest.of(operator, reason).map(Some(_))
+          case (None, true) => Right(None)
+          case (Some(_), true) =>
+            Left("--reason is given with --dry-run, which deletes nothing and is no run")
+          case (None, false) => Left("one of --reason and --dry-run must be given")
+        }
+      } yield (found("--profile"), found("--sources"), source, found("--keys-file"), request)
+      asked match {
+        case Right((profile, sources, source, keys, request)) =>
+          EraseCommand.run(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            Paths.get(keys),
+            request,
             SecretResolver(environment),
             out,
             err,

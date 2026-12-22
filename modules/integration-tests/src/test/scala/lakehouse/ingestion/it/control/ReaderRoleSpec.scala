@@ -48,6 +48,7 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
       "batches",
       "commits",
       "compactions",
+      "deletions",
       "files",
       "freshness",
       "paused_sources",

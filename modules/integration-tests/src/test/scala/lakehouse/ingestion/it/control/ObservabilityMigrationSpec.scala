@@ -51,6 +51,7 @@ final class ObservabilityMigrationSpec
     Seq(
       "batches",
       "compactions",
+      "deletions",
       "files",
       "freshness",
       "paused_sources",

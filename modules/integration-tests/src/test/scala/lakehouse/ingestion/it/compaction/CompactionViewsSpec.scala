@@ -338,7 +338,7 @@ final class CompactionViewsSpec
 
     // A run of ours that comes meanwhile is skipped.
     val skipped = toSilver(ours, others = Seq(theirs.id)) match {
-      case Outcome.Skipped(run, _, _, _, _) => run
+      case Outcome.Skipped(run, _, _, _, _, _) => run
       case other => fail(s"the run of the source was not skipped: $other")
     }
     compaction.isCompleted shouldBe false
@@ -373,7 +373,7 @@ final class CompactionViewsSpec
     val orders = twoFilesInSilver()
     val running = inFlight(orders)
     val skipped = toSilver(orders) match {
-      case Outcome.Skipped(run, _, _, _, _) => run
+      case Outcome.Skipped(run, _, _, _, _, _) => run
       case other => fail(s"the run of the source was not skipped: $other")
     }
     paused(orders) shouldBe empty

@@ -350,6 +350,8 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
       PART_11: >-
         lakehouse.ingestion.it.erasure.ErasureSpec
+        lakehouse.ingestion.it.erasure.DeletionViewsSpec
+        lakehouse.ingestion.it.cli.EraseCommandSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

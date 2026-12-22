@@ -244,6 +244,13 @@ final class MainSpec
     // An expiry of a quarantine asks before it starts too (ADR-0035).
     Main.onASignal(Seq("expire-quarantine", "--source", "s.o")) shouldBe
       "an expiry that has not started stops; one that has started goes on to its end"
+    // An erasure asks before it starts and while it waits for its leases (ADR-0035); its dry
+    // run is no run, and does not ask.
+    Main.onASignal(Seq("erase", "--source", "s.o")) shouldBe
+      "an erasure that has not started, or that waits for the leases of the sequences that " +
+      "write its tables, stops, and deletes nothing; one that deletes goes on to its end"
+    Main.onASignal(Seq("erase", "--source", "s.o", "--dry-run")) shouldBe
+      "the command goes on to its end"
     // No other command asks.
     Seq(
       "validate",
@@ -765,6 +772,16 @@ final class MainSpec
       "in Silver"
     RunCommand.busy("the backfill history", holder, awaited = false) shouldBe
       s"the run $holder holds the lease of the backfill history"
+
+    // An erasure takes the lease of every sequence that writes its tables (ADR-0035): it is
+    // said to be one, where it waits for the lease and where it holds it, and of a backfill
+    // as well, whose lease no compaction waits for.
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, awaited = true, erases = true)) shouldBe
+      s"${skipped}an erasure, the run $holder, waits for the lease of the source$rest"
+    said(Outcome.Skipped(run, holder, Instant.EPOCH, erases = true)) shouldBe
+      s"${skipped}an erasure, the run $holder, holds the lease of the source$rest"
+    RunCommand.busy("the backfill history", holder, awaited = true, erases = true) shouldBe
+      s"an erasure, the run $holder, waits for the lease of the backfill history"
   }
 
   test("run: each way a run ends has its code") {
@@ -1014,6 +1031,96 @@ final class MainSpec
     )
     ran.out shouldBe empty
     SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test("erase: a source, the file of its keys and why, or the command line is not one") {
+    def erase(more: String*): Ran =
+      run(Seq("erase", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+    val asked = Seq("--source", "sales.orders", "--keys-file", "keys.csv")
+
+    erase().errors.head shouldBe "error: --keys-file and --source must be given"
+    erase(asked: _*).errors.head shouldBe "error: one of --reason and --dry-run must be given"
+    erase(asked ++ Seq("--reason", "the request 118", "--dry-run"): _*).errors.head shouldBe
+      "error: --reason is given with --dry-run, which deletes nothing and is no run"
+    erase(asked ++ Seq("--reason", " "): _*).exit shouldBe Main.Exit.Usage
+    // A key is never an argument, which a list of processes shows; nor is it erased by
+    // another column than the key, or from one layer alone.
+    Seq("--key", "--keys", "--by", "--layer").foreach { option =>
+      erase(asked ++ Seq(option, "x", "--dry-run"): _*).errors.head shouldBe
+        s"error: '$option' is not an option of this command"
+    }
+    Seq(erase(), erase(asked: _*), erase(asked ++ Seq("--layer", "silver", "--dry-run"): _*))
+      .foreach { ran =>
+        ran.exit shouldBe Main.Exit.Usage
+        ran.out shouldBe empty
+      }
+    // The command goes on to its profile, which is not there.
+    erase(asked :+ "--dry-run": _*).exit should not be Main.Exit.Usage
+    erase(asked ++ Seq("--reason", "the request 118"): _*).exit should not be Main.Exit.Usage
+    usage should include(
+      "lakehouse-ingestion erase --profile <file> --sources <directory> --source <id>"
+    )
+    usage should include("--keys-file <file> (--reason <text> | --dry-run)")
+    usage should include("erase: the reference of the request, and never who")
+    usage should include("or the rows of the keys of an")
+    usage should include("Or erase was, before it")
+  }
+
+  test("erase: each way an erasure ends has its code, and what a dry run says has no key") {
+    import lakehouse.ingestion.engine.control.LeasedRun
+    import lakehouse.ingestion.engine.erasure.Erasures
+    import lakehouse.ingestion.engine.erasure.Erasures.{Outcome => Erased}
+    val run = RunId.generate()
+    val orders = SourceId.parse("sales.orders").value
+    val table = RelativePath.parse("silver/sales/orders").value
+
+    EraseCommand.exitOf(Erased.Done(run, 2, Nil, None, 7.days, "said")) shouldBe Main.Exit.Ok
+    EraseCommand.exitOf(
+      Erased.Skipped(
+        run,
+        LeaseKey.compaction("file:/lake/silver/sales/orders").value,
+        Some(table),
+        RunId.generate(),
+        Instant.EPOCH,
+        Some(LeasedRun.TableHolder.Vacuum),
+        awaited = false
+      )
+    ) shouldBe Main.Exit.SkippedLocked
+    Seq(
+      FailureClass.Transient -> Main.Exit.Transient,
+      FailureClass.Conflict -> Main.Exit.Transient,
+      FailureClass.Permanent -> Main.Exit.Permanent,
+      FailureClass.Internal -> Main.Exit.Internal
+    ).foreach { case (failure, code) =>
+      EraseCommand.exitOf(Erased.Failed(run, failure, "said")) shouldBe code
+    }
+    // One that stopped for a signal while it waited ends as one that the signal came before.
+    val stopped = Erased.Failed(run, FailureClass.Transient, "said", stopped = true)
+    EraseCommand.exitOf(stopped, Some(15)) shouldBe 143
+    EraseCommand.exitOf(stopped) shouldBe Main.Exit.Transient
+    EraseCommand.exitOf(Erased.Failed(run, FailureClass.Transient, "said"), Some(15)) shouldBe
+      Main.Exit.Transient
+
+    EraseCommand.would(
+      orders,
+      Erasures.Would(
+        2,
+        Seq(
+          (table, Erasures.What.Silver, 1L),
+          (RelativePath.parse("bronze/sales/orders").value, Erasures.What.Bronze, 3L)
+        ),
+        notOfSilver = 1
+      )
+    ) shouldBe
+      "An erasure of 2 keys of sales.orders would delete now: 1 row from silver/sales/orders, " +
+      "3 rows from bronze/sales/orders. 1 of the keys is no value of the key as Silver types " +
+      "it, and the key of no row of its table. It holds no lease, and is no run: an erasure " +
+      "deletes what the tables have when it comes, and nothing while a batch of the source is " +
+      "planned or its Silver is behind its Bronze. Nothing was deleted."
+    EraseCommand.would(orders, Erasures.Would(1, Nil, 0)) should startWith(
+      "An erasure of 1 key of sales.orders would delete now: sales.orders has no table yet, " +
+        "and there is nothing to delete. It holds no lease"
+    )
   }
 
   test("expire-quarantine: each way an expiry ends has its code") {

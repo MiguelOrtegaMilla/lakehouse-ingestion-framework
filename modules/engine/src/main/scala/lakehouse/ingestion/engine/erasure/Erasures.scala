@@ -26,6 +26,7 @@ import lakehouse.ingestion.engine.control.{
   ControlDatabase,
   LeasedRun,
   LeaseLostException,
+  SourceStates,
   WriterLeases
 }
 import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
@@ -188,6 +189,119 @@ final class Erasures(
   }
 
   /**
+   * What an erasure of `keys` would delete now, with nothing deleted: how many rows of them
+   * each table of the source has, as it stands. It is no run, and holds no lease: what it
+   * counts is what an erasure that came this moment would find, and what an erasure asks under
+   * its leases, of a batch that is planned and of a Silver that is behind, it does not ask.
+   *
+   * @throws RunFailedException what an erasure is refused for with no lease asked: a
+   *   configuration that what was ingested cannot follow, a key that is no value of its column
+   */
+  def wouldErase(
+      source: Source,
+      config: ConfigVersion,
+      keys: Keys,
+      maskKey: Option[MaskKey]
+  ): Would = {
+    val nothing = "Nothing was deleted"
+    val targets = targetsOf(source).fold(refused => throw refused, identity)
+    // As an erasure is refused: by the state that the sequence of Silver has now, with no
+    // lease of it.
+    val silver = database.run(SourceStates.find(_, source.id, Layer.Silver)).flatMap(_.watermark)
+    changed(source, config, silver).foreach { why =>
+      throw RunFailedException.permanent(s"$why. $nothing")
+    }
+    val there = targets.filter(target => tables.standing(target.table).nonEmpty)
+    val shapes = Shapes.of(source, there, tables, maskKey, nothing)
+    val session = spark.newSession()
+    val read = shapes.read(keys.in(session))
+    noValues(source, read, nothing).foreach(why => throw RunFailedException.permanent(why))
+    Would(
+      keys.size,
+      there.map { target =>
+        confinement.confine(target.table)
+        val matching = shapes.of(target, keys.in(session))
+        val rows = session.read
+          .format("delta")
+          .load(target.table.uri)
+          .as(Of.Table)
+          .join(matching.keys.as(Of.Keys), matching.condition, "left_semi")
+          .count()
+        (target.name, target.what, rows)
+      },
+      read.notOfSilver
+    )
+  }
+
+  /**
+   * Why the rows of the tables are not told by the configuration that the run has: it changed,
+   * since the state of a layer was last advanced, in a way that what the layer has of the
+   * source cannot follow (ADR-0007, ADR-0028 §13), which a run of the source is refused for;
+   * or it names no table of Silver, and the sequence of Silver of the source has a state. A
+   * key is read, typed and masked as the configuration says, in the tables that it names:
+   * with another, the keys are those of no row, or the tables are others, and the run would
+   * end well with the rows of the person where they were.
+   */
+  private def changed(
+      source: Source,
+      config: ConfigVersion,
+      silver: Option[io.circe.Json]
+  ): Option[String] = {
+    val broken = Seq(Layer.Bronze, Layer.Silver).flatMap { layer =>
+      database.run(ConfigSnapshots.ofState(_, source.id, layer)).toSeq.flatMap { last =>
+        ConfigVersion
+          .breakingChanges(last.content, config)
+          .filter(SourceLayer.cannotFollow(_, layer))
+          .map(change => (layer, last.hash, change.message))
+      }
+    }
+    if (broken.nonEmpty) {
+      val ofSilver = broken.exists(_._1 == Layer.Silver)
+      Some(
+        s"the configuration of ${source.id} changed in a way that what was ingested of it " +
+          s"cannot follow: ${broken.map(_._3).distinct.mkString("; ")}. A key is read, typed " +
+          "and masked as the configuration says, in the tables that it names: the keys of " +
+          "the erasure would be those of no row that was written under the one before. The " +
+          "configuration that the state of the source was last advanced with is in " +
+          "control.config_snapshot, under the hash " +
+          s"${broken.map(_._2).distinct.mkString(" (Bronze) and ")}: give the erasure that " +
+          "one" +
+          (if (ofSilver)
+             "; or, for what Silver cannot follow, reset its sequence (reset-state --source " +
+               s"${source.id} --layer silver) and run the source, which writes its rows " +
+               "again as the configuration says them now"
+           else "")
+      )
+    } else if (silver.nonEmpty && source.targets.silver.isEmpty)
+      Some(
+        s"the sequence of Silver of ${source.id} has a state, and its configuration names no " +
+          "table of Silver (targets.silver): the rows that its runs wrote there, what they " +
+          "set apart and their staging would be left as they are. Give the erasure the " +
+          "configuration that names the table"
+      )
+    else None
+  }
+
+  /**
+   * Why the run deletes nothing for the keys that it was given: one of them is no value of a
+   * column of the key, as the table of Bronze has it. It is the key of no row, in any table,
+   * and a run that left it out would say that the person has no row: a date in another
+   * notation, the values of a key in another order, a token where the value goes.
+   */
+  private def noValues(source: Source, read: Read, nothing: String): Option[String] =
+    read.noValues.headOption.map { case (place, column) =>
+      val others = read.noValues.size - 1
+      s"the key $place is no value of the column $column, as the table of Bronze of " +
+        s"${source.id} has it" +
+        (if (others == 1) ", and neither is 1 more of its column"
+         else if (others > 1) s", and neither are $others more of theirs"
+         else "") +
+        s": it is the key of no row. $nothing. A key is given as the source " +
+        "has it, with a value for each column of the key in the order of the configuration " +
+        s"(${source.keys.map(_.value).mkString(", ")})"
+    }
+
+  /**
    * The tables that an erasure of `source` deletes from, in the order in which it does, each
    * with the lease of its compaction: by the key that the commits of the table are coordinated
    * under (ADR-0011).
@@ -309,8 +423,8 @@ final class Erasures(
     val learned = leased.fold[LeasedRun.Learned](LeasedRun.Learned.NoneMade)(_.learned)
     val said = outcome match {
       case _: Outcome.Skipped => RunEnded.Skipped
-      case Outcome.Failed(_, failure, _) if leased.isEmpty => RunEnded.unopened(failure)
-      case Outcome.Failed(_, failure, _) => RunEnded.of(Some(failure), learned)
+      case Outcome.Failed(_, failure, _, _) if leased.isEmpty => RunEnded.unopened(failure)
+      case Outcome.Failed(_, failure, _, _) => RunEnded.of(Some(failure), learned)
       case _: Outcome.Done => RunEnded.of(None, learned)
     }
     RunEnded.say(outcome.run, said)
@@ -374,6 +488,8 @@ final class Erasures(
     // The versions of its tables that the commits of its attempts found another writer had
     // taken: none, until an attempt asked for a commit.
     private var contention = Option.empty[Long]
+    // Whether the run stopped because whoever started it asked it to, while it waited.
+    private var askedToStop = false
 
     /** What the run counted, as its end says it: its retries, and the versions found taken. */
     def counts: RunCounts =
@@ -389,7 +505,11 @@ final class Erasures(
     def run(turn: WriterEpoch): Outcome = {
       leased.verify()
       sequences() match {
-        case Left(why) => fail(leased, FailureClass.Transient, why, ending)
+        case Left(why) =>
+          fail(leased, FailureClass.Transient, why, ending) match {
+            case failed: Outcome.Failed => failed.copy(stopped = askedToStop)
+            case other => other
+          }
         case Right(theirs) =>
           val epochs = leased.tables.map(one => WriterEpoch(one.key.value, one.epoch.value)) ++
             theirs.map(one => WriterEpoch(one.key.value, one.epoch.value))
@@ -397,9 +517,10 @@ final class Erasures(
             case Some((failure, why)) => fail(leased, failure, why, ending)
             case None =>
               hooks.erasing(ErasurePoint.BeforeItsDeletes, start)
-              val shapes = Shapes.of(source, targets, tables, maskKey, start.id)
+              val shapes =
+                Shapes.of(source, targets, tables, maskKey, s"The run ${start.id} deleted nothing")
               val read = shapes.read(keys.in(spark.newSession()))
-              noValues(read) match {
+              noValues(source, read, "This run deleted nothing") match {
                 case Some(why) => fail(leased, FailureClass.Permanent, why, ending)
                 case None =>
                   val erased = targets.flatMap { target =>
@@ -500,7 +621,8 @@ final class Erasures(
               s"${progress.waiting.map(said).mkString("; ")}. This run deleted nothing: it " +
               "gives up the leases that it held, and an erasure that is asked for again, " +
               "with the same keys, tries again"
-          if (stopAsked())
+          if (stopAsked()) {
+            askedToStop = true
             answer = Some(
               Left(
                 gaveUp(
@@ -509,7 +631,7 @@ final class Erasures(
                 )
               )
             )
-          else if (waited >= leaseWait)
+          } else if (waited >= leaseWait)
             answer = Some(
               Left(
                 gaveUp(
@@ -551,57 +673,12 @@ final class Erasures(
       val now = leased.sequencesOf(source.id)
       val nothing = "This run deleted nothing"
       val again = s"then ask for the erasure again, with the same keys"
-      changed(now.silver)
+      changed(source, config, now.silver)
         .map(why => FailureClass.Permanent -> s"$why. $nothing")
         .orElse(planned(now, nothing, again))
         .orElse(behind(now.silver).map { case (failure, why) =>
           failure -> s"$why. $nothing. $again"
         })
-    }
-
-    /**
-     * Why the rows of the tables are not told by the configuration that the run has: it changed,
-     * since the state of a layer was last advanced, in a way that what the layer has of the
-     * source cannot follow (ADR-0007, ADR-0028 §13), which a run of the source is refused for;
-     * or it names no table of Silver, and the sequence of Silver of the source has a state. A
-     * key is read, typed and masked as the configuration says, in the tables that it names:
-     * with another, the keys are those of no row, or the tables are others, and the run would
-     * end well with the rows of the person where they were.
-     */
-    private def changed(silver: Option[io.circe.Json]): Option[String] = {
-      val broken = Seq(Layer.Bronze, Layer.Silver).flatMap { layer =>
-        database.run(ConfigSnapshots.ofState(_, source.id, layer)).toSeq.flatMap { last =>
-          ConfigVersion
-            .breakingChanges(last.content, config)
-            .filter(SourceLayer.cannotFollow(_, layer))
-            .map(change => (layer, last.hash, change.message))
-        }
-      }
-      if (broken.nonEmpty) {
-        val ofSilver = broken.exists(_._1 == Layer.Silver)
-        Some(
-          s"the configuration of ${source.id} changed in a way that what was ingested of it " +
-            s"cannot follow: ${broken.map(_._3).distinct.mkString("; ")}. A key is read, typed " +
-            "and masked as the configuration says, in the tables that it names: the keys of " +
-            "the erasure would be those of no row that was written under the one before. The " +
-            "configuration that the state of the source was last advanced with is in " +
-            "control.config_snapshot, under the hash " +
-            s"${broken.map(_._2).distinct.mkString(" (Bronze) and ")}: give the erasure that " +
-            "one" +
-            (if (ofSilver)
-               "; or, for what Silver cannot follow, reset its sequence (reset-state --source " +
-                 s"${source.id} --layer silver) and run the source, which writes its rows " +
-                 "again as the configuration says them now"
-             else "")
-        )
-      } else if (silver.nonEmpty && source.targets.silver.isEmpty)
-        Some(
-          s"the sequence of Silver of ${source.id} has a state, and its configuration names no " +
-            "table of Silver (targets.silver): the rows that its runs wrote there, what they " +
-            "set apart and their staging would be left as they are. Give the erasure the " +
-            "configuration that names the table"
-        )
-      else None
     }
 
     private def planned(
@@ -612,34 +689,27 @@ final class Erasures(
       now.planned.headOption
         .map { batch =>
           val others = now.planned.size - 1
+          // The commands, but for where their profile and their sources are: those of the
+          // sequence of the batch.
+          val (run, ofItsSequence) = batch.app.backfill match {
+            case Some(backfill) =>
+              (
+                s"backfill --source ${source.id} --backfill $backfill, with the range that " +
+                  "it was created with",
+                s" --backfill $backfill"
+              )
+            case None if batch.app == TxnAppId.of(source.id, Layer.Silver) =>
+              (s"run --source ${source.id} --layer silver", " --layer silver")
+            case None => (s"run --source ${source.id}", "")
+          }
           FailureClass.Transient ->
             (s"the batch $batch of ${source.id} is planned and not committed" +
               (if (others > 0) s", and $others more" else "") +
               ": it may have read the rows that this erasure is to delete, and the run that " +
-              s"finishes it would write them after it. $nothing. Run the source, which " +
-              s"finishes the batch (run --source ${source.id}), or give the batch up " +
-              s"(abandon-batch --source ${source.id}, with --layer silver for one of Silver); " +
-              again)
+              s"finishes it would write them after it. $nothing. Run its sequence, which " +
+              s"finishes the batch ($run), or give the batch up (abandon-batch --source " +
+              s"${source.id} --batch ${batch.seq} --reason <text>$ofItsSequence); $again")
         }
-
-    /**
-     * Why the run deletes nothing for the keys that it was given: one of them is no value of a
-     * column of the key, as the table of Bronze has it. It is the key of no row, in any table,
-     * and a run that left it out would say that the person has no row: a date in another
-     * notation, the values of a key in another order, a token where the value goes.
-     */
-    private def noValues(read: Read): Option[String] =
-      read.noValues.headOption.map { case (place, column) =>
-        val others = read.noValues.size - 1
-        s"the key $place is no value of the column $column, as the table of Bronze of " +
-          s"${source.id} has it" +
-          (if (others == 1) ", and neither is 1 more of its column"
-           else if (others > 1) s", and neither are $others more of theirs"
-           else "") +
-          ": it is the key of no row. This run deleted nothing. A key is given as the source " +
-          "has it, with a value for each column of the key in the order of the configuration " +
-          s"(${source.keys.map(_.value).mkString(", ")})"
-      }
 
     /** Why the sequence of Silver of the source has not every row that Bronze has of it. */
     private def behind(state: Option[io.circe.Json]): Option[(FailureClass, String)] =
@@ -647,7 +717,8 @@ final class Erasures(
         _ <- targets.find(_.what == What.Silver)
         bronze <- targets.find(_.what == What.Bronze)
         head <- tables.standing(bronze.table).map(_.version)
-        runIt = s"Run the source, which brings Silver up to Bronze (run --source ${source.id})"
+        runIt = "Run the source into Silver, which brings it up to Bronze " +
+          s"(run --source ${source.id} --layer silver)"
         why <- state match {
           case None =>
             Some(
@@ -1304,7 +1375,7 @@ object Erasures {
         targets: Seq[Target],
         tables: DeltaTableTransactions,
         maskKey: Option[MaskKey],
-        run: RunId
+        nothing: String
     ): Shapes = {
       val bronze = targets.find(_.what == What.Bronze).flatMap(one => tables.schemaOf(one.table))
       val silver = for {
@@ -1315,7 +1386,7 @@ object Erasures {
         .fold(
           reasons =>
             throw RunFailedException.permanent(
-              s"the run $run deleted nothing: Silver does not take the columns of ${source.id} " +
+              s"$nothing: Silver does not take the columns of ${source.id} " +
                 s"as its configuration says them, and a key is typed as Silver types it. " +
                 reasons.mkString("; ")
             ),
@@ -1375,6 +1446,15 @@ object Erasures {
       s"(quarantine.retention), by expire-quarantine --source ${source.id}"
   }
 
+  /**
+   * What an erasure would delete now (`wouldErase`).
+   *
+   * @param keys how many keys it was given
+   * @param tables how many rows of them each table of the source that is there has
+   * @param notOfSilver how many of the keys are no value of the key as Silver types it
+   */
+  final case class Would(keys: Long, tables: Seq[(RelativePath, What, Long)], notOfSilver: Long)
+
   sealed trait Outcome {
     def run: RunId
   }
@@ -1425,6 +1505,15 @@ object Erasures {
     ) extends Outcome
 
     /** The run failed: as its row says, where it has one. */
-    final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome
+    /**
+     * @param stopped whether the run failed because whoever started it asked it to stop, while
+     *   it waited for its leases: it deleted nothing
+     */
+    final case class Failed(
+        run: RunId,
+        failure: FailureClass,
+        message: String,
+        stopped: Boolean = false
+    ) extends Outcome
   }
 }
