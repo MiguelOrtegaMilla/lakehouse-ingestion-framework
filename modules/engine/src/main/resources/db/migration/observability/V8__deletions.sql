@@ -77,12 +77,25 @@ COMMENT ON COLUMN observability.vacuums.log_first_commit IS
 -- deleted is what is known of that:
 --
 --  - 'yes': a commit of the run deleted rows_deleted rows, in delete_version;
+--  - 'purge pending': a commit of the run deleted them, in a table whose deletion vectors hide
+--    rows, and the run ended without writing again the files in which a vector hides them
+--    (its purge), as the run that found its commit says; and no run after it has said that it
+--    wrote them again, or that it found no row behind a vector. The rows are in no version of
+--    the table, and in a file that the table has still: a vacuum does not delete it;
 --  - 'no': the table had no row to delete, or the run made no commit in it, as whoever looked
 --    for its commits found;
 --  - 'unknown': the run is running; or it died or failed having looked at its table, and no
 --    run has deleted from the table since, to look for its commits; or one has, and found
 --    none, in a log that no longer kept every commit after the version that the run looked
 --    from (found_from_version is then past the version after from_version).
+--
+-- to_finish is the command that ends a deletion that is not known to be whole: one whose purge
+-- is pending, and one of a run that died or failed having looked at its table, which no run
+-- has looked for the commits of. An erasure with the same keys deletes what is left, and
+-- writes again the files in which a vector hides a row, whichever run hid it; so does an expiry,
+-- for a quarantine. finished_by_run is the run after it that did, for a deletion whose purge
+-- was pending: the first that deleted from the table after its delete and said, with its end
+-- or by its own purge, that no vector hides a row there.
 --
 -- A row that is deleted is in no version of the table from delete_version on, and still in the
 -- files that the table had before, and what the log says of those files may say its values.
@@ -91,7 +104,8 @@ COMMENT ON COLUMN observability.vacuums.log_first_commit IS
 --
 --  - files_kept_until: the moment from which a vacuum of the table deletes the files that the
 --    deletion left, which is its last commit and the time that the table keeps a file for
---    after it. files_vacuumed_by is the first vacuum of the table that succeeded with a horizon
+--    after it: the purge of the run, or that of the run that finished it, where its purge
+--    was pending, and none while it is. files_vacuumed_by is the first vacuum of the table that succeeded with a horizon
 --    after that commit, and files_vacuumed_at its end: none yet, where it is NULL;
 --  - log_kept_until: the moment from which the log of the table no longer keeps the commits
 --    before the deletion, which Delta cleans by whole days when a checkpoint is written: the
@@ -114,7 +128,8 @@ SELECT d.run_id,
        r.reason,
        r.erasure_keys                             AS keys,
        d.rejected_before,
-       CASE WHEN res.delete_version IS NOT NULL THEN 'yes'
+       CASE WHEN purge.pending THEN 'purge pending'
+            WHEN res.delete_version IS NOT NULL THEN 'yes'
             WHEN res.run_id IS NULL THEN 'unknown'
             WHEN res.looked_from_version > d.from_version + 1 THEN 'unknown'
             ELSE 'no' END                         AS deleted,
@@ -124,6 +139,16 @@ SELECT d.run_id,
        res.purge_version,
        res.purged_at,
        d.deletion_vectors,
+       later.run_id                               AS finished_by_run,
+       CASE WHEN purge.pending
+              OR (res.run_id IS NULL AND r.status IN ('ABANDONED', 'FAILED'))
+            THEN CASE d.run_kind
+                 WHEN 'erase' THEN 'erase --source ' || r.source_id
+                      || ' --keys-file <the keys of the run ' || d.run_id || '> --reason <text>'
+                 ELSE 'expire-quarantine --source ' || r.source_id
+                      || CASE WHEN r.layer = 'silver' THEN ' --layer silver' ELSE '' END
+                 END
+       END                                        AS to_finish,
        d.keeps_files_ms * interval '1 millisecond' AS keeps_files,
        d.keeps_log_ms * interval '1 millisecond'   AS keeps_log,
        last.at + d.keeps_files_ms * interval '1 millisecond' AS files_kept_until,
@@ -143,11 +168,47 @@ SELECT d.run_id,
   JOIN control.ingestion_run r ON r.run_id = d.run_id
   LEFT JOIN control.deletion_result res
     ON res.run_id = d.run_id AND res.lease_key = d.lease_key
+  LEFT JOIN LATERAL (
+         -- The run after it that left no row behind a vector: the first that looked at the
+         -- table once the delete was there and either purged, whoever says so, or ended well
+         -- with no purge, which a run does only where no vector hides a row. Its purge is the
+         -- commit from which the files are no longer the table's; with none, they were not by
+         -- the version that it looked from.
+         SELECT d2.run_id,
+                coalesce(res2.purged_at, d2.looked_at)        AS at,
+                coalesce(res2.purge_version, d2.from_version) AS version
+           FROM control.deletion d2
+           JOIN control.deletion_result res2
+             ON res2.run_id = d2.run_id AND res2.lease_key = d2.lease_key
+          WHERE d2.lease_key = d.lease_key
+            AND d2.run_id <> d.run_id
+            AND d2.from_version >= res.delete_version
+            AND (res2.purge_version IS NOT NULL OR res2.found_by_run IS NULL)
+          ORDER BY d2.from_version, d2.looked_at, d2.run_id
+          LIMIT 1
+       ) later
+    -- Asked of a deletion that another run found, with its delete and without its purge, in a
+    -- table whose vectors hide rows: a run that says its own deletion has purged what it hid.
+    ON d.deletion_vectors
+   AND res.delete_version IS NOT NULL
+   AND res.purge_version IS NULL
+   AND res.found_by_run IS NOT NULL
+ CROSS JOIN LATERAL (
+         SELECT d.deletion_vectors
+                AND res.delete_version IS NOT NULL
+                AND res.purge_version IS NULL
+                AND res.found_by_run IS NOT NULL
+                AND later.run_id IS NULL AS pending
+       ) purge
  CROSS JOIN LATERAL (
          -- The last commit of the deletion, where it made one: the purge of a table with
-         -- deletion vectors comes after the commit that deletes.
-         SELECT greatest(res.deleted_at, res.purged_at)         AS at,
-                greatest(res.delete_version, res.purge_version) AS version
+         -- deletion vectors comes after the commit that deletes, and is that of the run that
+         -- finished it where its own is not there. None, while its purge is pending.
+         SELECT CASE WHEN NOT coalesce(purge.pending, false)
+                     THEN greatest(res.deleted_at, res.purged_at, later.at) END         AS at,
+                CASE WHEN NOT coalesce(purge.pending, false)
+                     THEN greatest(res.delete_version, res.purge_version, later.version) END
+                                                                                          AS version
        ) last
   LEFT JOIN LATERAL (
          SELECT v.run_id, v.finished_at
@@ -173,7 +234,14 @@ SELECT d.run_id,
 
 COMMENT ON COLUMN observability.deletions.deleted IS
     'What is known of what the run deleted from the table: yes (a commit of it deleted '
-    'rows_deleted rows), no, or unknown (ADR-0035).';
+    'rows_deleted rows), purge pending (it did, and the rows are still in a file of the table, '
+    'behind a deletion vector), no, or unknown (ADR-0035).';
+COMMENT ON COLUMN observability.deletions.to_finish IS
+    'The command that ends a deletion whose purge is pending, or that of a run that died or '
+    'failed and whose commits no run has looked for; NULL for one that is whole (ADR-0035).';
+COMMENT ON COLUMN observability.deletions.finished_by_run IS
+    'The run after it that left no row of the table behind a deletion vector, for a deletion '
+    'that ended without its purge; NULL for any other (ADR-0035).';
 COMMENT ON COLUMN observability.deletions.keys IS
     'How many keys an erasure was given. The keys are in no table of the control plane '
     '(ADR-0035).';
