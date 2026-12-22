@@ -290,6 +290,51 @@ final class PostgresLogStoreEndToEndSpec
     idsOf(path) shouldBe (0L until 40L)
   }
 
+  test("a run collects the temporary files that nothing needs, as the role that it commits as") {
+    // ADR-0035: the vacuum of the engine, once the guard of its table has let it delete.
+    val path = create("collected-by-a-run")
+    (1L to 2L).foreach(batch => append(path, batch * 10L, batch * 10L + 10L))
+    dieAfterTaking(path, version = 3, Seq(EmptyCommit))
+    val longAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    val unfinished = logOf(path).resolve(entry(path, 3).tempPath)
+    Files.setLastModifiedTime(unfinished, longAgo)
+    // Two files that no entry points at, as a writer that died before it took its version
+    // leaves one: of long ago, and of now.
+    def orphan(name: String): java.nio.file.Path =
+      Files.write(logOf(path).resolve(".tmp").resolve(name), Array[Byte](1))
+    val old = orphan(f"${9L}%020d.json.left-long-ago")
+    Files.setLastModifiedTime(old, longAgo)
+    val young = orphan(f"${9L}%020d.json.left-now")
+    val recorded = recordsOfMaintenance(path)
+
+    val anHourAgo = Instant.now().minus(1, ChronoUnit.HOURS).toEpochMilli
+    val fates = TableMaintenance.collectTempsOfARun(
+      spark.sessionState.newHadoopConf(),
+      new Path(path),
+      oldBefore = anHourAgo
+    )
+
+    def fateOf(version: Long): TempFate = fates(entry(path, version).tempPath.stripPrefix(".tmp/"))
+    // Of a commit that is published, whatever its age; never of one that is taken and not
+    // finished, however old; and of no commit, where it is older than the moment given.
+    (0L to 2L).map(fateOf) shouldBe Seq.fill(3)(TempFate.RemovedPublished)
+    fateOf(3) shouldBe TempFate.KeptUnfinished
+    fates(old.getFileName.toString) shouldBe TempFate.RemovedOrphan
+    fates(young.getFileName.toString) shouldBe TempFate.KeptRecent
+    (Files.exists(unfinished), Files.exists(old), Files.exists(young)) shouldBe
+      ((true, false, true))
+    tempsOf(path) should have size 2
+    // The run says it in its own record: the maintenance log, which is of what an operator
+    // does, has nothing of it.
+    recordsOfMaintenance(path) shouldBe recorded
+
+    // Whoever reads the table next finishes the commit, from its file.
+    DeltaLog.clearCache()
+    versionOf(path) shouldBe 3L
+    append(path, 30L, 40L)
+    idsOf(path) shouldBe (0L until 40L)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Creating a table
   // ---------------------------------------------------------------------------------------------

@@ -435,6 +435,19 @@ final class RunsSpec
       Runs.end(_, denied.id, RunEnd.Failed(FailureClass.Permanent, "2 left", vacuum = Some(left)))
     ) shouldBe true
     find(denied.id).value.vacuum.value.filesLeft shouldBe Some(2L)
+
+    // One that looked at the log of its table after its VACUUM says what it left of it
+    // (ADR-0035), and it is read back as it was said.
+    val cleaning = vacuuming("silver/sales/orders", Layer.Silver)
+    database.run(Runs.open(_, cleaning, epoch(4)))
+    database.run(Runs.vacuumsFrom(_, cleaning.id, 15)) shouldBe Some(15)
+    val whole = did.copy(
+      start = Some(Vacuum.Start(16, 0, 0)),
+      end = Some(Vacuum.End(17, filesDeleted = 0, directories = 3, completed = true)),
+      log = Some(Vacuum.Log(checkpoint = 17, firstCommit = 10, tempsRemoved = 6, tempsKept = 1))
+    )
+    database.run(Runs.end(_, cleaning.id, RunEnd.Succeeded(vacuum = Some(whole)))) shouldBe true
+    find(cleaning.id).value.vacuum shouldBe Some(whole)
   }
 
   test("a vacuum that deleted nothing for a run in flight says which, and by what horizon") {

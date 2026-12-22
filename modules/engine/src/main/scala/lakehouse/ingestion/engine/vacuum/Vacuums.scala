@@ -1,6 +1,6 @@
 package lakehouse.ingestion.engine.vacuum
 
-import java.io.OutputStream
+import java.io.{IOException, OutputStream}
 import java.time.Instant
 
 import scala.concurrent.duration._
@@ -38,8 +38,9 @@ import lakehouse.ingestion.engine.{
   RunRetries,
   VacuumPoint
 }
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException}
+import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, TableMaintenance}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
+import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
 import org.slf4j.LoggerFactory
 
@@ -566,23 +567,92 @@ final class Vacuums(
       }
     }
 
-    /** Ends the run well, with what it did: as its two commits say it. */
+    /**
+     * Ends the run well, with what it did: as its two commits say it, and what it left of the
+     * log of the table after them.
+     */
     private def done(did: Vacuum, end: Vacuum.End): Outcome = {
-      def ending = RunEnd.Succeeded(counts, vacuum = Some(did))
-      ended(ending, Some(did)) {
+      val left = logLeft(did)
+      hooks.vacuuming(VacuumPoint.AfterItsLog, start)
+      val whole = did.copy(log = Some(left))
+      def ending = RunEnd.Succeeded(counts, vacuum = Some(whole))
+      ended(ending, Some(whole)) {
         val kept = Durations.render(did.retentionMillis.millis)
         val commits = did.start.fold("")(started =>
           s"; its commits are the versions ${started.version} and ${end.version}"
         )
         val deleted = did.start.fold(0L)(_.bytesToDelete)
-        if (end.filesDeleted == 0)
-          s"the run ${start.id} found nothing to delete in $name, at ${table.uri}: it has no " +
-            s"file that it has not had for $kept, which is what it keeps one for$commits"
-        else
-          s"the run ${start.id} vacuumed $name, at ${table.uri}: ${files(end.filesDeleted)} " +
-            s"($deleted bytes) deleted, which the table had not had for $kept, which is " +
-            s"what it keeps one for$commits"
+        val ofTheLog =
+          s". Its log has a checkpoint of version ${left.checkpoint} and the commits from " +
+            s"version ${left.firstCommit} on, and ${temps(left.tempsRemoved)} of its commits " +
+            (if (left.tempsRemoved == 1) "was" else "were") + " collected" +
+            (if (left.tempsKept == 0) "" else s" (${left.tempsKept} left)")
+        (if (end.filesDeleted == 0)
+           s"the run ${start.id} found nothing to delete in $name, at ${table.uri}: it has no " +
+             s"file that it has not had for $kept, which is what it keeps one for$commits"
+         else
+           s"the run ${start.id} vacuumed $name, at ${table.uri}: ${files(end.filesDeleted)} " +
+             s"($deleted bytes) deleted, which the table had not had for $kept, which is " +
+             s"what it keeps one for$commits") + ofTheLog
       }
+    }
+
+    /**
+     * Looks at the log of the table once its `VACUUM` has ended, under the lease of the run
+     * (ADR-0035). A commit says the least and greatest value of the columns of each file that
+     * it adds, and stays in the log when the file is deleted; and the LogStore keeps a copy of
+     * each commit in a temporary file. A `VACUUM` touches neither. So:
+     *
+     *  - '''a checkpoint of the table is written''', at which Delta takes out of the log the
+     *    commits that the table keeps no longer: by what the table says
+     *    (`delta.logRetentionDuration`), which the engine does not set;
+     *  - '''the temporary files that nothing needs are collected''': that of a commit that is
+     *    published, or that Delta took out of the log; and one that no entry of the registry
+     *    points at, where it is older than the moment from which the table keeps its files.
+     *    The guard of the run looked for the runs that started before that moment, and found
+     *    none: no writer is left that could take a version for such a file. The file of a
+     *    commit that is taken and not finished stays, however old (`TableMaintenance`).
+     *
+     * No commit says any of it. A run that dies here leaves the log as far as it got, which is
+     * what nobody needed, and the next vacuum of the table looks at it again; one that fails
+     * here is tried again, and does it again, as its `VACUUM` is not.
+     *
+     * @param did what the `VACUUM` did, with the horizon of the run where it looked for the
+     *   runs in flight: with none, no file of no commit is taken for old
+     */
+    private def logLeft(did: Vacuum): Vacuum.Log = {
+      leased.verify()
+      val (checkpoint, first) = tables.checkpointed(table).getOrElse {
+        throw new IllegalStateException(
+          s"the run ${start.id} vacuumed $name, at ${table.uri}, and there is no table there"
+        )
+      }
+      val oldBefore = did.horizon.fold(Long.MinValue)(_.toEpochMilli)
+      val fates =
+        try TableMaintenance.collectTempsOfARun(hadoop, new HadoopPath(table.uri), oldBefore)
+        catch {
+          case e: IOException =>
+            throw RunFailedException.transient(
+              s"the temporary files of the commits of $name, at ${table.uri}, could not be " +
+                s"collected after its VACUUM: ${e.getMessage}. What the VACUUM deleted is " +
+                "deleted, and a vacuum that is asked for again collects them",
+              e
+            )
+        }
+      val (removed, kept) = fates.values.toSeq.partition(_.removed)
+      if (kept.nonEmpty)
+        log.info(
+          s"the run ${start.id} left ${temps(kept.size.toLong)} of the commits of $name: " +
+            kept
+              .groupBy(_.name)
+              .toSeq
+              .sortBy(_._1)
+              .map { case (fate, of) =>
+                s"${of.size} $fate"
+              }
+              .mkString(", ")
+        )
+      Vacuum.Log(checkpoint, first, removed.size.toLong, kept.size.toLong)
     }
 
     /**
@@ -861,6 +931,9 @@ object Vacuums {
     }
 
   private def files(count: Long): String = if (count == 1) "1 file" else s"$count files"
+
+  private def temps(count: Long): String =
+    if (count == 1) "1 temporary file" else s"$count temporary files"
 
   /**
    * In how many tasks a session lists the files of a source at the most, which is in how many

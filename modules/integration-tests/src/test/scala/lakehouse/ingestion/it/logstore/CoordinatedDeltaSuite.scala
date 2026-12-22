@@ -122,6 +122,22 @@ trait CoordinatedDeltaSuite extends LocalSparkSuite with Assertions { self: Suit
       }
     }
 
+  /** How many rows the maintenance log has of a table. As the superuser: no role reads it. */
+  protected def recordsOfMaintenance(path: String): Long =
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      Using.resource(
+        c.prepareStatement(
+          "SELECT count(*) FROM delta_coordination.maintenance_log WHERE table_uri = ?"
+        )
+      ) { statement =>
+        statement.setString(1, keyOf(path).value)
+        Using.resource(statement.executeQuery()) { rows =>
+          rows.next()
+          rows.getLong(1)
+        }
+      }
+    }
+
   /** The names of the temporary files in the table's log. */
   protected def tempsOf(path: String): Set[String] = {
     val directory = logOf(path).resolve(".tmp")

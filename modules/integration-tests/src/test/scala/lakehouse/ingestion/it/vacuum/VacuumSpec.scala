@@ -1,11 +1,14 @@
 package lakehouse.ingestion.it.vacuum
 
-import java.nio.file.Files
-import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.{Files, Path}
+import java.nio.file.attribute.{FileTime, PosixFilePermissions}
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{Source, TableLocation}
@@ -18,6 +21,7 @@ import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, TakenAtItsWord}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.logging.log4j.Level
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -164,6 +168,108 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     runOf(done.run).start.vacuums.value shouldBe
       VacuumedTable(quarantineTable(orders), leaseOf(table))
     done.message should include(s"vacuumed ${quarantineTable(orders)}")
+    assertLedger(orders)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The log of its table (ADR-0035)
+  // ---------------------------------------------------------------------------------------------
+
+  private def logOf(table: TableLocation): Path = directoryOf(table).resolve("_delta_log")
+
+  /** The versions whose commit the log of a table has. */
+  private def commitsIn(table: TableLocation): Seq[Long] =
+    Using.resource(Files.list(logOf(table))) { files =>
+      files
+        .iterator()
+        .asScala
+        .map(_.getFileName.toString)
+        .collect { case name if name.matches("\\d{20}\\.json") => name.take(20).toLong }
+        .toVector
+        .sorted
+    }
+
+  /** The temporary files that the LogStore keeps of the commits of a table. */
+  private def tempsIn(table: TableLocation): Seq[String] = {
+    val directory = logOf(table).resolve(".tmp")
+    if (!Files.isDirectory(directory)) Nil
+    else
+      Using.resource(Files.list(directory))(
+        _.iterator().asScala.map(_.getFileName.toString).toVector
+      )
+  }
+
+  test(
+    "a vacuum collects the temporary files of the commits of its table that nothing needs, " +
+      "and says what it left of its log"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val before = versionAt(table)
+    // A copy of each commit of the table, which says the least and greatest value of the
+    // columns of each file that it added.
+    val copies = tempsIn(table)
+    copies should have size before + 1
+    // And two files that no commit is of, as a writer that died before it took a version
+    // leaves one: of before the table keeps its files from, and of now.
+    def orphan(name: String, at: Instant): Path = {
+      val file = Files.write(logOf(table).resolve(".tmp").resolve(name), Array[Byte](1))
+      Files.setLastModifiedTime(file, FileTime.from(at))
+      file
+    }
+    val old = orphan(f"${99L}%020d.json.left-long-ago", Instant.now().minusSeconds(7200))
+    val young = orphan(f"${99L}%020d.json.left-now", Instant.now().plusSeconds(60))
+
+    val done = vacuumed(vacuum(orders, Layer.Bronze))
+
+    val did = done.vacuum.value
+    val end = did.end.value.version
+    end shouldBe before + 2
+    // A checkpoint of the version of its end; nothing of the log is old enough to go. The
+    // copies of its commits, those of the vacuum among them, and the old file of no commit
+    // are collected; the young one stays.
+    did.log.value shouldBe
+      Vacuum.Log(checkpoint = end, firstCommit = 0, tempsRemoved = before + 4, tempsKept = 1)
+    tempsIn(table) shouldBe Seq(young.getFileName.toString)
+    Files.exists(old) shouldBe false
+    Files.exists(logOf(table).resolve(f"$end%020d.checkpoint.parquet")) shouldBe true
+    commitsIn(table) shouldBe (0L to end)
+    runOf(done.run).vacuum shouldBe Some(did)
+    done.message should include(
+      s"Its log has a checkpoint of version $end and the commits from version 0 on, and " +
+        s"${before + 4} temporary files of its commits were collected (1 left)"
+    )
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
+
+    // The table keeps its log for a day, and what it has up to that checkpoint is of forty
+    // days ago: the next vacuum writes a checkpoint, and Delta takes the commits before the
+    // last one out of the log. The table reads as it did.
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${table.uri}` SET TBLPROPERTIES " +
+          "('delta.logRetentionDuration' = 'interval 1 days', " +
+          s"'delta.deletedFileRetentionDuration' = 'interval ${Keeps.toSeconds} seconds')"
+      )
+      .collect()
+    val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    (0L to end).foreach { version =>
+      Files.setLastModifiedTime(logOf(table).resolve(f"$version%020d.json"), fortyDaysAgo)
+    }
+    DeltaLog.clearCache()
+
+    val again = vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value
+
+    val left = again.log.value
+    (left.checkpoint, left.firstCommit) shouldBe ((end + 3, end))
+    commitsIn(table) shouldBe (end to end + 3)
+    // The copies of the commits since, which are published: that of the operator and the two
+    // of this vacuum.
+    (left.tempsRemoved, left.tempsKept) shouldBe ((3L, 1L))
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
+    // And a run of the source goes on as before.
+    toBronze(orders, "f4.csv", "id,name\n4,d\n", laterStill)
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3", "4")
     assertLedger(orders)
   }
 
@@ -492,6 +598,37 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     (record.status, record.vacuum, record.counts.retries) shouldBe
       ((RunStatus.Succeeded, Some(did), Some(1)))
     dataFilesIn(table) should have size 1
+  }
+
+  test(
+    "a vacuum that fails once it has looked at the log of its table, for a reason that " +
+      "passes, is tried again: it vacuums no more, looks at the log again, and says what it left"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val before = versionAt(table)
+    val reached = new AtomicInteger
+    val hooks = vacuumingAt(VacuumPoint.AfterItsLog) { _ =>
+      if (reached.getAndIncrement() == 0)
+        throw RunFailedException.transient("the control plane gave no answer")
+    }
+
+    val done = vacuumed(vacuumsOn(hooks = hooks).vacuum(orders, versionOf(orders), Layer.Bronze))
+
+    // Its two commits once, and the log looked at twice: the first time collected the copies
+    // of the commits of the table, and the second found none left.
+    reached.get shouldBe 2
+    vacuumsIn(table) should have size 2
+    val did = done.vacuum.value
+    (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((3L, 3L))
+    did.log.value shouldBe
+      Vacuum.Log(checkpoint = before + 2, firstCommit = 0, tempsRemoved = 0, tempsKept = 0)
+    tempsIn(table) shouldBe empty
+    val record = runOf(done.run)
+    (record.status, record.vacuum, record.counts.retries) shouldBe
+      ((RunStatus.Succeeded, Some(did), Some(1)))
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
   }
 
   // ---------------------------------------------------------------------------------------------

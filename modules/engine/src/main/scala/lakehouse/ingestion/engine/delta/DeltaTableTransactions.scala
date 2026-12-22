@@ -294,6 +294,32 @@ final class DeltaTableTransactions(
     }
 
   /**
+   * Writes a checkpoint of a table at the version that it has, whether it has one of that
+   * version or not. A checkpoint is when Delta takes out of the log of a table the commits that
+   * the table keeps no longer (`delta.logRetentionDuration`, thirty days where it says
+   * nothing), and it does so then and at no other moment: by blocks, up to a checkpoint that
+   * every commit before it is older than that (`DeltaErasureContractSpec`). It is no commit,
+   * and no writer of the table is failed by it.
+   *
+   * @return the version that the checkpoint is of, and the first version whose commit the log
+   *   has once it is written; none, if there is no table there
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def checkpointed(table: TableLocation): Option[(Long, Long)] =
+    current(table).map { case (log, snapshot) =>
+      log.checkpoint(snapshot)
+      val directory = log.logPath
+      val commits = directory
+        .getFileSystem(log.newDeltaHadoopConf())
+        .listStatus(directory)
+        .toSeq
+        .map(_.getPath.getName)
+        .collect { case CommitFile(version) => version.toLong }
+      // A log always has the commit of the version that its last checkpoint is of.
+      (snapshot.version, commits.minOption.fold(snapshot.version)(math.min(_, snapshot.version)))
+    }
+
+  /**
    * What a vacuum of `run` did in `table` after version `after`, as its commits say it: the
    * commit of its start, which a `VACUUM` makes before it deletes anything, with what the table
    * kept its files for and what it was to delete; and that of its end, with what it deleted,
@@ -500,6 +526,9 @@ final class DeltaTableTransactions(
 }
 
 object DeltaTableTransactions {
+
+  /** The file of a commit in the log of a table: its version, in twenty digits. */
+  private val CommitFile = """(\d{20})\.json""".r
 
   val DefaultFirstPage = 16
 
