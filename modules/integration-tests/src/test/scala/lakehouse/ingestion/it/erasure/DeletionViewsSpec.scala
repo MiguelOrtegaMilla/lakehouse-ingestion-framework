@@ -13,6 +13,7 @@ import lakehouse.ingestion.engine.{ErasurePoint, ExpiryPoint, FaultHooks, FaultP
 import lakehouse.ingestion.engine.expiry.Expirations
 import lakehouse.ingestion.it.control.ReadsTheViews
 import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -183,6 +184,83 @@ final class DeletionViewsSpec
       second.run.uuid
     ).loneElement shouldBe
       Seq(left.checkpoint, left.firstCommit, left.tempsRemoved, left.tempsKept).map(_.toString)
+  }
+
+  /**
+   * What the view of deletions says of how far the deletion of a run from a table got: what is
+   * known of it, the run after it that left no row of it behind a vector, the command that
+   * ends it, and whether it says by when its files are gone.
+   */
+  private def ended(run: RunId, table: String): Seq[String] = read(
+    "SELECT deleted, coalesce(finished_by_run::text, '-'), coalesce(to_finish, '-'), " +
+      "(files_kept_until IS NOT NULL)::text " +
+      "FROM observability.deletions WHERE run_id = ? AND table_path = ?",
+    run.uuid,
+    table
+  ).loneElement
+
+  test(
+    "what an erasure that died between its delete and its purge left, in a table whose " +
+      "vectors hide rows, is a deletion whose purge is pending, with the command that ends " +
+      "it, until a run after it says that it wrote the files again"
+  ) {
+    val ours = twoPeople()
+    val table = bronze(ours)
+    val ofBronze = ours.targets.bronze.table.value
+    spark.sql(
+      s"ALTER TABLE delta.`${table.uri}` SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    ): Unit
+    val before = versionAt(table)
+
+    // Inside the commit of its purge, the second that it makes to Bronze: its delete is
+    // there, and the row of the person is in a file of the table still, behind a vector.
+    val ofItsPurge = f"${before + 2}%020d"
+    HookedLogStore.crashAt(LogPoint.BeforeInsert) { file =>
+      inTheLogOf(table.uri)(file) && file.getName.startsWith(ofItsPurge)
+    }
+    try intercept[SimulatedCrash](erase(ours, Seq(Anna))): Unit
+    finally HookedLogStore.disarm()
+    val dead = deadErasureOf(ours)
+    commitsOf(table).last._2 shouldBe "MERGE"
+    val again =
+      s"erase --source ${ours.id} --keys-file <the keys of the run $dead> --reason <text>"
+    // Nobody has looked for its commits: what it deleted is not known. It is a run that is
+    // running, for all that its row says, until another takes a lease that it held: its
+    // source, here, with a batch more. From then on the command that ends it is said.
+    ended(dead, ofBronze) shouldBe Seq("unknown", "-", "-", "false")
+    toBronze(ours, "a2.csv", s"id,amount\n$Carl,30\n", later)
+    ingested(toSilver(ours))
+    runOf(dead).status shouldBe RunStatus.Abandoned
+    ended(dead, ofBronze) shouldBe Seq("unknown", "-", again, "false")
+
+    // The next erasure finds its delete, and writes the files again. Until it says so, with
+    // its end, the deletion of the one that died is one whose purge is pending.
+    val meanwhile = ArrayBuffer.empty[Seq[String]]
+    val done = erased(
+      erase(
+        ours,
+        Seq(Anna),
+        erasingAt(ErasurePoint.AfterBronze)(_ => meanwhile += ended(dead, ofBronze))
+      )
+    )
+
+    meanwhile.loneElement shouldBe Seq("purge pending", "-", again, "false")
+    commitsOf(table).last._2 shouldBe "REORG"
+    // And then it is deleted, by the run that ended it: its files are kept from the purge of
+    // that run on, and not from its own delete.
+    ended(dead, ofBronze) shouldBe Seq("yes", done.run.toString, "-", "true")
+    read(
+      "SELECT (d.files_kept_until = n.purged_at + n.keeps_files)::text, " +
+        "(d.files_kept_until > d.deleted_at + d.keeps_files)::text " +
+        "FROM observability.deletions d, observability.deletions n " +
+        "WHERE d.run_id = ? AND d.table_path = ? AND n.run_id = ? AND n.table_path = ?",
+      dead.uuid,
+      ofBronze,
+      done.run.uuid,
+      ofBronze
+    ).loneElement shouldBe Seq("true", "true")
+    // The run that ended it deleted nothing there itself, and says its purge.
+    ended(done.run, ofBronze) shouldBe Seq("no", "-", "-", "true")
   }
 
   test(
