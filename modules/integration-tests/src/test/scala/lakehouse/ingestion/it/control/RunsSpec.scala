@@ -6,7 +6,13 @@ import io.circe.{Json, JsonObject}
 
 import lakehouse.ingestion.core.config.RelativePath
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.control.{Application, CompactionsFound, Runs, VacuumsFound}
+import lakehouse.ingestion.engine.control.{
+  Application,
+  CompactionsFound,
+  Deletions,
+  Runs,
+  VacuumsFound
+}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -15,7 +21,11 @@ import org.scalatest.matchers.should.Matchers
  * The runs of the audit trail, written by the engine's role on a real PostgreSQL: how a run is
  * opened and ended, and what a run that was ended by another is told.
  */
-final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
+final class RunsSpec
+    extends AnyFunSuite
+    with Matchers
+    with org.scalatest.LoneElement
+    with ControlPlaneSuite {
 
   private def find(run: RunId): Option[RunRecord] = database.run(Runs.find(_, run))
 
@@ -627,6 +637,298 @@ final class RunsSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
     database.run(Runs.skip(_, skipped, lost.id))
     find(skipped.id).value.start shouldBe skipped
     find(skipped.id).value.status shouldBe RunStatus.SkippedLocked
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The runs that delete rows: an erasure, and the expiry of a quarantine (ADR-0035)
+  // -----------------------------------------------------------------------------------------------
+
+  private val Asked = OperatorRequest.of("ops.oncall", "request 4711 of a person").value
+
+  private def erasing(keys: Long = 3): RunStart =
+    starting(source(newSourceId().value)).copy(
+      kind = RunKind.Erase,
+      request = Some(Asked),
+      erases = Some(Erasure(keys, keepsRejectedMillis = Week))
+    )
+
+  private def expiring(table: String, layer: Layer = Layer.Silver): RunStart =
+    starting(source(newSourceId().value), layer).copy(
+      kind = RunKind.Expire,
+      expires = Some(
+        ExpiredTable(
+          RelativePath.stored(table).value,
+          LeaseKey.compaction(s"file:/srv/lake/$table").value
+        )
+      )
+    )
+
+  /** A table as a run finds it when it looks at it to delete from it. */
+  private def standing(table: String, from: Long, vectors: Boolean = false): Deletion =
+    Deletion(
+      RelativePath.stored(table).value,
+      LeaseKey.compaction(s"file:/srv/lake/$table").value,
+      from,
+      keepsFilesMillis = Week,
+      keepsLogMillis = 30L * 24 * 3600 * 1000,
+      deletionVectors = vectors
+    )
+
+  private val Then = java.time.Instant.parse("2026-12-22T10:00:00.123Z")
+
+  private def deleted(version: Long, rows: Long = 4, purged: Boolean = false): Deleted =
+    Deleted(
+      Some(Deleted.Delete(version, rows, Then)),
+      Option.when(purged)(Deleted.Purge(version + 1, Then.plusSeconds(3)))
+    )
+
+  test("an erasure says how many keys when it starts, and an expiry its quarantine") {
+    val erase = erasing(keys = 12)
+    database.run(Runs.open(_, erase, epoch(2)))
+
+    // ADR-0035: a run of its source, whose row is of Bronze and of the regular sequence there,
+    // which an operator asked for; with no batch; and how many keys, which is all that the
+    // control plane is told of them.
+    val opened = find(erase.id).value
+    opened.start shouldBe erase
+    opened.start.leaseKey.value shouldBe s"${erase.source}/bronze"
+    opened.txnAppId.value shouldBe s"${erase.source}/bronze"
+    opened.start.request shouldBe Some(Asked)
+    opened.start.erases shouldBe Some(Erasure(12, Week))
+    opened.batch shouldBe None
+    // One that found a lease taken says them all the same.
+    val skipped = erasing(keys = 1)
+    database.run(Runs.skip(_, skipped, erase.id))
+    find(skipped.id).value.start shouldBe skipped
+    find(skipped.id).value.skippedFor shouldBe Some(erase.id)
+
+    val expire = expiring("_quarantine/silver/sales.orders")
+    database.run(Runs.open(_, expire, epoch(1)))
+    val expiry = find(expire.id).value
+    expiry.start shouldBe expire
+    expiry.start.leaseKey.value shouldBe "compaction:file:/srv/lake/_quarantine/silver/sales.orders"
+    expiry.txnAppId.value shouldBe s"${expire.source}/silver"
+    expiry.start.request shouldBe None
+    (expiry.start.vacuums, expiry.start.compacts, expiry.start.erases) shouldBe ((None, None, None))
+    database.run(Runs.end(_, expire.id, RunEnd.Succeeded())) shouldBe true
+  }
+
+  test("a run that deletes rows says how each table stood, once, and what it did with its end") {
+    val erase = erasing()
+    database.run(Runs.open(_, erase, epoch(1)))
+    val (silver, bronze) =
+      (standing("silver/sales/orders", 11), standing("bronze/sales/orders", 40))
+    val before = databaseNow()
+
+    // How a table stood when the run looked at it, written once: told another version, as a
+    // run that is tried again after a lost answer is, it keeps the first.
+    database.run(Deletions.looked(_, erase.id, silver)) shouldBe Some(silver)
+    database.run(Deletions.looked(_, erase.id, silver.copy(from = 14))) shouldBe Some(silver)
+    database.run(Deletions.looked(_, erase.id, bronze)) shouldBe Some(bronze)
+    val looked = database.run(Deletions.of(_, erase.id))
+    looked.map(_.deletion) shouldBe Seq(bronze, silver)
+    looked.map(_.result) shouldBe Seq(None, None)
+    looked.foreach(_.lookedAt should (be >= before and be <= databaseNow()))
+
+    // It does not end well until it has said what it did in each: all of it, or nothing.
+    val unsaid = intercept[SQLException] {
+      database.transaction { c =>
+        Deletions.said(c, erase.id, silver.lease, deleted(12)) shouldBe true
+        Runs.end(c, erase.id, RunEnd.Succeeded())
+      }
+    }
+    unsaid.getSQLState shouldBe "23514"
+    unsaid.getMessage should include("does not say what it did there: it does not end well")
+    find(erase.id).value.status shouldBe RunStatus.Running
+    database.run(Deletions.of(_, erase.id)).flatMap(_.result) shouldBe Nil
+
+    // A commit of the run is after the version that it looked at the table from.
+    val notAfter =
+      intercept[SQLException](database.run(Deletions.said(_, erase.id, silver.lease, deleted(11))))
+    notAfter.getSQLState shouldBe "23514"
+
+    // With its end, in one transaction: the rows that it deleted from Silver, and that Bronze
+    // had none of its keys, where it made no commit.
+    database.transaction { c =>
+      Deletions.said(c, erase.id, silver.lease, deleted(12, rows = 7)) shouldBe true
+      // Said once: a second says nothing.
+      Deletions.said(c, erase.id, silver.lease, deleted(13)) shouldBe false
+      Deletions.said(c, erase.id, bronze.lease, Deleted.Nothing) shouldBe true
+      Runs.end(c, erase.id, RunEnd.Succeeded()) shouldBe true
+    }
+    val said = database.run(Deletions.of(_, erase.id))
+    said.map(_.result.value.deleted) shouldBe Seq(Deleted.Nothing, deleted(12, rows = 7))
+    said.map(_.result.value.foundBy) shouldBe Seq(None, None)
+    said.map(_.result.value.lookedFrom) shouldBe Seq(None, None)
+
+    // A run that ended looks at no table, and says nothing more.
+    val another = standing("_quarantine/silver/sales.orders", 3)
+    database.run(Deletions.looked(_, erase.id, another)) shouldBe None
+    database.run(Deletions.looked(_, erase.id, silver)) shouldBe None
+    database.run(Deletions.said(_, erase.id, another.lease, Deleted.Nothing)) shouldBe false
+    database.run(Deletions.of(_, erase.id)).map(_.deletion) shouldBe Seq(bronze, silver)
+
+    // A table that deletes by vectors has a commit more, which purges it, after the delete.
+    val withVectors = erasing()
+    database.run(Runs.open(_, withVectors, epoch(1)))
+    val vectors = standing("silver/sales/customers", 5, vectors = true)
+    database.run(Deletions.looked(_, withVectors.id, vectors)) shouldBe Some(vectors)
+    database.transaction { c =>
+      Deletions.said(c, withVectors.id, vectors.lease, deleted(6, purged = true)) shouldBe true
+      Runs.end(c, withVectors.id, RunEnd.Succeeded()) shouldBe true
+    }
+    database.run(Deletions.of(_, withVectors.id)).map(_.result.value.deleted) shouldBe
+      Seq(deleted(6, purged = true))
+  }
+
+  test("a table to delete from is looked at by an erasure or by the expiry of that table") {
+    // An expiry says before when a record was rejected for it to be deleted, and it is of the
+    // table that it said when it started.
+    val expire = expiring("_quarantine/silver/sales.orders")
+    database.run(Runs.open(_, expire, epoch(1)))
+    val quarantine = standing("_quarantine/silver/sales.orders", 8)
+      .copy(rejectedBefore = Some(Then.minusSeconds(7L * 24 * 3600)))
+    val byKey = intercept[SQLException] {
+      database.run(Deletions.looked(_, expire.id, quarantine.copy(rejectedBefore = None)))
+    }
+    byKey.getSQLState shouldBe "23514"
+    val ofAnother = intercept[SQLException] {
+      database.run(
+        Deletions.looked(
+          _,
+          expire.id,
+          standing("silver/sales/orders", 8).copy(rejectedBefore = quarantine.rejectedBefore)
+        )
+      )
+    }
+    ofAnother.getSQLState shouldBe "23514"
+    ofAnother.getMessage should include("is an expiry of another table")
+    database.run(Deletions.looked(_, expire.id, quarantine)) shouldBe Some(quarantine)
+    database.transaction { c =>
+      Deletions.said(c, expire.id, quarantine.lease, deleted(9, rows = 120)) shouldBe true
+      Runs.end(c, expire.id, RunEnd.Succeeded()) shouldBe true
+    }
+    val expired = database.run(Deletions.of(_, expire.id)).loneElement
+    expired.deletion shouldBe quarantine
+    expired.result.value.deleted shouldBe deleted(9, rows = 120)
+
+    // An erasure deletes by key, and says no such moment.
+    val erase = erasing()
+    database.run(Runs.open(_, erase, epoch(1)))
+    val byAge =
+      intercept[SQLException](database.run(Deletions.looked(_, erase.id, quarantine)))
+    byAge.getSQLState shouldBe "23514"
+    // And no other run deletes rows so: nor a vacuum of the table, which deletes files.
+    val vacuum = vacuuming("_quarantine/silver/sales.orders", Layer.Silver)
+    database.run(Runs.open(_, vacuum, epoch(2)))
+    Seq(
+      vacuum.id, {
+        val regular = starting(source(newSourceId().value))
+        database.run(Runs.open(_, regular, epoch(1)))
+        regular.id
+      }
+    ).foreach { run =>
+      val refused = intercept[SQLException] {
+        database.run(Deletions.looked(_, run, quarantine.copy(rejectedBefore = None)))
+      }
+      refused.getSQLState shouldBe "23514"
+    }
+    // A run that there is not looks at nothing.
+    database.run(Deletions.looked(_, RunId.generate(), standing("silver/t", 1))) shouldBe None
+  }
+
+  test("what a run that ended without saying it did in a table is found by the next, once") {
+    // The quarantine of Silver of a source: an erasure deletes from it by key, and its expiry
+    // by age, under one lease.
+    val table = s"_quarantine/silver/${newSourceId()}"
+    val lease = standing(table, 0).lease
+    def looking(from: Long): RunStart = {
+      val erase = erasing()
+      database.run(Runs.open(_, erase, epoch(1)))
+      database.run(Deletions.looked(_, erase.id, standing(table, from))) shouldBe
+        Some(standing(table, from))
+      erase
+    }
+    val failed = RunEnd.Failed(FailureClass.Transient, "the control plane did not answer")
+
+    // One that died having looked at the table, which the run that took a lease of it over
+    // marked abandoned; one that failed after it, and did not know what it had committed; one
+    // that failed and said what it had done there; one that ended well; and one that runs.
+    val dead = looking(from = 5)
+    database.run(Runs.abandon(_, dead.id)) shouldBe true
+    val unknowing = looking(from = 7)
+    database.run(Runs.end(_, unknowing.id, failed)) shouldBe true
+    val knowing = looking(from = 7)
+    database.transaction { c =>
+      Deletions.said(c, knowing.id, lease, deleted(8)) shouldBe true
+      Runs.end(c, knowing.id, failed) shouldBe true
+    }
+    val well = looking(from = 8)
+    database.transaction { c =>
+      Deletions.said(c, well.id, lease, Deleted.Nothing) shouldBe true
+      Runs.end(c, well.id, RunEnd.Succeeded()) shouldBe true
+    }
+    val running = looking(from = 8)
+
+    // The first to look first; and of another table, none.
+    database.run(Deletions.unsaid(_, lease)) shouldBe Seq(
+      Deletions.Unsaid(dead.id, RunStatus.Abandoned, 5),
+      Deletions.Unsaid(unknowing.id, RunStatus.Failed, 7)
+    )
+    database.run(Deletions.unsaid(_, standing("silver/another", 0).lease)) shouldBe Nil
+
+    // The next run that deletes from the table, which is an expiry here, reads its log from
+    // the version after the one that each looked from, and writes what it finds, once.
+    val next = expiring(table)
+    database.run(Runs.open(_, next, epoch(2)))
+    val cutoff = Some(Then.minusSeconds(3600))
+    database.run(
+      Deletions.looked(_, next.id, standing(table, 9).copy(rejectedBefore = cutoff))
+    ) should
+      not be empty
+    database.run(Deletions.found(_, dead.id, next.id, lease, deleted(6, rows = 2), 6)) shouldBe true
+    database.run(Deletions.found(_, dead.id, next.id, lease, Deleted.Nothing, 6)) shouldBe false
+    database.run(Deletions.unsaid(_, lease)).map(_.run) shouldBe Seq(unknowing.id)
+    val found = database.run(Deletions.of(_, dead.id)).loneElement.result.value
+    (found.deleted, found.foundBy, found.lookedFrom) shouldBe
+      ((deleted(6, rows = 2), Some(next.id), Some(6L)))
+
+    // A commit that was found is of the log that was read, which starts after the version that
+    // the run looked from.
+    Seq(deleted(8) -> 9L, Deleted.Nothing -> 7L).foreach { case (commits, from) =>
+      val refused = intercept[SQLException] {
+        database.run(Deletions.found(_, unknowing.id, next.id, lease, commits, from))
+      }
+      withClue(s"$commits from $from: ")(refused.getSQLState shouldBe "23514")
+    }
+    // No commit of it, in a log that no longer kept the versions between: what it did there
+    // is not known, and that is what is written.
+    database.run(Deletions.found(_, unknowing.id, next.id, lease, Deleted.Nothing, 9)) shouldBe true
+    database.run(Deletions.unsaid(_, lease)) shouldBe Nil
+    val notKnown = database.run(Deletions.of(_, unknowing.id)).loneElement.result.value
+    (notKnown.deleted, notKnown.lookedFrom) shouldBe ((Deleted.Nothing, Some(9L)))
+
+    // Nothing is found of a run that said it, that ended well, or that runs; nor of one that
+    // did not look at the table.
+    Seq(knowing, well, running, erasing()).foreach { of =>
+      database.run(Deletions.found(_, of.id, next.id, lease, Deleted.Nothing, 9)) shouldBe false
+    }
+    database.run(Deletions.of(_, knowing.id)).loneElement.result.value.foundBy shouldBe None
+    // And nothing by a run that does not delete from the table, or that ended.
+    val another = looking(from = 9)
+    database.run(Runs.abandon(_, another.id)) shouldBe true
+    val elsewhere = erasing()
+    database.run(Runs.open(_, elsewhere, epoch(1)))
+    val notOfTheTable = intercept[SQLException] {
+      database.run(Deletions.found(_, another.id, elsewhere.id, lease, Deleted.Nothing, 10))
+    }
+    notOfTheTable.getSQLState shouldBe "23503"
+    val ended = intercept[SQLException] {
+      database.run(Deletions.found(_, another.id, well.id, lease, Deleted.Nothing, 10))
+    }
+    ended.getSQLState shouldBe "23514"
+    ended.getMessage should include("is not running")
+    database.run(Deletions.unsaid(_, lease)).map(_.run) shouldBe Seq(another.id)
   }
 
   test("a run of Bronze says none of them: its rows are written or set apart") {

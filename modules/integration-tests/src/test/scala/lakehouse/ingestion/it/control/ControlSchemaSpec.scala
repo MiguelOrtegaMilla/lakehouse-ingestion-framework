@@ -154,6 +154,9 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         withClue(table)(checks(s"control.$table.${table}_layer_check") shouldBe layers)
       }
     checks("control.ingestion_run.ingestion_run_run_kind_check") shouldBe kinds
+    // The runs that delete rows from a table (ADR-0035).
+    checks("control.deletion.deletion_run_kind_check") shouldBe
+      Set(RunKind.Erase, RunKind.Expire).map(_.name)
     // A batch is of a kind that plans one (ADR-0021 §4).
     checks("control.ingestion_batch.ingestion_batch_run_kind_check") shouldBe
       RunKind.OfBatches.map(_.name).toSet
@@ -921,17 +924,31 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     "vacuum_lease_key" -> "'compaction:file:/srv/lake/silver/sales/orders'"
   )
 
+  /** The quarantine that an expiry says it is of, and the lease that it does it under. */
+  private val Expires = Seq(
+    "expire_table" -> "'_quarantine/silver/sales.orders'",
+    "expire_lease_key" -> "'compaction:file:/srv/lake/_quarantine/silver/sales.orders'"
+  )
+
+  /** How many keys an erasure says it is of, and for how long its source keeps what it rejects. */
+  private val Erases = Seq("erasure_keys" -> "3", "erasure_keeps_rejected_ms" -> "604800000")
+
   /**
    * A run of `kind` on `sequence`, which an operator asked for where its kind is an operator's,
-   * and which says its table where it is a compaction or a vacuum.
+   * and which says what it is of where it is a compaction, a vacuum, an expiry or an erasure.
    */
   private def runOn(c: Connection, source: String, sequence: String, kind: RunKind)(
       columns: (String, String)*
   ): RunId = {
     val run = RunId.generate()
     val asked = if (kind.operators) Asked else Nil
-    val table =
-      if (kind == RunKind.Compact) Compacts else if (kind == RunKind.Vacuum) Vacuums else Nil
+    val table = kind match {
+      case RunKind.Compact => Compacts
+      case RunKind.Vacuum => Vacuums
+      case RunKind.Expire => Expires
+      case RunKind.Erase => Erases
+      case _ => Nil
+    }
     insertRun(c, source, run)(
       (Seq("run_kind" -> text(kind), "txn_app_id" -> text(sequence)) ++ asked ++ table ++
         columns): _*
@@ -2356,6 +2373,581 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       )
       refused.getSQLState shouldBe CheckViolation
       refused.getMessage should include("and what ended does not change")
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The runs that delete rows: an erasure, and the expiry of a quarantine (V16, ADR-0035)
+  // -----------------------------------------------------------------------------------------------
+
+  private val Skipped = Seq(
+    "status" -> text(RunStatus.SkippedLocked),
+    "lease_epoch" -> "NULL",
+    "finished_at" -> "now()"
+  )
+
+  test("an erasure is a run of its source that an operator asks for, and says how many keys") {
+    val source = newSource()
+    val (ofBronze, ofSilver) = (s"$source/bronze", s"$source/silver")
+    val history = s"$source/bronze/backfill/history-2024"
+    val silver = "layer" -> text(Layer.Silver)
+    as(Engine) { c =>
+      snapshot(c)
+      // Of the regular sequence of its source in Bronze, beside whose runs it is seen; it says
+      // who asked for it and why, how many keys, and for how long its source keeps a record
+      // that it rejects. Which keys, it does not say: there is no column for one.
+      val run = runOn(c, source, ofBronze, RunKind.Erase)()
+      query(
+        c,
+        "SELECT run_kind, requested_by, reason, erasure_keys::text, " +
+          "erasure_keeps_rejected_ms::text, coalesce(batch_seq::text, 'none'), " +
+          "coalesce(expire_table, 'none') FROM control.ingestion_run WHERE run_id = ?",
+        run.uuid
+      ) shouldBe Seq(Seq("erase", "ops", "load the history", "3", "604800000", "none", "none"))
+      // One that found a lease taken says them all the same.
+      runOn(c, source, ofBronze, RunKind.Erase)(Skipped: _*)
+
+      val says = "erase_says_its_keys_and_what_its_source_keeps"
+      val notRuns = Seq[(String, RunKind, String, Seq[(String, String)], String)](
+        (
+          "one that nobody asked for",
+          RunKind.Erase,
+          ofBronze,
+          Seq("requested_by" -> "NULL", "reason" -> "NULL"),
+          "asked_for_iff_an_operator_action"
+        ),
+        (
+          "one of Silver",
+          RunKind.Erase,
+          ofSilver,
+          Seq(silver),
+          "erase_of_a_source_by_its_row_of_bronze"
+        ),
+        (
+          "one on the sequence of a backfill",
+          RunKind.Erase,
+          history,
+          Nil,
+          "run_of_a_sequence_of_its_kind"
+        ),
+        ("one that says no keys", RunKind.Erase, ofBronze, Seq("erasure_keys" -> "NULL"), says),
+        (
+          "one that says not for how long its source keeps what it rejects",
+          RunKind.Erase,
+          ofBronze,
+          Seq("erasure_keeps_rejected_ms" -> "NULL"),
+          says
+        ),
+        (
+          "one of no key",
+          RunKind.Erase,
+          ofBronze,
+          Seq("erasure_keys" -> "0"),
+          "ingestion_run_erasure_keys_check"
+        ),
+        (
+          "one of a source that keeps what it rejects for no time",
+          RunKind.Erase,
+          ofBronze,
+          Seq("erasure_keeps_rejected_ms" -> "0"),
+          "ingestion_run_erasure_keeps_rejected_ms_check"
+        ),
+        (
+          "one that took a batch",
+          RunKind.Erase,
+          ofBronze,
+          Seq("batch_seq" -> "1"),
+          "erase_and_expire_take_no_batch"
+        ),
+        (
+          "one that says a quarantine to expire too",
+          RunKind.Erase,
+          ofBronze,
+          Expires,
+          "expire_says_its_table_and_its_lease"
+        ),
+        ("a regular run that says keys", RunKind.Regular, ofBronze, Erases, says),
+        ("a reset that says keys", RunKind.Reset, ofBronze, Erases, says),
+        ("a vacuum that says keys", RunKind.Vacuum, ofBronze, Erases, says),
+        ("an expiry that says keys", RunKind.Expire, ofBronze, Erases, says)
+      )
+      val regular = runOn(c, source, ofBronze, RunKind.Regular)()
+      insertBatch(c, source, 1, regular)()
+      notRuns.foreach { case (what, kind, sequence, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, sequence, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+      // No batch is of its kind: it plans none.
+      sqlState(insertBatch(c, source, 2, run)("run_kind" -> text(RunKind.Erase))) shouldBe
+        CheckViolation
+      // And what it is of is written once: the engine has no UPDATE of it.
+      Seq("erasure_keys = 4", "erasure_keeps_rejected_ms = 1").foreach { change =>
+        withClue(s"$change: ") {
+          sqlState(
+            update(c, s"UPDATE control.ingestion_run SET $change WHERE run_id = ?", run.uuid)
+          ) shouldBe
+            InsufficientPrivilege
+        }
+      }
+    }
+  }
+
+  test("an expiry is a run of its source and layer that says its quarantine, and plans no batch") {
+    val source = newSource()
+    val (ofSilver, ofBronze) = (s"$source/silver", s"$source/bronze")
+    val history = s"$source/bronze/backfill/history-2024"
+    val silver = "layer" -> text(Layer.Silver)
+    as(Engine) { c =>
+      snapshot(c)
+      // Of the regular sequence of its source in either layer; it says neither who asked for it
+      // nor why, and it says its table and its lease, which is that of the compaction of the
+      // table, as a vacuum does.
+      val run = runOn(c, source, ofSilver, RunKind.Expire)(silver)
+      query(
+        c,
+        "SELECT run_kind, coalesce(reason, 'none'), expire_table, expire_lease_key, " +
+          "coalesce(batch_seq::text, 'none'), coalesce(vacuum_table, 'none'), " +
+          "coalesce(erasure_keys::text, 'none') FROM control.ingestion_run WHERE run_id = ?",
+        run.uuid
+      ) shouldBe Seq(
+        Seq(
+          "expire",
+          "none",
+          "_quarantine/silver/sales.orders",
+          "compaction:file:/srv/lake/_quarantine/silver/sales.orders",
+          "none",
+          "none",
+          "none"
+        )
+      )
+      runOn(c, source, ofBronze, RunKind.Expire)(
+        "expire_table" -> text(s"_quarantine/bronze/$source"),
+        "expire_lease_key" -> text(s"compaction:file:/srv/lake/_quarantine/bronze/$source")
+      )
+      // One that found the lease of its table taken says which table it was for.
+      runOn(c, source, ofSilver, RunKind.Expire)(silver +: Skipped: _*)
+
+      val says = "expire_says_its_table_and_its_lease"
+      val notRuns = Seq[(String, RunKind, Seq[(String, String)], String)](
+        (
+          "one that says who asked and why",
+          RunKind.Expire,
+          silver +: Asked,
+          "asked_for_iff_an_operator_action"
+        ),
+        (
+          "one on the sequence of a backfill",
+          RunKind.Expire,
+          Seq("txn_app_id" -> text(history)),
+          "run_of_a_sequence_of_its_kind"
+        ),
+        ("one that says no table", RunKind.Expire, Seq(silver, "expire_table" -> "NULL"), says),
+        ("one that says no lease", RunKind.Expire, Seq(silver, "expire_lease_key" -> "NULL"), says),
+        (
+          "a table that is no name",
+          RunKind.Expire,
+          Seq(silver, "expire_table" -> "' '"),
+          "ingestion_run_expire_table_check"
+        ),
+        (
+          "the lease of a sequence",
+          RunKind.Expire,
+          Seq(silver, "expire_lease_key" -> text(ofSilver)),
+          "ingestion_run_expire_lease_key_check"
+        ),
+        (
+          "the lease of no table",
+          RunKind.Expire,
+          Seq(silver, "expire_lease_key" -> "'compaction: '"),
+          "ingestion_run_expire_lease_key_check"
+        ),
+        (
+          "one that took a batch",
+          RunKind.Expire,
+          Seq(silver, "batch_seq" -> "1"),
+          "erase_and_expire_take_no_batch"
+        ),
+        (
+          "one that says a table to vacuum too",
+          RunKind.Expire,
+          silver +: Vacuums,
+          "vacuum_says_its_table_and_its_lease"
+        ),
+        ("a vacuum that says a quarantine to expire too", RunKind.Vacuum, silver +: Expires, says),
+        ("a regular run that says a quarantine to expire", RunKind.Regular, silver +: Expires, says)
+      )
+      val regular = runOn(c, source, ofSilver, RunKind.Regular)(silver)
+      insertBatch(c, source, 1, regular)(silver, "txn_app_id" -> text(ofSilver))
+      notRuns.foreach { case (what, kind, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(runOn(c, source, ofSilver, kind)(columns: _*)) shouldBe constraint
+        }
+      }
+      // No batch is of its kind: it plans none.
+      sqlState(
+        insertBatch(c, source, 2, run)(
+          silver,
+          "txn_app_id" -> text(ofSilver),
+          "run_kind" -> text(RunKind.Expire)
+        )
+      ) shouldBe CheckViolation
+    }
+  }
+
+  private val OfSilver = "compaction:file:/srv/lake/silver/sales/orders"
+  private val OfQuarantine = "compaction:file:/srv/lake/_quarantine/silver/sales.orders"
+
+  /** A table that `run` looks at to delete from it, unless `columns` say otherwise. */
+  private def looks(c: Connection, run: RunId, kind: RunKind = RunKind.Erase)(
+      columns: (String, String)*
+  ): String =
+    insert(
+      c,
+      "deletion",
+      Seq(
+        "run_id" -> text(run),
+        "run_kind" -> text(kind),
+        "table_name" -> "'silver/sales/orders'",
+        "lease_key" -> text(OfSilver),
+        "from_version" -> "7",
+        "keeps_files_ms" -> "604800000",
+        "keeps_log_ms" -> "2592000000",
+        "deletion_vectors" -> "false"
+      )
+    )(columns: _*)
+
+  /** What `run` did in the table that it looked at from version 7, unless `columns` say otherwise. */
+  private def did(c: Connection, run: RunId)(columns: (String, String)*): String =
+    insert(
+      c,
+      "deletion_result",
+      Seq(
+        "run_id" -> text(run),
+        "lease_key" -> text(OfSilver),
+        "from_version" -> "7",
+        "delete_version" -> "8",
+        "rows_deleted" -> "4",
+        "deleted_at" -> "now()"
+      )
+    )(columns: _*)
+
+  private val NoDelete =
+    Seq("delete_version" -> "NULL", "rows_deleted" -> "NULL", "deleted_at" -> "NULL")
+
+  test("a table that a run deletes from is written as it stood, by a run of its kind that runs") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    as(Engine) { c =>
+      snapshot(c)
+      val erase = runOn(c, source, sequence, RunKind.Erase)()
+      // An erasure has a row for each table that it deletes from.
+      looks(c, erase)()
+      looks(c, erase)(
+        "table_name" -> "'bronze/sales/orders'",
+        "lease_key" -> "'compaction:file:/srv/lake/bronze/sales/orders'",
+        "deletion_vectors" -> "true"
+      )
+      // And the expiry of a quarantine has one, of the table that it said when it started,
+      // which says before when a record was rejected for it to be deleted.
+      val expire = runOn(c, source, sequence, RunKind.Expire)()
+      val ofItsTable = Seq(
+        "table_name" -> "'_quarantine/silver/sales.orders'",
+        "lease_key" -> text(OfQuarantine),
+        "rejected_before" -> "now() - interval '7 days'"
+      )
+      looks(c, expire, RunKind.Expire)(ofItsTable: _*)
+
+      val another = runOn(c, source, sequence, RunKind.Erase)()
+      val notOnes = Seq[(String, Seq[(String, String)], String)](
+        ("a table twice", Nil, "deletion_pkey"),
+        ("a table that is no name", Seq("table_name" -> "' '"), "deletion_table_name_check"),
+        ("the lease of a sequence", Seq("lease_key" -> text(sequence)), "deletion_lease_key_check"),
+        ("the lease of no table", Seq("lease_key" -> "'compaction: '"), "deletion_lease_key_check"),
+        ("no version", Seq("from_version" -> "NULL"), "deletion_from_version_not_null"),
+        ("a version below zero", Seq("from_version" -> "-1"), "deletion_from_version_check"),
+        ("a time below none", Seq("keeps_files_ms" -> "-1"), "deletion_keeps_files_ms_check"),
+        (
+          "a time below none, of its log",
+          Seq("keeps_log_ms" -> "-1"),
+          "deletion_keeps_log_ms_check"
+        ),
+        (
+          "an erasure that deletes by age",
+          Seq("rejected_before" -> "now()"),
+          "expiry_says_before_when_and_erasure_does_not"
+        )
+      )
+      notOnes.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ") {
+          val run = if (what == "a table twice") erase else another
+          val refused = intercept[PSQLException](looks(c, run)(columns: _*))
+          Option(refused.getServerErrorMessage.getConstraint)
+            .getOrElse(s"deletion_${refused.getServerErrorMessage.getColumn}_not_null") shouldBe
+            constraint
+        }
+      }
+      withClue("an expiry that deletes by key: ") {
+        val byKey = runOn(c, source, sequence, RunKind.Expire)()
+        violated(looks(c, byKey, RunKind.Expire)(ofItsTable.take(2): _*)) shouldBe
+          "expiry_says_before_when_and_erasure_does_not"
+      }
+      // By a run of the kind that it says, and by no run of another: nor by a vacuum.
+      withClue("an erasure that says it is an expiry: ") {
+        violated(looks(c, another, RunKind.Expire)(ofItsTable.drop(2): _*)) shouldBe
+          "deletion_by_a_run_of_its_kind"
+      }
+      Seq(RunKind.Regular, RunKind.Vacuum, RunKind.Compact).foreach { kind =>
+        withClue(s"$kind: ") {
+          val run = runOn(c, source, sequence, kind)()
+          violated(looks(c, run, kind)()) shouldBe "deletion_run_kind_check"
+          violated(looks(c, run)()) shouldBe "deletion_by_a_run_of_its_kind"
+        }
+      }
+      // An expiry is of one table, which is its own.
+      val ofAnother = intercept[SQLException] {
+        looks(c, expire, RunKind.Expire)("rejected_before" -> "now()")
+      }
+      ofAnother.getSQLState shouldBe CheckViolation
+      ofAnother.getMessage should include("is an expiry of another table than")
+      // And a run that ended looks at nothing: nor one that was skipped, which never ran.
+      val ended = runOn(c, source, sequence, RunKind.Erase)()
+      update(c, s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?", ended.uuid)
+      val skipped = runOn(c, source, sequence, RunKind.Erase)(Skipped: _*)
+      Seq(ended, skipped).foreach { run =>
+        val refused = intercept[SQLException](looks(c, run)())
+        refused.getSQLState shouldBe CheckViolation
+        refused.getMessage should include("is not running")
+      }
+      sqlState(looks(c, RunId.generate())()) shouldBe CheckViolation
+
+      // It is written once: the engine neither changes one nor deletes it.
+      Seq(
+        "UPDATE control.deletion SET from_version = 9",
+        "DELETE FROM control.deletion"
+      ).foreach { statement =>
+        withClue(s"$statement: ")(sqlState(update(c, statement)) shouldBe InsufficientPrivilege)
+      }
+    }
+  }
+
+  test("what a run did in a table is the commits that it made there, after it looked at it") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    as(Engine) { c =>
+      snapshot(c)
+      def looking(columns: (String, String)*): RunId = {
+        val run = runOn(c, source, sequence, RunKind.Erase)()
+        looks(c, run)(columns: _*)
+        run
+      }
+      // The commit that deleted the rows; that one and the one that purged the table after it;
+      // a purge alone, of what a run before had left under a vector; and no commit at all.
+      did(c, looking())()
+      val purge = Seq("purge_version" -> "9", "purged_at" -> "now()")
+      did(c, looking("deletion_vectors" -> "true"))(purge: _*)
+      did(c, looking("deletion_vectors" -> "true"))(
+        NoDelete ++ Seq("purge_version" -> "8", "purged_at" -> "now()"): _*
+      )
+      did(c, looking())(NoDelete: _*)
+      // A commit that deleted no row is one all the same.
+      did(c, looking())("rows_deleted" -> "0")
+
+      val whole = "delete_said_whole_or_not_at_all"
+      val after = "commits_after_what_the_run_looked_from"
+      val notOnes = Seq[(String, Seq[(String, String)], String)](
+        ("a delete with no count", Seq("rows_deleted" -> "NULL"), whole),
+        ("a delete with no moment", Seq("deleted_at" -> "NULL"), whole),
+        ("a count with no delete", NoDelete.take(1), whole),
+        ("a count below zero", Seq("rows_deleted" -> "-1"), "deletion_result_rows_deleted_check"),
+        ("a purge with no moment", Seq("purge_version" -> "9"), "purge_said_whole_or_not_at_all"),
+        ("a moment with no purge", Seq("purged_at" -> "now()"), "purge_said_whole_or_not_at_all"),
+        ("a delete at the version that the run looked from", Seq("delete_version" -> "7"), after),
+        (
+          "a purge at the version that the run looked from",
+          NoDelete ++ Seq("purge_version" -> "7", "purged_at" -> "now()"),
+          after
+        ),
+        (
+          "a purge before the delete",
+          Seq("delete_version" -> "9", "purge_version" -> "8", "purged_at" -> "now()"),
+          "purge_after_the_delete"
+        ),
+        (
+          "a purge at the delete",
+          Seq("purge_version" -> "8", "purged_at" -> "now()"),
+          "purge_after_the_delete"
+        ),
+        // The version that its row says the run looked from is the one that the run wrote.
+        ("another version than it looked from", Seq("from_version" -> "6"), "result_of_a_deletion"),
+        (
+          "a table that it did not look at",
+          Seq("lease_key" -> text(OfQuarantine)),
+          "result_of_a_deletion"
+        ),
+        (
+          "a version that it looked from, said by itself",
+          Seq("looked_from_version" -> "8"),
+          "looked_from_a_version_by_whoever_found_it"
+        )
+      )
+      notOnes.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ")(violated(did(c, looking())(columns: _*)) shouldBe constraint)
+      }
+      // Said once, and written once: the engine neither changes one nor deletes it.
+      val said = looking()
+      did(c, said)()
+      violated(did(c, said)(NoDelete: _*)) shouldBe "deletion_result_pkey"
+      Seq(
+        "UPDATE control.deletion_result SET rows_deleted = 0",
+        "DELETE FROM control.deletion_result"
+      ).foreach { statement =>
+        withClue(s"$statement: ")(sqlState(update(c, statement)) shouldBe InsufficientPrivilege)
+      }
+    }
+  }
+
+  test("a run that deleted says what it did in each table with its end, or does not end well") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    val failed = "status = 'FAILED', finished_at = now(), error_class = 'transient'"
+    def end(c: Connection, run: RunId, how: String): Int =
+      update(c, s"UPDATE control.ingestion_run SET $how WHERE run_id = ?", run.uuid)
+    val ofBronze = Seq(
+      "table_name" -> "'bronze/sales/orders'",
+      "lease_key" -> "'compaction:file:/srv/lake/bronze/sales/orders'"
+    )
+    as(Engine) { c =>
+      snapshot(c)
+      // In the transaction of its end, before it: all of it, or the run does not end well.
+      val erase = runOn(c, source, sequence, RunKind.Erase)()
+      looks(c, erase)()
+      looks(c, erase)(ofBronze: _*)
+      did(c, erase)()
+      val unsaid = intercept[SQLException](end(c, erase, Ended))
+      unsaid.getSQLState shouldBe CheckViolation
+      unsaid.getMessage should include("does not say what it did there: it does not end well")
+      did(c, erase)(ofBronze.drop(1) ++ NoDelete: _*)
+      end(c, erase, Ended) shouldBe 1
+      // What ended says nothing more.
+      val late = runOn(c, source, sequence, RunKind.Erase)()
+      looks(c, late)()
+      end(c, late, "status = 'ABANDONED', finished_at = now()") shouldBe 1
+      val refused = intercept[SQLException](did(c, late)())
+      refused.getSQLState shouldBe CheckViolation
+      refused.getMessage should include("is not running: it says nothing")
+
+      // One that fails says what it knows, and no more: of the other table, nothing.
+      val partial = runOn(c, source, sequence, RunKind.Erase)()
+      looks(c, partial)()
+      looks(c, partial)(ofBronze: _*)
+      did(c, partial)()
+      end(c, partial, failed) shouldBe 1
+      // One that looked at no table ends well with nothing said, as does an expiry whose
+      // quarantine is not there yet; and one that says what it did ends well.
+      end(c, runOn(c, source, sequence, RunKind.Erase)(), Ended) shouldBe 1
+      end(c, runOn(c, source, sequence, RunKind.Expire)(), Ended) shouldBe 1
+      val expire = runOn(c, source, sequence, RunKind.Expire)()
+      val ofItsTable = Seq(
+        "table_name" -> "'_quarantine/silver/sales.orders'",
+        "lease_key" -> text(OfQuarantine)
+      )
+      looks(c, expire, RunKind.Expire)(ofItsTable :+ ("rejected_before" -> "now()"): _*)
+      intercept[SQLException](end(c, expire, Ended)).getSQLState shouldBe CheckViolation
+      did(c, expire)(ofItsTable.drop(1): _*)
+      end(c, expire, Ended) shouldBe 1
+    }
+  }
+
+  test("what a run that ended without saying it did in a table is written by one that looked") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    val failed = "status = 'FAILED', finished_at = now(), error_class = 'transient'"
+    val abandoned = "status = 'ABANDONED', finished_at = now()"
+    as(Engine) { c =>
+      snapshot(c)
+      def looking(how: Option[String], columns: (String, String)*): RunId = {
+        val run = runOn(c, source, sequence, RunKind.Erase)()
+        looks(c, run)(columns: _*)
+        how.foreach { end =>
+          update(c, s"UPDATE control.ingestion_run SET $end WHERE run_id = ?", run.uuid)
+        }
+        run
+      }
+      def found(dead: RunId, by: RunId, columns: (String, String)*): String =
+        did(c, dead)(
+          Seq("found_by_run" -> text(by), "looked_from_version" -> "8") ++ columns: _*
+        )
+      // Each looked at its table at version 7: a look that is whole starts at 8.
+      val next = looking(None, "from_version" -> "12")
+      found(looking(Some(abandoned)), next)
+      found(looking(Some(failed)), next, "purge_version" -> "9", "purged_at" -> "now()")
+      // No commit of it in the log that was read; and in one that no longer kept the versions
+      // between, where what it did is not known.
+      found(looking(Some(abandoned)), next, NoDelete: _*)
+      found(looking(Some(abandoned)), next, NoDelete :+ ("looked_from_version" -> "11"): _*)
+
+      val read = "found_in_what_was_read"
+      val notOnes = Seq[(String, Seq[(String, String)], String)](
+        (
+          "no version that was looked from",
+          Seq("looked_from_version" -> "NULL"),
+          "looked_from_a_version_by_whoever_found_it"
+        ),
+        (
+          "a look from the version that the run looked from",
+          NoDelete :+ ("looked_from_version" -> "7"),
+          "looked_from_after_what_the_run_looked_from"
+        ),
+        ("a delete before the log that was read", Seq("looked_from_version" -> "9"), read),
+        (
+          "a purge before the log that was read",
+          NoDelete ++ Seq(
+            "purge_version" -> "8",
+            "purged_at" -> "now()",
+            "looked_from_version" -> "9"
+          ),
+          read
+        )
+      )
+      notOnes.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ") {
+          violated(found(looking(Some(abandoned)), next, columns: _*)) shouldBe constraint
+        }
+      }
+      val dead = looking(Some(abandoned))
+      withClue("by itself: ") {
+        // It ended: it says nothing, and the rule that would say so comes after.
+        sqlState(found(dead, dead)) shouldBe CheckViolation
+      }
+      withClue("by a run that does not delete from the table: ") {
+        val elsewhere = looking(
+          None,
+          "table_name" -> "'bronze/sales/orders'",
+          "lease_key" -> "'compaction:file:/srv/lake/bronze/sales/orders'"
+        )
+        violated(found(dead, elsewhere)) shouldBe "found_by_a_run_that_deletes_from_the_table"
+      }
+      withClue("by a run that ended: ") {
+        val refused = intercept[SQLException](found(dead, looking(Some(failed))))
+        refused.getSQLState shouldBe CheckViolation
+        refused.getMessage should include("is not running: it says nothing")
+      }
+      // Of a run that was abandoned or failed, and of no other: one that runs says it itself,
+      // and one that ended well has said it.
+      val well = looking(None)
+      did(c, well)()
+      update(c, s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?", well.uuid)
+      Seq("that runs" -> looking(None), "that ended well" -> well).foreach { case (what, run) =>
+        withClue(s"of one $what: ") {
+          val refused = intercept[SQLException](found(run, next))
+          refused.getSQLState shouldBe CheckViolation
+          refused.getMessage should include("was neither abandoned nor failed")
+        }
+      }
+      // Written once.
+      found(dead, next)
+      violated(found(dead, next, NoDelete: _*)) shouldBe "deletion_result_pkey"
     }
   }
 

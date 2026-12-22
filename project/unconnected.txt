@@ -17,3 +17,5 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
+lakehouse.ingestion.engine.control.Deletions  The control plane of the runs that delete rows (P12.4 b): the expiry of a quarantine is P12.4 d, and the erasure P12.4 e.
+lakehouse.ingestion.core.control.Deleted#firstVersion  As above: what the run that finds the commits of another asks of them, to say from where it read the log (P12.4 e).
