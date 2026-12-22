@@ -1,0 +1,22 @@
+# One table keeps the statistics of a column for the rows of every source that writes it: a
+# source says that three of its columns are of a person, or hides them, and the sources that
+# share a table with it want statistics of them, each in a way of its own.
+id: crm_es.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [customer_id]
+columns:
+  Email: { pii: email }
+  taxNumber: { pii: national_id }
+  last_seen: { silver: { mask: redact } }
+  signed_on: { statistics: true, silver: { type: date } }
+targets:
+  bronze: { table: bronze/crm/customers }
+  silver: { table: silver/crm/customers, partition_by: [_source_id] }

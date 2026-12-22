@@ -1,0 +1,17 @@
+# Tables of its own: what another source says of a column of that name is nothing to it.
+id: crm_it.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [email]
+columns:
+  last_seen: { statistics: true }
+targets:
+  bronze: { table: bronze/crm_it/customers }
+  silver: { table: silver/crm_it/customers }

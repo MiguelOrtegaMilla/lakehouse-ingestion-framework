@@ -1,5 +1,7 @@
 package lakehouse.ingestion.core.config
 
+import java.util.Locale
+
 import cats.data.{Chain, NonEmptyChain}
 
 /**
@@ -115,7 +117,8 @@ object Configuration {
   ): Chain[ConfigError] =
     Chain.fromSeq(
       (named(sources) ++ repeated(sources) ++ layers(sources) ++ fanIn(sources) ++
-        typed(sources) ++ exclusive(sources) ++ profile.toSeq.flatMap(keyed(_, sources)))
+        typed(sources) ++ hidden(sources) ++ exclusive(sources) ++
+        profile.toSeq.flatMap(keyed(_, sources)))
         .sortBy(error => (error.file, error.field))
     )
 
@@ -275,6 +278,91 @@ object Configuration {
           }
       }
     }
+  }
+
+  /**
+   * A table keeps statistics of no column that a source that writes it says is of a person, or
+   * hides (ADR-0035). What a table says that it keeps statistics of is of the table: each source
+   * adds the columns that it wants to what the table says, and the least and the greatest value
+   * of a column are then in the log for every file, those of the rows of the other sources
+   * among them. So a source may not want them of a column that another source of the same table
+   * says is of a person (`pii`) or hides in Silver (`silver.mask`): by saying so
+   * (`columns.<name>.statistics`), or by having the column as a key or as its watermark, which
+   * a table keeps statistics of unless the source itself says that it is of a person.
+   *
+   * A column is the same column of a table of Bronze by its name, case aside, and of a table of
+   * Silver by its name there (`SilverName`). A source that says so of its own column is held to
+   * its own rule (`Source`), and keeps no statistics of it.
+   */
+  private def hidden(sources: Vector[(String, Source)]): Seq[ConfigError] = {
+    // Each table that a source writes, with the name that a column of the source has in it.
+    def tablesOf(source: Source): Seq[(RelativePath, String => String)] =
+      Seq(source.targets.bronze.table -> ((name: String) => name.toLowerCase(Locale.ROOT))) ++
+        source.targets.silver.toSeq.map { silver =>
+          silver.table -> ((name: String) => SilverName.of(name).toLowerCase(Locale.ROOT))
+        }
+
+    val personal = (for {
+      (file, source) <- sources
+      (table, named) <- tablesOf(source)
+      (name, spec) <- source.columns.toSeq if spec.personal
+    } yield (table, named(name)) -> Hidden(
+      file,
+      s"columns.$name.${if (spec.pii.nonEmpty) "pii" else "silver.mask"}"
+    )).groupMap(_._1)(_._2)
+
+    val errors = for {
+      (file, source) <- sources
+      own = source.columns.collect {
+        case (name, spec) if spec.personal => name.toLowerCase(Locale.ROOT)
+      }.toSet
+      (field, name, how) <- wanted(source) if !own(name.toLowerCase(Locale.ROOT))
+      (table, named) <- tablesOf(source)
+      theirs <- personal
+        .getOrElse((table, named(name)), Nil)
+        .filter(_.file != file)
+        .sortBy(_.file)
+        .headOption
+    } yield ConfigError(
+      file,
+      Some(field),
+      s"$how, and $table is written by ${theirs.file} as well, where the column is of a " +
+        s"person, or hidden (${theirs.field}): a table keeps the statistics of a column for the rows of " +
+        "every source that writes it, as they are, in its log. " +
+        (if (field.endsWith(".statistics")) "Take it away"
+         else s"Say that the column is of a person here too (columns.$name.pii)") +
+        ", and the table keeps none of the column"
+    )
+    // Once for a column that the two sources share in both of their tables: by the first.
+    errors.distinctBy(error => (error.file, error.field)).toSeq
+  }
+
+  /** A column that a source says is of a person: in which file, by which field. */
+  final private case class Hidden(file: String, field: String)
+
+  /**
+   * The columns that the tables of a source keep statistics of because of what the source says:
+   * the field that says it, the column, and how the error of the field starts.
+   */
+  private def wanted(source: Source): Seq[(String, String, String)] = {
+    val keys = source.keys.map { key =>
+      ("keys", key.value, s"has ${key.value}, which the tables of the source keep statistics of")
+    }
+    val watermark = source.load match {
+      case Load.Incremental(watermark, _) =>
+        Seq(
+          (
+            "load.watermark.column",
+            watermark.column.value,
+            s"is ${watermark.column.value}, which the tables of the source keep statistics of"
+          )
+        )
+      case _ => Nil
+    }
+    val said = source.columns.toSeq.sortBy(_._1).collect {
+      case (name, spec) if spec.statistics => (s"columns.$name.statistics", name, "is true")
+    }
+    keys ++ watermark ++ said
   }
 
   /**

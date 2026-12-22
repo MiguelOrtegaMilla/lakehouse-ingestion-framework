@@ -1,0 +1,18 @@
+# The same table of Bronze, where a column is the same by its name, case aside. Its key is one
+# that it says is of a person itself: it keeps no statistics of it, and that is no error.
+id: crm_fr.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: full }
+keys: [taxnumber]
+columns:
+  EMAIL: { statistics: true }
+  taxnumber: { pii: national_id }
+targets:
+  bronze: { table: bronze/crm/customers }
