@@ -1,0 +1,19 @@
+# The same table of Silver, and another of Bronze: by saying so of the column, by its key, and
+# by its watermark, each under the name that the column has in Silver.
+id: crm_pt.customers
+connector:
+  type: jdbc
+  connection:
+    url: "jdbc:postgresql://localhost:5432/crm"
+    user: reader
+    password: { secretRef: "env:READER_PASSWORD" }
+    tls: { mode: disable }
+  table: customers
+load: { mode: incremental, watermark: { column: last_seen } }
+keys: [customer_id, tax_number]
+columns:
+  email: { statistics: true }
+  signed_on: { statistics: true, silver: { type: date } }
+targets:
+  bronze: { table: bronze/crm_pt/customers }
+  silver: { table: silver/crm/customers, partition_by: [_source_id] }
