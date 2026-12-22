@@ -127,6 +127,40 @@ final case class VacuumedTable(name: RelativePath, lease: LeaseKey) {
 }
 
 /**
+ * The quarantine that an expiry deletes the records from that it has kept long enough
+ * (ADR-0035): that of its source in its layer.
+ *
+ * @param name the table by the name that its source gives it, relative to the lake, as that of a
+ *   compaction is (`CompactedTable`)
+ * @param lease the lease that the expiry runs under, which is that of the compaction of the
+ *   table (`LeaseKey.compaction`) and none of its own, as a vacuum has it
+ */
+final case class ExpiredTable(name: RelativePath, lease: LeaseKey) {
+  require(
+    lease.ofACompaction,
+    s"an expiry runs under the lease of the compaction of its table, and $lease is that of a " +
+      "sequence"
+  )
+}
+
+/**
+ * What an erasure is of (ADR-0035), as far as the control plane is told: how much, and never
+ * what. The keys are in the file that the operator gave the command, and nowhere else.
+ *
+ * @param keys how many keys it was given
+ * @param keepsRejectedMillis for how long its source keeps a record that it rejected
+ *   (`quarantine.retention`). The records that Bronze rejected are text that was not read as a
+ *   row, which no erasure looks into by key: they go by their age, and this says by when
+ */
+final case class Erasure(keys: Long, keepsRejectedMillis: Long) {
+  require(keys >= 1, s"an erasure is of one key or more: $this")
+  require(
+    keepsRejectedMillis >= 1,
+    s"a source keeps what it rejected for some time, and not for ever: $this"
+  )
+}
+
+/**
  * What is known of a run when it starts, and never changes: who runs, what, with which
  * configuration (discovery §13.2). The control plane lets none of it be written twice.
  *
@@ -137,6 +171,9 @@ final case class VacuumedTable(name: RelativePath, lease: LeaseKey) {
  *   source. Which a run may act on is its kind's to say (`RunKind.ofRegular`, `ofBackfills`)
  * @param compacts the table that it compacts: for a compaction, and for no other run
  * @param vacuums the table that it vacuums: for a vacuum, and for no other run
+ * @param expires the quarantine that it deletes old records from: for an expiry, and for no
+ *   other run
+ * @param erases what it is given to erase, by how much: for an erasure, and for no other run
  */
 final case class RunStart(
     id: RunId,
@@ -149,7 +186,9 @@ final case class RunStart(
     request: Option[OperatorRequest] = None,
     backfill: Option[BackfillId] = None,
     compacts: Option[CompactedTable] = None,
-    vacuums: Option[VacuumedTable] = None
+    vacuums: Option[VacuumedTable] = None,
+    expires: Option[ExpiredTable] = None,
+    erases: Option[Erasure] = None
 ) {
   require(
     kind.operators == request.nonEmpty,
@@ -173,32 +212,47 @@ final case class RunStart(
     s"a run of the kind $kind says the table that it vacuums exactly when it is a vacuum"
   )
 
+  require(
+    (kind == RunKind.Expire) == expires.nonEmpty,
+    s"a run of the kind $kind says the quarantine that it expires exactly when it is an expiry"
+  )
+
+  require(
+    (kind == RunKind.Erase) == erases.nonEmpty,
+    s"a run of the kind $kind says how many keys it erases exactly when it is an erasure"
+  )
+
   /**
    * The sequence that its batch belongs to: the regular one, or that of its backfill. A run
    * that plans no batch is of a sequence all the same: the one that it acts on, or, for a
-   * compaction and for a vacuum, the regular one of its source and layer, beside whose runs it
-   * is seen.
+   * compaction, a vacuum, an expiry and an erasure, the regular one of its source and layer,
+   * beside whose runs it is seen.
    */
   def txnAppId: TxnAppId =
     backfill.fold(TxnAppId.of(source, layer))(TxnAppId.backfill(source, layer, _))
 
   /**
-   * What it must hold the lease of: its sequence, by the same name. Or, for a compaction and
-   * for a vacuum, the compaction of its table, so that one of them runs on a table at a time,
-   * whichever of its sources asked for it (ADR-0031 §1, ADR-0034).
+   * What it must hold the lease of: its sequence, by the same name. Or, for a compaction, a
+   * vacuum and an expiry, the compaction of its table, so that one of them runs on a table at a
+   * time, whichever of its sources asked for it (ADR-0031 §1, ADR-0034, ADR-0035).
+   *
+   * An erasure holds more than one: this one, which is that of the regular sequence of its
+   * source in Bronze and the lease that its row is born with, and those of every other sequence
+   * of the source and of the compaction of each table that it deletes from (ADR-0035).
    */
   def leaseKey: LeaseKey =
     compacts
       .map(_.lease)
       .orElse(vacuums.map(_.lease))
+      .orElse(expires.map(_.lease))
       .getOrElse(backfill.fold(LeaseKey.of(source, layer))(LeaseKey.backfill(source, layer, _)))
 
   /**
-   * Whether the lease that it holds is of a table, and not of a sequence: a compaction, and a
-   * vacuum. Such a run plans no batch and commits none, and a batch of its sequence is of a run
-   * of its source.
+   * Whether the lease that it holds is of a table, and not of a sequence: a compaction, a
+   * vacuum and an expiry. Such a run plans no batch and commits none, and a batch of its
+   * sequence is of a run of its source.
    */
-  def holdsATable: Boolean = compacts.nonEmpty || vacuums.nonEmpty
+  def holdsATable: Boolean = compacts.nonEmpty || vacuums.nonEmpty || expires.nonEmpty
 }
 
 /**

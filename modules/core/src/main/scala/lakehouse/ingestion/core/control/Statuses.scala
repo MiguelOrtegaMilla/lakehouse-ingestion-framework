@@ -55,8 +55,10 @@ object RunStatus {
  * planned batch up, resetting the state of a source, reading the files of a committed batch
  * again, and reading a range of its watermark on a sequence of its own, a backfill. And two are
  * neither, which whoever schedules the source runs: a reconciliation of the deletes of a source
- * (ADR-0028 §8), and a compaction and a vacuum of a table that the source writes (ADR-0031 §1,
- * ADR-0034). The names are those of `run_kind` in the control plane.
+ * (ADR-0028 §8), a compaction and a vacuum of a table that the source writes (ADR-0031 §1,
+ * ADR-0034), and the expiry of what its quarantine has kept long enough (ADR-0035). And one is
+ * an action of an operator on every sequence of a source at once: the erasure of the rows of
+ * the keys that it is given (ADR-0035). The names are those of `run_kind` in the control plane.
  *
  * A kind acts on the regular sequence of its source, on that of a backfill of it, or on either:
  * a batch is given up in the sequence that it is planned in, and the state of a source, or its
@@ -174,8 +176,44 @@ object RunKind {
         ofBackfills = false
       )
 
+  /**
+   * An erasure (ADR-0035): it deletes the rows of the keys that it is given from every table
+   * that its source writes its rows to. It is an action of an operator, which says who asked for
+   * it and why. It is a run of the source and not of a layer of it, since it deletes from the
+   * tables of both: its row is of Bronze, where the rows of a source arrive, and the lease of
+   * its row is that of the regular sequence of the source there. It takes those of every other
+   * sequence of the source, and of the compaction of each table that it deletes from, besides.
+   * It plans no batch, commits none and moves no state.
+   */
+  case object Erase
+      extends RunKind(
+        "erase",
+        operators = true,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = false
+      ) {
+    override def of(layer: Layer): Boolean = layer == Layer.Bronze
+  }
+
+  /**
+   * The expiry of a quarantine (ADR-0035): it deletes from the quarantine of its source in its
+   * layer the records that were rejected longer ago than the source keeps them for. As a vacuum,
+   * it is a run of the source and of the layer, beside those of their regular sequence; it plans
+   * no batch, commits none and moves no state; what it holds the lease of is its table
+   * (`RunStart.expires`); and it is no action of an operator.
+   */
+  case object Expire
+      extends RunKind(
+        "expire",
+        operators = false,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = false
+      )
+
   val All: Seq[RunKind] =
-    Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact, Vacuum)
+    Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact, Vacuum, Erase, Expire)
 
   /** The kinds that a batch may have: those of the runs that plan one. */
   val OfBatches: Seq[RunKind] = All.filter(_.plans)

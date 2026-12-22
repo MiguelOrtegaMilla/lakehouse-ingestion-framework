@@ -11,6 +11,7 @@ import lakehouse.ingestion.engine.control.{
   Batches,
   CompactionsFound,
   ControlSchema,
+  Deletions,
   Leases,
   Runs,
   VacuumsFound
@@ -449,6 +450,20 @@ final class ControlSchemaUpgradeSpec
       (before15.start.vacuums, before15.vacuum, before15.vacuumFrom, before15.keptFor) shouldBe
         ((None, None, None, None))
       query(c, "SELECT count(*)::text FROM control.vacuum_found") shouldBe Seq(Seq("0"))
+      // V16: a run of before is neither an erasure nor an expiry, and says neither how many
+      // keys nor a quarantine; and no run of before deleted rows from a table.
+      query(
+        c,
+        "SELECT count(*)::text FROM control.ingestion_run WHERE expire_table IS NOT NULL " +
+          "OR expire_lease_key IS NOT NULL OR erasure_keys IS NOT NULL " +
+          "OR erasure_keeps_rejected_ms IS NOT NULL"
+      ) shouldBe Seq(Seq("0"))
+      (before15.start.expires, before15.start.erases) shouldBe ((None, None))
+      query(
+        c,
+        "SELECT (SELECT count(*) FROM control.deletion)::text, " +
+          "(SELECT count(*) FROM control.deletion_result)::text"
+      ) shouldBe Seq(Seq("0", "0"))
       // And the compaction that died under version 13 is the compaction that it was: the next
       // compaction of its table looks for its commit, and a vacuum of the table, which runs
       // under the same lease, looks for nothing of it.
@@ -457,6 +472,7 @@ final class ControlSchemaUpgradeSpec
         ((RunKind.Compact, itsLease, Some(7L), None))
       CompactionsFound.unsaid(c, itsLease).map(_.run) shouldBe Seq(deadCompaction)
       VacuumsFound.unsaid(c, itsLease) shouldBe Nil
+      Deletions.unsaid(c, itsLease) shouldBe Nil
       query(
         c,
         "SELECT count(*)::text FROM control.source_lease WHERE waiting_run_id IS NOT NULL " +

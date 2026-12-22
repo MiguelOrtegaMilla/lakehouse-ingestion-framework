@@ -235,6 +235,143 @@ final class RunsSpec extends AnyFunSuite with Matchers with EitherValues with Op
       "compaction of its table, and sales.orders/silver is that of a sequence"
   }
 
+  test("an expiry is a run of its source and layer that holds the lease of its quarantine") {
+    val orders = SourceId.parse("sales.orders").value
+    val quarantine = ExpiredTable(
+      RelativePath.stored("_quarantine/bronze/sales.orders").value,
+      LeaseKey.compaction("file:/srv/lake/_quarantine/bronze/sales.orders").value
+    )
+    def expiring(
+        expires: Option[ExpiredTable],
+        kind: RunKind = RunKind.Expire,
+        request: Option[OperatorRequest] = None,
+        backfill: Option[BackfillId] = None,
+        vacuums: Option[VacuumedTable] = None
+    ) =
+      RunStart(
+        RunId.generate(),
+        orders,
+        Layer.Bronze,
+        kind,
+        InstanceId.of("host", 1, started),
+        "0.1.0",
+        "0" * 64,
+        request,
+        backfill,
+        vacuums = vacuums,
+        expires = expires
+      )
+
+    // ADR-0035: under the lease of the compaction of its table, as a vacuum, so that one run
+    // of the kinds that take it has the table at a time; and of the regular sequence of its
+    // source, beside whose runs it is seen.
+    val start = expiring(Some(quarantine))
+    start.leaseKey.value shouldBe "compaction:file:/srv/lake/_quarantine/bronze/sales.orders"
+    start.txnAppId.value shouldBe "sales.orders/bronze"
+    start.holdsATable shouldBe true
+
+    // It says its table, and no other run says one: nor a vacuum, which says its own.
+    val none = the[IllegalArgumentException] thrownBy expiring(None)
+    none.getMessage shouldBe "requirement failed: a run of the kind expire says the quarantine " +
+      "that it expires exactly when it is an expiry"
+    an[IllegalArgumentException] should be thrownBy
+      expiring(Some(quarantine), kind = RunKind.Regular)
+    val vacuumed = VacuumedTable(quarantine.name, quarantine.lease)
+    an[IllegalArgumentException] should be thrownBy
+      expiring(Some(quarantine), kind = RunKind.Vacuum, vacuums = Some(vacuumed))
+    an[IllegalArgumentException] should be thrownBy
+      expiring(Some(quarantine), vacuums = Some(vacuumed))
+    // It is no action of an operator, and it is of no backfill.
+    an[IllegalArgumentException] should be thrownBy
+      expiring(Some(quarantine), request = Some(asked))
+    an[IllegalArgumentException] should be thrownBy
+      expiring(Some(quarantine), backfill = Some(history))
+    // And its lease is that of a table: that of a sequence is its runs'.
+    val ofASequence = the[IllegalArgumentException] thrownBy
+      ExpiredTable(quarantine.name, LeaseKey.of(orders, Layer.Bronze))
+    ofASequence.getMessage shouldBe "requirement failed: an expiry runs under the lease of the " +
+      "compaction of its table, and sales.orders/bronze is that of a sequence"
+  }
+
+  test("an erasure is a run of its source that an operator asks for, and says how many keys") {
+    val orders = SourceId.parse("sales.orders").value
+    val week = 7L * 24 * 3600 * 1000
+    def erasing(
+        erases: Option[Erasure],
+        kind: RunKind = RunKind.Erase,
+        layer: Layer = Layer.Bronze,
+        request: Option[OperatorRequest] = Some(asked),
+        backfill: Option[BackfillId] = None
+    ) =
+      RunStart(
+        RunId.generate(),
+        orders,
+        layer,
+        kind,
+        InstanceId.of("host", 1, started),
+        "0.1.0",
+        "0" * 64,
+        request,
+        backfill,
+        erases = erases
+      )
+
+    // ADR-0035: its row is of Bronze, and the lease of its row is that of the regular sequence
+    // of its source there. It is told how many keys, and never which.
+    val start = erasing(Some(Erasure(keys = 3, keepsRejectedMillis = week)))
+    start.leaseKey.value shouldBe "sales.orders/bronze"
+    start.txnAppId.value shouldBe "sales.orders/bronze"
+    start.holdsATable shouldBe false
+    start.erases.value.keys shouldBe 3
+
+    val none = the[IllegalArgumentException] thrownBy erasing(None)
+    none.getMessage shouldBe "requirement failed: a run of the kind erase says how many keys " +
+      "it erases exactly when it is an erasure"
+    an[IllegalArgumentException] should be thrownBy
+      erasing(Some(Erasure(3, week)), kind = RunKind.Reset)
+    // An operator asks for it; it is of no layer but that of its row, and of no backfill.
+    an[IllegalArgumentException] should be thrownBy erasing(Some(Erasure(3, week)), request = None)
+    val ofSilver = the[IllegalArgumentException] thrownBy
+      erasing(Some(Erasure(3, week)), layer = Layer.Silver)
+    ofSilver.getMessage shouldBe "requirement failed: a run of the kind erase does not act on " +
+      "a sequence of silver"
+    an[IllegalArgumentException] should be thrownBy
+      erasing(Some(Erasure(3, week)), backfill = Some(history))
+    // Of a key at least, and of a source that keeps what it rejected for some time.
+    an[IllegalArgumentException] should be thrownBy Erasure(0, week)
+    an[IllegalArgumentException] should be thrownBy Erasure(3, 0)
+  }
+
+  test("a run that deletes rows says how its table stood, and the commits that it made there") {
+    val table = RelativePath.stored("silver/sales/orders").value
+    val lease = LeaseKey.compaction("file:/srv/lake/silver/sales/orders").value
+    val week = 7L * 24 * 3600 * 1000
+    val looked = Deletion(table, lease, 12, week, 30 * week, deletionVectors = false)
+    looked.rejectedBefore shouldBe None
+    // Under the lease of the compaction of the table, and from a version that a table has.
+    an[IllegalArgumentException] should be thrownBy
+      looked.copy(lease = LeaseKey.of(SourceId.parse("sales.orders").value, Layer.Silver))
+    an[IllegalArgumentException] should be thrownBy looked.copy(from = -1)
+    an[IllegalArgumentException] should be thrownBy looked.copy(keepsFilesMillis = -1)
+    an[IllegalArgumentException] should be thrownBy looked.copy(keepsLogMillis = -1)
+
+    // The commit that deleted the rows, and the one that purged the table after it.
+    val deleted = Deleted.Delete(13, rows = 4, started)
+    val purged = Deleted.Purge(14, started.plusSeconds(2))
+    Deleted(Some(deleted), Some(purged)).firstVersion shouldBe Some(13)
+    // One that found nothing to delete purges what a run before it left under a vector.
+    Deleted(None, Some(purged)).firstVersion shouldBe Some(14)
+    Deleted.Nothing.firstVersion shouldBe None
+    val before = the[IllegalArgumentException] thrownBy
+      Deleted(Some(deleted), Some(purged.copy(version = 13)))
+    before.getMessage should startWith(
+      "requirement failed: the commit that purges a table comes after the one that deleted from it"
+    )
+    an[IllegalArgumentException] should be thrownBy deleted.copy(rows = -1)
+    an[IllegalArgumentException] should be thrownBy deleted.copy(version = 0)
+    an[IllegalArgumentException] should be thrownBy purged.copy(version = 0)
+  }
+
   test("a run of a backfill takes the lease and the sequence of its backfill") {
     val chunk = starting(RunKind.Backfill, Some(asked), Some(history))
     chunk.backfill shouldBe Some(history)

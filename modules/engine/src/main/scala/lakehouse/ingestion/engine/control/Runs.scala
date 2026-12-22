@@ -45,14 +45,17 @@ object Runs {
       |requested_by, reason, rows_superseded, rows_not_applied, rows_late,
       |rejected_by_type, nothing_planned, compaction_table, compaction_lease_key, compacted,
       |compaction_from_version, skipped_for_run, vacuum_table, vacuum_lease_key, vacuumed,
-      |vacuum_from_version, kept_for_run""".stripMargin
+      |vacuum_from_version, kept_for_run, expire_table, expire_lease_key, erasure_keys,
+      |erasure_keeps_rejected_ms""".stripMargin
 
   private val Insert =
     """INSERT INTO control.ingestion_run
       |  (run_id, source_id, layer, run_kind, txn_app_id, status, instance_id, app_version,
       |   config_hash, lease_epoch, finished_at, requested_by, reason, compaction_table,
-      |   compaction_lease_key, skipped_for_run, vacuum_table, vacuum_lease_key)
-      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?, ?, ?)""".stripMargin
+      |   compaction_lease_key, skipped_for_run, vacuum_table, vacuum_lease_key, expire_table,
+      |   expire_lease_key, erasure_keys, erasure_keeps_rejected_ms)
+      |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN now() END, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      |        ?, ?)""".stripMargin
 
   /**
    * Opens a run that took its lease: `RUNNING`, under the epoch it was given.
@@ -105,6 +108,12 @@ object Runs {
       // And the table that a vacuum is of, with the lease that it runs under (ADR-0034).
       statement.setString(17, start.vacuums.map(_.name.value).orNull)
       statement.setString(18, start.vacuums.map(_.lease.value).orNull)
+      // The quarantine that an expiry is of, with its lease, and how much an erasure is of
+      // (ADR-0035): how many keys, and never which.
+      statement.setString(19, start.expires.map(_.name.value).orNull)
+      statement.setString(20, start.expires.map(_.lease.value).orNull)
+      setLong(statement, 21, start.erases.map(_.keys))
+      setLong(statement, 22, start.erases.map(_.keepsRejectedMillis))
       statement.executeUpdate(): Unit
     }
 
@@ -308,6 +317,12 @@ object Runs {
         },
         vacuums = optional("vacuum_table", RelativePath.stored).map { table =>
           VacuumedTable(table, known("vacuum_lease_key", LeaseKey.parse))
+        },
+        expires = optional("expire_table", RelativePath.stored).map { table =>
+          ExpiredTable(table, known("expire_lease_key", LeaseKey.parse))
+        },
+        erases = long("erasure_keys").map { keys =>
+          Erasure(keys, long("erasure_keeps_rejected_ms").get)
         }
       ),
       txnAppId = known("txn_app_id", TxnAppId.parse),
