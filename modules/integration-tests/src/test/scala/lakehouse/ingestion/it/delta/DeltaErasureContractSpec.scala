@@ -20,6 +20,7 @@ import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, CommitInfo, Protocol}
 import org.apache.spark.sql.delta.actions.RemoveFile
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.functions.{current_date, current_timestamp, expr, lit}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.scalatest.{BeforeAndAfterEach, LoneElement, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
@@ -464,6 +465,135 @@ final class DeltaErasureContractSpec
     }
     conditionsOf(partitioned) should
       contain("DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN")
+  }
+
+  test("a table names a column of a number, a date, a moment or a text, and of no other type") {
+    val session = spark
+    import session.implicits._
+    val typed = Seq((1, true, Array[Byte](1), Seq(1), Map("a" -> 1), "t", 1.5, BigDecimal(2)))
+      .toDF("id", "flag", "bytes", "list", "map", "text", "double", "decimal")
+      .withColumn("byte", lit(1.toByte))
+      .withColumn("short", lit(1.toShort))
+      .withColumn("long", lit(1L))
+      .withColumn("float", lit(1.5f))
+      .withColumn("day", current_date())
+      .withColumn("at", current_timestamp())
+      .withColumn("local", expr("TIMESTAMP_NTZ '2026-01-01 00:00:00'"))
+      .coalesce(1)
+    val refused = Set("flag", "bytes", "list", "map")
+
+    typed.columns.toSeq.filterNot(_ == "id").foreach { name =>
+      withClue(s"a table made naming $name:") {
+        val path = tablePath(s"typed-$name")
+        val made = Try(typed.write.format("delta").option(StatsColumns, s"id,$name").save(path))
+        if (refused(name))
+          conditionsOf(made.failed.get) should
+            contain("DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE")
+        else {
+          made.isSuccess shouldBe true
+          statisticsOf(snapshot(path).allFiles.collect().loneElement.stats) shouldBe Set("id", name)
+        }
+      }
+      withClue(s"a table told $name later:") {
+        val path = tablePath(s"typed-later-$name")
+        typed.write.format("delta").option(StatsColumns, "id").save(path)
+        val told = Try(
+          spark
+            .sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('$StatsColumns' = 'id,$name')")
+            .collect()
+        )
+        if (refused(name))
+          conditionsOf(told.failed.get) should
+            contain("DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE")
+        else told.isSuccess shouldBe true
+      }
+    }
+  }
+
+  test("a table takes the name of a column within grave accents, whatever it has, case aside") {
+    val session = spark
+    import session.implicits._
+    val odd = Seq((1, "a", "b", "c")).toDF("id", "with.dot", "with`tick", "Ünï-côde").coalesce(1)
+    def namedAtBirth(list: String): Try[Set[String]] = {
+      val path = tablePath(s"odd-${System.nanoTime()}")
+      Try(odd.write.format("delta").option(StatsColumns, list).save(path)).map { _ =>
+        // The table keeps what it was told as it was told.
+        snapshot(path).metadata.configuration(StatsColumns) shouldBe list
+        statisticsOf(snapshot(path).allFiles.collect().loneElement.stats)
+      }
+    }
+
+    // Every name within grave accents, with one of its own written twice, and nothing between
+    // one name and the next but a comma: which is how the engine writes them.
+    namedAtBirth("`id`,`with.dot`,`with``tick`,`Ünï-côde`").get shouldBe
+      Set("id", "with.dot", "with`tick", "Ünï-côde")
+    namedAtBirth("id, `with.dot`").get shouldBe Set("id", "with.dot")
+    namedAtBirth("`ID`,`WITH.DOT`").get shouldBe Set("id", "with.dot")
+    // As it is, a name with a dot is a field within a column, and one with any other such
+    // character is no name.
+    Seq("with.dot", "with`tick", "Ünï-côde").foreach { name =>
+      withClue(s"$name as it is:")(namedAtBirth(s"id,$name").isFailure shouldBe true)
+    }
+
+    // And so by a change of the table, in a text of SQL.
+    val path = tablePath("odd-later")
+    odd.write.format("delta").option(StatsColumns, "`id`").save(path)
+    spark.sql(
+      s"ALTER TABLE delta.`$path` SET TBLPROPERTIES " +
+        s"('$StatsColumns' = '`id`,`with.dot`,`with``tick`')"
+    ): Unit
+    snapshot(path).metadata.configuration(StatsColumns) shouldBe "`id`,`with.dot`,`with``tick`"
+    odd.write.format("delta").mode("append").save(path)
+    statisticsOf(commits(path).last.added.loneElement.stats) shouldBe
+      Set("id", "with.dot", "with`tick")
+  }
+
+  test("an overwrite of a table is refused where the table would say a column that it cannot") {
+    def whole(rows: DataFrame) =
+      rows.write.format("delta").mode("overwrite").option("overwriteSchema", "true")
+    // What an overwrite that gives a table its schema, or another partitioning, does to a
+    // column that the table names; and the same overwrite of a table that does not name it.
+    val overwrites: Seq[(String, String, String => Unit)] = Seq(
+      (
+        "takes the column away",
+        "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA",
+        path => whole(rowsOf(spark, 7).drop("v")).save(path)
+      ),
+      (
+        "gives the column a type that keeps no statistics",
+        "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_TYPE",
+        path => whole(rowsOf(spark, 7).withColumn("v", lit(true))).save(path)
+      ),
+      (
+        "partitions the table by the column",
+        "DELTA_COLUMN_DATA_SKIPPING_NOT_SUPPORTED_PARTITIONED_COLUMN",
+        path => whole(rowsOf(spark, 7)).partitionBy("v").save(path)
+      )
+    )
+    overwrites.zipWithIndex.foreach { case ((what, condition, overwrite), index) =>
+      withClue(s"an overwrite that $what:") {
+        val naming = made(s"overwritten-naming-$index", StatsColumns -> "id,v")
+        conditionsOf(intercept[Exception](overwrite(naming))) should contain(condition)
+        // Nothing of the table changed: it has the rows and says the columns that it did.
+        snapshot(naming).version shouldBe 1
+        snapshot(naming).metadata.configuration(StatsColumns) shouldBe "id,v"
+
+        // A table that says no longer that it keeps statistics of the column takes it.
+        spark.sql(s"ALTER TABLE delta.`$naming` SET TBLPROPERTIES ('$StatsColumns' = 'id')"): Unit
+        overwrite(naming)
+        snapshot(naming).metadata.configuration(StatsColumns) shouldBe "id"
+        statisticsOf(snapshot(naming).allFiles.collect().loneElement.stats) shouldBe Set("id")
+      }
+    }
+
+    // An overwrite of the rows of a source alone gives the table nothing, and is taken.
+    val shared = made("overwritten-of-a-source", StatsColumns -> "id,v")
+    rowsOf(spark, 7).write
+      .format("delta")
+      .mode("overwrite")
+      .option("replaceWhere", s"_source_id = '$Source'")
+      .save(shared)
+    snapshot(shared).metadata.configuration(StatsColumns) shouldBe "id,v"
   }
 
   test("a column that a table takes later has no statistics until the table names it") {

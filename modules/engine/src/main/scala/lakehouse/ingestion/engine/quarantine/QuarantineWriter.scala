@@ -6,7 +6,13 @@ import java.time.Instant
 import lakehouse.ingestion.core.config.{EngineColumns, SourceId, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, Quarantine, RunId}
 import lakehouse.ingestion.engine.connector.ReadResult
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableWarnings}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  DeltaTableTransactions,
+  Lake,
+  TableShape,
+  TableWarnings
+}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.functions.{col, lit}
@@ -118,7 +124,7 @@ object QuarantineWriter {
   )
 
   /** The property of a table of Delta that says the columns that statistics are kept of. */
-  val StatsColumnsProperty = "delta.dataSkippingStatsColumns"
+  val StatsColumnsProperty: String = TableShape.StatisticsProperty
 
   /** What a quarantine is made with. */
   val Properties: Map[String, String] = Map(StatsColumnsProperty -> StatsColumns.mkString(","))

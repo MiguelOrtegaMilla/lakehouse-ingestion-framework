@@ -693,6 +693,42 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       .isRight shouldBe true
   }
 
+  test("a column keeps statistics where its source says so, and none of a person does") {
+    // ADR-0035: said by whoever owns the source, of a column that is of no person.
+    columnsOf(Jdbc + "columns:\n  amount: { statistics: true }\n  note: {}\n") shouldBe Map(
+      "amount" -> ColumnSpec(None, None, statistics = true),
+      "note" -> ColumnSpec(None, None)
+    )
+    columnsOf(Jdbc + "columns:\n  amount: { statistics: false }\n")("amount").statistics shouldBe
+      false
+    errorsOf(Jdbc + "columns:\n  amount: { statistics: yes please }\n") shouldBe
+      Seq(s"$File: columns.amount.statistics must be true or false, and is text")
+
+    // The least and greatest value of a column are two values of it, in the log of its table.
+    errorsOf(Jdbc + "columns:\n  email: { pii: email, statistics: true }\n") shouldBe Seq(
+      s"$File: columns.email.statistics is true, and the column holds personal data " +
+        "(columns.email.pii is email): a table writes the least and greatest value of a " +
+        "column that keeps statistics in its log, for each of its files, as they are"
+    )
+    // Nor one that Silver hides, whether it says what it holds or not: Bronze has it as it is.
+    val hidden = errorsOf(
+      Merged + "columns:\n  phone: { silver: { mask: hmac }, statistics: true }\n" +
+        "  email: { pii: email, silver: { mask: redact }, statistics: true }\n"
+    )
+    hidden should have size 2
+    hidden.head should startWith(
+      s"$File: columns.email.statistics is true, and the column holds personal data (columns."
+    )
+    hidden.last should startWith(
+      s"$File: columns.phone.statistics is true, and Silver hides the column " +
+        "(columns.phone.silver.mask): a table writes"
+    )
+    // A type hides nothing.
+    Source
+      .load(File, Merged + "columns:\n  amount: { silver: { type: long }, statistics: true }\n")
+      .isRight shouldBe true
+  }
+
   test("a mask and a type need Silver to be applied in") {
     errorsOf(Jdbc + "columns:\n  email: { pii: email, silver: { mask: hmac } }\n") shouldBe
       Seq(s"$File: columns.email.silver.mask is set, and there is no targets.silver to mask it in")

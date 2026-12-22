@@ -160,7 +160,8 @@ final class DeltaTableTransactions(
         snapshot.version,
         TableShape.Setting.of(snapshot.metadata.configuration, TableShape.ChangeDataProperty),
         snapshot.metadata.partitionColumns,
-        TableShape.asksToBeCompacted(snapshot.metadata.configuration)
+        TableShape.asksToBeCompacted(snapshot.metadata.configuration),
+        TableShape.statisticsIn(snapshot.metadata.configuration)
       )
     }
 

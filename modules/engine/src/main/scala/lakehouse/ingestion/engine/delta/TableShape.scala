@@ -1,7 +1,15 @@
 package lakehouse.ingestion.engine.delta
 
 import lakehouse.ingestion.core.Text
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{
+  DataType,
+  DateType,
+  NumericType,
+  StringType,
+  StructType,
+  TimestampNTZType,
+  TimestampType
+}
 
 /**
  * What a write is shaped against: the schema of a table, with the columns of the engine and its
@@ -14,6 +22,9 @@ import org.apache.spark.sql.types.StructType
  * @param partitionColumns the columns that the table is partitioned by, in their order
  * @param asksToBeCompacted whether the table asks Delta to compact it after each write to it
  *   (`delta.autoOptimize.autoCompact`), which no run of the engine does (ADR-0031 §3)
+ * @param statistics the columns that the table says it keeps statistics of
+ *   (`delta.dataSkippingStatsColumns`), each as the table writes it; none, for a table that does
+ *   not say, which keeps them of its first columns, whatever they hold
  */
 final case class TableShape(
     schema: StructType,
@@ -21,7 +32,8 @@ final case class TableShape(
     version: Long,
     changeData: TableShape.Setting,
     partitionColumns: Seq[String],
-    asksToBeCompacted: Boolean
+    asksToBeCompacted: Boolean,
+    statistics: Option[Seq[String]] = None
 )
 
 object TableShape {
@@ -82,6 +94,111 @@ object TableShape {
    */
   def changeDataColumnsIn(schema: StructType): Seq[String] =
     schema.fieldNames.toSeq.filter(name => ChangeDataColumns.exists(_.equalsIgnoreCase(name)))
+
+  /**
+   * The property of a table of Delta that names the columns whose least and greatest value, and
+   * how many of its rows have none, the table writes in its log for each file that is written
+   * from then on. A table that does not say keeps them of its first thirty-two columns.
+   */
+  val StatisticsProperty = "delta.dataSkippingStatsColumns"
+
+  /**
+   * The columns that a table says it keeps statistics of, each as the table writes it: a name,
+   * in grave accents or not, or a field within a column, which an operator may have said. Names
+   * are parted by commas, and a comma within grave accents is of a name.
+   */
+  def statisticsIn(properties: Map[String, String]): Option[Seq[String]] =
+    properties.get(StatisticsProperty).map { said =>
+      val (entries, last, _) = said.foldLeft((Vector.empty[String], "", false)) {
+        case ((done, entry, quoted), ',') if !quoted => (done :+ entry, "", quoted)
+        case ((done, entry, quoted), '`') => (done, entry + '`', !quoted)
+        case ((done, entry, quoted), char) => (done, entry + char, quoted)
+      }
+      (entries :+ last).map(_.trim).filter(_.nonEmpty)
+    }
+
+  /** A name of a column as the property takes it, whatever it has in it: in grave accents. */
+  def statisticsName(column: String): String = "`" + column.replace("`", "``") + "`"
+
+  /**
+   * What an entry of the property names: a column, and each field within it down to the one
+   * that it means, parted by dots. A part within grave accents is a name as it is, with a grave
+   * accent of its own written twice.
+   */
+  def statisticsPath(entry: String): Seq[String] = {
+    val (parts, last, _) = entry.foldLeft((Vector.empty[String], "", false)) {
+      case ((done, part, quoted), '.') if !quoted => (done :+ part, "", quoted)
+      case ((done, part, quoted), '`') => (done, part + '`', !quoted)
+      case ((done, part, quoted), char) => (done, part + char, quoted)
+    }
+    (parts :+ last).map(_.trim).map { part =>
+      if (part.length >= 2 && part.startsWith("`") && part.endsWith("`"))
+        part.substring(1, part.length - 1).replace("``", "`")
+      else part
+    }
+  }
+
+  /** Whether an entry of the property is the column `column`, case aside. */
+  private def names(entry: String, column: String): Boolean =
+    statisticsPath(entry) match {
+      case Seq(name) => name.equalsIgnoreCase(column)
+      case _ => false
+    }
+
+  /**
+   * Whether a table of this schema, partitioned so, can say an entry of the property: it has
+   * what the entry names, a column or a field within one, of a type that Delta keeps statistics
+   * of, or with fields of its own, and is not partitioned by it. Delta refuses a write that
+   * leaves a table saying any other (`DeltaErasureContractSpec`): one that gives the table
+   * another schema, or another partitioning.
+   */
+  def canSayStatisticsOf(entry: String, schema: StructType, partitionedBy: Seq[String]): Boolean = {
+    val path = statisticsPath(entry)
+    val named = path.foldLeft(Option[DataType](schema)) {
+      case (Some(within: StructType), name) =>
+        within.fields.find(_.name.equalsIgnoreCase(name)).map(_.dataType)
+      case _ => None
+    }
+    named.exists(kind => kind.isInstanceOf[StructType] || keepsStatisticsOf(kind)) &&
+    !(path.size == 1 && partitionedBy.exists(_.equalsIgnoreCase(path.head)))
+  }
+
+  /**
+   * Whether Delta keeps statistics of a column of this type: a number, a date, a moment or a
+   * text. Told to keep them of another, of a boolean, of bytes, of a list or of a map, it
+   * refuses the table (`DeltaErasureContractSpec`).
+   */
+  def keepsStatisticsOf(dataType: DataType): Boolean = dataType match {
+    case _: NumericType | DateType | TimestampType | TimestampNTZType | StringType => true
+    case _ => false
+  }
+
+  /**
+   * Of the columns that a source wants statistics of, those that a table of this schema can
+   * keep them of, by the names that the schema has them under: the ones that it has, case
+   * aside, of a type that Delta keeps statistics of, and that it is not partitioned by, since
+   * Delta refuses a table that names any other.
+   */
+  def statisticsOf(
+      wanted: Seq[String],
+      schema: StructType,
+      partitionedBy: Seq[String]
+  ): Seq[String] =
+    wanted.flatMap { name =>
+      schema.fields
+        .find(_.name.equalsIgnoreCase(name))
+        .filter(field => keepsStatisticsOf(field.dataType))
+        .filterNot(field => partitionedBy.exists(_.equalsIgnoreCase(field.name)))
+        .map(_.name)
+    }.distinct
+
+  /** Of `columns`, those that the table does not say yet that it keeps statistics of. */
+  def statisticsNotSaid(said: Option[Seq[String]], columns: Seq[String]): Seq[String] =
+    columns.filterNot(column => said.exists(_.exists(names(_, column))))
+
+  /** The property as a table is given it: what it keeps of what it said, and the columns added. */
+  def statisticsWith(kept: Option[Seq[String]], added: Seq[String]): String =
+    (kept.getOrElse(Nil) ++ added.map(statisticsName)).mkString(",")
 
   /** What a table says of a property that is on or off. */
   sealed trait Setting

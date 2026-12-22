@@ -3,7 +3,13 @@ package lakehouse.ingestion.engine
 import java.time.Instant
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{ConfigVersion, RelativePath, Source, TableLocation}
+import lakehouse.ingestion.core.config.{
+  ConfigVersion,
+  RelativePath,
+  Source,
+  StatisticsColumns,
+  TableLocation
+}
 import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
@@ -334,7 +340,9 @@ object LayerSequence {
         rows.commits,
         rows.afterShape,
         held(rows),
-        rows.warnings
+        rows.warnings,
+        // The columns that the table of the source keeps statistics of (ADR-0035).
+        StatisticsColumns.ofBronze(source)
       )
         .write(
           rows.to,

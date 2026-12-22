@@ -11,6 +11,7 @@ import lakehouse.ingestion.core.config.{
   RelativePath,
   RootUri,
   SourceId,
+  StatisticsColumns,
   TableLocation
 }
 import lakehouse.ingestion.core.control.{
@@ -28,7 +29,8 @@ import lakehouse.ingestion.engine.delta.{
   CommitMetadata,
   DeltaTableTransactions,
   Lake,
-  SchemaChange
+  SchemaChange,
+  TableShape
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
@@ -39,7 +41,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.apache.spark.sql.functions.{col, expr, lit}
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues}
@@ -799,6 +801,119 @@ final class SilverWriterSpec
     shapes shouldBe 1
     versionOf(target.uri) shouldBe 1L
     rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L), ("shop.returns", 7L, "10", 1L))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The columns that a table keeps statistics of (ADR-0035)
+  // ---------------------------------------------------------------------------------------------
+
+  /** What a source wants statistics of: the columns of the engine, its key and its value. */
+  private val Wanted: Seq[String] = StatisticsColumns.OfTheEngine ++ Seq("Order_Id", "amount")
+
+  private def keeping(batch: SilverBatch): SilverWriter =
+    new SilverWriter(lake, delta, CommitContext.forRun(batch.run.uuid), statistics = Wanted)
+
+  /** The columns that a table says it keeps statistics of, with nothing around their names. */
+  private def saidBy(table: TableLocation): Option[Seq[String]] =
+    TableShape
+      .statisticsIn(snapshotOf(table).metadata.configuration)
+      .map(_.flatMap(TableShape.statisticsPath))
+
+  test("a rebuild makes its table saying the columns that it keeps statistics of") {
+    val target = table("silver/shop/statistics-made")
+    val first = batch(orders, 1)
+    keeping(first).rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource, Nil)
+
+    // The columns of the engine and of the source that the rows have, of a type that keeps
+    // statistics, but for what the table is partitioned by: not whether a row is deleted, which
+    // is a boolean, nor the source of a row here.
+    val said = saidBy(target).value
+    said should contain allOf ("order_id", "amount", "_bronze_version", "_batch_seq")
+    said should contain noneOf (EngineColumns.IsDeleted, EngineColumns.SourceId)
+    said.toSet shouldBe Wanted.map(_.toLowerCase).toSet.intersect(read(target).columns.toSet) --
+      Set(EngineColumns.IsDeleted, EngineColumns.SourceId)
+    versionOf(target.uri) shouldBe 0L
+
+    // A merge into it changes nothing of what it says.
+    val second = batch(orders, 2)
+    keeping(second).merge(
+      target,
+      second,
+      changes(orders, Change(2, "20", None, 2)),
+      Seq("order_id")
+    )
+    versionOf(target.uri) shouldBe 1L
+    saidBy(target).value shouldBe said
+  }
+
+  test("a merge into a table that said nothing has it say the columns first, in a commit") {
+    val target = table("silver/shop/statistics-unsaid")
+    alone(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)))
+    saidBy(target) shouldBe None
+
+    val second = batch(orders, 2)
+    keeping(second).merge(
+      target,
+      second,
+      changes(orders, Change(1, "11", None, 2), Change(2, "20", None, 2)),
+      Seq("order_id")
+    )
+    versionOf(target.uri) shouldBe 2L
+    saidAt(target, 1L) shouldBe changing(second, TableChange.Statistics)
+    saidBy(target).value should contain allOf ("order_id", "amount")
+    delta.commit(target, second.id).map(_.version) shouldBe Some(2L)
+    rowsOf(target) shouldBe Seq(("shop.orders", 1L, "11", 2L), ("shop.orders", 2L, "20", 2L))
+  }
+
+  test("a rebuild takes out of what its table says what the table could not say after it") {
+    val target = table("silver/shop/statistics-overwritten")
+    val first = batch(orders, 1)
+    keeping(first).rebuild(target, first, changes(orders, Change(1, "10", None, 1)), BySource, Nil)
+    val said = saidBy(target).value
+
+    // The value becomes a boolean, which Delta keeps no statistics of, and refuses the
+    // overwrite of a table that says it: said no longer first, in a commit of its own.
+    val second = batch(orders, 2)
+    val flagged = changes(orders, Change(1, "true", None, 2))
+      .withColumn("amount", col("amount").cast("boolean"))
+    keeping(second).rebuild(target, second, flagged, BySource, Nil) match {
+      case done: Written => (done.version, done.change.replacesSchema) shouldBe ((2L, true))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    saidAt(target, 1L) shouldBe changing(second, TableChange.Statistics)
+    saidBy(target).value shouldBe said.filterNot(_ == "amount")
+    read(target).schema("amount").dataType shouldBe BooleanType
+
+    // The table is partitioned by its key, which it says: said no longer (3), and partitioned
+    // (4). What it was partitioned by is then a column as any other, which the source wants:
+    // said (5), before the rows (6).
+    val third = batch(orders, 3)
+    keeping(third).rebuild(target, third, flagged, Seq("order_id"), Nil) match {
+      case done: Written =>
+        done.version shouldBe 6L
+        done.repartitioned shouldBe
+          Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("order_id")))
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    saidAt(target, 3L) shouldBe changing(third, TableChange.Statistics)
+    saidAt(target, 4L) shouldBe changing(third, TableChange.Partitioning)
+    saidAt(target, 5L) shouldBe changing(third, TableChange.Statistics)
+    delta.changesWithin(target, third.id, 3L, 5L) shouldBe Vector(
+      3L -> TableChange.Statistics,
+      4L -> TableChange.Partitioning,
+      5L -> TableChange.Statistics
+    )
+    val afterIt = said.filterNot(Set("amount", "order_id")) :+ EngineColumns.SourceId
+    saidBy(target).value shouldBe afterIt
+    snapshotOf(target).metadata.partitionColumns shouldBe Seq("order_id")
+
+    // And the write after it finds nothing to say.
+    val fourth = batch(orders, 4)
+    keeping(fourth).rebuild(target, fourth, flagged, Seq("order_id"), Nil) match {
+      case done: Written => done.version shouldBe 7L
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    saidBy(target).value shouldBe afterIt
   }
 
   test("changes that say nothing of what a change says are a mistake of whoever gives them") {

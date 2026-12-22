@@ -464,6 +464,14 @@ final class ControlSchemaUpgradeSpec
         "SELECT (SELECT count(*) FROM control.deletion)::text, " +
           "(SELECT count(*) FROM control.deletion_result)::text"
       ) shouldBe Seq(Seq("0", "0"))
+      // V17: the batch of before says the change that it said, and a batch may say that its
+      // table was told the columns that it keeps statistics of.
+      query(
+        c,
+        "SELECT (pg_get_constraintdef(oid) LIKE '%\"statistics\"%')::text, " +
+          "(pg_get_constraintdef(oid) LIKE '%\"change_data\"%')::text FROM pg_constraint " +
+          "WHERE conname = 'ingestion_batch_table_changes_check'"
+      ) shouldBe Seq(Seq("true", "true"))
       // And the compaction that died under version 13 is the compaction that it was: the next
       // compaction of its table looks for its commit, and a vacuum of the table, which runs
       // under the same lease, looks for nothing of it.

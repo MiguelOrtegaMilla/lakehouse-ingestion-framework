@@ -286,12 +286,24 @@ object SchemaPolicy {
  * @param mask how Silver hides it
  * @param silverType the type that Silver gives it, with the format of its text where it has
  *   one; none, and the column keeps the type that it has in Bronze (ADR-0028 §10)
+ * @param statistics whether the tables of the source keep the least and greatest value of the
+ *   column in each of their files, which is what lets a query that filters by it skip the
+ *   files that cannot have its rows, and what leaves two of its values in the log of the table
+ *   for each file, as they are (ADR-0035). Said by whoever owns the source, of a column that is
+ *   not of a person: a date, an amount, a category
  */
 final case class ColumnSpec(
     pii: Option[String],
     mask: Option[ColumnSpec.Mask],
-    silverType: Option[SilverType] = None
+    silverType: Option[SilverType] = None,
+    statistics: Boolean = false
 ) {
+
+  /**
+   * Whether the source says that the column is of a person, or hides it in Silver: no table
+   * keeps the least and greatest value of such a column.
+   */
+  def personal: Boolean = pii.nonEmpty || mask.nonEmpty
 
   /** Whether it says anything of the column in Silver. */
   def ofSilver: Boolean = mask.nonEmpty || silverType.nonEmpty
@@ -604,8 +616,9 @@ object Source {
           fields.optional("pii")(_.text(ColumnSpec.tag)),
           fields.orElse("silver", (Option.empty[ColumnSpec.Mask], Option.empty[SilverType]))(
             _.obj(inSilver)
-          )
-        ).mapN { case (pii, (mask, kind)) => ColumnSpec(pii, mask, kind) }
+          ),
+          fields.orElse("statistics", false)(_.boolean)
+        ).mapN { case (pii, (mask, kind), statistics) => ColumnSpec(pii, mask, kind, statistics) }
       }
     ).mapN((name, spec) => name.value -> spec)
 
@@ -726,11 +739,30 @@ object Source {
         } ++ repeated("keys", source.keys) ++
         silver.toSeq.flatMap(s => repeated("targets.silver.partition_by", s.partitionBy)) ++
         engineColumns(source) ++
+        statisticsOf(source) ++
         silver.toSeq.flatMap(inSilver(source, _)) ++
         renamesOf(source) ++
         source.connector.rules(source.load)
     )
   }
+
+  /**
+   * A column that keeps statistics is none that the source says is of a person, or hides
+   * (ADR-0035): the least and greatest value of a column in a file are two values of it, written
+   * in the log of the table as they are, in Bronze and in Silver, where no mask reaches them.
+   */
+  private def statisticsOf(source: Source): Seq[Problem] =
+    source.columns.toSeq.sortBy(_._1).collect {
+      case (name, spec) if spec.statistics && spec.personal =>
+        val why = spec.pii
+          .map(kind => s"the column holds personal data (columns.$name.pii is $kind)")
+          .getOrElse(s"Silver hides the column (columns.$name.silver.mask)")
+        Problem(
+          s"columns.$name.statistics",
+          s"is true, and $why: a table writes the least and greatest value of a column that " +
+            "keeps statistics in its log, for each of its files, as they are"
+        )
+    }
 
   /**
    * The columns of the engine where a column of the source goes (`EngineColumns`): a key that

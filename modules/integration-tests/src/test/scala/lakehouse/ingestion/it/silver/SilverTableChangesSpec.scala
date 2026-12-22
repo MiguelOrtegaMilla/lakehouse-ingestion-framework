@@ -49,16 +49,27 @@ final class SilverTableChangesSpec extends AnyFunSuite with Matchers with Silver
   private def repartitioned(of: Source, version: Long) =
     BatchTableChange(of.targets.silver.value.table, version, TableChange.Partitioning)
 
+  /**
+   * The table told the columns that it keeps statistics of (ADR-0035): before it is partitioned
+   * by its key, that it keeps them of the key no longer, which Delta asks; and after it, that
+   * it keeps them of what it was partitioned by.
+   */
+  private def told(of: Source, version: Long) =
+    BatchTableChange(of.targets.silver.value.table, version, TableChange.Statistics)
+
   test("the rebuild that partitions its table again records the commit that did, before its rows") {
     val byKey = repartitionedAfterAReset()
     val rebuilt = ingested(toSilver(byKey))
 
-    // Version 1 wrote every row again under the partitioning of now; version 2 is the rebuild.
-    versionAt(silver(byKey)) shouldBe 2L
+    // Version 2 wrote every row again under the partitioning of now, between the two commits
+    // that told the table its statistics; version 4 is the rebuild.
+    versionAt(silver(byKey)) shouldBe 4L
     rebuilt.batch.seq.value shouldBe 2L
     batch(byKey, 1).tableChanges shouldBe None
-    batch(byKey, 2).tableChanges shouldBe Some(Vector(repartitioned(byKey, 1L)))
-    saidAt(byKey, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(rebuilt.run)
+    batch(byKey, 2).tableChanges shouldBe
+      Some(Vector(told(byKey, 1L), repartitioned(byKey, 2L), told(byKey, 3L)))
+    (1L to 3L).map(saidAt(byKey, _).flatMap(CommitMetadata.runOf)).distinct shouldBe
+      Seq(Some(rebuilt.run))
   }
 
   test(
@@ -66,20 +77,21 @@ final class SilverTableChangesSpec extends AnyFunSuite with Matchers with Silver
   ) {
     val byKey = repartitionedAfterAReset()
 
-    // The rows of the rebuild shaped once, before the table was partitioned again, and once
-    // after: the run dies there.
+    // The rows of the rebuild shaped twice before the table was partitioned again, the second
+    // time once it said no longer that it keeps statistics of its key, and once after: the run
+    // dies there.
     var shapes = 0
     val dying = new FaultHooks {
       override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
       override def afterShape(batch: PlannedBatch): Unit = {
         shapes += 1
-        if (shapes == 2) throw new Died
+        if (shapes == 3) throw new Died
       }
     }
     intercept[Died](toSilver(byKey, hooks = dying))
-    versionAt(silver(byKey)) shouldBe 1L
+    versionAt(silver(byKey)) shouldBe 2L
     val planner = batch(byKey, 2).plannedBy
-    saidAt(byKey, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(planner)
+    saidAt(byKey, 2L).flatMap(CommitMetadata.runOf) shouldBe Some(planner)
     asSuperuser { c =>
       update(
         c,
@@ -90,11 +102,13 @@ final class SilverTableChangesSpec extends AnyFunSuite with Matchers with Silver
     }
 
     // The next run finds the table partitioned as the configuration says, writes the rebuild,
-    // and records the commit of the run that died.
+    // and records the commits of the run that died, with its own.
     val rebuilt = ingested(toSilver(byKey))
     rebuilt.batch.seq.value shouldBe 2L
     rebuilt.run should not be planner
-    versionAt(silver(byKey)) shouldBe 2L
-    batch(byKey, 2).tableChanges shouldBe Some(Vector(repartitioned(byKey, 1L)))
+    versionAt(silver(byKey)) shouldBe 4L
+    batch(byKey, 2).tableChanges shouldBe
+      Some(Vector(told(byKey, 1L), repartitioned(byKey, 2L), told(byKey, 3L)))
+    saidAt(byKey, 3L).flatMap(CommitMetadata.runOf) shouldBe Some(rebuilt.run)
   }
 }

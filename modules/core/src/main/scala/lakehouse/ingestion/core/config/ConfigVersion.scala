@@ -178,6 +178,9 @@ object ConfigVersion {
     "columns" -> Json.fromFields(source.columns.map { case (name, spec) =>
       name -> Json.obj(
         "pii" -> some(spec.pii)(text),
+        // Nothing at all where it is not said, so that the sources of before a column could
+        // say it keep their hash.
+        "statistics" -> (if (spec.statistics) Json.True else Json.Null),
         "silver" -> (if (spec.ofSilver)
                        Json.obj(
                          "mask" -> some(spec.mask)(mask => text(mask.name)),

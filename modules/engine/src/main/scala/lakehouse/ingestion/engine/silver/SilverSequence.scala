@@ -12,7 +12,8 @@ import lakehouse.ingestion.core.config.{
   Profile,
   RootUri,
   Source,
-  SourceId
+  SourceId,
+  StatisticsColumns
 }
 import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunKind, Staging}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadContext, ReadResult}
@@ -140,7 +141,15 @@ final class SilverSequence private (
     )
 
   private def writerHeldTo(rows: LayerSequence.Rows, held: BatchWrite.Held): SilverWriter =
-    new SilverWriter(rows.lake, rows.tables, rows.commits, rows.afterShape, held, rows.warnings)
+    new SilverWriter(
+      rows.lake,
+      rows.tables,
+      rows.commits,
+      rows.afterShape,
+      held,
+      rows.warnings,
+      StatisticsColumns.ofSilver(source)
+    )
 
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
     val writer = new SilverWriter(
@@ -148,7 +157,8 @@ final class SilverSequence private (
       rows.tables,
       rows.commits,
       rows.afterShape,
-      warnings = rows.warnings
+      warnings = rows.warnings,
+      statistics = StatisticsColumns.ofSilver(source)
     )
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession
