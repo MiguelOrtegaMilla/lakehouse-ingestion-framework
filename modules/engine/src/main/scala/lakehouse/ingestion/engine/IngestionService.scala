@@ -535,7 +535,8 @@ final class IngestionService(
             skipped.holder,
             skipped.until,
             skipped.awaited,
-            skipped.compacts
+            skipped.compacts,
+            skipped.erases
           )
       }
     catch {
@@ -1981,18 +1982,21 @@ object IngestionService {
     /**
      * Another run holds the lease of the source: `SKIPPED_LOCKED`, and not a failure (2). Or
      * nobody does, and a compaction waits for it, which then is busy for every other run
-     * (ADR-0033 §1).
+     * (ADR-0033 §1); or an erasure does either, which takes the lease of every sequence that
+     * writes its tables (ADR-0035).
      *
-     * @param holder the run that holds the lease, or the compaction that waits for it
+     * @param holder the run that holds the lease, or the compaction or erasure that waits for it
      * @param awaited whether `holder` waits for the lease, and does not hold it
      * @param compacts the table that `holder` compacts, where it is a compaction
+     * @param erases whether `holder` is an erasure
      */
     final case class Skipped(
         run: RunId,
         holder: RunId,
         until: Instant,
         awaited: Boolean = false,
-        compacts: Option[RelativePath] = None
+        compacts: Option[RelativePath] = None,
+        erases: Boolean = false
     ) extends Outcome
 
     /** The source had nothing new. The run succeeded, with no batch (0). */

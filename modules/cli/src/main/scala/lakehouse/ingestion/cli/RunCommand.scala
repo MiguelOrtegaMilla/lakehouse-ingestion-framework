@@ -230,24 +230,29 @@ object RunCommand {
 
   /**
    * Why a lease is not a run's to take: a run holds it, or nobody does and a compaction waits
-   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1). A compaction
-   * that holds it, or waits for it, is said to be one, with its table: it is no run of the
-   * source, and whoever reads the line need not look the run up to learn why the source is
-   * paused.
+   * for it, at its last attempt, which keeps it from every other run (ADR-0033 §1); or an
+   * erasure does either, of the lease of a sequence that writes one of its tables (ADR-0035).
+   * A compaction that holds it, or waits for it, is said to be one, with its table, and an
+   * erasure to be one: neither is a run that ingests the source, and whoever reads the line
+   * need not look the run up to learn why the source is paused.
    *
    * @param of what the lease is of, as a line says it
    * @param compacts the table that `holder` compacts, where it is a compaction
+   * @param erases whether `holder` is an erasure
    */
   def busy(
       of: String,
       holder: RunId,
       awaited: Boolean,
-      compacts: Option[RelativePath] = None
+      compacts: Option[RelativePath] = None,
+      erases: Boolean = false
   ): String = {
-    // A run that waits for a lease is a compaction, whether or not its table is known.
-    val compaction = compacts.fold(if (awaited) "a compaction, " else "") { table =>
-      s"a compaction of $table, "
-    }
+    // A run that waits for a lease is a compaction, whether or not its table is known, or an
+    // erasure.
+    val compaction = compacts
+      .map(table => s"a compaction of $table, ")
+      .orElse(Option.when(erases)("an erasure, "))
+      .getOrElse(if (awaited) "a compaction, " else "")
     s"${compaction}the run $holder${if (compaction.isEmpty) "" else ","} " +
       s"${if (awaited) "waits for" else "holds"} the lease of $of"
   }
@@ -294,8 +299,9 @@ object RunCommand {
       case Outcome.RolledForward(_, batch, outputs, _) =>
         Stream.Out -> (s"$run committed the batch $batch, which a run before it had written " +
           s"and not committed: nothing was read${written(outputs)}.")
-      case Outcome.Skipped(_, holder, until, awaited, compacts) =>
-        Stream.Out -> (s"$run was skipped: ${busy("the source", holder, awaited, compacts)}, " +
+      case Outcome.Skipped(_, holder, until, awaited, compacts, erases) =>
+        val why = busy("the source", holder, awaited, compacts, erases)
+        Stream.Out -> (s"$run was skipped: $why, " +
           s"until $until at the latest. Nothing was read or written.")
       case Outcome.GivenUp(_, batch, reason) =>
         Stream.Err -> (s"error: $run gave up the batch $batch: ${Text.printable(reason)}. The " +

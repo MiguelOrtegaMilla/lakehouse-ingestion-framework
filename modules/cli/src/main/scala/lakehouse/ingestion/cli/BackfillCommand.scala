@@ -176,12 +176,14 @@ object BackfillCommand {
         )
       case Outcome.NothingNew(_) =>
         Seq(RunCommand.Stream.Out -> s"$complete $run read nothing, and ended well.")
-      // No lease of a backfill is ever waited for: a compaction takes those of the runs into
-      // Silver, and no backfill writes there.
-      case Outcome.Skipped(_, holder, until, _, _) =>
+      // No compaction waits for the lease of a backfill: it takes those of the runs into
+      // Silver, and no backfill writes there. An erasure of its source does, or of another
+      // that writes its table (ADR-0035).
+      case Outcome.Skipped(_, holder, until, awaited, compacts, erases) =>
+        val why = RunCommand.busy(backfill, holder, awaited, compacts, erases)
         Seq(
-          RunCommand.Stream.Out -> (s"$run was skipped: the run $holder holds the lease of " +
-            s"$backfill, until $until at the latest. Nothing was read or written.")
+          RunCommand.Stream.Out ->
+            s"$run was skipped: $why, until $until at the latest. Nothing was read or written."
         )
       case Outcome.GivenUp(_, batch, reason) =>
         Seq(

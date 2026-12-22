@@ -370,8 +370,11 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     val refused = notErased(erase(ours, Seq(Anna)))
 
     refused.failure shouldBe FailureClass.Transient
+    // The batch is of the sequence of Silver, and so are the two commands that it says.
     refused.message should (include("is planned and not committed") and
-      include(s"run --source ${ours.id}") and include("abandon-batch") and not include Anna)
+      include(s"(run --source ${ours.id} --layer silver)") and
+      include regex s"\\(abandon-batch --source ${ours.id} --batch \\d+ --reason <text> --layer silver\\)" and
+      not include Anna)
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
     (runOf(refused.run).status, deletionsOf(refused.run)) shouldBe ((RunStatus.Failed, Nil))
     (holderOf(ours), holderOfSilver(ours), holderOf(bronze(ours))) shouldBe ((None, None, None))
@@ -392,7 +395,7 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
 
     refused.failure shouldBe FailureClass.Transient
     refused.message should (include("is behind Bronze") and include("1 row of the source") and
-      include(s"run --source ${ours.id}"))
+      include(s"(run --source ${ours.id} --layer silver)"))
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
 
     ingested(toSilver(ours))
@@ -556,9 +559,19 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
         }
       )
       // And so are a run of the source into Bronze, one into Silver, and another erasure.
+      // Each run of the source says that what holds its lease is an erasure, and no
+      // compaction.
+      def forAnErasure(outcome: lakehouse.ingestion.engine.IngestionService.Outcome): RunId =
+        outcome match {
+          case lakehouse.ingestion.engine.IngestionService.Outcome
+                .Skipped(skipped, holder, _, false, None, true) =>
+            holder shouldBe run.id
+            skipped
+          case other => fail(s"a run of the source was not skipped for an erasure: $other")
+        }
       skipped = Seq(
-        runOf(elsewhere(session => launch(ours, serviceOn(session))).run).status,
-        runOf(silverElsewhere(ours).run).status,
+        runOf(forAnErasure(elsewhere(session => launch(ours, serviceOn(session))))).status,
+        runOf(forAnErasure(silverElsewhere(ours))).status,
         elsewhere(session =>
           erasuresOn(session).erase(
             ours,

@@ -153,7 +153,7 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
   SELECT started_at, source_id, table_path, status, committed, version, files_removed, files_added
     FROM observability.compactions ORDER BY started_at DESC LIMIT 10;
   ```
-- **Why a source skips its runs now** (from P11.8): `paused_sources`, each source whose runs into a layer a compaction keeps out: `waiting`, with its mark on the lease of the source and the run of the source that it waits for (`waits_for_run`), or `holding`, with the lease; since when (`paused_since`, the moment of its mark, through both) and until when unless it is renewed (`paused_until`); and which compaction, of which table, and for which source it was asked. Only while the mark or the lease is in force: one that a compaction which died left behind keeps nobody out once it has run out ([below](#compacting-a-table-compact)). One row for a pause (from P12.2): where a compaction died holding the lease and the next one waits for it, the row is that of the one that waits, with the one that died as `waits_for_run`, and `paused_since` is the first mark that kept the source out, and not that of the second.
+- **Why a source skips its runs now** (from P11.8): `paused_sources`, each source whose runs into a layer a compaction keeps out, or an erasure (from P12.4; `paused_by_kind`, with `paused_by_run`, `paused_by_source` and `lease_key`, which says the backfill where it is one that is kept out; the columns named of a compaction are empty for an erasure): `waiting`, with its mark on the lease of the source and the run of the source that it waits for (`waits_for_run`), or `holding`, with the lease; since when (`paused_since`, the moment of its mark, through both) and until when unless it is renewed (`paused_until`); and which compaction, of which table, and for which source it was asked. Only while the mark or the lease is in force: one that a compaction which died left behind keeps nobody out once it has run out ([below](#compacting-a-table-compact)). One row for a pause (from P12.2): where a compaction died holding the lease and the next one waits for it, the row is that of the one that waits, with the one that died as `waits_for_run`, and `paused_since` is the first mark that kept the source out, and not that of the second.
 
   ```sql
   SELECT source_id, layer, phase, paused_for, compaction_run, compaction_table, waits_for_run
@@ -166,7 +166,18 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
     FROM observability.vacuums ORDER BY started_at DESC LIMIT 10;
   ```
 
-`LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `VacuumViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
+- **What was deleted, and whether it is gone** (from P12.4): `deletions`, each table that an [erasure](#deleting-the-rows-of-a-person-erase) or an [expiry](#deleting-what-a-quarantine-has-kept-long-enough-expire-quarantine) looked at to delete from it: who asked and why, how many keys (`keys`, and never a key), what is known of what it deleted (`deleted`: `yes`, `no` or `unknown`, as of a vacuum, with `found_by_run` where the run died and the next one found its commits), how many rows and in which version. And until when the table keeps it: `files_kept_until`, the commit and the time that the table keeps a file for, with the first vacuum that succeeded after it (`files_vacuumed_by`, `files_vacuumed_at`); and `log_kept_until`, the commit, the time that the table keeps its log for and a day, with the first vacuum that left a log with no commit from before the deletion (`log_cleaned_by`, `log_cleaned_at`). A deletion with either of them empty is still in the storage. `vacuums` says what each vacuum left of the log (`log_checkpoint`, `log_first_commit`), `runs` says `erasure_keys`, `expire_table` and `rows_deleted`, and `runs_in_flight` shows an erasure by the lease of its source and an expiry by that of its quarantine.
+
+  ```sql
+  -- What an erasure deleted, table by table, and what is still to be vacuumed.
+  SELECT table_path, deleted, rows_deleted, files_kept_until, files_vacuumed_at, log_kept_until, log_cleaned_at
+    FROM observability.deletions WHERE run_kind = 'erase' AND reason LIKE '%2026-118%';
+  -- The deletions whose files a vacuum could delete now, and none has.
+  SELECT run_id, table_path, files_kept_until FROM observability.deletions
+   WHERE deleted = 'yes' AND files_vacuumed_by IS NULL AND files_kept_until < now();
+  ```
+
+`LineageViewsSpec`, `ObservabilityViewsSpec`, `CompactionViewsSpec`, `VacuumViewsSpec`, `DeletionViewsSpec`, `ObservabilityMigrationSpec` and `ReaderRoleSpec` test them.
 
 ## Running a source
 
@@ -729,6 +740,47 @@ The run 01a2… deleted 14 records from _quarantine/bronze/sales.returns, at fil
 | 128 + n | The signal n came before it started: nothing was deleted |
 
 `ExpirationSpec` and `ExpireQuarantineCommandSpec` test it; `DeltaErasureContractSpec` pins what Delta does with a `DELETE`.
+
+### Deleting the rows of a person: `erase`
+
+A person asks to be forgotten, and the rows of that person are in the tables of every source that has them. `erase` deletes them from the tables of one source, by the keys of its rows (from P12.4): from Silver, from Bronze, and from what Silver set apart. **It is told a person by the key of the source** (`keys`), and by nothing else: whoever asks finds the keys first, in Silver or in the system that the source reads.
+
+```bash
+# keys.csv: a first line that names the columns of the key, and a key a line.
+#   customer_id
+#   C-10482
+sbt "cli/run erase --profile conf/app/local.yaml --sources conf/sources --source crm.customers --keys-file keys.csv --dry-run"
+sbt "cli/run erase --profile conf/app/local.yaml --sources conf/sources --source crm.customers --keys-file keys.csv --reason 'request 2026-118'"
+```
+
+```text
+An erasure of 1 key of crm.customers would delete now: 1 row from silver/crm/customers, 4 rows from bronze/crm/customers. It holds no lease, and is no run: an erasure deletes what the tables have when it comes, and nothing while a batch of the source is planned or its Silver is behind its Bronze. Nothing was deleted.
+```
+
+- **The keys are in a file, and never on the command line**, which a list of processes shows. Text of UTF-8: its first line names the columns of the key of the source, in whatever order, and each line after it is a key, its values apart by commas, as the source has them. A value with a comma or a quote is between double quotes, with a quote in it written twice. What is wrong with the file is said by the number of a line, and never by what the line has. The file is whoever asks's to keep or to delete: nothing of the engine copies it.
+- **No key and no value of a row is said**: not on either output, not in the log at any level, not in the control plane, and not in the commits. What is said is how many keys, and how many rows of each table. **`--reason` is kept with the run for as long as the control plane is**: the reference of the request, and never who the person is.
+- **`--dry-run`** says how many rows of the keys each table has now, deletes nothing, holds no lease and is no run. It needs no `--reason`.
+- **A key is told in each table as the table has it.** In Bronze, as the value that the source gave. In Silver, as the configuration types it, and under its mask where the key is masked (`hmac`): the command needs the key of the masks, as a run into Silver does (`source scripts/dev-env.sh`), and is refused where the key is not the one that Silver was written with. A key that is no value of its column in Bronze is refused by its place in the file, and nothing is deleted.
+- **It is a run of an operator** (`erase`), recorded with who asked and why, and it goes on for a source that is disabled. It holds **every lease that writes its tables**: that of its source and that of the compaction of each of its tables from its start, all or none (a compaction, a vacuum or an expiry of one of them holds it: 2, and nothing is taken); and, before it deletes, those of the other sequences that write them, which it waits for as a compaction waits for its writers ([`compaction.lease_wait`](../configuration/reference.md#the-profile)): the runs of its source into Silver, its backfills that are open, and the sources that share a table with it. A run of one of them meanwhile is skipped, in 2, and says that an erasure holds its lease. One that does not come to hold them all in time deletes nothing: 3.
+- **It deletes nothing while a row of the keys may still be on its way.** A batch of the source that is planned and not committed may have read it, and the run that finishes it would write it after the erasure: 3, with the command that finishes the batch and the one that gives it up. A Silver that is behind its Bronze has not every row that it is to have: 3, with the run to make first (`run --layer silver`). And a configuration that changed so that what was ingested cannot follow it would tell the keys by another column, type or mask: 4.
+- **What it deletes is in no version of the table from its commit on**, and still in the files that the table had, **until a vacuum of each table**, which deletes them once the table has not had them for the time that it keeps a file ([above](#deleting-what-a-table-has-no-longer-vacuum)). The log of a table keeps the least and greatest values of its keys in each file for as long as it keeps its commits, and the same vacuum takes those out. The command says both moments for each table, and warns of a table that keeps either past a month. **Run `vacuum` of each layer after it**, on its schedule: `observability.deletions` says until when each table keeps what was deleted, and the vacuum by which it was gone ([the views](#lineage-and-observability-the-views)).
+- **The records that Bronze rejected** are text that was not read as a row, which no key tells. They go by their age, with [`expire-quarantine`](#deleting-what-a-quarantine-has-kept-long-enough-expire-quarantine): the command says for how long the source keeps one.
+- **The source is not the engine's to change.** A source that still has the rows of the person brings them back with its next load: erase them there first.
+- **One source for each invocation.** A person whose rows several sources have is erased from each, with the keys that each has. Where sources share a table, the erasure deletes the rows of its own source alone: the same key under another source is another row.
+- **An erasure that dies** has deleted from some of its tables, and whatever it deleted was to be deleted. Ask again with the same keys: the next erasure records what it finds of the one that died in the log of each table, and deletes what is left.
+- **A signal** (`SIGTERM`, `SIGINT`) before it starts, or while it waits for the leases of the other sequences, ends it in 128 + n with nothing deleted. One that comes after lets it go on to its end. A second ends the process.
+
+| Code | Meaning |
+|---|---|
+| 0 | The rows of the keys were deleted, the tables had none, or `--dry-run` said how many they have |
+| 2 | Another run holds the lease of the source, or a compaction, a vacuum, an expiry or another erasure that of one of its tables: nothing was deleted |
+| 3 | A batch of the source is planned, its Silver is behind its Bronze, the leases of the other sequences were not held in time, a database did not answer, or the lease was lost. Do what the message says, and ask again with the same keys |
+| 4 | Something that running again does not mend: a file of keys that is not one, a key that is no value of its column, a configuration that changed so that what was ingested cannot follow it, or another key of the masks |
+| 64 | The command line is not one |
+| 70 | A mistake of the application, which nothing classified. Alert |
+| 128 + n | The signal n came before it started, or while it waited for its leases: nothing was deleted |
+
+`ErasureSpec`, `EraseCommandSpec`, `KeysFileSpec` and `DeletionViewsSpec` test it; `DeltaErasureContractSpec` pins what Delta does with a `MERGE` that deletes.
 
 ### A file of Bronze that is gone
 

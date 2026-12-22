@@ -17,5 +17,4 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.erasure.Erasures  The erasure of a person from the tables of a source (ADR-0035). The command that asks for it is the step after it (P12.4 f).
 lakehouse.ingestion.core.control.Deleted#firstVersion  As above: what the run that finds the commits of another asks of them, to say from where it read the log (P12.4 e).

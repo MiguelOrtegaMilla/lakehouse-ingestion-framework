@@ -74,8 +74,8 @@ private[cli] object OperatorCommand {
         case Outcome.Done(_, message, warnings) =>
           out.println(s"${capitalized(message)}.")
           warnings.foreach(warning => err.println(s"warning: $warning."))
-        case Outcome.Skipped(run, holder, until, awaited, compacts) =>
-          val why = RunCommand.busy(lease.toString, holder, awaited, compacts)
+        case Outcome.Skipped(run, holder, until, awaited, compacts, erases) =>
+          val why = RunCommand.busy(lease.toString, holder, awaited, compacts, erases)
           out.println(
             s"The run $run of ${id.value} was skipped: $why until $until, unless it " +
               "is renewed. Nothing was changed; ask again once it has ended."

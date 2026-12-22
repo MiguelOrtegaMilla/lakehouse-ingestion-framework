@@ -93,7 +93,7 @@ final class CompactionUnderLeasesSpec
     // under the lease of any run, and nothing was read. It is told that a compaction holds it,
     // and of which table.
     others(1).get match {
-      case Outcome.Skipped(run, holder, _, awaited, compacts) =>
+      case Outcome.Skipped(run, holder, _, awaited, compacts, _) =>
         (holder, awaited) shouldBe ((done.run, false))
         compacts shouldBe Some(ours.targets.silver.value.table)
         runOf(run).status shouldBe RunStatus.SkippedLocked
@@ -180,7 +180,7 @@ final class CompactionUnderLeasesSpec
     compactionsIn(table) shouldBe empty
     // A run of that source is skipped meanwhile: its lease is held, by the compaction.
     toSilver(second, others = Seq(first.id)) match {
-      case Outcome.Skipped(_, holder, _, awaited, compacts) =>
+      case Outcome.Skipped(_, holder, _, awaited, compacts, _) =>
         (holder, awaited) shouldBe ((waiting, false))
         compacts shouldBe Some(second.targets.silver.value.table)
       case other => fail(s"the run of the source was not skipped: $other")

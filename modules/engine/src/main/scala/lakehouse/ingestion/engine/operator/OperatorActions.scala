@@ -604,7 +604,8 @@ final class OperatorActions(
             skipped.holder,
             skipped.until,
             skipped.awaited,
-            skipped.compacts
+            skipped.compacts,
+            skipped.erases
           )
       }
     catch {
@@ -799,19 +800,21 @@ object OperatorActions {
     final case class Done(run: RunId, message: String, warnings: Seq[String] = Nil) extends Outcome
 
     /**
-     * A run holds the lease of the sequence, or a compaction waits for it (ADR-0033 §1):
-     * nothing was done, and the action is recorded.
+     * A run holds the lease of the sequence, or a compaction waits for it (ADR-0033 §1), or
+     * an erasure does either (ADR-0035): nothing was done, and the action is recorded.
      *
-     * @param holder the run that holds the lease, or the compaction that waits for it
+     * @param holder the run that holds the lease, or the compaction or erasure that waits for it
      * @param awaited whether `holder` waits for the lease, and does not hold it
      * @param compacts the table that `holder` compacts, where it is a compaction
+     * @param erases whether `holder` is an erasure
      */
     final case class Skipped(
         run: RunId,
         holder: RunId,
         until: Instant,
         awaited: Boolean = false,
-        compacts: Option[RelativePath] = None
+        compacts: Option[RelativePath] = None,
+        erases: Boolean = false
     ) extends Outcome
 
     /** It did nothing, for the reason given, of the class that says what running again does. */
