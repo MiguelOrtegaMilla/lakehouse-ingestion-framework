@@ -384,6 +384,16 @@ final class LeasedRun private (
     holding(connection => sources.flatMap(Backfills.open(connection, _)))
 
   /**
+   * The leases of the backfills of `sources` that a run is in flight for, created or not yet.
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def backfillsInFlight(sources: Seq[SourceId]): Seq[LeaseKey] =
+    holding(connection => sources.flatMap(Backfills.inFlight(connection, _)))
+
+  /**
    * What keeps this vacuum from deleting, as the control plane has it now (`VacuumGuard`): the
    * horizon of a table that keeps its files for `retention`, and the run in flight that writes
    * the table, in the layer of this run, since before the horizon and `margin`, if there is
@@ -1129,7 +1139,42 @@ object LeasedRun {
                 )
             }
           }
-          take(inOrder.toList, Vector.empty)
+          // A backfill is not started while an erasure holds the lease of its source or waits
+          // for it: an erasure asks for the leases of the backfills that there are when it
+          // comes, and one that started after that would write beside it. The row of that
+          // lease is locked from here to the end of the transaction that writes this run: an
+          // erasure takes it before, and is found here, or after, and finds this run
+          // (ADR-0035).
+          val erasure =
+            if (start.kind != RunKind.Backfill) None
+            else Leases.ofAnErasure(connection, LeaseKey.of(start.source, Layer.Bronze))
+          val ofItsSource = Some(LeaseKey.of(start.source, Layer.Bronze))
+          erasure match {
+            case Some(Leases.Acquisition.Busy(holder, _, _, _, erases)) =>
+              busy(
+                Skipped(
+                  start,
+                  holder.run,
+                  holder.instance,
+                  holder.expiresAt,
+                  erases = erases,
+                  lease = ofItsSource
+                )
+              )
+            case Some(Leases.Acquisition.Awaited(by, instance, _, erases)) =>
+              busy(
+                Skipped(
+                  start,
+                  by.run,
+                  instance,
+                  by.until,
+                  awaited = true,
+                  erases = erases,
+                  lease = ofItsSource
+                )
+              )
+            case _ => take(inOrder.toList, Vector.empty)
+          }
       }
     }
 

@@ -434,6 +434,52 @@ object Leases {
     (released, unmarked)
   }
 
+  /**
+   * The erasure that holds the lease of `key`, or waits for it, with the row of the lease
+   * locked until the transaction ends, and made if nobody had asked for it: an erasure that
+   * takes the lease takes it after this transaction, with what it wrote there to be read, or
+   * took it before, and is found here (ADR-0035). Nothing else is changed.
+   *
+   * @return the lease as busy for the erasure that holds it, or as awaited by the one that
+   *   waits for it; none, where no erasure does either
+   */
+  @throws[SQLException]
+  def ofAnErasure(connection: Connection, key: LeaseKey): Option[Acquisition] = {
+    MigrationLock.enter(connection)
+    Using.resource(
+      connection.prepareStatement(
+        "INSERT INTO control.source_lease (lease_key) VALUES (?) ON CONFLICT (lease_key) DO NOTHING"
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      statement.executeUpdate(): Unit
+    }
+    val (held, awaited, found) = Using.resource(
+      connection.prepareStatement(
+        s"""SELECT $Columns, (holder_run_id IS NOT NULL AND expires_at >= now()) AS held,
+           |       $InForce AS awaited
+           |  FROM control.source_lease WHERE lease_key = ? FOR UPDATE""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next())
+          throw new IllegalStateException(s"the lease $key is gone from under its lock")
+        (row.getBoolean("held"), row.getBoolean("awaited"), lease(row))
+      }
+    }
+    val holder = found.holder.filter(_ => held).flatMap { other =>
+      val (compacts, vacuums, expires, erases) = tablesOf(connection, other.run)
+      Option.when(erases)(Acquisition.Busy(other, compacts, vacuums, expires, erases))
+    }
+    holder.orElse(found.awaited.filter(_ => awaited).flatMap { mark =>
+      val (compacts, _, _, erases) = tablesOf(connection, mark.run)
+      Option.when(erases)(
+        Acquisition.Awaited(mark, instanceOf(connection, mark.run), compacts, erases)
+      )
+    })
+  }
+
   /** The lease of `key`, if it was ever asked for. */
   @throws[SQLException]
   def find(connection: Connection, key: LeaseKey): Option[Lease] =

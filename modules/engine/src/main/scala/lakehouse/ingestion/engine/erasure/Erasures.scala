@@ -493,6 +493,9 @@ final class Erasures(
     private var contention = Option.empty[Long]
     // Whether the run stopped because whoever started it asked it to, while it waited.
     private var askedToStop = false
+    // The tables that the run has looked at to delete from them, the first first, each with
+    // the version that its commits there are after.
+    private var lookedAt = Vector.empty[(Target, Long)]
 
     /** What the run counted, as its end says it: its retries, and the versions found taken. */
     def counts: RunCounts =
@@ -559,11 +562,43 @@ final class Erasures(
         case None => Right(Nil)
         case Some(asked) =>
           writers = Some(asked)
-          awaited(asked)
+          awaited(asked).flatMap { held =>
+            // With every one of them held, the backfills are asked again: one of a source
+            // that writes a table of the run with it may have started before the run held
+            // the lease of that source, and after it asked which there were. None starts once
+            // it holds that lease (`LeasedRun.open`), so this is found before anything is
+            // deleted, or never.
+            val since = theirs().filterNot(asked.keys.contains)
+            Either.cond(
+              since.isEmpty,
+              held,
+              s"the run ${start.id} holds the leases that it asked for, and " +
+                (if (since.size == 1) "a backfill" else s"${since.size} backfills") +
+                " that it did not ask for started meanwhile, which may write a table of " +
+                s"${source.id} beside it (${since.map(_.value).mkString(", ")}). $soFar: ask " +
+                "for the erasure again, with the same keys, and it waits for " +
+                (if (since.size == 1) "it" else "them")
+            )
+          }
       }
 
     /** The leases to ask for, as the configuration and the control plane say them now. */
     private def asked(): Option[WriterLeases] = {
+      val keys = theirs()
+      Option.when(keys.nonEmpty) {
+        log.info(
+          s"the run ${start.id} asks for the leases of the other sequences that write the " +
+            s"tables of ${source.id}: ${keys.map(_.value).sorted.mkString(", ")}"
+        )
+        leased.writers(keys)
+      }
+    }
+
+    /**
+     * The other sequences that write the tables of the run, as the configuration and the
+     * control plane say them now, by their leases.
+     */
+    private def theirs(): Seq[LeaseKey] = {
       def tableOf(of: Source, layer: Layer): Option[String] =
         SourceLayer.table(of, layer).map(name => confinement.keyOf(locator.locate(name)))
       def shares(layer: Layer): Seq[Source] =
@@ -575,7 +610,9 @@ final class Erasures(
         .openBackfills((source +: intoBronze).map(_.id))
         // A backfill writes the table of its layer: those of Bronze, for every source of it.
         .filter(one => one.source == source.id || one.layer == Layer.Bronze)
-        .map(_.leaseKey)
+        .map(_.leaseKey) ++
+        // And those that a run is in flight for, which its first run has not created yet.
+        leased.backfillsInFlight((source +: intoBronze).map(_.id))
       val all =
         SourceLayer
           .table(source, Layer.Silver)
@@ -584,14 +621,7 @@ final class Erasures(
           intoBronze.map(other => LeaseKey.of(other.id, Layer.Bronze)) ++
           shares(Layer.Silver).map(other => LeaseKey.of(other.id, Layer.Silver)) ++
           ofBackfills
-      val keys = all.distinct.filter(_ != start.leaseKey)
-      Option.when(keys.nonEmpty) {
-        log.info(
-          s"the run ${start.id} asks for the leases of the other sequences that write the " +
-            s"tables of ${source.id}: ${keys.map(_.value).sorted.mkString(", ")}"
-        )
-        leased.writers(keys)
-      }
+      all.distinct.filter(_ != start.leaseKey)
     }
 
     private def awaited(asked: WriterLeases): Either[String, Seq[WriterLeases.Held]] = {
@@ -683,13 +713,13 @@ final class Erasures(
      */
     private def inTheWay(): Option[(FailureClass, String)] = {
       val now = leased.sequencesOf(source.id)
-      val nothing = "This run deleted nothing"
+      val nothing = soFar
       val again = s"then ask for the erasure again, with the same keys"
       changed(source, config, now.silver)
         .map(why => FailureClass.Permanent -> s"$why. $nothing")
         .orElse(planned(now, nothing, again))
         .orElse(behind(now.silver).map { case (failure, why) =>
-          failure -> s"$why. $nothing. $again"
+          failure -> s"$why; $again. $nothing"
         })
     }
 
@@ -791,6 +821,26 @@ final class Erasures(
     private def maskKeyOf: Option[MaskKey] = maskKey
 
     /**
+     * What the run has deleted by now, for a run that then stops: nothing, before it looks at
+     * a table; and after that what its commits say, in the log of each table that it looked
+     * at, whichever attempt made them. It stops having deleted that, and says so.
+     */
+    private def soFar: String = {
+      def rows(count: Long): String = if (count == 1) "1 row" else s"$count rows"
+      val did = lookedAt.flatMap { case (target, from) =>
+        tables
+          .deletedBy(target.table, start.id, from)
+          .found
+          .flatMap(_.delete)
+          .map(delete => s"${rows(delete.rows)} from ${target.name}")
+      }
+      if (did.isEmpty) "This run deleted nothing"
+      else
+        s"This run had deleted ${did.mkString(", ")} by then, which stay deleted, and deletes " +
+          "nothing more"
+    }
+
+    /**
      * Deletes the rows of the keys from one table, as far as an attempt before this one had
      * not: its `MERGE`, where the table has a row of a key; the files of the rows that a vector
      * hides, written again; and its checkpoint.
@@ -817,6 +867,7 @@ final class Erasures(
             stands.deletionVectors
           )
         }
+        if (!lookedAt.exists(_._1.lease == target.lease)) lookedAt :+= target -> looked.from
         // Once it has looked at the table itself, which is what lets it say what another did
         // there, and before it deletes anything.
         if (!saidOfTheOthers(target.lease)) {

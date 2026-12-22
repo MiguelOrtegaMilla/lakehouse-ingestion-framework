@@ -15,6 +15,7 @@ import lakehouse.ingestion.engine.erasure.Erasures
 import lakehouse.ingestion.engine.silver.MaskKey
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, Died, TakenAtItsWord}
+import lakehouse.ingestion.it.support.ControlPlaneSchema.update
 import org.apache.logging.log4j.Level
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -637,6 +638,107 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     ingested(toSilver(theirs))
     rowsIn(silver(theirs)) shouldBe Seq(Anna -> "77", Bob -> "78")
     assertSilverLedger(theirs)
+  }
+
+  /** The start of a run of a backfill of a source, which its first run creates. */
+  private def ofABackfill(of: Source, id: String): RunStart =
+    starting(of, Layer.Bronze).copy(
+      kind = RunKind.Backfill,
+      request = Some(request),
+      backfill = Some(BackfillId.parse(id).value)
+    )
+
+  test(
+    "a backfill is not started while an erasure holds the lease of its source: its run is " +
+      "skipped for the erasure, and starts once the erasure has ended"
+  ) {
+    val ours = threePeople()
+    val start = ofABackfill(ours, "history-2023")
+    var skipped = Option.empty[LeasedRun.Skipped]
+
+    val done = erased(
+      erase(
+        ours,
+        Seq(Anna),
+        erasingAt(ErasurePoint.BeforeItsDeletes) { _ =>
+          skipped =
+            LeasedRun.open(database, start, versionOf(ours), timing, TakenAtItsWord).left.toOption
+        }
+      )
+    )
+
+    // It was skipped for the lease of its source, which the erasure held, and took none.
+    val was = skipped.value
+    (was.holder, was.erases, was.awaited, was.lease) shouldBe
+      ((done.run, true, false, Some(LeaseKey.of(ours.id, Layer.Bronze))))
+    runOf(start.id).status shouldBe RunStatus.SkippedLocked
+    database.run(Leases.find(_, start.leaseKey)).flatMap(_.holder) shouldBe None
+    done.erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+
+    // With no erasure, it starts.
+    val again = ofABackfill(ours, "history-2023")
+    val run = LeasedRun.open(database, again, versionOf(ours), timing, TakenAtItsWord).value
+    run.finish(RunEnd.Succeeded()) shouldBe true
+  }
+
+  test(
+    "an erasure waits for the run of a backfill that has not been created yet, and deletes " +
+      "nothing while that run is in flight"
+  ) {
+    val ours = threePeople()
+    val versions = tablesOf(ours).map(versionAt)
+    // The first run of a backfill, with its lease and before it creates the backfill: the
+    // control plane has no backfill of the source, and a run of one in flight.
+    val start = ofABackfill(ours, "history-2022")
+    val first = LeasedRun.open(database, start, versionOf(ours), timing, TakenAtItsWord).value
+    try {
+      val refused = notErased(erase(ours, Seq(Anna)))
+
+      refused.failure shouldBe FailureClass.Transient
+      refused.message should (include("did not come to hold the leases") and
+        include(start.leaseKey.value) and include(start.id.toString) and
+        include("deleted nothing"))
+      tablesOf(ours).map(versionAt) shouldBe versions
+      database.run(Leases.find(_, start.leaseKey)).flatMap(_.holder).map(_.run) shouldBe
+        Some(start.id)
+    } finally first.finish(RunEnd.Succeeded()): Unit
+
+    // Once that run has ended, the erasure deletes.
+    erased(erase(ours, Seq(Anna))).erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+  }
+
+  test(
+    "an erasure that finds something in its way when it is tried again, having deleted from " +
+      "a table, says what it deleted, and not that it deleted nothing"
+  ) {
+    val ours = threePeople()
+    val reached = new AtomicInteger
+    // Once it has deleted from Silver, the state of the sequence of Silver is gone, as a
+    // reset leaves it, and the attempt fails for a reason that passes: the next finds a
+    // Silver that is not known to have what Bronze has, and stops.
+    val hooks = erasingAt(ErasurePoint.AfterSilver) { _ =>
+      if (reached.getAndIncrement() == 0) {
+        asSuperuser { c =>
+          update(
+            c,
+            "DELETE FROM control.source_state WHERE source_id = ? AND layer = 'silver'",
+            ours.id.value
+          ) shouldBe 1
+        }
+        throw RunFailedException.transient("the control plane gave no answer")
+      }
+    }
+
+    val refused = notErased(erase(ours, Seq(Anna), hooks))
+
+    refused.failure shouldBe FailureClass.Transient
+    refused.message should (include(s"the sequence of Silver of ${ours.id} has no state") and
+      include(
+        s"This run had deleted 1 row from ${ours.targets.silver.value.table.value} by then, " +
+          "which stay deleted, and deletes nothing more"
+      ) and not include "deleted nothing.")
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Bob, Carl)
+    rowsIn(bronze(ours)).map(_._1) should contain(Anna)
   }
 
   // ---------------------------------------------------------------------------------------------
