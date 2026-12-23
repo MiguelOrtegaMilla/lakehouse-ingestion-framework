@@ -10,8 +10,9 @@ import java.time.temporal.ChronoUnit
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import lakehouse.ingestion.core.config.{Secret, TableLocation}
+import lakehouse.ingestion.core.config.{ConnectorKind, Secret, TableLocation}
 import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.MaskKey
 import lakehouse.ingestion.it.support.ControlPlaneSchema.query
 import org.apache.spark.sql.delta.DeltaLog
@@ -214,5 +215,88 @@ final class ErasedBytesSpec extends AnyFunSuite with Matchers with LoneElement w
       }
     }
     inTheDatabase shouldBe empty
+  }
+
+  /** The files and the directories under the lake whose names have `needle`, by their paths. */
+  private def namesWith(needle: String): Seq[String] =
+    Using
+      .resource(Files.walk(lake))(_.iterator.asScala.map(lake.relativize(_).toString).toVector)
+      .filter(_.contains(needle))
+      .sorted
+
+  test(
+    "a table of Silver that was partitioned by a column of a person has its values in the " +
+      "names of its directories until it is partitioned another way, written again, and " +
+      "vacuumed: the person can be erased as soon as it is written again"
+  ) {
+    val key = MaskKey.of(new Secret("k" * 32)).value
+    // As a lake of before P12.4 may be: the configuration of now refuses a column that it
+    // says is personal as one that partitions a table, so the column says nothing here.
+    val was = orders(partitionBy = "[email]")
+    toBronze(was, "a1.csv", s"id,email,amount\n$Erin,$Mail,10\n$Frank,f@example.test,20\n")
+    ingested(toSilver(was))
+    val table = silver(was)
+    val inAName = Mail.takeWhile(_ != '@')
+    def under: String = lake.relativize(directoryOf(table)).toString
+    namesWith(inAName).filter(_.startsWith(under)) should not be empty
+
+    // The column is said to be personal, and masked, and the table partitioned another way:
+    // Silver cannot follow, is reset, and its rebuild writes the whole table again.
+    val ours = orders(
+      id = was.id.value,
+      columns = "email: { pii: email, silver: { mask: hmac } }",
+      partitionBy = "[_source_id]"
+    )
+    failed(toSilver(ours, Some(key))).failure shouldBe FailureClass.Permanent
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+      .resetSilver(
+        ours,
+        versionOf(ours),
+        OperatorRequest.of("ops.oncall", "email partitions the table no longer").value
+      ) shouldBe a[OperatorActions.Outcome.Done]
+    ingested(toSilver(ours, Some(key)))
+    liveIn(table).filter(_.contains(inAName)) shouldBe empty
+    namesWith(inAName).filter(_.startsWith(under)) should not be empty
+
+    // From then on the person can be erased, with the files of before still there.
+    erased(erase(ours, Seq(Erin), maskKey = Some(key))).erased.map(_.rows) shouldBe Seq(1L, 1L)
+
+    val tables = Seq(silver(ours), bronze(ours))
+    tables.foreach(keeps(_))
+    tables.foreach { one =>
+      eventually("a VACUUM would delete what the rebuild and the erasure left") {
+        wouldDelete(one) >= 1
+      }
+    }
+    def vacuumBoth(): Unit = {
+      vacuumed(vacuum(ours, Layer.Silver))
+      vacuumed(vacuum(ours, Layer.Bronze)): Unit
+    }
+    def named: Seq[String] = namesWith(inAName).filter(_.startsWith(under))
+    // The vacuum that deletes the files of a directory leaves the directory, and its name:
+    // Delta takes a directory that it finds with nothing in it, which is at the vacuum after.
+    vacuumBoth()
+    named.filterNot(name => Files.isDirectory(lake.resolve(name))) shouldBe empty
+    vacuumBoth()
+    named shouldBe empty
+
+    // And the log, which says the directory of each file of before in the commits that added
+    // and removed it: gone as the commits of an erasure go, by the time that the table keeps
+    // its log for, at a vacuum.
+    tables.foreach { one =>
+      spark
+        .sql(
+          s"ALTER TABLE delta.`${one.uri}` SET TBLPROPERTIES " +
+            "('delta.logRetentionDuration' = 'interval 1 days', " +
+            s"'delta.deletedFileRetentionDuration' = 'interval ${Keeps.toSeconds} seconds')"
+        )
+        .collect()
+      ages(one)
+    }
+    DeltaLog.clearCache()
+    vacuumBoth()
+    filesWith(Seq(Erin, Mail, inAName, key.token(Mail))) shouldBe empty
+    namesWith(inAName) shouldBe empty
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Frank)
   }
 }
