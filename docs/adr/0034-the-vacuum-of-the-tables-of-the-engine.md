@@ -100,7 +100,7 @@ A vacuum records, in the row of its run: for how long the table kept a file when
 How it ends is by those commits:
 
 - **Well**, where the commit of its end says that it completed and deleted what the commit of its start said. With nothing to delete, its two commits say zero.
-- **As failed for a reason that passes**, where it deleted fewer files than it was to: the storage did not let it, and Delta says nothing else of it. A vacuum that is asked for again deletes what is left. And so where its commits do not say that it completed.
+- **As failed for a reason that passes**, where it deleted fewer files than it was to: the storage did not let it, and Delta says nothing else of it. A vacuum that is asked for again deletes what is left. And so where its commits do not say that it completed. *As built in P12.6 ([below](#as-built-p126-2026-12-24-a-directory-that-delta-counts-and-cannot-delete)):* the two counts are of directories too, and a vacuum looks at what is there before it takes a count for a file left behind.
 - **As failed for good**, where its `VACUUM` went by a shorter time than the one that the vacuum looked with: the table was changed between the two, from outside the engine. What it deleted is deleted, and a run that wrote the table meanwhile is to be looked at.
 
 ### 6. What a vacuum that did not end well had done is said by the next vacuum of its table
@@ -162,3 +162,23 @@ A vacuum that runs later goes by a later moment, and finds those files and any t
 - **Not of this command**: the staging of Silver and what a batch that died left there, the records of a quarantine that have grown old, and what a `VACUUM` does with the files of change data of a `DELETE`, all of the erasure of a person (P12.4); the log of a table, which Delta cleans; and when a vacuum is run, which is whoever schedules the sources'.
 
 **Tests.** `DeltaVacuumContractSpec` and `PostgresLogStoreVacuumSpec` pin what Delta and the LogStore do. `VacuumGuardSpec` asks the guard of a real PostgreSQL, and `VacuumSpec` holds what a vacuum does with its answer, what it records and what it finds of one before it. `VacuumCommandSpec` runs the command, its dry run and its codes, and `VacuumViewsSpec` the views. `VacuumBesideRunsSpec` has a vacuum of Bronze under the read of a batch of Silver, a run held at its commit with its file written, and runs under each commit of a vacuum; `VacuumBesideAProcessSpec`, a vacuum and a run in two processes, with the ledger. `VacuumFaultMatrixSpec` and `KilledVacuumSpec` kill it at each of its points and inside each of its commits, and `VacuumControlPlaneFaultSpec` cuts it off from its control plane.
+
+## As built (P12.6, 2026-12-24): a directory that Delta counts and cannot delete
+
+Found by running the runbook of an erasure for real: the vacuum of Bronze that came after an `erase` ended in 3, every time, with "1 file that the storage did not let it delete", and with no file left behind.
+
+**The fact of Delta** (`DeltaVacuumContractSpec`). What the commit of the start of a `VACUUM` counts, `numFilesToDelete`, is of files and of directories. A directory is counted where no file that the table keeps is in it and no file in it is old enough to delete: that of the change data of a `DELETE` or a `MERGE` (`_change_data`), whose files no version of the table has and which nothing but their age keeps; and that of a partition whose first file a write that has not committed, or that died, wrote. Delta does not delete a directory that holds a file, so the commit of the end says one fewer: the two counts differ as they do where the storage denies a delete. Once the files are old enough, a `VACUUM` deletes them and does not count the directory; the `VACUUM` after that one finds it with nothing in it, and deletes it.
+
+**What §5 took for a file left behind was that directory.** A table of Bronze that a Silver reads has change data, and the erasure of a person writes the rows that it took out there. For as long as the table kept those files, a week, each vacuum of it failed, and did not come to the checkpoint nor to the temporary files of the LogStore, which is what the erasure needs of it (ADR-0035 §5). No test had vacuumed a table within that time: the tables of the tests keep a file for seconds, and each test waited until Delta would delete what the erasure left.
+
+**The decision.** Where the two counts differ, the vacuum asks Delta what a `VACUUM` of the table would delete now, which deletes nothing and names each path (§8), and looks at each:
+
+- **a file** is one left behind: old enough, of no version that the table keeps, and there. The run fails for a reason that passes, as before, and now names the files.
+- **a directory that holds something** is one of those that Delta counts and cannot delete. It is no failure: the run ends well, does its work on the log, and says the directory in its message.
+- **a directory that holds nothing** is one that this `VACUUM` emptied, which the next deletes, or one that the storage did not let it delete. The count tells them apart: where the `VACUUM` left more undeleted than there are directories that hold something, the run fails, and names the empty ones.
+
+The look costs a listing of the table, and is made only where the counts differ. It is made a moment after the `VACUUM`, by a later time: a file that became old enough between the two is taken for one left behind, which it is, and a vacuum asked for again deletes it.
+
+**Rejected.** To list the table before every `VACUUM`, and know by name what it was to delete: a second listing in every vacuum, for a case that most have not. To take the count for good where nothing was deleted: a vacuum that the storage denied every delete says the same. To write the change data of an erasure elsewhere, or not at all: Delta writes it, and Silver reads the deletes of Bronze from it.
+
+**Tests.** `DeltaVacuumContractSpec` (the directory of the change data of a `DELETE` through three `VACUUM`s). `ErasureSpec` (the three tables of a source vacuumed right after an erasure of it). `VacuumSpec` (a directory with a young file fails no vacuum; an empty one that the storage keeps fails it; the files left behind are named). `ErasedBytesSpec` vacuums each table within what it keeps before it shortens that. `ExpirationSpec` pins that a quarantine has no such directory after an expiry, whether the expiry took whole files or wrote one again.

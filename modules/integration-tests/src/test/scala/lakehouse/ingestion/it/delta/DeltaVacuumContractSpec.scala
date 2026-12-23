@@ -668,6 +668,62 @@ final class DeltaVacuumContractSpec
     vacuums(path)(3).metric("numDeletedFiles") shouldBe Some(2L)
   }
 
+  test(
+    "a VACUUM counts a directory that holds nothing but files that the table keeps still, as " +
+      "that of the change data of a DELETE, among what it is to delete, and does not delete it"
+  ) {
+    val path = compacted("change-data", KeepsFilesFor -> "interval 1 hours")
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id = 2").collect()
+    // The rows that the DELETE took away, in a file of their own under a directory of its
+    // own. The commit names it, and no version of the table has it: all that keeps it from a
+    // VACUUM is how old it is, as the file of a write that died.
+    val directory = directoryOf(path).resolve("_change_data")
+    def changeData: Seq[Path] = Using.resource(Files.list(directory)) {
+      _.iterator.asScala.filter(_.getFileName.toString.endsWith(".parquet")).toSeq
+    }
+    val written = changeData.loneElement
+    def wouldDelete: Seq[Path] =
+      spark
+        .sql(s"VACUUM delta.`$path` DRY RUN")
+        .collect()
+        .toSeq
+        .map(row => Paths.get(URI.create(row.getString(0))))
+    def last: (Commit, Commit) = (vacuums(path).takeRight(2).head, vacuums(path).last)
+
+    // Within the hour, the directory is all that a VACUUM would delete: it is of no file that
+    // the table has, and of none that is old enough to delete. The VACUUM counts it, with no
+    // bytes, and cannot delete a directory that has a file: it completes, with one deleted
+    // fewer than it was to delete, as one that the storage denied a delete.
+    wouldDelete shouldBe Seq(directory)
+    val (_, printed) = printedBy(vacuum(spark, path))
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> "0")
+    last._2.parameters shouldBe Map("status" -> "\"COMPLETED\"")
+    last._2.metric("numDeletedFiles") shouldBe Some(0L)
+    printed shouldBe Seq("Deleted 0 files and directories in a total of 2 directories.")
+    changeData shouldBe Seq(written)
+    // And every VACUUM after it, for as long as the file is that young.
+    wouldDelete shouldBe Seq(directory)
+
+    // Once the file is old enough, a VACUUM deletes it, and not its directory, which it does
+    // not count while it has a file to delete in it.
+    val bytes = Files.size(written)
+    datedBack(written, Duration.ofHours(2))
+    wouldDelete shouldBe Seq(written)
+    vacuum(spark, path)
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> bytes.toString)
+    last._2.metric("numDeletedFiles") shouldBe Some(1L)
+    changeData shouldBe empty
+    Files.isDirectory(directory) shouldBe true
+
+    // The directory goes with the VACUUM after that one, which finds it with nothing in it.
+    wouldDelete shouldBe Seq(directory)
+    vacuum(spark, path)
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> "0")
+    last._2.metric("numDeletedFiles") shouldBe Some(1L)
+    Files.exists(directory) shouldBe false
+    idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 3, 4)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------

@@ -138,18 +138,33 @@ final class ErasedBytesSpec extends AnyFunSuite with Matchers with LoneElement w
     tables.foreach(table => liveIn(table).filter(erasedNow.contains) shouldBe empty)
     erasedNow.filterNot(_.contains("/_delta_log/")) should not be empty
 
-    // Each table keeps a file for seconds, and is vacuumed after them: no file of data has
-    // them, of rows or of change data, and the logs still do.
-    tables.foreach(keeps(_))
-    tables.foreach { table =>
-      eventually(s"a VACUUM of ${under(table)} would delete what the erasure left") {
-        wouldDelete(table) >= 1
-      }
-    }
     def vacuumAll(): Unit = {
       vacuumed(vacuum(ours, Layer.Silver))
       vacuumed(vacuum(ours, Layer.Bronze))
       vacuumed(vacuum(ours, Layer.Silver, quarantine = true)): Unit
+    }
+    // A vacuum of each table that comes while it keeps those files, which is a week, ends
+    // well and deletes none of them: they have the values still.
+    vacuumAll()
+    filesWith(needles).filterNot(_.contains("/_delta_log/")) shouldBe
+      erasedNow.filterNot(_.contains("/_delta_log/"))
+
+    // Each table keeps a file for seconds now, and is vacuumed after them: no file of data
+    // has them, of rows or of change data, and the logs still do.
+    tables.foreach(keeps(_))
+    val changeData = directoryOf(bronze(ours)).resolve("_change_data")
+    eventually("the change data of the erasure is older than its table keeps a file for") {
+      Using.resource(Files.list(changeData))(_.iterator.asScala.toVector).forall { file =>
+        Files
+          .getLastModifiedTime(file)
+          .toInstant
+          .isBefore(Instant.now().minusMillis(Keeps.toMillis))
+      }
+    }
+    tables.foreach { table =>
+      eventually(s"a VACUUM of ${under(table)} would delete what the erasure left") {
+        wouldDelete(table) >= 1
+      }
     }
     vacuumAll()
     val vacuumedNow = filesWith(needles)
