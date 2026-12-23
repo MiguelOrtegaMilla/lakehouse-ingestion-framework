@@ -114,7 +114,14 @@ lazy val engine = module("engine", artifact = "engine")
       val content = s"version=$built\n"
       if (!file.exists || IO.read(file) != content) IO.write(file, content)
       Seq(file)
-    }.taskValue
+    }.taskValue,
+    // The unit suites run one after another, in a JVM of their own, and not as threads of sbt's.
+    // slf4j and log4j are of a whole JVM, and both are made ready by whichever thread asks first:
+    // a thread that puts a field in the context of its lines while another is starting slf4j
+    // leaves slf4j keeping every context in a stand-in that log4j never reads, for as long as
+    // the JVM lives; and the first line that a class of Spark logs configures log4j again, which
+    // drops what a suite had added to it. Suites that ran at once met both (`RunEndedSpec`).
+    Test / fork := true
   )
 
 /** Entry point, argument parsing, wiring, exit codes. */
