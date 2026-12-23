@@ -124,6 +124,8 @@ object CommandProcess {
    * @param classpath that of this JVM, unless a test runs the command as it is deployed
    *   (`Deployed`)
    * @param environment variables of the process besides those that it takes from this one
+   * @param without variables that the process is not to have, though this one has them or every
+   *   process is given them, as `SPARK_LOCAL_IP`
    */
   def start(
       arguments: Seq[String],
@@ -133,7 +135,8 @@ object CommandProcess {
       main: String = Main.getClass.getName.stripSuffix("$"),
       errors: Option[Path] = None,
       classpath: String = sys.props("java.class.path"),
-      environment: Map[String, String] = Map.empty
+      environment: Map[String, String] = Map.empty,
+      without: Set[String] = Set.empty
   ): CommandProcess = {
     val command =
       Seq(Paths.get(sys.props("java.home"), "bin", "java").toString) ++
@@ -147,6 +150,7 @@ object CommandProcess {
     // Same reason as in project/SparkTestJvm.scala: no hostname lookup at session start.
     builder.environment().put("SPARK_LOCAL_IP", "127.0.0.1")
     environment.foreach { case (name, value) => builder.environment().put(name, value) }
+    without.foreach(builder.environment().remove(_))
     new CommandProcess(builder.start(), log)
   }
 
