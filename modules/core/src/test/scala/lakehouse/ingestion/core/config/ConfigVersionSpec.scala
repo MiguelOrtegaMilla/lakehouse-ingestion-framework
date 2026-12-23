@@ -110,6 +110,34 @@ final class ConfigVersionSpec extends AnyFunSuite with Matchers with EitherValue
     version().hash shouldBe "e6c0e5013bcfcff57979f7c307ef0630ab8f9f02834f3bbd8ee40575fe239204"
   }
 
+  test("a file source that admits no codec keeps its hash, and one that admits some says which") {
+    val files =
+      """id: sales.returns
+        |connector: { type: file, path: sales/returns, format: csv }
+        |load: { mode: new_files }
+        |targets:
+        |  bronze: { table: bronze/sales/returns }
+        |""".stripMargin
+    def said(codecs: String): String =
+      changed(files, "format: csv }", s"format: csv, admit_codecs: $codecs }")
+
+    // Its hash before connector.admit_codecs was a field (P12.5): no source admitted any.
+    version(files).hash shouldBe "a3dead5fa224e8a2e18d03c498de9242dec4979014d1a996dd99f127fda5ea42"
+    version(said("[]")).hash shouldBe version(files).hash
+    // Which it admits is what it reads, and the runs made under it are told apart; in whatever
+    // order they are said.
+    version(said("[lz4]")).hash should not be version(files).hash
+    version(said("[snappy, lz4]")).hash shouldBe version(said("[lz4, snappy]")).hash
+    source(
+      version(said("[snappy, lz4]")).content.hcursor
+        .downField("source")
+        .focus
+        .getOrElse(fail())
+        .noSpaces
+    ).connector.asInstanceOf[FileConnectorConfig].admitCodecs shouldBe
+      Set(FileConnectorConfig.Codec.Lz4, FileConnectorConfig.Codec.Snappy)
+  }
+
   test("a file source that says nothing of a file that cannot be read keeps its hash") {
     val files =
       """id: sales.returns
