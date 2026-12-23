@@ -50,7 +50,7 @@ It is recorded in the maintenance log, as asked by <user>: version 4 is the DELE
 
 Then run the sources of the table again, as always.
 
-**If the commit deleted or changed rows of Bronze, Silver does not follow it.** A run into Silver reads what the commits of Bronze added, and a `DELETE` or an `UPDATE` made by another writer adds nothing: the run after it commits a batch of no rows, and Silver keeps the rows as they were. Where Silver is to have what Bronze has now, [reset the state of the source in Silver](reset-state.md) and run it: the rebuild reads Bronze whole. To delete the rows of a person, the command is [`erase`](../operations/running-a-source.md#deleting-the-rows-of-a-person-erase), which deletes from both.
+**If the commit deleted or changed rows of Bronze, Silver does not follow it.** A run into Silver reads what the commits of Bronze added, and a `DELETE` or an `UPDATE` made by another writer adds nothing: the run after it commits a batch of no rows, and Silver keeps the rows as they were. Where Silver is to have what Bronze has now, [reset the state of the source in Silver](reset-state.md) and run it: the rebuild reads Bronze whole. To delete the rows of a person, the command is `erase`, which deletes from both ([a person asks to be forgotten](gdpr-erasure.md)).
 
 ## Verify
 
