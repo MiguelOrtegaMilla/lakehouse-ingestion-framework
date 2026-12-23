@@ -52,8 +52,10 @@ flowchart LR
     direction LR
     cli["A command of the engine<br/>(Spark local mode)"]
     disks[("Local disks of the process<br/>0700, encrypted")]
+    ports["Spark's own ports<br/>loopback alone, no UI"]
     lake[("Lake: Bronze, Silver,<br/>quarantines, _delta_log")]
     cli --- disks
+    cli --- ports
     cli -->|commits through the LogStore| lake
   end
   landing -->|"path, codec, size, encoding checked"| cli
@@ -148,8 +150,8 @@ Whoever can write to a landing zone chooses every byte that the engine reads fro
 | Whoever reads the disk, or what a killed process left, reads them | I | Spark writes them encrypted, under a key that its driver holds in memory alone, unless the profile turns it off (D-244). It is confidentiality and not integrity: the directory is what keeps another user from changing a file | `LocalDirectoriesOfARunSpec`, `SparkLocalDiskContractSpec` | Closed by default |
 | A process that is killed leaves its directory | D | Nothing deletes it: it is closed, its bytes are read by nobody, and it takes space | — | **Accepted** (2026-12-23): an operator's procedure, in the guide |
 | The memory of the process, a dump of its heap, its swap | I | Nothing: rows and secrets are there in clear while a run works | — | **Not the engine's** |
-| **Spark's driver listens on two ports of the machine**, for its own messages and blocks, in local mode as well, with no authentication unless `spark.authenticate` is set, on the address that Spark resolves for the machine | S, T, I, E | Nothing of the engine. Under `SPARK_LOCAL_IP=127.0.0.1`, or with `spark.driver.bindAddress` and `spark.driver.host` at `127.0.0.1` in the profile, they are of the loopback alone, as the tests of this project run | Seen listening on 127.0.0.1 under the tests (2026-12-23); **no test of the engine pins it** | **Open**: found by this review. Until it is decided, [the guide](../operations/running-a-source.md#what-a-deployment-is-to-keep-closed) says how a deployment closes it (discovery §20) |
-| Spark's own UI, where a profile turns it on | I | The example profile turns it off (`spark.ui.enabled: false`). On, Spark serves the plans of its queries on a port of the machine, with no authentication of its own | — | **Not the engine's**: left off |
+| Whoever reaches the machine over its network speaks to Spark's driver: it listens on two ports, for its own messages and its blocks, in local mode as well, and asks nobody who they are unless `spark.authenticate` is set. By itself Spark has them on the address of the machine on its network | S, T, I, E | The engine gives a session of a local master the loopback as the host of its driver, which Spark binds both to, unless the profile says otherwise (D-245) | `SparkListeningContractSpec`, `ListeningOfARunSpec` | Closed by default (found by this review, and decided 2026-12-23). A profile that says a host or an address of a network opens them to it |
+| Spark's UI shows the plans of the queries of a run and the settings of its session to whoever connects, on every address of the machine, wherever the session is told to listen | I | No session serves it, unless the profile says `spark.ui.enabled: true` (D-245) | `SparkListeningContractSpec`, `ListeningOfARunSpec` | Closed by default. On, it is held to the loopback only by `SPARK_LOCAL_IP` in the environment of the command: [the guide](../operations/running-a-source.md#what-a-deployment-is-to-keep-closed) |
 | A library that unpacks native code into the temporary directory of the machine, which every user may write to (`lz4-java`, which Spark compresses its own blocks with: the register, T-06) | T, E | Nothing of the engine: `spark.local.dir` does not move it. A JVM started with `-Djava.io.tmpdir` at a directory of its user alone has it unpacked there | — | **Accepted** on a machine of one user; the guide says the setting for one of several |
 | Netty, in the JVM of Spark, verifies no host name in TLS (`-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`, Spark's own default) | S | No client of TLS of the engine is Netty's: the driver of PostgreSQL verifies as the profile says | `TlsOnlyPostgresSpec` | **Accepted** (P1.3). To be looked at again with any client of Netty over TLS: object storage with an asynchronous client, a connector of REST |
 
@@ -180,7 +182,6 @@ Whoever can write to a landing zone chooses every byte that the engine reads fro
 | `trust` on the socket inside the container of PostgreSQL | P1.2 | Discovery §20 |
 | Netty verifies no host name | P1.3 | Discovery §20 |
 | Libraries are verified by the checksum of their repository | 2026-11-18 | ADR-0013 §4 |
-| **Open, not accepted:** the ports of Spark's driver | — | Discovery §20 |
 
 ## What a cluster changes
 

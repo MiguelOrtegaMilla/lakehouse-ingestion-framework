@@ -405,16 +405,7 @@ The engine closes what is its own to close, and [the threat model](../security/t
 - **TLS to every database that is not on the machine**: `tls.mode: verify-full` with `tls.root_certificate`, for the control plane, the coordination and each source. The local profile has it off.
 - **A source is read by a role with `SELECT` alone.** The read-only session of the engine is a guard against a mistake; the role is the barrier.
 - **Lineage and observability are read as `ingest_reader`**, by a person or a dashboard, and never with a role of the engine.
-- **Spark's driver listens on the machine, also in local mode**: two ports, for its own messages and blocks, with no authentication unless Spark is told to ask for it. Keep them to the loopback, with `SPARK_LOCAL_IP=127.0.0.1` in the environment of the command, or in the profile, as Spark's own settings (this is how the tests of the project run; no test of the engine pins it, and it is open in discovery §20):
-
-  ```yaml
-  spark:
-    settings:
-      spark.driver.bindAddress: 127.0.0.1
-      spark.driver.host: 127.0.0.1
-      spark.ui.enabled: false
-  ```
-
+- **Leave Spark listening where the engine has it.** A session of Spark starts two servers of its own, also in local mode, and asks nobody who connects. The engine has them on the loopback of the machine and serves no UI, unless the profile says otherwise ([the reference](../configuration/reference.md)). A profile that sets `spark.driver.host` or `spark.driver.bindAddress` to an address of a network opens them to that network; one that sets `spark.ui.enabled: true` serves the plans and the settings of every run on port 4040, on every address of the machine, to whoever connects. Where the UI is wanted, start the command with `SPARK_LOCAL_IP=127.0.0.1` in its environment, which is the one thing that holds it to the loopback, and reach it through a tunnel.
 - **Leave `spark.io.encryption.enabled` on**, and name a `spark.local.dir` on a disk of the machine ([below](#what-a-run-keeps-on-the-local-disks-of-its-process)).
 - **On a machine of several users, give the JVM a temporary directory of its own** (`-Djava.io.tmpdir=…`, a directory that its user alone may write to): libraries that Spark uses unpack native code there, and `spark.local.dir` does not move it.
 - **Log at INFO.** Below it Parquet logs each value that it writes: a deployment that logs at DEBUG keeps its log as it keeps its data ([below](#what-a-run-logs-of-what-its-source-holds)).
