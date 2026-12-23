@@ -395,6 +395,32 @@ A template of its own copies the two patterns of the application's, and names th
 
 **Spark, Delta, Parquet and Hadoop log at WARN, unless `INGEST_SPARK_LOG_LEVEL` gives them another level** (from P10.12): libraries of others, which may log paths of the lake at INFO. At INFO they say what a slow run does: its jobs, stages and tasks, the address of the UI of Spark, each snapshot and commit of Delta, what a `VACUUM` deletes, the time of each phase of a `MERGE`. None of it is needed to decide anything about a run, which says what it did itself; `INGEST_SPARK_LOG_LEVEL=info` gives the four that level for the command that it is set for. **With it, the log has values of the source**: Spark says the path of each file that it reads, and the path of a file of a table of Silver partitioned by a column of its source has a value of that column (`targets.silver.partition_by`). Below INFO, Parquet says each value that it writes (below).
 
+### What a deployment is to keep closed
+
+The engine closes what is its own to close, and [the threat model](../security/threat-model.md) says what that is and what it leaves. The rest is of the machine and of whoever deploys, and nothing of the engine checks it:
+
+- **One user runs the commands, and the lake is that user's alone.** Bronze has every row as its source has it, before any mask, and so have the quarantines: who may read the directory of the lake reads them, and nothing there is encrypted. Who may write under a `_delta_log` can commit to a table without the LogStore, which the engine detects and does not prevent. Keep the root of the lake closed to every other user (`chmod 700`), and on a disk that is encrypted where the machine may be lost or copied.
+- **Whoever may write to a landing zone chooses every byte that the engine reads.** Give each producer the directory of its source and no other. The engine holds what it reads to the landing zone, to a list of codecs and to bounds of size; it does not bound how many rows a producer sends, nor how much disk they take. A source says `connector.admit_codecs` only where its producer is trusted with the library that decompresses its files ([above](#a-file-that-cannot-be-read)).
+- **A secret is a file that its user alone reads, or a variable of the environment of the process**, and never a word of a command line or of the configuration. Each role has its own, and that of `ingest_migrator` is given to `migrate` alone. Whoever reads the secret of `ingest_control` can write the audit trail as any operator: the engine records who ran a command as the process says it, and verifies nobody.
+- **TLS to every database that is not on the machine**: `tls.mode: verify-full` with `tls.root_certificate`, for the control plane, the coordination and each source. The local profile has it off.
+- **A source is read by a role with `SELECT` alone.** The read-only session of the engine is a guard against a mistake; the role is the barrier.
+- **Lineage and observability are read as `ingest_reader`**, by a person or a dashboard, and never with a role of the engine.
+- **Spark's driver listens on the machine, also in local mode**: two ports, for its own messages and blocks, with no authentication unless Spark is told to ask for it. Keep them to the loopback, with `SPARK_LOCAL_IP=127.0.0.1` in the environment of the command, or in the profile, as Spark's own settings (this is how the tests of the project run; no test of the engine pins it, and it is open in discovery §20):
+
+  ```yaml
+  spark:
+    settings:
+      spark.driver.bindAddress: 127.0.0.1
+      spark.driver.host: 127.0.0.1
+      spark.ui.enabled: false
+  ```
+
+- **Leave `spark.io.encryption.enabled` on**, and name a `spark.local.dir` on a disk of the machine ([below](#what-a-run-keeps-on-the-local-disks-of-its-process)).
+- **On a machine of several users, give the JVM a temporary directory of its own** (`-Djava.io.tmpdir=…`, a directory that its user alone may write to): libraries that Spark uses unpack native code there, and `spark.local.dir` does not move it.
+- **Log at INFO.** Below it Parquet logs each value that it writes: a deployment that logs at DEBUG keeps its log as it keeps its data ([below](#what-a-run-logs-of-what-its-source-holds)).
+- **Declare the columns that hold personal data**, with `pii` or a mask: the engine masks, keeps out of statistics and refuses as a partition only what is declared. Where a source may grow columns that nobody looked at, `targets.silver.columns: declared` keeps them out of Silver. A token of `hmac` is a pseudonym, and the key that makes it is as secret as the column.
+- **A copy of the lake, a backup, the source and its landing zone are outside what `erase` reaches** ([below](#deleting-the-rows-of-a-person-erase)).
+
 ### What a run logs of what its source holds
 
 **As the command line logs, no line of the log of a run has a value of a row**, nor of a record that was set apart: not a line of the application, which logs at INFO, nor of Spark, of Delta, of Parquet or of Hadoop, which log at WARN. At INFO they have one where a table of Silver is partitioned by a column of its source: its value, in the path of each file of the table that Spark reads, as a range of Silver reads its table (`SilverRunCommandLogsSpec`). Up to P10.12 they logged at INFO, which a table of Bronze, partitioned by no column of its source, left with no value. What a run prints says how many rows it read, wrote and rejected and the names of its files, and never what they hold. The names of the columns of a source are logged: Delta says the schema of a table with each snapshot of it.
