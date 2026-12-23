@@ -3,10 +3,11 @@ package lakehouse.ingestion.it.spark
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import lakehouse.ingestion.it.support.LocalSparkSuite
+import lakehouse.ingestion.it.support.{CommandProcess, LocalSparkSuite}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, concat, lit}
@@ -28,6 +29,12 @@ import org.scalatest.matchers.should.Matchers
  * too, and with nothing else asked of the session. And Spark narrows the permissions of none of
  * them: who may read a block is what the umask of the process and the directory above say.
  *
+ * The directory is the one that the session names, unless the environment of the process names
+ * one: `SPARK_LOCAL_DIRS`, or `SPARK_EXECUTOR_DIRS`, is where the blocks go then, and what the
+ * session says is not looked at. A session that stops leaves no file under its directory, and
+ * the session after it in the same JVM writes nothing there: a run may make a directory for
+ * its session and delete it when the session has stopped (P12.5).
+ *
  * Each case is a session of its own, as the two settings are of a context and not of a
  * session: no code of the engine is in them. Characterisation tests, for an upgrade of Spark
  * to fail here with the assumption that it breaks (ADR-0014, upgrade procedure).
@@ -40,32 +47,36 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
   private def inSession[A](extra: Map[String, String])(body: (SparkSession, Path) => A): A = {
     val dir = Files.createTempDirectory("SparkLocalDiskContractSpec-")
     val local = Files.createDirectory(dir.resolve("local"))
-    val conf = LocalSparkSuite.baseConf(dir, "SparkLocalDiskContractSpec") ++
-      Map("spark.local.dir" -> local.toString) ++ extra
-    val spark =
-      conf.foldLeft(SparkSession.builder()) { case (b, (k, v)) => b.config(k, v) }.getOrCreate()
+    val spark = open(dir, local, extra)
     try body(spark, local)
     finally {
-      spark.stop()
-      SparkSession.clearActiveSession()
-      SparkSession.clearDefaultSession()
-      DeltaLog.clearCache()
+      close(spark)
       LocalSparkSuite.deleteRecursively(dir)
     }
   }
 
-  /** Rows with a value that nothing else writes, each its own. */
-  private def rows(spark: SparkSession): DataFrame =
-    spark
-      .range(0L, Rows.toLong)
-      .select(col("id"), concat(lit(Canary), col("id").cast("string")).as("v"))
+  private def close(spark: SparkSession): Unit = {
+    spark.stop()
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    DeltaLog.clearCache()
+  }
+
+  /** What is in a directory, by name. */
+  private def names(directory: Path): Seq[String] =
+    Using.resource(Files.list(directory))(_.iterator().asScala.map(_.getFileName.toString).toVector)
+
+  /** Every file under a directory, empty or not. */
+  private def everyFile(directory: Path): Seq[Path] =
+    Using.resource(Files.walk(directory)) { all =>
+      all.iterator().asScala.filter(Files.isRegularFile(_)).toVector
+    }
 
   /** What a run does with the rows of a read, and a pass that shuffles them: the two held. */
   private def keptAndShuffled(spark: SparkSession): (DataFrame, DataFrame) = {
-    val kept = rows(spark).localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
-    val shuffled = kept.repartition(4, col("v"))
-    shuffled.count() shouldBe Rows
-    (kept, shuffled)
+    val held = SparkLocalDiskContractSpec.keptAndShuffled(spark)
+    held._2.count() shouldBe Rows
+    held
   }
 
   /** The files under a directory, each with whether the value is in its bytes. */
@@ -124,6 +135,59 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
       Files.getPosixFilePermissions(block) shouldBe Files.getPosixFilePermissions(file)
     }
   }
+
+  test(
+    "a session that stops leaves no file under its directory, and the one after it in the " +
+      "same JVM writes under its own alone"
+  ) {
+    val dir = Files.createTempDirectory("SparkLocalDiskContractSpec-")
+    try {
+      val first = Files.createDirectory(dir.resolve("first"))
+      val second = Files.createDirectory(dir.resolve("second"))
+
+      val one = open(dir, first, Map.empty)
+      try {
+        keptAndShuffled(one)
+        named(files(first), "rdd_") should not be empty
+      } finally close(one)
+      everyFile(first) shouldBe empty
+      names(first).filter(_.startsWith("blockmgr-")) shouldBe empty
+      // As a run would, that deletes the directory of its session when the session has stopped.
+      LocalSparkSuite.deleteRecursively(first)
+
+      val two = open(dir, second, Map.empty)
+      try {
+        keptAndShuffled(two)
+        named(files(second), "rdd_") should not be empty
+        Files.exists(first) shouldBe false
+      } finally close(two)
+      Files.exists(first) shouldBe false
+    } finally LocalSparkSuite.deleteRecursively(dir)
+  }
+
+  Seq("SPARK_LOCAL_DIRS", "SPARK_EXECUTOR_DIRS").foreach { variable =>
+    test(s"$variable of the environment is where the blocks go, whatever the session says") {
+      val dir = Files.createTempDirectory("SparkLocalDiskContractSpec-")
+      try {
+        val said = Files.createDirectory(dir.resolve("said"))
+        val environment = Files.createDirectory(dir.resolve("environment"))
+        val ended = CommandProcess
+          .start(
+            Seq(dir.toString, said.toString, environment.toString),
+            dir.resolve("probe.log"),
+            main = SparkLocalDirsProbe.getClass.getName.stripSuffix("$"),
+            environment = Map(variable -> environment.toString)
+          )
+          .await(2.minutes)
+        withClue(ended.log) {
+          ended.exit shouldBe 0
+          val found = SparkLocalDirsProbe.read(ended.log)
+          found(environment.toString).filter(_.startsWith("blockmgr-")) should have size 1
+          found(said.toString) shouldBe empty
+        }
+      } finally LocalSparkSuite.deleteRecursively(dir)
+    }
+  }
 }
 
 object SparkLocalDiskContractSpec {
@@ -138,4 +202,58 @@ object SparkLocalDiskContractSpec {
   /** Whether `bytes` has `wanted` somewhere in it. */
   private def has(bytes: Array[Byte], wanted: Array[Byte]): Boolean =
     bytes.indexOfSlice(wanted) >= 0
+
+  /** A session with `local` as its directory, and what `extra` adds. */
+  def open(dir: Path, local: Path, extra: Map[String, String]): SparkSession = {
+    val conf = LocalSparkSuite.baseConf(dir, "SparkLocalDiskContractSpec") ++
+      Map("spark.local.dir" -> local.toString) ++ extra
+    conf.foldLeft(SparkSession.builder()) { case (b, (k, v)) => b.config(k, v) }.getOrCreate()
+  }
+
+  /** Rows with a value that nothing else writes, each its own. */
+  private def rows(spark: SparkSession): DataFrame =
+    spark
+      .range(0L, Rows.toLong)
+      .select(col("id"), concat(lit(Canary), col("id").cast("string")).as("v"))
+
+  /** The rows kept as a run keeps those of a read, and a pass that shuffles them. */
+  def keptAndShuffled(spark: SparkSession): (DataFrame, DataFrame) = {
+    val kept = rows(spark).localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
+    val shuffled = kept.repartition(4, col("v"))
+    shuffled.count(): Unit
+    (kept, shuffled)
+  }
+}
+
+/**
+ * A process of its own, for what the environment of a process makes of its session: it opens a
+ * session that names a directory, keeps rows and shuffles them, and prints what is in each of
+ * the directories that it is given, while the session has them.
+ */
+object SparkLocalDirsProbe {
+
+  private val Mark = "PROBE "
+
+  /** `scratch said other…`: the session names `said`; each is listed, by name. */
+  def main(arguments: Array[String]): Unit = {
+    val directories = arguments.toSeq.map(java.nio.file.Paths.get(_))
+    val spark = SparkLocalDiskContractSpec.open(directories.head, directories(1), Map.empty)
+    try {
+      SparkLocalDiskContractSpec.keptAndShuffled(spark)
+      directories.tail.foreach { directory =>
+        val names = Using.resource(Files.list(directory)) {
+          _.iterator().asScala.map(_.getFileName.toString).toVector
+        }
+        println(s"$Mark$directory ${names.mkString(",")}")
+      }
+    } finally spark.stop()
+  }
+
+  /** What the process printed: the names in each directory. */
+  def read(printed: String): Map[String, Seq[String]] =
+    printed.linesIterator
+      .filter(_.startsWith(Mark))
+      .map(_.stripPrefix(Mark).split(" ", 2))
+      .map(parts => parts(0) -> parts.lift(1).toSeq.flatMap(_.split(",")).filter(_.nonEmpty))
+      .toMap
 }
