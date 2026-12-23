@@ -971,7 +971,15 @@ object Source {
             s"targets.silver.partition_by[$index]",
             s"is $column, which $why: the values of a column that partitions a table are in " +
               "the names of its directories and in its log, which a mask does not hide and " +
-              "an erasure does not reach. Partition by a column that says nothing of a person"
+              "an erasure does not reach. Partition by a column that says nothing of a " +
+              "person. A table that is partitioned so already is written again, and until it " +
+              "is no command takes this configuration, erase among them: give " +
+              "targets.silver.partition_by its new columns, reset the source in Silver and " +
+              s"run it there (reset-state --source ${source.id} --layer silver, run --source " +
+              s"${source.id} --layer silver), and erase the rows of a person from then on; " +
+              "the directories of before are gone with the second vacuum of the table after " +
+              s"the time that it keeps its files for (vacuum --source ${source.id} --layer " +
+              "silver)"
           )
       }
     }
