@@ -10,10 +10,13 @@ import scala.collection.mutable.ArrayBuffer
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{ErasurePoint, ExpiryPoint, FaultHooks, FaultPoint}
+import lakehouse.ingestion.engine.erasure.Erasures
 import lakehouse.ingestion.engine.expiry.Expirations
+import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.control.ReadsTheViews
-import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.it.support.{CapturedLogs, Died}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
+import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -327,5 +330,118 @@ final class DeletionViewsSpec
         "FROM observability.deletions WHERE run_id = ?",
       done.run.uuid
     ).loneElement shouldBe Seq("true", "-", "true")
+  }
+
+  test(
+    "what an erasure that died did in a table whose log keeps the commits of then no longer " +
+      "is not known: the next one says so, and so does the view"
+  ) {
+    val ours = twoPeople()
+    val table = silver(ours)
+    val ofSilver = ours.targets.silver.value.table.value
+    val before = versionAt(table)
+    intercept[Died](
+      erase(ours, Seq(Anna), erasingAt(ErasurePoint.AfterSilver)(_ => throw new Died))
+    )
+    val dead = deadErasureOf(ours)
+    versionAt(table) shouldBe before + 1
+
+    // The table keeps its log for a day, and what it has is of forty days ago: at its next
+    // checkpoint, Delta takes the commits before it out of the log, with that of the run
+    // that died.
+    spark
+      .sql(
+        s"ALTER TABLE delta.`${table.uri}` SET TBLPROPERTIES " +
+          "('delta.logRetentionDuration' = 'interval 1 days', " +
+          // Said with it: Delta holds the one to the other by what one statement says.
+          "'delta.deletedFileRetentionDuration' = 'interval 1 days')"
+      )
+      .collect()
+    val log = directoryOf(table).resolve("_delta_log")
+    val fortyDaysAgo = Instant.now().minus(40, ChronoUnit.DAYS)
+    // A millisecond apart, in their order: two files of the same moment are taken by Delta
+    // for those of a clock that went back.
+    (0L to before + 2).foreach { version =>
+      Files.setLastModifiedTime(
+        log.resolve(f"$version%020d.json"),
+        FileTime.from(fortyDaysAgo.plusMillis(version))
+      )
+    }
+    DeltaLog.clearCache()
+    DeltaLog.forTable(spark, table.uri).checkpoint()
+    Files.exists(log.resolve(f"${before + 1}%020d.json")) shouldBe false
+
+    val (done, logged) = CapturedLogs.under(classOf[Erasures].getName, Level.INFO) {
+      erased(erase(ours, Seq(Anna)))
+    }
+
+    // It deletes what there is, and of the one that died it says what it found: no commit,
+    // in a log that does not go back to where that run looked at the table from.
+    done.erased.map(_.rows) shouldBe Seq(0L, 1L)
+    runOf(dead).status shouldBe RunStatus.Abandoned
+    val found = deletionsOf(dead).loneElement.result.value
+    (found.deleted, found.foundBy, found.lookedFrom) shouldBe
+      ((Deleted.Nothing, Some(done.run), Some(before + 2)))
+    logged.map(_.message).filter(_.contains("which was to delete from")).loneElement should
+      (include(s"which was to delete from $ofSilver and ended halfway and is marked ABANDONED") and
+        include("may have deleted from it, and that is not known") and
+        include(s"no longer keeps its commits before version ${before + 2}") and
+        include(s"it looked at the table from version $before"))
+    // Not "no": nobody can say that it deleted nothing. And nothing is left for a command
+    // to end: the rows of the key are gone from the table by the run after it.
+    ended(dead, ofSilver) shouldBe Seq("unknown", "-", "-", "false")
+    said(dead).loneElement.slice(3, 7) shouldBe Seq("unknown", "-", "1", done.run.toString)
+  }
+
+  test(
+    "what an erasure that failed had deleted is said by nobody until the next one looks for " +
+      "its commits: the view says the command that ends it, and then what they say"
+  ) {
+    val ours = twoPeople()
+    val ofSilver = ours.targets.silver.value.table.value
+    val before = versionAt(silver(ours))
+
+    val refused = notErased(
+      erase(
+        ours,
+        Seq(Anna),
+        erasingAt(ErasurePoint.AfterSilver) { _ =>
+          throw RunFailedException.permanent("the lake takes no more files")
+        }
+      )
+    )
+
+    // It failed with a row deleted from Silver, and none from Bronze: its run says how it
+    // ended, and nothing of what it did.
+    refused.failure shouldBe FailureClass.Permanent
+    val failed = refused.run
+    runOf(failed).status shouldBe RunStatus.Failed
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Bob)
+    rowsIn(bronze(ours)).map(_._1) should contain(Anna)
+    deletionsOf(failed).loneElement.result shouldBe None
+    ended(failed, ofSilver) shouldBe Seq(
+      "unknown",
+      "-",
+      s"erase --source ${ours.id} --keys-file <the keys of the run $failed> --reason <text>",
+      "false"
+    )
+
+    val (done, logged) = CapturedLogs.under(classOf[Erasures].getName, Level.INFO) {
+      erased(erase(ours, Seq(Anna)))
+    }
+
+    done.erased.map(_.rows) shouldBe Seq(0L, 1L)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq(Bob)
+    val found = deletionsOf(failed).loneElement.result.value
+    (found.deleted.delete.value.version, found.deleted.delete.value.rows, found.foundBy) shouldBe
+      ((before + 1, 1L, Some(done.run)))
+    logged.map(_.message).filter(_.contains("which was to delete from")).loneElement should
+      (include(
+        s"which was to delete from $ofSilver and failed, and said nothing of what it did"
+      ) and
+        include(s"had deleted 1 row from it, in its version ${before + 1}"))
+    runOf(failed).status shouldBe RunStatus.Failed
+    ended(failed, ofSilver) shouldBe Seq("yes", "-", "-", "true")
+    said(failed).loneElement.slice(3, 7) shouldBe Seq("yes", "1", "1", done.run.toString)
   }
 }

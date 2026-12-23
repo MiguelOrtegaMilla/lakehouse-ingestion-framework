@@ -17,6 +17,7 @@ import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, Died, TakenAtItsWord}
 import lakehouse.ingestion.it.support.ControlPlaneSchema.update
 import org.apache.logging.log4j.Level
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -774,6 +775,86 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
   }
 
   test(
+    "an erasure that is asked to stop while it waits for a lease deletes nothing, gives up " +
+      "all, and says that it stopped"
+  ) {
+    val ours = threePeople()
+    val running = inFlight(ours)
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+    try {
+      // Asked to stop once it has asked for the lease that the run holds, and waits for it.
+      def waits: Boolean = database.run(Leases.find(_, silverKey(ours))).flatMap(_.awaited).nonEmpty
+      val outcome = erasuresOn(waits = 60.seconds).erase(
+        ours,
+        versionOf(ours),
+        request,
+        Erasures.Keys.of(ours, Seq(Seq(Anna))).value,
+        Nil,
+        None,
+        () => waits
+      )
+
+      val stopped = notErased(outcome)
+      (stopped.failure, stopped.stopped) shouldBe ((FailureClass.Transient, true))
+      stopped.message should (include("was asked to stop while it waited") and
+        include(running.start.id.toString) and include("deleted nothing"))
+      Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+      database.run(Leases.find(_, silverKey(ours))).flatMap(_.awaited) shouldBe None
+      (holderOf(ours), holderOf(bronze(ours)), holderOf(silver(ours))) shouldBe ((None, None, None))
+      holderOfSilver(ours) shouldBe Some(running.start.id)
+      (runOf(stopped.run).status, deletionsOf(stopped.run)) shouldBe ((RunStatus.Failed, Nil))
+    } finally running.finish(RunEnd.Succeeded()): Unit
+  }
+
+  test(
+    "an erasure whose leases ran out and were taken by another, between two of its tables, " +
+      "commits nothing more, and says that it lost its lease"
+  ) {
+    val ours = threePeople()
+    var other = Option.empty[(Erasures.Outcome.Done, Seq[Long])]
+
+    // As a process that stalls for longer than its leases last, once it has deleted from
+    // Silver: they run out, and another erasure of the same key takes every one, says what it
+    // found, and deletes the rest. Then the first goes on.
+    val outcome = erase(
+      ours,
+      Seq(Anna),
+      erasingAt(ErasurePoint.AfterSilver) { start =>
+        deadErasureOf(ours) shouldBe start.id
+        val done = elsewhere { session =>
+          erased(
+            erasuresOn(session).erase(
+              ours,
+              versionOf(ours),
+              request,
+              Erasures.Keys.of(ours, Seq(Seq(Anna))).value,
+              Nil,
+              None
+            )
+          )
+        }
+        other = Some(done -> tablesOf(ours).map(versionAt))
+      }
+    )
+
+    val lost = notErased(outcome)
+    lost.failure shouldBe FailureClass.Transient
+    lost.message should include(s"the run ${lost.run} lost")
+    val (done, versions) = other.value
+    // The other said what the first had deleted from Silver, and deleted the rest.
+    done.erased.map(_.rows) shouldBe Seq(0L, 3L, 1L)
+    runOf(lost.run).status shouldBe RunStatus.Abandoned
+    val found = deletionsOf(lost.run).loneElement.result.value
+    (found.deleted.delete.map(_.rows), found.foundBy) shouldBe ((Some(1L), Some(done.run)))
+    // The first committed nothing after that, in any table, and holds nothing.
+    tablesOf(ours).map(versionAt) shouldBe versions
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Bob, Carl)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq(Bob, Carl, Carl)
+    leasesOf(ours).map(key => database.run(Leases.find(_, key)).flatMap(_.holder)) shouldBe
+      Seq.fill(5)(None)
+  }
+
+  test(
     "what an erasure that died had deleted is said by the next one, which deletes the rest"
   ) {
     val ours = threePeople()
@@ -829,5 +910,69 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     // No file that the table has now has a row that a vector hides.
     deletionsOf(done.run).find(_.deletion.table == did.table).value.result.value.deleted shouldBe
       did.deleted
+  }
+
+  test(
+    "an erasure writes again the files in which a vector hides a row, in Silver and in its " +
+      "quarantine as in Bronze, and the source goes on after it"
+  ) {
+    val ours = threePeople()
+    // A batch more, whose rows Silver sets apart, of the person and of another: one file of
+    // its quarantine with both, which a delete of the one hides a row of. A file with the
+    // records of the person alone is taken whole, and no vector is for it.
+    toBronze(
+      ours,
+      "a2b.csv",
+      s"id,amount\n$Anna,nothing\n$Bob,nought\n$Bob,21\n",
+      later.plusSeconds(60)
+    )
+    ingested(toSilver(ours))
+    setApartOf(ours) should have size 4
+    val tables = tablesOf(ours)
+    tables.foreach { table =>
+      spark.sql(
+        s"ALTER TABLE delta.`${table.uri}` " +
+          "SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+      ): Unit
+    }
+    val before = tables.map(versionAt)
+
+    val done = erased(erase(ours, Seq(Anna)))
+
+    // In each: its delete, which hides the rows behind a vector, and its purge, which writes
+    // the files again without them.
+    done.erased.map(_.rows) shouldBe Seq(1L, 4L, 2L)
+    done.erased.map { did =>
+      (
+        did.looked.deletionVectors,
+        did.deleted.delete.map(_.version),
+        did.deleted.purge.map(_.version)
+      )
+    } shouldBe before.map(version => (true, Some(version + 1), Some(version + 2)))
+    tables.map(commitsOf(_).takeRight(2).map(_._2)) shouldBe
+      Seq.fill(3)(Seq("MERGE", "REORG"))
+    tables.zip(before).map { case (table, version) =>
+      hasACheckpointAt(table, version + 2)
+    } shouldBe
+      Seq(true, true, true)
+    // No file that a table has now has a vector: none has a row that is hidden.
+    tables.map { table =>
+      DeltaLog
+        .forTable(spark, table.uri)
+        .update()
+        .allFiles
+        .collect()
+        .count(_.deletionVector != null)
+    } shouldBe Seq(0, 0, 0)
+    peopleIn(ours).map(_.count(_ == Anna)) shouldBe Seq(0, 0, 0)
+    deletionsOf(done.run).map(_.result.value.deleted).toSet shouldBe done.erased
+      .map(_.deleted)
+      .toSet
+
+    // The source goes on, into Bronze and into Silver, whose run reads what the purge of
+    // Bronze committed and finds no row in it.
+    goesOn(ours)
+    rowsIn(silver(ours)).map(_._1) shouldBe Seq(Bob, Carl, Dan)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq(Bob, Bob, Bob, Carl, Carl, Dan)
   }
 }
