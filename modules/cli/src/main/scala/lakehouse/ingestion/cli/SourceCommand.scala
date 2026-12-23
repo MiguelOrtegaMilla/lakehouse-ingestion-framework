@@ -151,6 +151,7 @@ private[cli] object SourceCommand {
                     )
                     .flatten
                     .toSeq ++ RunCommand.missingRoots(profile, landing = reads) ++
+                    LocalDirectories.refused() ++
                     // Before a database is connected to: a connection takes the zone of the JVM.
                     RunSession.jvmToUtc().left.toSeq
                 if (refused.nonEmpty) {
@@ -184,7 +185,11 @@ private[cli] object SourceCommand {
     }
   }
 
-  /** The command, in a session of its own, which is stopped however it ends. */
+  /**
+   * The command, in a session of its own, which is stopped however it ends, and whose rows on
+   * the local disks of the process are in directories of its own, open to its user alone and
+   * deleted with it (`LocalDirectories`).
+   */
   private def withSession(
       profile: Profile,
       source: Source,
@@ -193,9 +198,29 @@ private[cli] object SourceCommand {
       err: PrintStream,
       nothing: String,
       waits: RunSession.LogStoreWaits
+  )(body: Ready => Int): Int =
+    LocalDirectories.make(LocalDirectories.bases(profile.spark.settings)) match {
+      case Left(problem) =>
+        err.println(s"error: $problem")
+        err.println(nothing)
+        Main.Exit.Permanent
+      case Right(local) =>
+        try inSession(profile, source, sources, database, err, nothing, waits, local)(body)
+        finally local.delete().foreach(problem => err.println(s"warning: $problem"))
+    }
+
+  private def inSession(
+      profile: Profile,
+      source: Source,
+      sources: Vector[Source],
+      database: ControlDatabase,
+      err: PrintStream,
+      nothing: String,
+      waits: RunSession.LogStoreWaits,
+      local: LocalDirectories
   )(body: Ready => Int): Int = {
-    val engine = RunSession.engine(profile, source.id, waits)
-    val spark = RunSession.open(RunSession.settings(profile, source.id, waits))
+    val engine = RunSession.engine(profile, source.id, waits) + local.setting
+    val spark = RunSession.open(RunSession.settings(profile, source.id, waits) + local.setting)
     try {
       val effective = spark.sparkContext.getConf.getAll.toMap ++ spark.conf.getAll
       val foreign = RunSession.foreign(effective, engine)

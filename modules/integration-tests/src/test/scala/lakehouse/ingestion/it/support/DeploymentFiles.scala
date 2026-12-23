@@ -71,6 +71,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
    *   written; nothing, unless it is given
    * @param vacuum what it says of a vacuum, as its section `vacuum` is written; nothing, unless
    *   it is given
+   * @param settings settings of Spark besides those that every profile of the tests has, each
+   *   with its value as it is written
    */
   def profileFile(
       control: String = connection(Engine, pg.password(Engine)),
@@ -81,7 +83,8 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
       silver: Option[String] = None,
       compaction: Option[String] = None,
       logStore: Option[String] = None,
-      vacuum: Option[String] = None
+      vacuum: Option[String] = None,
+      settings: Map[String, String] = Map.empty
   ): Path = {
     val file = Files.createTempFile(work, "profile-", ".yaml")
     Files.write(
@@ -111,6 +114,7 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
          |    spark.driver.host: 127.0.0.1
          |    spark.driver.bindAddress: 127.0.0.1
          |    spark.sql.warehouse.dir: "${work.resolve("warehouse")}"
+         |${settings.map { case (key, value) => s"    $key: $value" }.mkString("\n")}
          |""".stripMargin.getBytes(UTF_8)
     )
   }

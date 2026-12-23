@@ -404,6 +404,31 @@ A template of its own copies the two patterns of the application's, and names th
 - **Below INFO, Parquet logs each value that it writes.** With `org.apache.parquet.io` at DEBUG, or the root logger, its writer of records (`MessageColumnIO`, `RecordConsumerLoggingWrapper`) logs each value that goes into a file of a table of Bronze or of a quarantine: a number as it is, a text as the list of its bytes. That is Parquet's own, at DEBUG alone: the application has Parquet at WARN, and `INGEST_SPARK_LOG_LEVEL=debug` has it say each value. A deployment that logs at DEBUG keeps `org.apache.parquet.io` at INFO or above, or keeps its log as it keeps its data.
 - **The statistics stay where the data is.** The least and the greatest value of each column of each file are in the commits of a table, under its `_delta_log`, where a read passes over files by them: who may read the log of a table may read the table.
 
+### What a run keeps on the local disks of its process
+
+**While a run works, the rows that it read are on a local disk of its process, as their source has them**: every read is kept apart from its source, on disk, and a pass of Silver shuffles the rows of Bronze before any mask is on them. They are files of Spark, which opens them as the process opens any file, and by default under the temporary directory of the JVM, where every user of the machine may list and read (`SparkLocalDiskContractSpec`).
+
+- **A run keeps them in a directory of its own, which only its user may enter.** Each command that runs a source makes `lakehouse-ingestion-…` with the permissions `rwx------`, gives it to its session, and deletes it when the session has stopped (`LocalDirectoriesOfARunSpec`). Where it is made is the profile's to say, as Spark's own setting: `spark.local.dir` of `spark.settings`, one directory or several with commas between them. With none said it is under the temporary directory of the JVM.
+
+  ```yaml
+  spark:
+    settings:
+      spark.local.dir: /var/lib/lakehouse-ingestion/local
+  ```
+
+- **A run does not start where the environment names the directories.** Spark follows `SPARK_LOCAL_DIRS`, and `SPARK_EXECUTOR_DIRS`, in place of the setting, and says nothing: a run that finds one ends in 4, before it opens anything, and says to unset it and to name the directory in the profile.
+- **A process that is killed leaves its directory.** With `kill -9`, or a machine that stops, nothing deletes it: it stays closed to every other user, with the rows that the run had kept. No run deletes the directory of another, which may be working. Delete those that no process has, by hand or with whatever cleans the temporary files of the machine:
+
+  ```bash
+  # The directories that runs made, each with when it was last written to.
+  ls -ld --time-style=long-iso /var/lib/lakehouse-ingestion/local/lakehouse-ingestion-*
+  # Whether a process still has one of them open: nothing listed, and no run has it.
+  lsof +D /var/lib/lakehouse-ingestion/local/lakehouse-ingestion-4821066129553370251
+  ```
+
+- **The user of the process, and whoever administers the machine, read them all the same**, and so does whoever reads the disk itself. `spark.io.encryption.enabled: true` in `spark.settings` has Spark write those files under a key that its driver makes when it starts and keeps in memory alone: the same files, with no value in them (`SparkLocalDiskContractSpec`).
+- **In a cluster, the disks are the workers'.** What is above is of the process of the command. The tasks of a cluster keep their rows where each worker is told to, by whoever starts it (E1).
+
 ### A file that cannot be read
 
 A file cut short, one that the process may not open, a symbolic link out of the landing zone, a value of CSV longer than 1,048,576 characters, or a line of JSON as long (`line_too_long`, most often a file that is one document of JSON and not JSON Lines) stops its source by default: the run ends in 4 and names each file and why, and every run does the same until the file is mended. Write it again, whole (another size or time makes it another file, which the next run takes), or give the process the permission to read it. A source that says `connector.on_unreadable_file: skip` goes on without it: the file is recorded in the control plane as `FAILED`, with why, and `touch` has it read again once it is mended ([ADR-0023](../adr/0023-a-file-that-cannot-be-read.md)). The files a source skipped, and why:
