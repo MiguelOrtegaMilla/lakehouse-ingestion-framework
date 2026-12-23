@@ -2,6 +2,12 @@
 
 [The guide](../operations/running-a-source.md) says how each command works, command by command. A runbook starts from the other end: an exit code and a message, or a request that arrived, and what to do about it, in order. Each is a page, and each was run once for real before it was written ([below](#how-each-was-run)).
 
+## The runbooks
+
+| Runbook | When |
+|---|---|
+| [A run died halfway](recover-run.md) | A process of `run` was killed, or went with its machine: 137, 143, 1, and then 2 from the next trigger |
+
 ## How one is read
 
 Every runbook has the same parts, in the same order:
