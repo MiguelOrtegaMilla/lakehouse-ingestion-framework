@@ -37,9 +37,9 @@ sbt "cli/run migrate --profile conf/app/local.yaml --password env:INGEST_MIGRATO
 ```
 
 ```text
-control: version 15, 15 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+control: version 19, 19 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 delta_coordination: version 6, 6 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
-observability: version 7, 7 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
+observability: version 8, 8 migrations applied (jdbc:postgresql://localhost:5432/ingestion_control)
 ```
 
 **A volume made before P11.5 has neither the schema `observability` nor the role `ingest_reader`**, which the bootstrap makes, and `migrate` refuses it (`the schema observability was not migrated`). Run `scripts/dev-secrets.sh` again, which makes the secret of the role, and either recreate the volume (`down -v`, then `up` and `migrate`), which deletes its data, or make both as the superuser, keeping the data:
@@ -710,7 +710,7 @@ The run 01a2… vacuumed bronze/sales/returns, at file:/…/lake/bronze/sales/re
 
 ### Deleting what a quarantine has kept long enough: `expire-quarantine`
 
-A record in a quarantine is a record as it was received, and it may be of a person. Nothing reads it again: it is there for whoever looks into why it was rejected, and a week after there is seldom anyone. `expire-quarantine` deletes from the quarantine of a source the records that it rejected longer ago than the source keeps one (from P12.4; [`quarantine.retention`](../configuration/reference.md#a-source), a week unless the source says another).
+A record in a quarantine is a record as it was received, and it may be of a person. Nothing reads it again: it is there for whoever looks into why it was rejected, and a week after there is seldom anyone. `expire-quarantine` deletes from the quarantine of a source the records that it rejected longer ago than the source keeps one (from P12.4; [ADR-0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) §7; [`quarantine.retention`](../configuration/reference.md#a-source), a week unless the source says another).
 
 ```bash
 sbt "cli/run expire-quarantine --profile conf/app/local.yaml --sources conf/sources --source sales.returns"
@@ -745,7 +745,7 @@ The run 01a2… deleted 14 records from _quarantine/bronze/sales.returns, at fil
 
 ### Deleting the rows of a person: `erase`
 
-A person asks to be forgotten, and the rows of that person are in the tables of every source that has them. `erase` deletes them from the tables of one source, by the keys of its rows (from P12.4): from Silver, from Bronze, and from what Silver set apart. **It is told a person by the key of the source** (`keys`), and by nothing else: whoever asks finds the keys first, in Silver or in the system that the source reads.
+A person asks to be forgotten, and the rows of that person are in the tables of every source that has them. `erase` deletes them from the tables of one source, by the keys of its rows (from P12.4; [ADR-0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)): from Silver, from Bronze, and from what Silver set apart. **It is told a person by the key of the source** (`keys`), and by nothing else: whoever asks finds the keys first, in Silver or in the system that the source reads.
 
 ```bash
 # keys.csv: a first line that names the columns of the key, and a key a line.

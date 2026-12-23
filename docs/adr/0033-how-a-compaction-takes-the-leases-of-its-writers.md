@@ -4,6 +4,7 @@
 |---|---|
 | **Status** | Accepted (P11.8, 2026-12-10): §4 built in P11.8 b, the model in c, §5 and the compaction with no lease of a writer in d, the leases of the writers, §1 to §3, in e, what is said of a compaction that did not end well, §6, in f, and what §1 keeps of a pause for whoever looks at it, with the views that show it and what §6 found, in h. The bound of §2 on the compaction under the leases, and §5, were added the same day, before any of that was built; §6, the day after. What the close of P11 mended of §1, §2, §3 and §6 is in an As built below (P11.10, 2026-12-13), and what P12.2 closed of §1 and §2 in another (2026-12-18) |
 | **Amends** | [ADR-0031](0031-a-compaction-beside-ingestion.md) §1: the command compacts the quarantine of a source too; §2: how the last attempt of a compaction comes to hold the leases of its writers, for how long it waits for them and holds them, and which epochs its commit is held to; and §3: a table that asks to be compacted after a write is compacted by no run of the engine. [ADR-0006](0006-source-leases-with-epoch-fencing.md): a lease may be asked for ahead by a compaction that waits for it, and is then busy for every other run. [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md): a commit may be held to more than one epoch. Each keeps its text and points here. |
+| **Amended by** | [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) (P12.4, 2026-12-22): §1, a lease is marked by an erasure that waits for it too, and of any sequence: one into Bronze, of a regular sequence or of a backfill, as one into Silver, where until then the control plane let a compaction mark the lease of a sequence into Silver and no other (V19 of `control`). An erasure waits for the leases of every other sequence that writes its tables, before it deletes anything and in every attempt, within `compaction.lease_wait`, and its commits are held to their epochs (§3 there). The text below is as it was accepted. |
 | **Related** | [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0022](0022-the-classification-of-failures-and-the-retries-of-a-run.md), discovery §17 (P11.8), §20 |
 
 ## Context
@@ -25,6 +26,8 @@ Two more came with the review of this ADR (2026-12-10):
 ## Decision
 
 ### 1. A compaction that waits for a lease marks it, and the lease is then busy for every other run
+
+> **Amended by [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)** (P12.4, 2026-12-22): an erasure of the rows of a person marks the leases that it waits for as a compaction does, and those of sequences into Bronze among them. A run that is skipped for such a mark says that an erasure waits for its lease.
 
 A row of a lease may say that a compaction waits for it: the run that waits, the epoch of the lease of that run, which is that of the table that it compacts, and until when, by the clock of the database.
 
