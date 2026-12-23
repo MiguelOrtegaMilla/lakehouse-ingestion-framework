@@ -1948,9 +1948,47 @@ final class MainSpec
     Profile.refusedSparkSetting(
       s"spark.hadoop.${FaultHooks.delayKey(FaultPoint.AfterInsert)}"
     ) should not be empty
-    // The profile's own are kept, under the engine's.
-    RunSession.settings(profile, id) shouldBe (profile.spark.settings ++ engine)
+    // The profile's own are kept, under the engine's, and over what the engine gives a session
+    // whose profile says nothing of it.
+    RunSession.settings(profile, id) shouldBe
+      (RunSession.Defaults ++ profile.spark.settings ++ engine)
     profile.spark.settings should contain("spark.sql.shuffle.partitions" -> "4")
+  }
+
+  test(
+    "run: what Spark writes to the local disks of the process is encrypted, unless the profile " +
+      "says not"
+  ) {
+    val id = SourceId.parse("sales.returns").value
+    val profile = ConfigLoader.loadProfile(runProfile("encrypted")).value.value
+    profile.spark.settings.keySet should not contain RunSession.IoEncryption
+    RunSession.settings(profile, id)(RunSession.IoEncryption) shouldBe "true"
+
+    // It is a profile's to say: no setting that the engine stands on, and refused to nobody.
+    RunSession.Defaults shouldBe Map(RunSession.IoEncryption -> "true")
+    RunSession.Defaults.keySet.foreach { key =>
+      withClue(key) {
+        Profile.refusedSparkSetting(key) shouldBe empty
+        RunSession.engine(profile, id).keySet should not contain key
+      }
+    }
+    val said = "spark.sql.shuffle.partitions: 4"
+    val text = Files.readString(work.resolve("encrypted/profile.yaml"))
+    text should include(said)
+    val off = ConfigLoader
+      .loadProfile(
+        write(
+          work.resolve("encrypted/off.yaml"),
+          text.replace(said, s"$said\n    ${RunSession.IoEncryption}: false")
+        )
+      )
+      .value
+      .value
+    off.spark.settings should contain(RunSession.IoEncryption -> "false")
+    RunSession.settings(off, id)(RunSession.IoEncryption) shouldBe "false"
+    // And nothing else of the session is another for it.
+    (RunSession.settings(off, id) - RunSession.IoEncryption) shouldBe
+      (RunSession.settings(profile, id) - RunSession.IoEncryption)
   }
 
   test(

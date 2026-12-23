@@ -24,7 +24,8 @@ import org.scalatest.matchers.should.Matchers
  * Spark writes them as they are, in files that it opens as the process opens any
  * (`SparkLocalDiskContractSpec`). The run gives its session a directory that it made for it,
  * which nobody but the user of its process may enter, under the directory that the profile
- * names, and deletes it when its session has stopped; and it does not start where the
+ * names, and deletes it when its session has stopped; it has Spark encrypt what it writes
+ * there, unless its profile says not (`RunSession.Defaults`); and it does not start where the
  * environment would have Spark keep them somewhere else.
  */
 final class LocalDirectoriesOfARunSpec extends AnyFunSuite with Matchers with IngestionSuite {
@@ -47,12 +48,18 @@ final class LocalDirectoriesOfARunSpec extends AnyFunSuite with Matchers with In
       }
       .filter(file => Files.readAllBytes(file).indexOfSlice(Value.getBytes(UTF_8)) >= 0)
 
-  test(
-    "the rows that a run keeps are under a directory that only its user may enter, which is " +
-      "gone when the run ends"
-  ) {
-    val base = Files.createDirectory(workDir.resolve("local-disks"))
-    val profile = files.profileFile(settings = Map("spark.local.dir" -> s""""$base""""))
+  /**
+   * A run of a file with one row, held with the row kept, in a process of its own whose profile
+   * names `base` for the local directories of Spark, with `more` among its settings.
+   *
+   * @param held what is looked at while the run is held, given the directory that it made
+   */
+  private def heldWithItsRowKept(
+      base: Path,
+      more: Map[String, String]
+  )(held: Path => Any): Unit = {
+    val profile =
+      files.profileFile(settings = Map("spark.local.dir" -> s""""$base"""") ++ more)
     val source = files.fileSource(newSourceId())
     files.drop(source, "a.csv", s"id,note\n1,$Value\n"): Unit
 
@@ -69,20 +76,50 @@ final class LocalDirectoriesOfARunSpec extends AnyFunSuite with Matchers with In
       val made = names(base)
       made should have size 1
       made.head should startWith("lakehouse-ingestion-")
-      val directory = base.resolve(made.head)
-      Files.getPosixFilePermissions(directory).asScala shouldBe
-        Set(OWNER_READ, OWNER_WRITE, OWNER_EXECUTE)
-      names(directory).filter(_.startsWith("blockmgr-")) should have size 1
-      // And the value of the row is there, as the file has it: what the directory is closed for.
-      withTheValue(directory).map(_.getFileName.toString).filter(_.startsWith("rdd_")) should not be
-        empty
+      held(base.resolve(made.head)): Unit
 
       process.letGo()
       val ended = process.await()
       withClue(ended.log)(ended.exit shouldBe Main.Exit.Ok)
       batchOf(batchId(source, 1)).status shouldBe BatchStatus.Committed
-      names(base) shouldBe empty
+      names(base) shouldBe empty: Unit
     } finally process.kill()
+  }
+
+  /** The files of the rows that Spark keeps, under the directory of a run. */
+  private def keptUnder(directory: Path): Seq[Path] =
+    Using.resource(Files.walk(directory)) { all =>
+      all
+        .iterator()
+        .asScala
+        .filter(file => Files.isRegularFile(file) && file.getFileName.toString.startsWith("rdd_"))
+        .toVector
+    }
+
+  test(
+    "the rows that a run keeps are under a directory that only its user may enter, encrypted, " +
+      "which is gone when the run ends"
+  ) {
+    heldWithItsRowKept(Files.createDirectory(workDir.resolve("local-disks")), Map.empty) {
+      directory =>
+        Files.getPosixFilePermissions(directory).asScala shouldBe
+          Set(OWNER_READ, OWNER_WRITE, OWNER_EXECUTE)
+        names(directory).filter(_.startsWith("blockmgr-")) should have size 1
+        // The row is kept there, and its value is in no file: the profile said nothing of it.
+        keptUnder(directory) should not be empty
+        withTheValue(directory) shouldBe empty
+    }
+  }
+
+  test("a profile that says the encryption off has the rows there as their file has them") {
+    heldWithItsRowKept(
+      Files.createDirectory(workDir.resolve("local-disks-in-clear")),
+      Map("spark.io.encryption.enabled" -> "false")
+    ) { directory =>
+      // What the directory is closed for, and what the encryption is on for.
+      withTheValue(directory).map(_.getFileName.toString).filter(_.startsWith("rdd_")) should not be
+        empty
+    }
   }
 
   test("a run does not start where the environment names the local directories of Spark") {
