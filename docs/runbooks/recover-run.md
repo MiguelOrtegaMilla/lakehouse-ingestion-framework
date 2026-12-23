@@ -41,7 +41,7 @@ It takes the lease, marks the dead run `ABANDONED`, and finishes its batch. What
 | **0** | `committed the batch sales.orders/bronze#7: 192 rows read, 192 written, …`, and at the end `after a batch that a run before this invocation left` | The dead run had planned its batch and written nothing. The same plan was run again, whole | Nothing |
 | **2** | `was skipped: … holds the lease of the source, until …` | The lease has not run out yet | Wait until the time it says |
 | **3** | That the batch was given up because its files changed after they were planned | Files of the landing zone were replaced meanwhile. The batch is given up by the run itself ([ADR-0018](../adr/0018-a-run-gives-up-a-batch-whose-source-changed.md)) | Run again: it plans anew |
-| **4** | The command that mends it, in the message | The plan cannot be finished as it is, or the configuration changed in a way that the table cannot follow | [`abandon-batch`](../operations/running-a-source.md#when-a-source-is-stuck-abandon-batch) where the message names it; [`reset-state`](../operations/running-a-source.md#when-a-sources-configuration-changed-reset-state) where it names that |
+| **4** | The command that mends it, in the message | The plan cannot be finished as it is, or the configuration changed in a way that the table cannot follow | [`abandon-batch`](../operations/running-a-source.md#when-a-source-is-stuck-abandon-batch) where the message names it; [reset-state](reset-state.md) where it names that |
 
 The same holds for `run --layer silver`, with the lease and the batches of `sales.orders/silver`.
 
