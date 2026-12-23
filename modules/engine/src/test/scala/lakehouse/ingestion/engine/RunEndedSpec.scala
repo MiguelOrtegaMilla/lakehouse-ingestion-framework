@@ -24,10 +24,13 @@ final class RunEndedSpec extends AnyFunSuite with Matchers {
   import FailureClass._
 
   // slf4j binds to its provider the first time that a logger is asked for, and until it has,
-  // the context of a thread is kept by a stand-in that no event of log4j reads: a suite that
-  // put the run there as another suite of the same JVM was making slf4j start found its lines
-  // with no run, some of the times that the suites ran together. The CLI asks for its logger
-  // before any run starts; so does this suite, before it puts anything there.
+  // the context of a thread is kept by a stand-in that no event of log4j reads; and it goes on
+  // being kept there, for as long as the JVM lives, once any thread has used it while another
+  // was making slf4j start. Asking first is no wait: a thread that asks while another starts
+  // slf4j is given the stand-in at once. And the first line that a class of Spark logs in a
+  // JVM configures log4j again, which drops an appender that was added to it. So the suites of
+  // this module run one after another in a JVM of their own (`build.sbt`), where neither can
+  // happen under this one; and the CLI asks for its logger, alone, before any run starts.
   LoggerFactory.getILoggerFactory: Unit
 
   test("a run that ended well, or was skipped, says so with the status of its row") {
@@ -62,6 +65,9 @@ final class RunEndedSpec extends AnyFunSuite with Matchers {
   }
 
   test("the fields are in the context of the line that ends the run, and of no other") {
+    withClue("slf4j keeps the context of a thread where log4j does not read it: ") {
+      MDC.getMDCAdapter.getClass.getName shouldBe "org.apache.logging.slf4j.Log4jMDCAdapter"
+    }
     val run = RunId.generate()
     val heard = listening {
       MDC.put(LogContext.Run, run.toString)
