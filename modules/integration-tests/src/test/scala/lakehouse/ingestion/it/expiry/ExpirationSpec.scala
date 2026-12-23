@@ -171,6 +171,31 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
     assertLedger(orders)
   }
 
+  test(
+    "a quarantine that still keeps what an expiry took away is vacuumed: Delta counts " +
+      "nothing in it that it cannot delete, whether the expiry took whole files or wrote one again"
+  ) {
+    // Each record in a file of its own: the expiry takes two files away, and writes none.
+    val whole = rejecting()
+    expired(expiry(whole)).expired.value.deleted.delete.value.rows shouldBe 2
+    wouldDelete(quarantine(whole)) shouldBe 0
+    val first = vacuumed(vacuum(whole, Layer.Bronze, quarantine = true)).vacuum.value
+    (first.start.value.filesToDelete, first.end.value.filesDeleted) shouldBe ((0L, 0L))
+    first.log.value.checkpoint shouldBe versionAt(quarantine(whole))
+
+    // The three in one file, which the expiry writes again with the record that stays: a
+    // quarantine has no change data, and the write leaves no file that no version has.
+    val again = rejecting()
+    compacted(compact(again, Layer.Bronze, quarantine = true))
+    dataFilesIn(quarantine(again)) should have size 4
+    expired(expiry(again)).expired.value.deleted.delete.value.rows shouldBe 2
+    quarantinedOf(again).map(_._2) shouldBe Seq("f3.csv")
+    wouldDelete(quarantine(again)) shouldBe 0
+    val second = vacuumed(vacuum(again, Layer.Bronze, quarantine = true)).vacuum.value
+    (second.start.value.filesToDelete, second.end.value.filesDeleted) shouldBe ((0L, 0L))
+    dataFilesIn(quarantine(again)) should have size 5
+  }
+
   test("an expiry goes by what its source says that its quarantine keeps a record for") {
     val orders = rejecting().copy(quarantine = QuarantinePolicy(Durations.Max))
     val table = quarantine(orders)

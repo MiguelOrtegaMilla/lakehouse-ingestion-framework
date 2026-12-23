@@ -4,6 +4,8 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.core.control._
@@ -374,6 +376,63 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     done.erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
     logged.map(_.message).filter(_.contains("does not clean its log")).loneElement should
       (include(ours.targets.bronze.table.toString) and include("delta.enableExpiredLogCleanup"))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The vacuum that comes after it
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a table that still keeps what an erasure took away is vacuumed: its vacuum deletes " +
+      "nothing, leaves the change data of the erasure in its directory, and looks at the log"
+  ) {
+    val ours = threePeople()
+    erased(erase(ours, Seq(Anna))).erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+    val table = bronze(ours)
+    // The rows that the erasure took out of Bronze, as change data: in a directory that no
+    // file of the table is in, and that a VACUUM counts and cannot delete while the table
+    // keeps them, which is a week (`DeltaVacuumContractSpec`).
+    val changeData = directoryOf(table).resolve("_change_data")
+    def inIt: Seq[String] = Using.resource(Files.list(changeData)) {
+      _.iterator.asScala.map(_.getFileName.toString).filter(_.endsWith(".parquet")).toSeq.sorted
+    }
+    val written = inIt
+    written should not be empty
+    wouldDelete(table) shouldBe 1
+    val files = dataFilesIn(table)
+
+    val done = vacuumed(vacuum(ours, Layer.Bronze))
+
+    // It ends well, with what Delta says of it: one that it was to delete, and none deleted.
+    val did = done.vacuum.value
+    (did.start.value.filesToDelete, did.end.value.filesDeleted, did.end.value.completed) shouldBe
+      ((1L, 0L, true))
+    runOf(done.run).status shouldBe RunStatus.Succeeded
+    runOf(done.run).vacuum.value shouldBe did
+    done.message should include("found nothing to delete")
+    done.message should include(
+      "1 directory that Delta counted among what it was to delete is still there, _change_data"
+    )
+    inIt shouldBe written
+    dataFilesIn(table) shouldBe files
+    // And it does what a vacuum does to the log: a checkpoint of the version of its last
+    // commit, and the temporary files of the commits of the table collected.
+    val left = did.log.value
+    left.checkpoint shouldBe versionAt(table)
+    left.tempsRemoved should be > 0L
+    Files.exists(
+      directoryOf(table)
+        .resolve("_delta_log")
+        .resolve(f"${left.checkpoint}%020d.checkpoint.parquet")
+    ) shouldBe true
+
+    // So does every vacuum of it for as long as the table keeps those files, and those of the
+    // two other tables that the erasure deleted from, which have no change data.
+    vacuumed(vacuum(ours, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 0
+    vacuumed(vacuum(ours, Layer.Silver)).vacuum.value.filesLeft shouldBe None
+    vacuumed(vacuum(ours, Layer.Silver, quarantine = true)).vacuum.value.filesLeft shouldBe None
+    rowsIn(bronze(ours)) shouldBe Seq(Bob -> "20", Carl -> "30", Carl -> "none")
+    rowsIn(silver(ours)) shouldBe Seq(Bob -> "20", Carl -> "30")
   }
 
   // ---------------------------------------------------------------------------------------------

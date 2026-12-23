@@ -545,6 +545,11 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     oldEnough(table, files = 3)
     // The directory of the table lets nothing in it be deleted; that of its log is another.
     val directory = directoryOf(table)
+    val takenAway = {
+      val has = spark.read.format("delta").load(table.uri).inputFiles.map(_.split('/').last)
+      dataFilesIn(table).map(_.getFileName.toString).filterNot(has.contains)
+    }
+    takenAway should have size 3
     val asItWas = Files.getPosixFilePermissions(directory)
     Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r-xr-xr-x"))
     assume(!Files.isWritable(directory), "whoever runs this may write whatever a directory says")
@@ -570,6 +575,58 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     vacuumFoundOf(failed.run) shouldBe None
     next.vacuum.value.end.value.filesDeleted shouldBe 3
     dataFilesIn(table) should have size 1
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
+    // And it named them, by their paths under the table.
+    takenAway.foreach(file => failed.message should include(file))
+  }
+
+  test(
+    "a directory that holds a file which is not old enough fails no vacuum, though Delta " +
+      "counts it and cannot delete it; one with nothing in it that the storage keeps fails it"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
+    // What a write that died before its commit leaves, where it wrote the first file of a
+    // directory: no file of the table is in it, and its file is younger than the table keeps
+    // one for, whenever the vacuum comes.
+    val directory = directoryOf(table)
+    val young = Files.createDirectory(directory.resolve("young"))
+    val stray = Files.write(young.resolve("part-00000-stray.snappy.parquet"), Array[Byte](1))
+    Files.setLastModifiedTime(stray, FileTime.from(Instant.now().plus(1, ChronoUnit.HOURS)))
+
+    val done = vacuumed(vacuum(orders, Layer.Bronze))
+
+    val did = done.vacuum.value
+    (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((1L, 0L))
+    done.message should include(
+      "1 directory that Delta counted among what it was to delete is still there, young"
+    )
+    did.log.value.checkpoint shouldBe versionAt(table)
+    Files.exists(stray) shouldBe true
+
+    // A directory with nothing in it is one that a VACUUM deletes. Where the storage does not
+    // let it, the count that Delta gives is one more than the directories that hold a file.
+    val empty = Files.createDirectory(directory.resolve("empty"))
+    val asItWas = Files.getPosixFilePermissions(directory)
+    Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r-xr-xr-x"))
+    assume(!Files.isWritable(directory), "whoever runs this may write whatever a directory says")
+
+    val failed =
+      try notVacuumed(vacuum(orders, Layer.Bronze))
+      finally Files.setPosixFilePermissions(directory, asItWas): Unit
+
+    failed.failure shouldBe FailureClass.Transient
+    failed.message should include("did not delete all that it was to delete")
+    failed.message should include("1 directory with nothing in it is still there, empty")
+    val left = runOf(failed.run).vacuum.value
+    (left.start.value.filesToDelete, left.end.value.filesDeleted) shouldBe ((2L, 0L))
+    Files.exists(empty) shouldBe true
+    // Once it may, the next deletes it, and leaves the other.
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 1
+    Files.exists(empty) shouldBe false
+    Files.exists(stray) shouldBe true
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
   }
 
