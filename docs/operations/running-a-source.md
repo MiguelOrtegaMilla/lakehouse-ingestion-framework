@@ -417,7 +417,7 @@ A template of its own copies the two patterns of the application's, and names th
   ```
 
 - **A run does not start where the environment names the directories.** Spark follows `SPARK_LOCAL_DIRS`, and `SPARK_EXECUTOR_DIRS`, in place of the setting, and says nothing: a run that finds one ends in 4, before it opens anything, and says to unset it and to name the directory in the profile.
-- **A process that is killed leaves its directory.** With `kill -9`, or a machine that stops, nothing deletes it: it stays closed to every other user, with the rows that the run had kept. No run deletes the directory of another, which may be working. Delete those that no process has, by hand or with whatever cleans the temporary files of the machine:
+- **A process that is killed leaves its directory, and what is in it is read by nobody.** With `kill -9`, or a machine that stops, nothing deletes it: it stays closed to every other user, and the rows that the run had kept are there encrypted, under a key that was in the memory of the process and went with it (below). What is left is the space that it takes on the disk. No run deletes the directory of another, which may be working, and the engine sweeps none (decided 2026-12-23). Delete those that no process has, by hand or with whatever cleans the temporary files of the machine:
 
   ```bash
   # The directories that runs made, each with when it was last written to.
@@ -426,7 +426,14 @@ A template of its own copies the two patterns of the application's, and names th
   lsof +D /var/lib/lakehouse-ingestion/local/lakehouse-ingestion-4821066129553370251
   ```
 
-- **The user of the process, and whoever administers the machine, read them all the same**, and so does whoever reads the disk itself. `spark.io.encryption.enabled: true` in `spark.settings` has Spark write those files under a key that its driver makes when it starts and keeps in memory alone: the same files, with no value in them (`SparkLocalDiskContractSpec`).
+- **What Spark writes there is encrypted, unless the profile says not.** The engine gives every session `spark.io.encryption.enabled`, so that Spark writes those files under a key that its driver makes when it starts and keeps in memory alone: the same files, with no value in them (`SparkLocalDiskContractSpec`, `LocalDirectoriesOfARunSpec`). Whoever reads the disk, a copy of it, or a directory that a dead process left, reads no row. Whoever is the user of the process while it runs, or reads its memory, does. It costs a batch nothing that was told apart from the noise of the machine, and 3% of the time of the rows kept at a million rows (`SparkIoEncryptionMeasureSpec`). A profile turns it off, and then a directory that a killed process left has its rows in clear until it is deleted, closed to every other user:
+
+  ```yaml
+  spark:
+    settings:
+      spark.io.encryption.enabled: false
+  ```
+
 - **In a cluster, the disks are the workers'.** What is above is of the process of the command. The tasks of a cluster keep their rows where each worker is told to, by whoever starts it (E1).
 
 ### A file that cannot be read

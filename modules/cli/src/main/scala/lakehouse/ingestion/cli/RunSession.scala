@@ -39,6 +39,9 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
  *    Spark copies them into the Hadoop configuration that Delta hands a LogStore, on the driver
  *    and in the tasks.
+ *
+ * And what the engine gives a session unless its profile says otherwise (`Defaults`): what Spark
+ * writes to the local disks of the process, encrypted.
  */
 object RunSession {
 
@@ -77,13 +80,37 @@ object RunSession {
   /** What a session is called: the application, and the source that it runs. */
   def appName(source: SourceId): String = s"lakehouse-ingestion ${source.value}"
 
-  /** Every setting of the session of a run of `source`, the profile's and the engine's. */
+  /** Whether Spark encrypts what it writes to the local disks of its process. */
+  val IoEncryption = "spark.io.encryption.enabled"
+
+  /**
+   * What the engine gives a session where its profile says nothing of it, and a profile may say
+   * otherwise: these are no settings that the engine stands on, as those of `engine` are.
+   *
+   * '''What Spark writes to the local disks of the process is encrypted''' (decided 2026-12-23):
+   * the rows that a batch keeps apart from its source, and those that a pass shuffles, are
+   * there as their source has them, before any mask. With it on, Spark writes them under a key
+   * that its driver makes when it starts and keeps in memory alone, so that what a process
+   * leaves on a disk, as one that was killed leaves its whole directory (`LocalDirectories`),
+   * is read by nobody once the process is gone. It costs a batch nothing that was told from
+   * what two runs alike differ by, and 3% of the rows kept at a million rows
+   * (`SparkIoEncryptionMeasureSpec`). A profile turns it off by saying it `false`.
+   *
+   * It is of the process of the command. In a cluster the key goes to each executor in a
+   * message of Spark, which is encrypted only where the cluster is told to encrypt them (E1).
+   */
+  val Defaults: SortedMap[String, String] = SortedMap(IoEncryption -> "true")
+
+  /**
+   * Every setting of the session of a run of `source`: the engine's, over the profile's, over
+   * what the engine gives where the profile says nothing (`Defaults`).
+   */
   def settings(
       profile: Profile,
       source: SourceId,
       waits: LogStoreWaits = NoWaits
   ): SortedMap[String, String] =
-    profile.spark.settings ++ engine(profile, source, waits)
+    Defaults ++ profile.spark.settings ++ engine(profile, source, waits)
 
   /**
    * The settings that the engine gives the session, whatever the profile says.
