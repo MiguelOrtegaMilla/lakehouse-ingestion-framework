@@ -61,4 +61,7 @@ spark:
   master: "local[2]"
   settings:
     spark.sql.shuffle.partitions: 4
+    # Already what the engine gives a session whose profile says nothing of it: it is here as
+    # an example of a setting. Said `true`, Spark serves its UI on port 4040, on every address
+    # of the machine and to whoever connects (docs/configuration/reference.md).
     spark.ui.enabled: false
