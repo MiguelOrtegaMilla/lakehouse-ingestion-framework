@@ -1,18 +1,23 @@
 package lakehouse.ingestion.it.spark
 
+import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.zip.GZIPOutputStream
 
 import scala.util.Using
 
-import com.fasterxml.jackson.core.json.PackageVersion
+import com.fasterxml.jackson.core.exc.StreamConstraintsException
+import com.fasterxml.jackson.core.json.{PackageVersion, ReaderBasedJsonParser, UTF8StreamJsonParser}
 import com.fasterxml.jackson.core.{JsonFactory, JsonParseException, JsonParser, JsonToken}
 import com.fasterxml.jackson.core.io.JsonEOFException
 import lakehouse.ingestion.it.support.LocalSparkSuite
+import org.apache.hadoop.io.Text
+import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JSONOptions}
 import org.apache.spark.sql.functions.{col, from_json}
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.unsafe.types.UTF8String
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -123,6 +128,53 @@ final class SparkJsonLinesContractSpec extends AnyFunSuite with Matchers with Lo
     following(""""id": "1",""") shouldBe After.NotJson(column = 5)
     // And a line that has nothing has no value.
     first("   ", strict = true) shouldBe null
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // What bounds the parser of a line that somebody else wrote (P12.5; the register of
+  // dependencies, T-03)
+  // ---------------------------------------------------------------------------------------------
+
+  test("the parser that Spark's reader makes takes 1000 levels and a number of 1000 characters") {
+    val bounds = sparks.streamReadConstraints()
+    bounds.getMaxNestingDepth shouldBe 1000
+    bounds.getMaxNumberLength shouldBe 1000
+    bounds.getMaxStringLength shouldBe 20000000
+    bounds.getMaxNameLength shouldBe 50000
+    // And no bound on a document: a line is as long as whoever reads the lines lets it be.
+    bounds.getMaxDocumentLength shouldBe -1L
+  }
+
+  test("text is read by the parser of characters and bytes by that of a stream, and no other") {
+    // Neither the parser of a `DataInput` nor the one that is fed its bytes, which no reader of
+    // Spark asks its factory for.
+    def of(parser: JsonParser): Class[_] = Using.resource(parser)(_.getClass)
+    val bytes = "{}".getBytes(UTF_8)
+    of(sparks.createParser("{}")) shouldBe classOf[ReaderBasedJsonParser]
+    of(CreateJacksonParser.string(sparks, "{}")) shouldBe classOf[ReaderBasedJsonParser]
+    of(CreateJacksonParser.utf8String(sparks, UTF8String.fromString("{}"))) shouldBe
+      classOf[ReaderBasedJsonParser]
+    of(CreateJacksonParser.text(sparks, new Text("{}"))) shouldBe classOf[UTF8StreamJsonParser]
+    of(CreateJacksonParser.inputStream(sparks, new ByteArrayInputStream(bytes))) shouldBe
+      classOf[UTF8StreamJsonParser]
+  }
+
+  test("a line nested deeper, or with a longer number, fails at that token, as its bound") {
+    def nested(levels: Int): String = "{\"a\":" + "[" * (levels - 1) + "]" * (levels - 1) + "}"
+    def number(digits: Int): String = "{\"a\":" + "1" * digits + "}"
+    tokens(nested(1000)) shouldBe 2 * 1000 + 1
+    (the[StreamConstraintsException] thrownBy tokens(nested(1001))).getOriginalMessage should
+      startWith("Document nesting depth (1001) exceeds the maximum allowed (1000")
+    tokens(number(1000)) shouldBe 4
+    (the[StreamConstraintsException] thrownBy tokens(number(1001))).getOriginalMessage should
+      startWith("Number value length (1001) exceeds the maximum allowed (1000")
+    // A failure of the parser as any other: what reads a line takes it as no record.
+    classOf[java.io.IOException].isAssignableFrom(classOf[StreamConstraintsException]) shouldBe true
+  }
+
+  test("what a failure says of a token that is none is cut, however long the token is") {
+    val failure = the[JsonParseException] thrownBy tokens("{\"a\":" + "x" * 1000000 + "}")
+    failure.getMessage.length should be < 1000
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -348,6 +400,16 @@ object SparkJsonLinesContractSpec {
     StructType((columns :+ Unparsed).map(StructField(_, StringType)))
 
   private val factory = new JsonFactory()
+
+  /** The factory of Spark's reader of JSON, with no option set, as the read of a line has it. */
+  private lazy val sparks: JsonFactory =
+    new JSONOptions(Map.empty[String, String], "UTC", "").buildJsonFactory()
+
+  /** How many tokens a line has, read to its end by a parser of Spark's factory. */
+  private def tokens(line: String): Int =
+    Using.resource(sparks.createParser(line)) { parser =>
+      Iterator.continually(parser.nextToken()).takeWhile(_ != null).size
+    }
 
   /** The first token of a line, read by a parser that refuses a field twice if `strict`. */
   private def first(line: String, strict: Boolean): JsonToken =
