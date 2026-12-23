@@ -7,7 +7,14 @@ import scala.concurrent.duration._
 
 import lakehouse.ingestion.cli.{Main, RunSession, Stop}
 import lakehouse.ingestion.core.control.{PlannedBatch, RunStart}
-import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, FaultPoint, VacuumPoint}
+import lakehouse.ingestion.engine.{
+  CompactionPoint,
+  ErasurePoint,
+  ExpiryPoint,
+  FaultHooks,
+  FaultPoint,
+  VacuumPoint
+}
 import lakehouse.ingestion.logstore.coordination.TableUri
 import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
 
@@ -19,7 +26,9 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *  - `HeldMain --hold <point> -- <command line>`, at a point of the engine: the first time a run
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
  *    waits there for ever. A point of a batch, or one of a compaction (`CompactionPoint`) or of
- *    a vacuum (`VacuumPoint`), which have no batch: the process then says the run.
+ *    a vacuum (`VacuumPoint`), which have no batch: the process then says the run. So have an
+ *    erasure (`--hold-erasure`, at an `ErasurePoint`) and the expiry of a quarantine
+ *    (`--hold-expiry`, at an `ExpiryPoint`).
  *  - `HeldMain --wait-in <point> --of <table> [--after <commits>] -- <command line>`, at a
  *    point of the LogStore, inside a commit of the table at that path: a writer waits there for
  *    `WaitInside`, and the LogStore says so the first time (`waitingIn`). The commits of the
@@ -48,6 +57,12 @@ object HeldMain {
 
   /** What the process says, and then the run, once a vacuum is held at a point of its own. */
   def heldAt(point: VacuumPoint): String = s"held at $point of the vacuum"
+
+  /** What the process says, and then the run, once an erasure is held at a point of its own. */
+  def heldAt(point: ErasurePoint): String = s"held at $point of the erasure"
+
+  /** What the process says, and then the run, once an expiry is held at a point of its own. */
+  def heldAt(point: ExpiryPoint): String = s"held at $point of the expiry"
 
   /** How long a writer waits at its point of the LogStore: far longer than a test takes. */
   val WaitInside: FiniteDuration = 10.minutes
@@ -108,6 +123,42 @@ object HeldMain {
           hooks = holdingAVacuum(point)
         )
       )
+    case "--hold-erasure" :: name :: "--" :: command =>
+      val point = ErasurePoint.All
+        .find(_.name == name)
+        .getOrElse(
+          throw new IllegalArgumentException(
+            s"no point of an erasure is named $name: ${ErasurePoint.All.mkString(", ")} are"
+          )
+        )
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err, Main.onASignal(command)),
+          hooks = holdingAnErasure(point)
+        )
+      )
+    case "--hold-expiry" :: name :: "--" :: command =>
+      val point = ExpiryPoint.All
+        .find(_.name == name)
+        .getOrElse(
+          throw new IllegalArgumentException(
+            s"no point of an expiry is named $name: ${ExpiryPoint.All.mkString(", ")} are"
+          )
+        )
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err, Main.onASignal(command)),
+          hooks = holdingAnExpiry(point)
+        )
+      )
     case "--hold-after-shape" :: "--" :: command =>
       sys.exit(
         Main.run(
@@ -123,6 +174,8 @@ object HeldMain {
       throw new IllegalArgumentException(
         "usage: HeldMain --hold <point> -- <command line>, " +
           "--hold-vacuum <point> -- <command line>, " +
+          "--hold-erasure <point> -- <command line>, " +
+          "--hold-expiry <point> -- <command line>, " +
           "--wait-in <point> --of <table> [--after <commits>] -- <command line>, " +
           "or --hold-after-shape -- <command line>"
       )
@@ -192,6 +245,36 @@ object HeldMain {
         System.out.println(s"${heldAt(point)} ${run.id}")
         System.out.flush()
         // Counted down by nobody: the vacuum stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold an erasure the first time it reaches `point`, and do nothing else. */
+  private def holdingAnErasure(point: ErasurePoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def erasing(reached: ErasurePoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the erasure stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold an expiry the first time it reaches `point`, and do nothing else. */
+  private def holdingAnExpiry(point: ExpiryPoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def expiring(reached: ExpiryPoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the expiry stays here until the process is killed.
         new CountDownLatch(1).await()
       }
   }

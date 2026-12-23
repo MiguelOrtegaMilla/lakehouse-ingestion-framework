@@ -18,6 +18,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, Died, TakenAtItsWord}
 import lakehouse.ingestion.it.vacuum.VacuumSuite
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.SparkSession
 import org.scalatest.LoneElement
@@ -468,5 +469,59 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
     versionAt(table) shouldBe before + 1
     quarantinedOf(orders).map(_._2) shouldBe Seq("f3.csv")
     assertLedger(orders)
+  }
+
+  test("an expiry that died with its lease alone had looked at no table, and the next deletes") {
+    val orders = rejecting()
+    val table = quarantine(orders)
+
+    val dead = diesAt(ExpiryPoint.WithItsLease, orders, table)
+
+    val next = expired(expiry(orders))
+
+    // Nobody looks for a commit of it: it had not looked at its table.
+    (runOf(dead).status, deletionsOf(dead)) shouldBe ((RunStatus.Abandoned, Nil))
+    next.expired.value.deleted.delete.value.rows shouldBe 2L
+    quarantinedOf(orders).map(_._2) shouldBe Seq("f3.csv")
+    holderOf(table) shouldBe None
+  }
+
+  // Inside its commit, at each point of the LogStore: the commit is in the log of the table
+  // once the LogStore has its entry, published or not.
+  LogPoint.All.foreach { point =>
+    val committed = point != LogPoint.BeforeInsert
+    test(
+      s"an expiry that dies at $point of its commit is said by the next, with " +
+        (if (committed) "what its commit says" else "no commit, and the next deletes")
+    ) {
+      val orders = rejecting()
+      val table = quarantine(orders)
+      val before = versionAt(table)
+
+      HookedLogStore.crashAt(point)(inTheLogOf(table.uri))
+      try intercept[SimulatedCrash](expiry(orders)).point shouldBe point
+      finally HookedLogStore.disarm()
+      val dead = holderOf(table).value
+      runOf(dead).status shouldBe RunStatus.Running
+      runsOut(leaseOf(table))
+      // Its source goes on meanwhile, and sets a record more apart.
+      toBronze(orders, "f4.csv", withARejected(4), justNow.plusSeconds(60))
+
+      val next = expired(expiry(orders))
+
+      runOf(dead).status shouldBe RunStatus.Abandoned
+      val found = deletionsOf(dead).loneElement.result.value
+      (found.foundBy, found.deleted.delete.map(d => d.version -> d.rows)) shouldBe
+        ((Some(next.run), Option.when(committed)((before + 1, 2L))))
+      // What it left to delete, the next deletes: the two records, once.
+      next.expired.value.deleted.delete.map(_.rows) shouldBe Option.when(!committed)(2L)
+      quarantinedOf(orders).map(_._2) shouldBe Seq("f3.csv", "f4.csv")
+      holderOf(table) shouldBe None
+      // And once: the expiry after it looks for nothing.
+      val after = expired(expiry(orders))
+      after.expired.value.deleted shouldBe Deleted.Nothing
+      deletionsOf(dead).loneElement.result.value.foundBy shouldBe Some(next.run)
+      assertLedger(orders)
+    }
   }
 }

@@ -158,6 +158,33 @@ final class DeploymentFiles(pg: BootstrappedPostgres, work: Path) extends AutoCl
   }
 
   /**
+   * A source of CSV files with a table of Silver of its own, written among the sources of the
+   * deployment: its key is `id`, its amounts are whole numbers in Silver, and it lets most of
+   * the records of a batch be set apart.
+   */
+  def mergedSource(id: SourceId): Source = {
+    Files.createDirectories(directoryOf(id))
+    val path = id.value.replace('.', '/')
+    val text =
+      s"""id: $id
+         |connector: { type: file, path: ${directoryOf(id).getFileName}, format: csv }
+         |load: { mode: new_files }
+         |keys: [id]
+         |columns: { amount: { silver: { type: int } } }
+         |quality: { max_rejected_ratio: 0.9 }
+         |targets:
+         |  bronze: { table: bronze/$path }
+         |  silver: { table: silver/$path, partition_by: [_source_id] }
+         |""".stripMargin
+    Files.write(sources.resolve(s"$id.yaml"), text.getBytes(UTF_8))
+    Source.load(s"$id.yaml", text) match {
+      case Right(Loaded(source, _)) => source
+      case Left(errors) =>
+        throw new IllegalStateException(errors.toChain.toList.map(_.message).mkString("; "))
+    }
+  }
+
+  /**
    * A source that reads a table of a database, written among the sources of the deployment.
    *
    * @param connection how its database is reached (`connection`)

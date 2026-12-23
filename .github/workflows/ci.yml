@@ -95,17 +95,17 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in eleven parts side by side. Stress runs are tagged and left out
+  # Delta and real files, in thirteen parts side by side. Stress runs are tagged and left out
   # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 11)
+    name: Integration tests (${{ matrix.part }} of 13)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     env:
       # The suites of every part but the eighth, by their whole names, as `testOnly` takes them.
       # The heaviest are shared between them, by the times of each suite that the jobs publish
@@ -250,6 +250,14 @@ jobs:
       # seconds, and seven of the ten were over 990: the erasure of a person, some 330 seconds
       # of suite on the machine that wrote it and more on a runner, fits in none of them, and
       # the suites of its faults are still to come. It is a part of its own, which they join.
+      #
+      # The twelfth and the thirteenth (P12.4 g). The faults of an erasure, by the seconds of
+      # each suite on the machine that wrote them, where the eleventh is 570 with the two tests
+      # more of its first suite: its matrix (410) and its control plane cut (200) are the
+      # twelfth; and the thirteenth is what starts processes, the erasure beside the runs of
+      # its source (250), the cells of every build of the erasure and of the expiry that are
+      # killed (145 and 60), and the search of every file of the lake for a person (100). The
+      # expiry that dies at each of its points is four tests more in its suite, in the sixth.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -352,6 +360,14 @@ jobs:
         lakehouse.ingestion.it.erasure.ErasureSpec
         lakehouse.ingestion.it.erasure.DeletionViewsSpec
         lakehouse.ingestion.it.cli.EraseCommandSpec
+      PART_12: >-
+        lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
+        lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
+      PART_13: >-
+        lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
+        lakehouse.ingestion.it.erasure.KilledErasureSpec
+        lakehouse.ingestion.it.expiry.KilledExpirySpec
+        lakehouse.ingestion.it.erasure.ErasedBytesSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -373,10 +389,12 @@ jobs:
             5) suites="$PART_5" ;;
             6) suites="$PART_6" ;;
             7) suites="$PART_7" ;;
-            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9 $PART_10 $PART_11)" ;;
+            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9 $PART_10 $PART_11 $PART_12 $PART_13)" ;;
             9) suites="$PART_9" ;;
             10) suites="$PART_10" ;;
             11) suites="$PART_11" ;;
+            12) suites="$PART_12" ;;
+            13) suites="$PART_13" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
@@ -401,7 +419,7 @@ jobs:
 
   # The check that main requires, under the name that it had when it was one job. It runs
   # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
-  # result of the integration tests is that of their eleven parts: success only if each is): a
+  # result of the integration tests is that of their thirteen parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:

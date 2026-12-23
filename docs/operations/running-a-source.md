@@ -741,7 +741,7 @@ The run 01a2… deleted 14 records from _quarantine/bronze/sales.returns, at fil
 | 70 | A mistake of the application, which nothing classified. Alert |
 | 128 + n | The signal n came before it started: nothing was deleted |
 
-`ExpirationSpec` and `ExpireQuarantineCommandSpec` test it; `DeltaErasureContractSpec` pins what Delta does with a `DELETE`.
+`ExpirationSpec` and `ExpireQuarantineCommandSpec` test it, the first with an expiry that dies at each of its points and inside its commit, and `KilledExpirySpec` kills the command there; `DeltaErasureContractSpec` pins what Delta does with a `DELETE`.
 
 ### Deleting the rows of a person: `erase`
 
@@ -760,7 +760,7 @@ An erasure of 1 key of crm.customers would delete now: 1 row from silver/crm/cus
 ```
 
 - **The keys are in a file, and never on the command line**, which a list of processes shows. Text of UTF-8: its first line names the columns of the key of the source, in whatever order, and each line after it is a key, its values apart by commas, as the source has them. A value with a comma or a quote is between double quotes, with a quote in it written twice. What is wrong with the file is said by the number of a line, and never by what the line has. The file is whoever asks's to keep or to delete: nothing of the engine copies it.
-- **No key and no value of a row is said**: not on either output, not in the log at any level, not in the control plane, and not in the commits. What is said is how many keys, and how many rows of each table. **`--reason` is kept with the run for as long as the control plane is**: the reference of the request, and never who the person is.
+- **No key and no value of a row is said**: not on either output, not in the log at any level, not in the control plane, and not in the commits. What is said is how many keys, and how many rows of each table. **`--reason` is a reference, and never data of the person**: the number of the ticket or of the request that asked for the erasure (`request 2026-118`), and not a name, an address, a key, or anything that says who the person is. It is kept with the run for as long as the control plane is, in its row and in the views, where no erasure reaches it.
 - **`--dry-run`** says how many rows of the keys each table has now, deletes nothing, holds no lease and is no run. It needs no `--reason`.
 - **A key is told in each table as the table has it.** In Bronze, as the value that the source gave. In Silver, as the configuration types it, and under its mask where the key is masked (`hmac`): the command needs the key of the masks, as a run into Silver does (`source scripts/dev-env.sh`), and is refused where the key is not the one that Silver was written with. A key that is no value of its column in Bronze is refused by its place in the file, and nothing is deleted.
 - **It is a run of an operator** (`erase`), recorded with who asked and why, and it goes on for a source that is disabled. It holds **every lease that writes its tables**: that of its source and that of the compaction of each of its tables from its start, all or none (a compaction, a vacuum or an expiry of one of them holds it: 2, and nothing is taken); and, before it deletes, those of the other sequences that write them, which it waits for as a compaction waits for its writers ([`compaction.lease_wait`](../configuration/reference.md#the-profile)): the runs of its source into Silver, its backfills that are open or that a run is in flight for, and the sources that share a table with it. A run of one of them meanwhile is skipped, in 2, and says that an erasure holds its lease. **No backfill is started while an erasure holds the lease of its source or waits for it**, a new one or one that is there: its run is skipped, in 2, takes no lease, and is to be run again once the erasure has ended. One that does not come to hold them all in time deletes nothing: 3. An erasure that stops having deleted from some of its tables says how many rows it had deleted from each, which stay deleted.
@@ -782,7 +782,7 @@ An erasure of 1 key of crm.customers would delete now: 1 row from silver/crm/cus
 | 70 | A mistake of the application, which nothing classified. Alert |
 | 128 + n | The signal n came before it started, or while it waited for its leases: nothing was deleted |
 
-`ErasureSpec`, `EraseCommandSpec`, `KeysFileSpec` and `DeletionViewsSpec` test it; `DeltaErasureContractSpec` pins what Delta does with a `MERGE` that deletes.
+`ErasureSpec`, `EraseCommandSpec`, `KeysFileSpec` and `DeletionViewsSpec` test it, `ErasureBesideAProcessSpec` beside the runs of its source in processes of their own, and `ErasureFaultMatrixSpec`, `KilledErasureSpec` and `ErasureControlPlaneFaultSpec` kill it at each point and cut it off from its control plane; `ErasedBytesSpec` searches every file of the lake for the key and the values of a person, before the erasure and after the vacuum and the cleaning of the log that follow it; `DeltaErasureContractSpec` pins what Delta does with a `MERGE` that deletes.
 
 ### A file of Bronze that is gone
 
