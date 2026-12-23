@@ -72,7 +72,7 @@ Then run the sources of the table again, as always.
 - **Do not adopt a table again without reading the commit.** The taint is the only notice there is that somebody else wrote. The reason that is recorded is what an audit has of the decision.
 - **Do not delete the row of `delta_coordination.table_taint`, or the file of the commit.** The first leaves a registry that does not know of a version that the log has. The second takes a version away from a table whose readers may have read it.
 - **Do not adopt it again and again under a writer that goes on.** Each time, the commits of one of the two can be lost.
-- **Do not use `adopt` or `reset` here**: they are for [a table that the registry does not know, or that was dropped](../operations/running-a-source.md#when-the-logstore-refuses-a-table-maintain-table), and are refused for this one.
+- **Do not use `adopt` or `reset` here**: they are for [a table that the registry does not know, or that was dropped](adopt-table.md), and are refused for this one.
 
 ## More
 
