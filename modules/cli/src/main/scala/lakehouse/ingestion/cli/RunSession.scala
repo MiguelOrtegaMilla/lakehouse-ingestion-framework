@@ -40,8 +40,9 @@ import org.apache.spark.sql.delta.DeltaLog
  *    Spark copies them into the Hadoop configuration that Delta hands a LogStore, on the driver
  *    and in the tasks.
  *
- * And what the engine gives a session unless its profile says otherwise (`Defaults`): what Spark
- * writes to the local disks of the process, encrypted.
+ * And what the engine gives a session unless its profile says otherwise (`defaults`): what Spark
+ * writes to the local disks of the process, encrypted; no UI; and, where Spark runs inside the
+ * process, its own servers on the loopback of the machine.
  */
 object RunSession {
 
@@ -83,9 +84,18 @@ object RunSession {
   /** Whether Spark encrypts what it writes to the local disks of its process. */
   val IoEncryption = "spark.io.encryption.enabled"
 
+  /** Whether a session serves Spark's UI. */
+  val UiEnabled = "spark.ui.enabled"
+
+  /** The host that the driver of a session says it is at, and binds its servers to. */
+  val DriverHost = "spark.driver.host"
+
+  /** The address of the machine that only its own processes reach. */
+  val Loopback = "127.0.0.1"
+
   /**
-   * What the engine gives a session where its profile says nothing of it, and a profile may say
-   * otherwise: these are no settings that the engine stands on, as those of `engine` are.
+   * What the engine gives every session where its profile says nothing of it, and a profile may
+   * say otherwise: these are no settings that the engine stands on, as those of `engine` are.
    *
    * '''What Spark writes to the local disks of the process is encrypted''' (decided 2026-12-23):
    * the rows that a batch keeps apart from its source, and those that a pass shuffles, are
@@ -98,19 +108,47 @@ object RunSession {
    *
    * It is of the process of the command. In a cluster the key goes to each executor in a
    * message of Spark, which is encrypted only where the cluster is told to encrypt them (E1).
+   *
+   * And no session serves the UI of Spark (decided 2026-12-23): it shows the plans of the
+   * queries of a run and the settings of its session to whoever connects, asks nobody who they
+   * are, and listens on every address of the machine, whatever host the session says and
+   * wherever it binds (`SparkListeningContractSpec`). A profile turns it on by saying it `true`.
    */
-  val Defaults: SortedMap[String, String] = SortedMap(IoEncryption -> "true")
+  val Defaults: SortedMap[String, String] = SortedMap(IoEncryption -> "true", UiEnabled -> "false")
+
+  /**
+   * What the engine gives the session of a profile of `master` where the profile says nothing of
+   * it: `Defaults`, and, where Spark runs inside the process of the command, the loopback as
+   * the host of its driver (decided 2026-12-23).
+   *
+   * A session of Spark starts a server for its own messages and one for its blocks, in local
+   * mode as well, where nothing outside the process is ever to reach them, and neither asks who
+   * connects unless Spark is told to. By itself Spark has them listen on the address of the
+   * machine on its network. It binds them to the host that the session says, where nothing says
+   * another address to bind to, so the host is all that is said here: the address to bind to,
+   * said alone, leaves the session telling its tasks of a host where nothing listens, and its
+   * jobs fail (`SparkListeningContractSpec`). A profile that says a host has its own, and one
+   * that says only where to bind has that, under the loopback as host, which a local session
+   * reaches whatever it is bound to.
+   *
+   * A session of a cluster is given no host: its executors are to reach its driver, at an
+   * address that is the deployment's to say (E1).
+   */
+  def defaults(master: Profile.Master): SortedMap[String, String] = master match {
+    case _: Profile.Master.Local => Defaults + (DriverHost -> Loopback)
+    case _: Profile.Master.Standalone => Defaults
+  }
 
   /**
    * Every setting of the session of a run of `source`: the engine's, over the profile's, over
-   * what the engine gives where the profile says nothing (`Defaults`).
+   * what the engine gives where the profile says nothing (`defaults`).
    */
   def settings(
       profile: Profile,
       source: SourceId,
       waits: LogStoreWaits = NoWaits
   ): SortedMap[String, String] =
-    Defaults ++ profile.spark.settings ++ engine(profile, source, waits)
+    defaults(profile.spark.master) ++ profile.spark.settings ++ engine(profile, source, waits)
 
   /**
    * The settings that the engine gives the session, whatever the profile says.

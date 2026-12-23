@@ -1951,7 +1951,7 @@ final class MainSpec
     // The profile's own are kept, under the engine's, and over what the engine gives a session
     // whose profile says nothing of it.
     RunSession.settings(profile, id) shouldBe
-      (RunSession.Defaults ++ profile.spark.settings ++ engine)
+      (RunSession.defaults(profile.spark.master) ++ profile.spark.settings ++ engine)
     profile.spark.settings should contain("spark.sql.shuffle.partitions" -> "4")
   }
 
@@ -1965,8 +1965,8 @@ final class MainSpec
     RunSession.settings(profile, id)(RunSession.IoEncryption) shouldBe "true"
 
     // It is a profile's to say: no setting that the engine stands on, and refused to nobody.
-    RunSession.Defaults shouldBe Map(RunSession.IoEncryption -> "true")
-    RunSession.Defaults.keySet.foreach { key =>
+    RunSession.Defaults(RunSession.IoEncryption) shouldBe "true"
+    RunSession.defaults(profile.spark.master).keySet.foreach { key =>
       withClue(key) {
         Profile.refusedSparkSetting(key) shouldBe empty
         RunSession.engine(profile, id).keySet should not contain key
@@ -1989,6 +1989,64 @@ final class MainSpec
     // And nothing else of the session is another for it.
     (RunSession.settings(off, id) - RunSession.IoEncryption) shouldBe
       (RunSession.settings(profile, id) - RunSession.IoEncryption)
+  }
+
+  test(
+    "run: a local session listens on the loopback and serves no UI, unless the profile says " +
+      "otherwise, and a session of a cluster is given no host"
+  ) {
+    val id = SourceId.parse("sales.returns").value
+    val said = "spark.sql.shuffle.partitions: 4"
+    // The example turns the UI off itself: a profile that says nothing of it is one without.
+    val text = Files
+      .readString(runProfile("listening"))
+      .replace("    spark.ui.enabled: false\n", "")
+    text should include(said)
+    def profileWith(name: String, more: String*): Profile = ConfigLoader
+      .loadProfile(
+        write(
+          work.resolve(s"listening/$name.yaml"),
+          text.replace(said, (said +: more).mkString("\n    "))
+        )
+      )
+      .value
+      .value
+
+    val silent = profileWith("silent")
+    silent.spark.master shouldBe a[Profile.Master.Local]
+    silent.spark.settings.keySet should contain noneOf
+      (RunSession.DriverHost, RunSession.UiEnabled, "spark.driver.bindAddress")
+    val given = RunSession.settings(silent, id)
+    given(RunSession.DriverHost) shouldBe "127.0.0.1"
+    given(RunSession.UiEnabled) shouldBe "false"
+    // Where Spark binds is left to the host: said alone, it fails the jobs of a session.
+    given.keySet should not contain "spark.driver.bindAddress"
+
+    // Each is a profile's to say, and what it says is what the session has.
+    val open = profileWith(
+      "open",
+      "spark.driver.host: ingest.example.net",
+      "spark.driver.bindAddress: 0.0.0.0",
+      "spark.ui.enabled: true"
+    )
+    val opened = RunSession.settings(open, id)
+    opened(RunSession.DriverHost) shouldBe "ingest.example.net"
+    opened("spark.driver.bindAddress") shouldBe "0.0.0.0"
+    opened(RunSession.UiEnabled) shouldBe "true"
+    (opened -- Seq(
+      RunSession.DriverHost,
+      RunSession.UiEnabled,
+      "spark.driver.bindAddress"
+    )) shouldBe
+      (given -- Seq(RunSession.DriverHost, RunSession.UiEnabled))
+
+    // The executors of a cluster are to reach its driver: no host is given, and no UI is served.
+    val cluster = RunSession.defaults(Profile.Master.parse("spark://node:7077").value)
+    cluster.keySet should not contain RunSession.DriverHost
+    cluster(RunSession.UiEnabled) shouldBe "false"
+    cluster shouldBe RunSession.Defaults
+    RunSession.defaults(silent.spark.master) shouldBe
+      (RunSession.Defaults + (RunSession.DriverHost -> "127.0.0.1"))
   }
 
   test(
