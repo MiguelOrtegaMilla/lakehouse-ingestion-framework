@@ -438,6 +438,14 @@ SELECT path, size, modified_at, error, batch_seq
   FROM control.processed_file WHERE source_id = 'sales.returns' AND status = 'FAILED';
 ```
 
+**A file in a codec that its source does not read is one of them** (from P12.5): a file of Parquet in `LZ4`, or a file of CSV or JSON whose name ends in `.lz4`, `.snappy` or `.zst`. The run names it with `is in lz4, which its source does not read a file in`, and no byte of it was decompressed. A file says which codec it is in, and the library that decompresses `LZ4` has a known flaw in what it does with bytes that are not well formed, with no fixed version ([the register of dependencies](../security/dependency-triage.md), T-06). Have the producer write it in a codec that is read (for Parquet: snappy, gzip, zstd or `LZ4_RAW`; for text: `.gz`, `.bz2` or `.deflate`), or, where whoever writes the files of the source is trusted with that library, admit the codec for that source alone:
+
+```yaml
+connector: { type: file, path: sales/returns, format: parquet, admit_codecs: [lz4] }
+```
+
+**A lake that ingested such files before P12.5 stops at the next one**: the source fails, or skips the file, as its `on_unreadable_file` says, until its files come in another codec or the source admits theirs. Admitting a codec changes the version of the configuration of the source and nothing of its state.
+
 ### A file that is not of the encoding of its source
 
 A file of CSV with a byte that is not of the encoding that its source says (`connector.csv.encoding`, UTF-8 unless it says another), or a file of JSON with one that is not UTF-8, is a file that cannot be read: read, it would have the character U+FFFD where its source had another ([ADR-0024](../adr/0024-the-dialect-and-the-encoding-of-a-source-of-csv.md) §4). The run says where the first such byte is, by its offset and its line, and never the byte:

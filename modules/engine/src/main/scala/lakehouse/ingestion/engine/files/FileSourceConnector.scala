@@ -303,6 +303,18 @@ final class FileSourceConnector(
     if (before.refused.nonEmpty)
       throw unreadable(config, before.refused.map { case (file, why) => file -> why.toString })
     val each = files.files.zip(before.paths)
+    // Nor is a file in a codec that the source does not read given to what decompresses it.
+    val inAnother = inACodecNotRead(context.spark, config, as, each)
+    if (inAnother.nonEmpty) {
+      confirmed(config, "while the codecs of its files were looked at")(
+        landing.confirmAgain(config, files, before)
+      )
+      throw unreadable(
+        config,
+        inAnother.map { case (file, _, why) => file -> why },
+        toDo = Some(FileCodecs.toDo(as.format, inAnother.flatMap(_._2).toSet))
+      )
+    }
     val read =
       try readOf(context.spark, config, as, files.directory, each, source.schema.renames, copies)
       catch {
@@ -496,6 +508,34 @@ final class FileSourceConnector(
       val inOrder = each.map { case (file, _) => s"${directory.value}/${file.name.value}" }
       jsonOf(spark, locations, sourceFileOf, inOrder, renames, copies)
     } else readable(spark, config, as, paths, sourceFileOf, renames, copies)
+  }
+
+  /**
+   * The files of a read that are in a codec that their source does not read (`FileCodecs`),
+   * looked at before anything decompresses them: a file of text by its name, as Spark's readers
+   * find its codec, and a file of Parquet by its footer. A file of Parquet whose footer cannot
+   * be read is not among them: it is Spark's to say, when it reads the file.
+   *
+   * @return each such file, with the codecs that it is in and are not read, and why
+   */
+  private def inACodecNotRead(
+      spark: SparkSession,
+      config: FileConnectorConfig,
+      as: ReadAs,
+      each: Vector[(LandedFile, Path)]
+  ): Vector[(LandedFile, Set[String], String)] = {
+    val read = FileCodecs.read(config)
+    val locations = each.map { case (_, path) => s"file:$path" }
+    val in: Vector[Set[String]] =
+      if (as.format == FileConnectorConfig.Format.Parquet)
+        FileCodecs.ofParquet(spark, locations).map(_.getOrElse(Set.empty))
+      else {
+        val hadoop = spark.sessionState.newHadoopConf()
+        locations.map(location => Set(FileCodecs.ofText(hadoop, location)))
+      }
+    each.map(_._1).zip(in).flatMap { case (file, codecs) =>
+      FileCodecs.refused(codecs, read).map(why => (file, codecs -- read, why))
+    }
   }
 
   /**

@@ -1074,6 +1074,42 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
     )
   }
 
+  test("a source of files admits a codec that its format is not read in, and no other") {
+    fileConnector("min_file_age: 5m").value.admitCodecs shouldBe empty
+    fileConnector("admit_codecs: []").value.admitCodecs shouldBe empty
+    fileConnector("admit_codecs: [lz4]").value.admitCodecs shouldBe
+      Set(FileConnectorConfig.Codec.Lz4)
+    fileConnector("admit_codecs: [zstd, lz4, snappy, lz4]").value.admitCodecs shouldBe
+      FileConnectorConfig.Codec.All.toSet
+
+    fileErrors("admit_codecs: [brotli]") shouldBe
+      Seq(s"$File: connector.admit_codecs[0] must be one of lz4, snappy, zstd")
+    fileErrors("admit_codecs: lz4") shouldBe
+      Seq(s"$File: connector.admit_codecs must be a list, and is text")
+    // A file of Parquet is read in snappy and in zstd already, by Parquet's own code.
+    def ofParquet(fields: String): String =
+      Files_.replace("format: csv }", s"format: parquet, $fields }")
+    Source
+      .load(File, ofParquet("admit_codecs: [lz4]"))
+      .value
+      .value
+      .connector
+      .asInstanceOf[FileConnectorConfig]
+      .admitCodecs shouldBe Set(FileConnectorConfig.Codec.Lz4)
+    errorsOf(ofParquet("admit_codecs: [lz4, snappy]")) shouldBe Seq(
+      s"$File: connector.admit_codecs has snappy, which a file of parquet is read in already: " +
+        "a source of parquet admits lz4, and nothing else"
+    )
+    // It is of the files of a source, and a table of a database has none.
+    val refused = errorsOf(
+      Jdbc.replace("  table: public.orders\n", "  table: public.orders\n  admit_codecs: [lz4]\n")
+    )
+    refused should have size 1
+    refused.head should startWith(
+      s"$File: connector.admit_codecs is not a field that is known here"
+    )
+  }
+
   test(
     "a source of CSV says its dialect and its encoding, and each field left out is its default"
   ) {

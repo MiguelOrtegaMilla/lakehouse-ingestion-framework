@@ -192,6 +192,9 @@ object JdbcConnector extends ConnectorKind {
  *   naming the file, or the file is skipped and recorded (ADR-0023)
  * @param csv how the files are written, for a source of CSV: the default, RFC 4180 in UTF-8, for
  *   a source that says nothing of it, and for every source of another format (ADR-0024 §1)
+ * @param admitCodecs the codecs that a file of the source is read in besides those that every
+ *   source of its format reads: none, unless the source trusts whoever writes its files with
+ *   the library that decompresses them (ADR-0023, as built in P12.5)
  */
 final case class FileConnectorConfig(
     path: RelativePath,
@@ -201,7 +204,8 @@ final case class FileConnectorConfig(
     maxFilesPerBatch: Int = FileConnectorConfig.DefaultMaxFilesPerBatch,
     onUnreadableFile: FileConnectorConfig.OnUnreadableFile =
       FileConnectorConfig.OnUnreadableFile.Fail,
-    csv: CsvDialect = CsvDialect.Default
+    csv: CsvDialect = CsvDialect.Default,
+    admitCodecs: Set[FileConnectorConfig.Codec] = Set.empty
 ) extends ConnectorConfig {
 
   override def kind: String = FileConnector.name
@@ -220,7 +224,8 @@ final case class FileConnectorConfig(
    * `on_unreadable_file` is there when it is `skip`, and only then (ADR-0023 §1): `fail` is what
    * every source did before the field, and a source that says it, or says nothing, keeps the
    * hash that it had. `csv` is there, with its four fields, when the dialect is not the default,
-   * and only then, for the same reason (ADR-0024 §1).
+   * and only then, for the same reason (ADR-0024 §1). And `admit_codecs`, when the source admits
+   * one: no source did before the field, and one that admits none keeps its hash.
    */
   override def canonical: Json = Json.fromFields(
     Seq(
@@ -231,7 +236,11 @@ final case class FileConnectorConfig(
       "max_files_per_batch" -> Json.fromInt(maxFilesPerBatch)
     ) ++ Option.when(onUnreadableFile != FileConnectorConfig.OnUnreadableFile.Fail)(
       FileConnector.OnUnreadableFile -> Json.fromString(onUnreadableFile.name)
-    ) ++ Option.when(!csv.isDefault)(FileConnector.Csv -> csv.toJson)
+    ) ++ Option.when(!csv.isDefault)(FileConnector.Csv -> csv.toJson) ++
+      Option.when(admitCodecs.nonEmpty)(
+        FileConnector.AdmitCodecs ->
+          Json.fromValues(admitCodecs.toSeq.map(_.name).sorted.map(Json.fromString))
+      )
   )
 
   /**
@@ -272,6 +281,38 @@ object FileConnectorConfig {
     case object Parquet extends Format("parquet")
 
     val All: Seq[Format] = Seq(Csv, Json, Parquet)
+  }
+
+  /**
+   * A codec that a file is not read in unless its source admits it (`connector.admit_codecs`):
+   * each is decompressed by a library with known flaws in what it does with bytes that are not
+   * well formed, or by code that no test of this build reaches, and the file says which codec
+   * it is in, not the source (`docs/security/dependency-triage.md`).
+   */
+  sealed abstract class Codec(val name: String)
+
+  object Codec {
+
+    /** `LZ4` of Parquet, and a file of text whose name ends in `.lz4`: lz4-java. */
+    case object Lz4 extends Codec("lz4")
+
+    /** A file of text whose name ends in `.snappy`: Hadoop's codec, over snappy-java. */
+    case object Snappy extends Codec("snappy")
+
+    /** A file of text whose name ends in `.zst`: Hadoop's codec, over its native library. */
+    case object Zstd extends Codec("zstd")
+
+    val All: Seq[Codec] = Seq(Lz4, Snappy, Zstd)
+
+    /**
+     * Those that a source of a format may admit: the ones that a file of the format is not read
+     * in already. A file of Parquet is read in snappy and in zstd, by other code than a file of
+     * text is, and there is nothing to admit in naming them.
+     */
+    def toAdmit(format: Format): Seq[Codec] = format match {
+      case Format.Parquet => Seq(Lz4)
+      case Format.Csv | Format.Json => All
+    }
   }
 
   /** What a batch with a file that cannot be read comes to (ADR-0023). */
@@ -365,6 +406,9 @@ object FileConnector extends ConnectorKind {
   /** The field of how the files of a source of CSV are written (ADR-0024 §1). */
   val Csv = "csv"
 
+  /** The field of the codecs that a source admits besides those of its format. */
+  val AdmitCodecs = "admit_codecs"
+
   override def read(section: Obj): Result[ConnectorConfig] =
     (
       section.required("path")(_.text(RelativePath.parse)),
@@ -382,26 +426,38 @@ object FileConnector extends ConnectorKind {
       )(
         _.oneOf(FileConnectorConfig.OnUnreadableFile.All.map(p => p.name -> p): _*)
       ),
-      section.optional(Csv)(_.obj(CsvDialect.read))
-    ).tupled.andThen { case (path, format, pattern, minFileAge, maxFiles, onUnreadable, csv) =>
-      csv match {
-        case Some(_) if format != FileConnectorConfig.Format.Csv =>
-          Read.invalid(
-            section.path(Csv),
-            s"is how a source of CSV writes its files, and the format is ${format.name}"
-          )
-        case _ =>
-          Read.valid(
-            FileConnectorConfig(
-              path,
-              format,
-              pattern,
-              minFileAge,
-              maxFiles,
-              onUnreadable,
-              csv.getOrElse(CsvDialect.Default)
+      section.optional(Csv)(_.obj(CsvDialect.read)),
+      section.orElse(AdmitCodecs, Vector.empty[FileConnectorConfig.Codec])(
+        _.list(_.oneOf(FileConnectorConfig.Codec.All.map(c => c.name -> c): _*))
+      )
+    ).tupled.andThen {
+      case (path, format, pattern, minFileAge, maxFiles, onUnreadable, csv, codecs) =>
+        val toAdmit = FileConnectorConfig.Codec.toAdmit(format)
+        (csv, codecs.find(!toAdmit.contains(_))) match {
+          case (Some(_), _) if format != FileConnectorConfig.Format.Csv =>
+            Read.invalid(
+              section.path(Csv),
+              s"is how a source of CSV writes its files, and the format is ${format.name}"
             )
-          )
-      }
+          case (_, Some(codec)) =>
+            Read.invalid(
+              section.path(AdmitCodecs),
+              s"has ${codec.name}, which a file of ${format.name} is read in already: a source " +
+                s"of ${format.name} admits ${toAdmit.map(_.name).mkString(", ")}, and nothing else"
+            )
+          case _ =>
+            Read.valid(
+              FileConnectorConfig(
+                path,
+                format,
+                pattern,
+                minFileAge,
+                maxFiles,
+                onUnreadable,
+                csv.getOrElse(CsvDialect.Default),
+                codecs.toSet
+              )
+            )
+        }
     }
 }
