@@ -15,7 +15,7 @@ import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{CommitMetadata, TableShape}
 import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
@@ -24,7 +24,13 @@ import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
   LogTable,
   Recovery
 }
-import lakehouse.ingestion.it.silver.SilverFaultMatrixSpec.{finishAt, Finish, Kind, Row}
+import lakehouse.ingestion.it.silver.SilverFaultMatrixSpec.{
+  finishAt,
+  BeforeItsRows,
+  Finish,
+  Kind,
+  Row
+}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles, HeldMain}
 import lakehouse.ingestion.logstore.TableIdentity
@@ -64,11 +70,12 @@ import org.scalatest.matchers.should.Matchers
  * '''Inside a commit''', the process is held by the LogStore's own wait at the point, and before
  * it is killed the test sees from outside what the commit has left: its entry in the
  * coordination database, complete or not, and its file in the log of the table. In the commit
- * of a `MERGE` to Silver; in that to the quarantine of Silver; and in the commit that gives a
- * table another partitioning, which is none of the batch (ADR-0028 §9). The wait is of the
- * commits of the table that the cell names, and the process says which table it waits in: a run
- * commits to other tables too, and before that one where its batch stages its rows, and a cell
- * is not to know which of them come first.
+ * of a `MERGE` to Silver; in that to the quarantine of Silver; and in each of the four commits
+ * of the rebuild that gives a table another partitioning, of which the first three are none of
+ * the batch (ADR-0028 §9, ADR-0035). The wait is of the commits of the table that the cell
+ * names, and the process says which table it waits in: a run commits to other tables too, and
+ * before that one where its batch stages its rows, and a cell is not to know which of them come
+ * first.
  *
  * '''The staging''' (P10.12), in a deployment whose batches stage their rows: a command killed
  * inside the commit that stages them, not durable or seen, after which the next run makes them
@@ -88,7 +95,8 @@ final class KilledSilverRunSpec
     extends AnyFunSuite
     with Matchers
     with JdbcIngestionSuite
-    with SilverRunsSuite {
+    with SilverRunsSuite
+    with RepartitionedTables {
 
   import KilledSilverRunSpec._
 
@@ -334,8 +342,10 @@ final class KilledSilverRunSpec
   /**
    * A table of one source, made by a batch, and then given another partitioning by the
    * configuration of the deployment, with the state of the source in Silver reset: the next run
-   * writes every row of the table again with the partitioning of now, in a commit of its own,
-   * and then its rows.
+   * makes the rows again in four commits, as in the matrix (`SilverFaultMatrixSpec`). One has
+   * the table say no statistics of the column that it is to be partitioned by, one writes every
+   * row of the table again with the partitioning of now, one has the table say the statistics
+   * of the column that it was partitioned by, and then comes that of its rows.
    */
   private def repartitioning(): Cell = {
     val was = deployedSource()
@@ -352,9 +362,7 @@ final class KilledSilverRunSpec
       _ => all("COMMITTED", 2),
       "amount",
       apart = 0,
-      others = () =>
-        (DeltaLog.forTable(spark, silver(of).uri).update().metadata.partitionColumns shouldBe
-          Seq("id")): Unit
+      others = () => (partitioningOf(of) shouldBe Seq("id")): Unit
     )
   }
 
@@ -488,6 +496,9 @@ final class KilledSilverRunSpec
    * that table alone, and killed there once the process has said that it waits in a commit of
    * the table and the commit has left what a writer there leaves. What the run commits to
    * another table before it, as to its staging, waits for nothing.
+   *
+   * @param after how many commits the run makes to `table` before the one that it is held in,
+   *   which wait for nothing either: `version` is then that of the commit after them
    */
   private def killedInside(
       cell: Cell,
@@ -495,10 +506,12 @@ final class KilledSilverRunSpec
       version: Long,
       point: LogPoint,
       finish: Finish,
-      planner: Option[RunId] = None
+      planner: Option[RunId] = None,
+      after: Int = 0
   ): Unit = {
     val process = CommandProcess.start(
-      Seq("--wait-in", point.key, "--of", table.uri, "--") ++ cell.killed,
+      Seq("--wait-in", point.key, "--of", table.uri, "--after", after.toString, "--") ++
+        cell.killed,
       files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
@@ -566,23 +579,69 @@ final class KilledSilverRunSpec
       )
     })
 
-  // The commit that gives the table its partitioning is none of the batch: killed in it, durable
-  // or not, the run leaves a batch that its table does not have, which the next run makes on the
-  // table as that commit left it.
-  for ((kept, staged) <- Ways; point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterInsert)) {
+  /** The run that each commit of a table says, from a version on, in their order. */
+  private def runsFrom(table: TableLocation, version: Long): Seq[RunId] =
+    DeltaLog.forTable(spark, table.uri).getChanges(version).toSeq.map { case (at, ofTheCommit) =>
+      ofTheCommit
+        .collectFirst { case info: CommitInfo => info.userMetadata }
+        .flatten
+        .flatMap(CommitMetadata.runOf)
+        .getOrElse(fail(s"the commit of version $at of ${table.uri} names no run"))
+    }
+
+  /**
+   * The command of a rebuild that gives its table another partitioning, killed inside one of
+   * its four commits, and the command after it: the table ends partitioned as the configuration
+   * says, saying the statistics of the column that it was partitioned by and not of the one
+   * that it is, with each of the four commits once. Those before the one that the process was
+   * killed in are of its run, and so is that one where it was durable; the others are of the
+   * run after it.
+   *
+   * @param commit which of the four, from 1: the commit of the rows is the fourth
+   */
+  private def killedInsideARepartitioning(commit: Int, point: LogPoint, finish: Finish): Unit = {
+    val rebuilt = repartitioning()
+    val table = silver(rebuilt.source)
+    val first = versionAt(table)
+
+    killedInside(rebuilt, table, first + commit, point, finish, after = commit - 1)
+
+    val record = batchOf(rebuilt.batch)
+    val (dead, next) = (record.plannedBy, record.committedBy.value)
+    val ofTheDead = if (point == LogPoint.BeforeInsert) commit - 1 else commit
+    (versionAt(table) shouldBe first + 4): Unit
+    operationsFrom(rebuilt.source, first + 1) shouldBe
+      Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
+    runsFrom(table, first + 1) shouldBe Seq.fill(ofTheDead)(dead) ++ Seq.fill(4 - ofTheDead)(next)
+    record.tableChanges shouldBe Some(repartitioningChanges(rebuilt.source, first))
+    partitioningOf(rebuilt.source) shouldBe Seq("id")
+    statisticsOf(rebuilt.source) should contain(TableShape.statisticsName(EngineColumns.SourceId))
+    (statisticsOf(rebuilt.source) should not contain TableShape.statisticsName("id")): Unit
+  }
+
+  // The three commits before that of the rows are none of the batch: killed in one of them,
+  // durable or not, the run leaves a batch that its table does not have, and the next run makes
+  // what is left of them and then the batch, on the table as the commit left it.
+  for (
+    (kept, staged) <- Ways;
+    commit <- BeforeItsRows;
+    point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterInsert)
+  )
     cell(
       s"a rebuild that gives its table another partitioning, $kept: its command killed with " +
-        s"-9 at $point of the commit that writes every row again ${Finish.Replayed.left}",
+        s"-9 at $point of ${commit.name} ${Finish.Replayed.left}",
       inEveryBuild = false
-    )(keeping(staged) {
-      val rebuilt = repartitioning()
-      val table = silver(rebuilt.source)
-      val first = versionAt(table)
-      killedInside(rebuilt, table, first + 1, point, Finish.Replayed)
-      // One commit that wrote every row again, of the run that was killed or of the one after
-      // it, and then that of the rows.
-      (versionAt(table) shouldBe first + 2): Unit
-    })
+    )(keeping(staged)(killedInsideARepartitioning(commit.version, point, Finish.Replayed)))
+
+  // The commit of its rows comes after the table has its partitioning and says its statistics:
+  // it is as that of any rebuild of the table of one source.
+  for ((kept, staged) <- Ways; point <- Seq(LogPoint.BeforeInsert, LogPoint.AfterInsert)) {
+    val finish = finishAt(Kind.Whole, recoveryInside(LogTable.Bronze, point))
+    cell(
+      s"a rebuild that gives its table another partitioning, $kept: its command killed with " +
+        s"-9 at $point of the commit of its rows ${finish.left}",
+      inEveryBuild = false
+    )(keeping(staged)(killedInsideARepartitioning(4, point, finish)))
   }
 
   // ---------------------------------------------------------------------------------------------

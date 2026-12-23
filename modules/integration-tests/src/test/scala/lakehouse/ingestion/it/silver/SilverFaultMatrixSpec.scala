@@ -2,7 +2,7 @@ package lakehouse.ingestion.it.silver
 
 import scala.collection.mutable.ArrayBuffer
 
-import lakehouse.ingestion.core.config.{EngineColumns, Source}
+import lakehouse.ingestion.core.config.EngineColumns
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.delta.TableShape
@@ -17,8 +17,6 @@ import lakehouse.ingestion.it.ingestion.RecoveryOracle.{
 }
 import lakehouse.ingestion.it.support.{AnotherProcess, Died}
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.CommitInfo
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -62,7 +60,11 @@ import org.scalatest.matchers.should.Matchers
  *
  * The lease of a run that died is made to run out in the database, as in `FaultMatrixSpec`.
  */
-final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverFaultCells {
+final class SilverFaultMatrixSpec
+    extends AnyFunSuite
+    with Matchers
+    with SilverFaultCells
+    with RepartitionedTables {
 
   import SilverFaultMatrixSpec._
 
@@ -218,33 +220,6 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
     )
   }
 
-  private def partitioningOf(of: Source): Seq[String] =
-    DeltaLog.forTable(spark, silver(of).uri).update().metadata.partitionColumns
-
-  /** What the table of a source says that it keeps statistics of, as it names each column. */
-  private def statisticsOf(of: Source): Seq[String] =
-    TableShape
-      .statisticsIn(DeltaLog.forTable(spark, silver(of).uri).update().metadata.configuration)
-      .value
-
-  /** The operation of each commit of the table of a source from a version on, in their order. */
-  private def operationsFrom(of: Source, version: Long): Seq[String] =
-    DeltaLog
-      .forTable(spark, silver(of).uri)
-      .getChanges(version)
-      .map(_._2.collectFirst { case info: CommitInfo => info.operation }.value)
-      .toSeq
-
-  /** The changes of the table that the batch of such a rebuild records, whichever run made each. */
-  private def changesOf(of: Source, first: Long): Vector[BatchTableChange] = {
-    val table = of.targets.silver.value.table
-    Vector(
-      BatchTableChange(table, first + 1, TableChange.Statistics),
-      BatchTableChange(table, first + 2, TableChange.Partitioning),
-      BatchTableChange(table, first + 3, TableChange.Statistics)
-    )
-  }
-
   // The three commits before that of the rows are none of the batch: a run that dies in one of
   // them leaves a batch that its table does not have, whether the commit is durable or not, and
   // the next run makes what is left of them and then the batch, on the table as the one that
@@ -279,7 +254,7 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
       versionAt(silver(cell.source)) shouldBe first + 4
       operationsFrom(cell.source, first + 1) shouldBe
         Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
-      batchOf(cell.batch).tableChanges shouldBe Some(changesOf(cell.source, first))
+      batchOf(cell.batch).tableChanges shouldBe Some(repartitioningChanges(cell.source, first))
       // The run that gave the table its partitioning says so: the one after, where the commit
       // of the one that died was not durable or it died before it.
       ingested(next).changed.repartitioned.isDefined shouldBe !repartitioned
@@ -307,7 +282,7 @@ final class SilverFaultMatrixSpec extends AnyFunSuite with Matchers with SilverF
       versionAt(silver(cell.source)) shouldBe first + 4
       operationsFrom(cell.source, first + 1) shouldBe
         Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
-      batchOf(cell.batch).tableChanges shouldBe Some(changesOf(cell.source, first))
+      batchOf(cell.batch).tableChanges shouldBe Some(repartitioningChanges(cell.source, first))
     }
   }
 
