@@ -8,6 +8,7 @@
 |---|---|
 | [A run died halfway](recover-run.md) | A process of `run` was killed, or went with its machine: 137, 143, 1, and then 2 from the next trigger |
 | [A run is refused because the configuration of its source changed](reset-state.md) | `run` ends in 4: `the configuration of … changed in a way that what was ingested of it cannot follow` |
+| [The LogStore refuses a table that is tainted](untaint-table.md) | Every run that writes a table ends in 4: `is tainted and refuses writes until an operator verifies and re-adopts it` |
 
 ## How one is read
 
