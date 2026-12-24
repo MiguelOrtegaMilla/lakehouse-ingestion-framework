@@ -13,6 +13,24 @@
 | [The control plane was made anew, or restored from an earlier copy](align-epochs.md) | Every command that takes a lease ends in 4: `the coordination store has the epoch … in force for …, and this run holds its lease under …`; and once that is mended, a source ends in 4: `the table at … has the batches of … up to #…, and the control plane of this run has none of them` |
 | [The LogStore refuses a table that its registry does not know, or knows otherwise](adopt-table.md) | Every run that writes a table ends in 4: `is not a coordinated table`, for one that was moved, copied in or restored; `is being written from an earlier version than its registry knows`, for one that was deleted |
 
+## By what the command said
+
+The exit code, and the words of the message that tell one case from another. A message that is none of these is in [the guide](../operations/running-a-source.md), under its command.
+
+| Code | The message has | Runbook |
+|---|---|---|
+| 137, 143, 1, or no code at all | Nothing of the application: the process was killed, or went with its machine | [A run died halfway](recover-run.md) |
+| 2 | `was skipped: the run … holds the lease of the source`, trigger after trigger, with no process of that run alive | [A run died halfway](recover-run.md) |
+| 4 | `the configuration of … changed in a way that what was ingested of it cannot follow` | [The configuration of its source changed](reset-state.md) |
+| 4 | `is tainted and refuses writes until an operator verifies and re-adopts it` | [A table that is tainted](untaint-table.md) |
+| 4 | `is not a coordinated table` | [A table that the registry does not know](adopt-table.md) |
+| 4 | `is being written from an earlier version than its registry knows` | [A table that the registry knows otherwise](adopt-table.md) |
+| 4 | `the coordination store has the epoch … in force for …, and this run holds its lease under …` | [The control plane was made anew](align-epochs.md) |
+| 4 | `has the batches of … up to #…, and the control plane of this run` | [The control plane was made anew, or restored from an earlier copy](align-epochs.md) |
+| None: a request | A person asks for their data to be erased | [A person asks to be forgotten](gdpr-erasure.md) |
+
+A code of 3 is a failure that passes: the orchestrator runs the command again, and no runbook is needed until it does not pass. What each code means is in [discovery §14.1](../architecture/00-architecture-discovery.md#141-exit-codes-the-contract-with-the-orchestrator).
+
 ## How one is read
 
 Every runbook has the same parts, in the same order:

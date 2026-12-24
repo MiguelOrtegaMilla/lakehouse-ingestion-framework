@@ -2,6 +2,8 @@
 
 How the framework is run on one machine: the PostgreSQL that it needs, the command that an orchestrator starts for each source, its exit codes, and the commands of an operator for a source that is stuck, whose configuration changed, whose files are to be read again, or whose history is to be loaded. The [README](../../README.md) has the short way through all of it.
 
+This guide goes command by command. For a command that failed, [the runbooks](../runbooks/README.md) go the other way: from the exit code and the message to what to do, in order.
+
 ## Local services
 
 One PostgreSQL 17 container hosts the control plane, the commit coordination store and a demo source database ([ADR-0003](../adr/0003-control-plane-in-postgresql.md)). The image is pinned by digest, and the container runs as a non-root user with no capabilities. It listens on `127.0.0.1` only.

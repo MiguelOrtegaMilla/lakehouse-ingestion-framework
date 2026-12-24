@@ -392,6 +392,7 @@ What a module may depend on is enforced by the build ([ADR-0012](docs/adr/0012-m
 |---|---|
 | How to add a source, and every field of the configuration | [Adding a source](docs/configuration/adding-a-source.md), [the reference](docs/configuration/reference.md) |
 | How to run it, the exit codes, and what an operator does | [Running it](docs/operations/running-a-source.md) |
+| What to do when a command fails, from its exit code and its message | [The runbooks](docs/runbooks/README.md) |
 | Why each thing is as it is | [The discovery document](docs/architecture/00-architecture-discovery.md), [the decision records](docs/adr/README.md) |
 | How multi-writer tables are made safe, and the proof | [ADR-0004](docs/adr/0004-postgresql-coordinated-delta-logstore.md), the write-ups of the spikes: [RED](docs/spikes/logstore-red.md) and [GREEN](docs/spikes/logstore-green.md) |
 | What can go wrong with the data and the secrets, what stops it, and what a deployment is to keep closed | [The threat model](docs/security/threat-model.md), [the register of dependencies](docs/security/dependency-triage.md) |
