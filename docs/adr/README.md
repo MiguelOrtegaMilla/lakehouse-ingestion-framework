@@ -2,6 +2,8 @@
 
 Each ADR records one decision: its context, the decision, the alternatives considered and the consequences. ADRs are immutable once accepted. A change of mind is a new ADR that supersedes the old one. A factual correction that leaves the decision unchanged is made in place, with a dated note that says what the text said before (for example ADR-0004 §1.2, corrected in P1.4d).
 
+What an operator does when a command is refused for one of these decisions is in [the runbooks](../runbooks/README.md), from the exit code and the message: a run that died (ADR-0005, ADR-0006), a configuration that changed (ADR-0021), a table that the LogStore refuses (ADR-0004), a control plane that was made anew (ADR-0036, and ADR-0005 for its batches), and the erasure of a person (ADR-0035).
+
 | ADR | Title | Status |
 |---|---|---|
 | [0001](0001-development-environment.md) | Development environment: WSL2 + Docker Engine + VS Code/Metals | Accepted |
