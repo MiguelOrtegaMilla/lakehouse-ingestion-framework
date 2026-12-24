@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | v3 — **Phase 0 closed** · decisions D1–D7 applied · next phase: P1 |
+| **Status** | v3 — **Phase 0 closed** (2026-11-10), decisions D1–D7 applied. Since then it is **the history of the decisions**: each phase has added what it built and what it decided (the notes "As built", the plan of §17, the open items of §20, the table of decisions of §22). For the architecture as it is, in one read: [`architecture.md`](architecture.md) |
 | **Date** | 2026-09-25 · closed 2026-11-10 |
-| **Scope** | Analysis and decisions prior to writing code. No implementation. |
+| **Scope** | As written in Phase 0: analysis and decisions prior to writing code. As kept since: what each phase found, decided and left open |
 | **Decision records** | [`docs/adr/`](../adr/README.md) — this document summarises; the ADRs are authoritative |
 
 **Revision history**
