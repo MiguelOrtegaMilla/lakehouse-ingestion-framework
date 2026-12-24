@@ -73,8 +73,10 @@ title() {
   printf '\n== %d. %s\n' "$step" "$1"
 }
 
-# run <exit code expected> <name> <command…>: the command in a process of its own, its standard
-# output shown, and both outputs kept. SHOW=no keeps the standard output out of the report.
+# run <exit code expected> <name> <command…>: the command in a process of its own, with what it
+# said shown, and both of its outputs kept. What a command says is its standard output and, of
+# its error output, where its log goes, the line in which it says why it failed. SHOW=no keeps
+# what it said out of the report.
 run() {
   local expected="$1" name="$2" code=0
   shift 2
@@ -86,9 +88,15 @@ run() {
   done
   printf '$%s\n' "$shown"
   timeout -k 15 "$limit" "$@" > "$out.out" 2> "$out.err" || code=$?
+  {
+    cat "$out.out"
+    grep '^error: ' "$out.err" || true
+  } > "$out.said"
   # The directory of the repository is of the machine, and not of the report.
-  if [[ "${SHOW:-yes}" == yes ]]; then sed -e "s|file://$root/|file:///…/|g" -e 's/^/  /' "$out.out"; fi
-  last="$out.out"
+  if [[ "${SHOW:-yes}" == yes ]]; then
+    sed -e "s|file://$root/|file:///…/|g" -e "s|$root/||g" -e 's/^/  /' "$out.said"
+  fi
+  last="$out.said"
   if ((code != expected)); then
     tail -n 5 "$out.err" | cut -c1-600 | sed 's/^/  | /'
     fail "the command ended in $code, and was to end in $expected (${out#"$root"/}.err)"
@@ -185,10 +193,8 @@ title "The file, now a minute old: its batch fails for the data, and what was se
 
 while (($(date +%s) - $(stat -c %Y "$returns") < 62)); do sleep 2; done
 run 5 run-returns "$ingest" run "${conf[@]}" --source sales.returns
-grep -q "failed (data)" "$dir/out/$(printf '%02d' "$step")-run-returns.err" ||
-  fail "the run of sales.returns did not say that it failed for its data"
-printf '  ✓ %s\n' "it ends in 5, the code of data that is not right: 2 of 5 records are more than the source allows"
-checks=$((checks + 1))
+says "it ends in 5, the code of data that is not right, and says why: 2 of 5 records are more than the source allows" \
+  "failed \(data\): 2 of the 5 records of sales.returns/bronze#1 were set apart"
 SHOW=no run 0 quarantine "$ingest" quarantine "${conf[@]}" --source sales.returns --records 20
 [[ "$(grep -c . "$last")" == 2 ]] || fail "quarantine did not give the two records that were set apart"
 printf '  ✓ %s\n' "quarantine gives the two records, whole, a line of JSON each (kept in out/, and not shown)"
