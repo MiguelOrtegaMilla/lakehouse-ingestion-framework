@@ -175,18 +175,34 @@ final class LeasedRun private (
    * @param tableAt the version that `target` had, read just before: every commit that a write
    *   of the batch makes comes after it (`PlannedBatch.plannedAtVersion`); none, where there is
    *   no table there yet
+   * @param tableHas the number of the last batch of the sequence that `target` has, read just
+   *   before; none, where it has none. A table that has a batch after the last that the
+   *   control plane knows of the sequence was written under another control plane, or under
+   *   this one before it was restored from an earlier copy: the batch that is planned now
+   *   would take a number that the table has, which Delta skips the write of without a word,
+   *   and whoever finished it would take its rows for written. No plan is written for it
    * @throws LeaseLostException if the lease is another run's by now
+   * @throws BatchesNotRememberedException if the table has a batch that the control plane does
+   *   not know: nothing was planned
    * @throws java.sql.SQLException with state 23505 if a batch is planned already: it is to be
    *   finished first (`planned`)
    */
   @throws[SQLException]
   @throws[LeaseLostException]
+  @throws[BatchesNotRememberedException]
   def plan(
       plan: Json,
       target: TableLocation,
       reprocessOf: Option[BatchSeq] = None,
-      tableAt: Option[Long] = None
+      tableAt: Option[Long] = None,
+      tableHas: Option[Long] = None
   ): PlannedBatch = holding { connection =>
+    // Under the lease, and in the transaction of the plan: no other run numbers a batch of
+    // the sequence between the look and the plan.
+    val known = Batches.last(connection, start.txnAppId)
+    tableHas.filter(_ > known.fold(0L)(_.value)).foreach { has =>
+      throw new BatchesNotRememberedException(start.txnAppId, known, has)
+    }
     val batch = Batches.plan(connection, start, plan, target, reprocessOf, tableAt)
     Runs.took(connection, start.id, batch.id)
     batch
