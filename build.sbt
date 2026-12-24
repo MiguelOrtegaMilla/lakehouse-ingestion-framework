@@ -173,6 +173,48 @@ lazy val excludeDemo = Tests.Argument(TestFrameworks.ScalaTest, "-l", demoTag)
 addCommandAlias("demoEngine", "integration-tests/Demo/test")
 
 /** Testcontainers, end-to-end, fault injection, stress harness and verifier. Never published. */
+/**
+ * `sbt demoLaunchers` writes two scripts under `target/demo/bin`, for `scripts/demo.sh`: `ingest`,
+ * the command line as `cli/run` starts it, and `sales-orders`, the table of the example source
+ * (`it.demo.SalesOrders`, with the classpath of the tests). Each is a process of its own with
+ * the options that sbt gives a JVM that embeds Spark, so that a script has the exit code of a
+ * command, which sbt does not end in, and does not start sbt for each one.
+ */
+lazy val demoLaunchers = taskKey[Seq[File]]("Writes target/demo/bin/ingest and sales-orders")
+
+demoLaunchers := {
+  val bin = (LocalRootProject / target).value / "demo" / "bin"
+  val jvm = file(sys.props("java.home")) / "bin" / "java"
+  def launcher(name: String, classpath: Seq[File], main: String, options: Seq[String]): File = {
+    val quoted = options.map(option => "'" + option.replace("'", "'\\''") + "'").mkString(" ")
+    val script = bin / name
+    IO.write(
+      script,
+      s"""#!/usr/bin/env bash
+         |# Written by `sbt demoLaunchers`: $main, as sbt starts it.
+         |export CLASSPATH='${classpath.mkString(java.io.File.pathSeparator)}'
+         |exec env SPARK_LOCAL_IP=127.0.0.1 '$jvm' $quoted $main "$$@"
+         |""".stripMargin
+    )
+    script.setExecutable(true)
+    script
+  }
+  Seq(
+    launcher(
+      "ingest",
+      (cli / Compile / fullClasspath).value.files,
+      "lakehouse.ingestion.cli.Main",
+      (cli / run / javaOptions).value
+    ),
+    launcher(
+      "sales-orders",
+      (integrationTests / Test / fullClasspath).value.files,
+      "lakehouse.ingestion.it.demo.SalesOrders",
+      (integrationTests / Test / javaOptions).value
+    )
+  )
+}
+
 lazy val integrationTests = module("integration-tests", artifact = "integration-tests")
   // `test->test`: the LogStore module's contract suites and test doubles are reused here against
   // real services.
