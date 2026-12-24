@@ -95,6 +95,8 @@ The stress runs have a workflow of their own ([`stress.yml`](../../.github/workf
 
 The demo of several processes of the engine has a workflow of its own ([`demo-engine.yml`](../../.github/workflows/demo-engine.yml)), on demand and every Thursday, and not on pull requests: it is evidence of what the processes make of each other as they run, and not a gate. It runs `scripts/demo-engine.sh`, puts the report of the run in the job summary, and keeps the report, a line for each process and for each run, what each process wrote and the commits of both tables as an artifact. A run that is incorrect fails the job; one that is inconclusive leaves it green, with a warning. `ci.yml` runs the demo at its least on every build, in the ninth part.
 
+The demo of the example sources has a workflow of its own as well ([`demo.yml`](../../.github/workflows/demo.yml)), on demand and every Wednesday, and not on pull requests: it runs `scripts/demo.sh`, which fails at the first command that does not end in its code or does not say what it is to say, and where the lake does not hold to the table of the source. It is what keeps the demo that the README sends a reader to from rotting as the commands, their messages and the views change. Its report is the summary of the job, kept with what each command wrote for 30 days.
+
 Each job of tests ends with the time of each of its suites (`scripts/suite_times.py`, from the JUnit reports of sbt), as a table in the summary of the job and as a notice on it, which the API of the checks gives with no token: the lists of the parts are made again from them when the parts drift apart. A part of the integration tests has a budget, 20 minutes of suites (`--budget`), and its job a warning when its suites took more: a part that takes the 30 minutes of its job is cut, and ends as cancelled, as a build that a push replaces does, so that a part that grows is said before it gets there. It is a warning and no failure, since the runner that a job gets decides a part of its time. The last time the parts were shared again (P11.10), the frozen claim and the shared rebuild of Silver went from the seventh part to the first, and the compaction cut off from its control plane joined the fifth: the first, the fifth and the seventh then took some 970, 930 and 1,100 seconds of their steps. In P12.0 the eighth went past its budget, with 1,227 to 1,310 seconds in three builds, and the two longest of the suites that the phase had added to it went to the fourth: the eighth then took 1,118 and the fourth 1,040. Every suite that no part lists falls in the eighth, so it is the one to watch ([discovery §20](../architecture/00-architecture-discovery.md#open-items-and-accepted-exceptions)). In the build of `main` that closed P12.0 the fourth took 1,262 seconds of step and the eighth 1,214, and the third 1,181: the suites came to some 8,800 seconds at their longest, too many for nine parts to take with what each costs besides. P12.1 made a tenth, of nine suites from the first, the third, the fourth, the fifth, the seventh and the eighth, some 880 seconds by the times of three builds: by those times no part has more than some 950 seconds of suites, nor some 1,110 of step on a slow runner. In its first build no step took more than 1,119 seconds, that of the second, on a runner where its suites took a fifth longer than they had at their longest; the suites that P12 adds are to be listed in the parts with most room by the last times of the runners.
 
 Every job that runs sbt is set up by one local action ([`setup-build`](../../.github/actions/setup-build/action.yml)): the JDK, sbt, and the cache of what sbt downloads. The cache is found by the hash of the build definition, or failing that by the newest there is, so a change to the build downloads what it changed and not everything again. The job of the checks saves it, as it resolves and compiles the whole build and is the one that fetches scalafmt; the others read it, so what another job needs is something the build itself has: the plugin that resolves the dependency graph is one of the build's plugins for that reason.
@@ -107,6 +109,17 @@ The workflow token is read-only; only the submission job may write, to the depen
 scripts/check-pins.sh
 python3 -I scripts/check_decisions.py && python3 -I scripts/check_links.py
 sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # needs Docker
+```
+
+## The demo of the example sources
+
+One process at a time, and none killed: the two example sources from an empty lake to an erasure, each step the command line in a process of its own, held to its exit code and to what it says, and at the end the tables of the lake compared with the table of the source row by row. [What it does, with the report of a run](../demo.md).
+
+```bash
+scripts/demo.sh           # about ten minutes after the first build, ~4 GB of free memory, Docker; a PostgreSQL of its own (port 5433) and target/demo/sales/
+scripts/demo.sh --clean   # removes both
+sbt "integration-tests/testOnly *SalesOrdersSpec"   # what its comparison of the lake with the source refuses: no service, seconds
+sbt demoLaunchers         # target/demo/bin/ingest and sales-orders: the command line and the generator as processes of their own, with the exit code of each
 ```
 
 ## The demo of several processes
