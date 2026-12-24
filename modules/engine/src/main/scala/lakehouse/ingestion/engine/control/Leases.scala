@@ -480,6 +480,83 @@ object Leases {
     })
   }
 
+  /** What became of a lease whose epoch was to be raised (`raise`). */
+  sealed trait Raising
+
+  object Raising {
+
+    /** The epoch of the lease is the one asked for: its next holder takes the one after it. */
+    final case class Raised(from: Long) extends Raising
+
+    /** The lease was at the epoch asked for or beyond it, and is as it was. */
+    final case class AlreadyThere(at: Long) extends Raising
+
+    /** The lease is held, and has not run out: nothing was changed. */
+    final case class Held(by: Holder) extends Raising
+  }
+
+  /**
+   * Raises the epoch of the lease of `key` to `to`, if it is below it, so that the next run
+   * that takes the lease takes an epoch after `to`: what a control plane does about the epochs
+   * that the coordination store has in force of another, which it was made anew over
+   * (ADR-0036). An epoch is never lowered: a lease at `to` or beyond it is left as it is.
+   *
+   * Under the lock of the row, as a lease is taken: no run takes the lease between the look and
+   * the change. A lease that is held and has not run out is not touched: its holder would lose
+   * it at its next renewal, for an epoch that it did not take. One that has run out is: whoever
+   * held it holds an epoch below the one that the next holder takes, as it did before.
+   *
+   * To be called in a transaction, and not while the schemas are migrated (`MigrationLock.enter`).
+   *
+   * @param record called before the change with the epoch that the lease is at, and once
+   *   only if the lease is to be raised: what it throws leaves the lease as it was
+   */
+  @throws[SQLException]
+  def raise(connection: Connection, key: LeaseKey, to: Long)(record: Long => Unit): Raising = {
+    require(to >= 1, s"an epoch is 1 or more, not $to")
+    MigrationLock.enter(connection)
+    // A key that no run of this control plane has asked for the lease of has no row, and is
+    // raised all the same: its first run is to take an epoch after those of before.
+    Using.resource(
+      connection.prepareStatement(
+        "INSERT INTO control.source_lease (lease_key) VALUES (?) ON CONFLICT (lease_key) DO NOTHING"
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      statement.executeUpdate(): Unit
+    }
+    val (free, found) = Using.resource(
+      connection.prepareStatement(
+        s"""SELECT $Columns, (holder_run_id IS NULL OR expires_at < now()) AS free
+           |  FROM control.source_lease WHERE lease_key = ? FOR UPDATE""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, key.value)
+      Using.resource(statement.executeQuery()) { row =>
+        if (!row.next())
+          throw new IllegalStateException(s"the lease $key is gone from under its lock")
+        (row.getBoolean("free"), lease(row))
+      }
+    }
+    found.holder match {
+      case Some(holder) if !free => Raising.Held(holder)
+      case _ if found.epoch >= to => Raising.AlreadyThere(found.epoch)
+      case _ =>
+        record(found.epoch)
+        // Never down, whatever was read: the greater of the two.
+        Using.resource(
+          connection.prepareStatement(
+            "UPDATE control.source_lease SET epoch = greatest(epoch, ?) WHERE lease_key = ?"
+          )
+        ) { statement =>
+          statement.setLong(1, to)
+          statement.setString(2, key.value)
+          statement.executeUpdate(): Unit
+        }
+        Raising.Raised(found.epoch)
+    }
+  }
+
   /** The lease of `key`, if it was ever asked for. */
   @throws[SQLException]
   def find(connection: Connection, key: LeaseKey): Option[Lease] =

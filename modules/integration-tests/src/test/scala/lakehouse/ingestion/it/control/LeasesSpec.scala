@@ -571,6 +571,57 @@ final class LeasesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite 
 
   private def silverOf(of: Source): LeaseKey = LeaseKey.of(of.id, Layer.Silver)
 
+  test(
+    "the epoch of a lease is raised and never lowered: not while it is held, not unless it " +
+      "is recorded, and with the mark of a compaction left on it"
+  ) {
+    val orders = newSource()
+    val key = silverOf(orders)
+    var recorded = Seq.empty[Long]
+    def raise(to: Long, record: Long => Unit = recorded :+= _): Leases.Raising =
+      database.transaction(Leases.raise(_, key, to)(record))
+
+    // A key that no run has asked for the lease of: its row is made, at the epoch asked for.
+    raise(5) shouldBe Leases.Raising.Raised(from = 0)
+    lease(orders, Layer.Silver).epoch shouldBe 5L
+    // At the epoch, or beyond it: as it was, and nothing to record.
+    raise(5) shouldBe Leases.Raising.AlreadyThere(at = 5)
+    raise(3) shouldBe Leases.Raising.AlreadyThere(at = 5)
+    recorded shouldBe Seq(0L)
+    // What cannot be recorded is not done.
+    intercept[IllegalStateException] {
+      raise(9, _ => throw new IllegalStateException("the log has no row"))
+    }.getMessage shouldBe "the log has no row"
+    lease(orders, Layer.Silver).epoch shouldBe 5L
+
+    // Held: the next run took the epoch after the one that it was raised to, and keeps it.
+    val holder = open(orders, Layer.Silver).value
+    holder.epoch shouldBe epoch(6)
+    raise(9) match {
+      case Leases.Raising.Held(by) => by.run shouldBe holder.start.id
+      case other => fail(s"a lease that is held was not left to its holder: $other")
+    }
+    lease(orders, Layer.Silver).epoch shouldBe 6L
+    recorded shouldBe Seq(0L)
+
+    // Waited for by a compaction, and free: raised, and still kept for the one that waits,
+    // which takes it at the epoch after.
+    val waiting = compacting(orders)
+    val writers = waiting.writers(Seq(key))
+    writers.ask().waiting should not be empty
+    holder.finish(RunEnd.Succeeded()) shouldBe true
+    raise(9) shouldBe Leases.Raising.Raised(from = 6)
+    recorded shouldBe Seq(0L, 6L)
+    val raised = lease(orders, Layer.Silver)
+    (raised.epoch, raised.holder, raised.awaited.map(_.run)) shouldBe
+      ((9L, None, Some(waiting.start.id)))
+    opening(starting(orders, Layer.Silver), orders).left.value.awaited shouldBe true
+    writers.ask().waiting shouldBe empty
+    val taken = lease(orders, Layer.Silver)
+    (taken.epoch, taken.holder.map(_.run)) shouldBe ((10L, Some(waiting.start.id)))
+    waiting.finish(RunEnd.Failed(FailureClass.Transient, "it was stopped")) shouldBe true
+  }
+
   /** Sources in the order of the keys of their leases, as a compaction asks for them. */
   private def inKeyOrder(count: Int): Seq[Source] =
     Seq.fill(count)(newSource()).sortBy(silverOf(_).value)

@@ -970,12 +970,15 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
     val key = LeaseKey.of(orders.id, Layer.Bronze)
-    // Epochs of this key that another control plane announced, and that nobody forgot when
-    // this one was made anew: the lease of the run is at 1, and 7 is in force.
-    WriterEpochs.announce(
-      spark.sessionState.newHadoopConf(),
-      WriterEpoch(key.value, 7L)
-    ) shouldBe 7L
+    // Epochs of this key that another control plane announced, and that this one was not
+    // raised to when it was made anew: the lease of the run is at 1, and 7 is in force.
+    WriterEpochs
+      .announce(
+        spark.sessionState.newHadoopConf(),
+        WriterEpoch(key.value, 7L),
+        java.util.UUID.randomUUID()
+      )
+      .epoch shouldBe 7L
 
     val outcome = launch(orders)
 
@@ -985,8 +988,10 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         failure shouldBe FailureClass.Permanent
         message should include(s"has the epoch 7 in force for $key")
         message should include(
-          s"DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = '$key'"
+          s"lakehouse-ingestion maintain-table align-epochs --key $key --profile <file> " +
+            "--password <reference> --reason <text>, or with --all in place of --key"
         )
+        message should not include "DELETE"
       case other => fail(s"the run did not fail: $other")
     }
     // It is recorded as failed, and its lease is given up: the next run is not kept waiting for
@@ -1000,10 +1005,9 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     launch(orders) shouldBe a[Outcome.Failed]
     assertLedger(orders)
 
-    // Once the epochs are forgotten, the source goes on.
-    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
-      update(c, "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = ?", key.value)
-    } shouldBe 1
+    // Once the epoch of its lease is raised to the one in force, as the operator is told, the
+    // source goes on (`EpochAlignmentSpec`: and no writer of before with it).
+    epochsAligned(key) shouldBe Seq(EpochAlignment.Fate.Raised(from = 2))
     ingested(launch(orders)).batch shouldBe batchId(orders, 1)
     assertLedger(orders)
   }

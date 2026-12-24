@@ -13,11 +13,11 @@ import java.util.UUID
  * @param generation the generation of the table's registration that the writer read before it
  *   prepared the commit. The version is given only while the registration is still that one.
  * @param epoch the epoch that the writer commits under, if it said one (ADR-0019). The version
- *   is given only while that epoch is the one in force under its key. A claim that names none
- *   is held to none.
+ *   is given only while that epoch is the one in force under its key, as the run of the claim
+ *   announced it (ADR-0036 §4). A claim that names none is held to none.
  * @param alsoHeldTo the epochs of other keys that the writer holds its commit to as well, if
  *   it said any (ADR-0033 §3): the version is given only while each of them is the one in
- *   force under its key too. The entry says the epoch of the claim, and none of these.
+ *   force under its key too, as the run of the claim announced it. The entry says the epoch of the claim, and none of these.
  * @param base the version of the table that what the writer commits was shaped against, or -1
  *   where there was no table, if it said one (ADR-0026). The version is given only where no
  *   commit after the base may have changed the metadata or the protocol of the table. A claim
@@ -42,6 +42,10 @@ final case class Claim(
   require(
     alsoHeldTo.isEmpty || epoch.nonEmpty,
     "a claim that is held to the epochs of other keys names its own"
+  )
+  require(
+    epoch.isEmpty || runId.nonEmpty,
+    "a claim that names an epoch names its run: an epoch is of the run that announced it"
   )
   require(
     (epoch.toSeq ++ alsoHeldTo).map(_.key).distinct.size == epoch.size + alsoHeldTo.size,

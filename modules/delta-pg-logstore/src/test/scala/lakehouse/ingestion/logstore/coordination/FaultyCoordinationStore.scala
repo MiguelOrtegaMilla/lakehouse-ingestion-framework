@@ -1,6 +1,7 @@
 package lakehouse.ingestion.logstore.coordination
 
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.jdk.CollectionConverters._
@@ -60,7 +61,8 @@ final class FaultyCoordinationStore(underlying: CoordinationStore) extends Coord
 
   override def take(claim: Claim): TakeResult = call(Take)(underlying.take(claim))
 
-  override def announce(epoch: WriterEpoch): Long = call(Announce)(underlying.announce(epoch))
+  override def announce(epoch: WriterEpoch, by: UUID): EpochInForce =
+    call(Announce)(underlying.announce(epoch, by))
 
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
     call(Complete)(underlying.complete(table, version, tempPath))

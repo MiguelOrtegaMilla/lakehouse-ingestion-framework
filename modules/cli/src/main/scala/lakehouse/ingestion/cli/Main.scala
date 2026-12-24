@@ -12,6 +12,7 @@ import lakehouse.ingestion.core.control.{
   BackfillRequest,
   BatchSeq,
   Layer,
+  LeaseKey,
   OperatorRequest,
   Quarantine,
   RunId
@@ -59,8 +60,9 @@ import org.slf4j.LoggerFactory
  *    `ResetStateCommand`, `ReprocessCommand`, `BackfillCommand`);
  *  - `maintain-table` is what an operator does to a table that the LogStore refuses, or whose
  *    temporary files are to be cleaned. It acts on a table, takes no lease and is no run, and
- *    connects as the role of maintenance, whose password, as the migrator's, is in no profile
- *    (`MaintainTableCommand`).
+ *    connects as the role of maintenance, whose password, as the migrator's, is in no profile.
+ *    Its `align-epochs` acts on the leases of the control plane instead, whose runs the LogStore
+ *    refuses for the epochs of another (`MaintainTableCommand`).
  */
 object Main {
 
@@ -165,6 +167,9 @@ object Main {
        |       lakehouse-ingestion maintain-table (adopt | readopt | reset | collect-temps)
        |                               --profile <file> --password <reference>
        |                               --table <uri> --reason <text> [--user <role>]
+       |       lakehouse-ingestion maintain-table align-epochs --profile <file>
+       |                               --password <reference> (--key <lease key> | --all)
+       |                               --reason <text> [--user <role>]
        |       lakehouse-ingestion quarantine --profile <file> --sources <directory>
        |                               --source <id> [--layer <layer>] [--run <id>]
        |                               [--batch <n> [--backfill <id>]] [--file <path>]
@@ -273,7 +278,12 @@ object Main {
        |              that was dropped; collect-temps removes the temporary files that nothing
        |              needs. Each looks at the log of the table first and refuses what it does
        |              not bear out, and is recorded with who asked for it and why. It takes no
-       |              lease: stop the writers of the table first.
+       |              lease: stop the writers of the table first. And align-epochs, for the
+       |              runs that the LogStore refuses for the epochs of another control plane,
+       |              as it does when this one was made anew: it raises the epoch of a lease
+       |              to the one that the coordination store has in force, never down, and
+       |              deletes nothing, so that no writer of before is in turn again. It leaves
+       |              a lease that is held as it is, and ends in 3: run it again.
        |  quarantine  What a source had set apart: its records counted by the run that set
        |              them apart, their file and why, the latest first, without those of the
        |              batches that were given up. It reads, and writes nothing: it is no run,
@@ -310,6 +320,10 @@ object Main {
        |              maintain-table: the role of maintenance, $Maintainer unless said
        |  --table     maintain-table: the table, as the error of a run names it, in the lake:
        |              file:/data/lake/bronze/sales_orders
+       |  --key       maintain-table align-epochs: the key of the lease, as the error of a run
+       |              names it: sales.orders/bronze
+       |  --all       maintain-table align-epochs: every key that the coordination store has
+       |              an epoch of, as after a control plane was made anew
        |  --max-batches  the most batches that run commits, or chunks that backfill does;
        |              no limit unless said
        |  --batch     abandon-batch: the number of the batch to give up, the one that is
@@ -948,13 +962,53 @@ object Main {
           )
         case Left(problem) => usage(problem, err)
       }
+    case "maintain-table" :: MaintainTableCommand.AlignEpochs :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--password", "--reason"),
+          optional = Set("--user", "--key"),
+          flags = Set("--all")
+        )
+        password <- SecretRef.parse(found("--password")).left.map(reason => s"--password $reason")
+        user <- SqlIdentifier
+          .parse(found.getOrElse("--user", Maintainer))
+          .left
+          .map(reason => s"--user $reason")
+        only <- (found.get("--key"), found.contains("--all")) match {
+          case (Some(key), false) =>
+            LeaseKey.parse(key).map(Some(_)).left.map { reason =>
+              s"--key '${shown(key)}' is not the key of a lease, as the error of a run names " +
+                s"it: $reason"
+            }
+          case (None, true) => Right(None)
+          case (Some(_), true) => Left("--key and --all are not given together")
+          case (None, false) => Left("--key or --all must be given")
+        }
+        request <- OperatorRequest.of(operator, found("--reason"))
+      } yield (found("--profile"), only, user, password, request)
+      asked match {
+        case Right((profile, only, user, password, request)) =>
+          MaintainTableCommand.alignEpochs(
+            Paths.get(profile),
+            only,
+            user,
+            password,
+            request,
+            SecretResolver(environment),
+            environment,
+            out,
+            err
+          )
+        case Left(problem) => usage(problem, err)
+      }
     case "maintain-table" :: named :: options if !named.startsWith("--") =>
       val asked = for {
         operation <- MaintainTableCommand.Operation
           .of(named)
           .toRight(
-            s"'${shown(named)}' is not an operation on a table: " +
-              MaintainTableCommand.Operation.All.map(_.name).mkString(", ")
+            s"'${shown(named)}' is not an operation of maintain-table: " +
+              MaintainTableCommand.Names.mkString(", ")
           )
         found <- parse(
           options,
@@ -994,8 +1048,7 @@ object Main {
       }
     case "maintain-table" :: _ =>
       usage(
-        "maintain-table needs its operation first: " +
-          MaintainTableCommand.Operation.All.map(_.name).mkString(", "),
+        "maintain-table needs its operation first: " + MaintainTableCommand.Names.mkString(", "),
         err
       )
     case ("--help" | "-h" | "help") :: Nil =>

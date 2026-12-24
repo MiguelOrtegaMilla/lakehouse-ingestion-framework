@@ -8,13 +8,15 @@ import scala.util.Using
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.engine.Failures
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, CoordinationSchema, CoordinationStores}
-import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable}
+import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable, Writer}
 import lakehouse.ingestion.logstore.coordination.{
   CoordinationStore,
+  EpochInForce,
   MaintenanceRequest,
   PostgresCoordinationStore,
   PostgresRegistryMaintenance,
   Readoption,
+  Registration,
   RegistryChange,
   TableUri,
   TakeResult,
@@ -117,8 +119,8 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
     CoordinationSchema.migrate(pg, upTo = "2").migrationsExecuted shouldBe 2
     val (one, other) = asCommitPath(c => (tableOfVersion2(c), tableOfVersion2(c)))
 
-    // V3, and V4 to V6 on top of it: the store works with the schema that it was built for.
-    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 4
+    // V3, and V4 to V7 on top of it: the store works with the schema that it was built for.
+    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 5
 
     val commitPath = CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)
     val operator = CoordinationStores.settings(
@@ -169,7 +171,7 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
       val turn = WriterEpoch("upgraded.orders/bronze", 1L)
       store.take(claim(store, other, 5L).copy(epoch = Some(turn))) shouldBe
         TakeResult.EpochNotInForce(None)
-      store.announce(turn) shouldBe 1L
+      store.announce(turn, Writer).epoch shouldBe 1L
       store.take(claim(store, other, 5L).copy(epoch = Some(turn))) shouldBe TakeResult.Taken
       store.take(claim(store, other, 6L)) shouldBe TakeResult.Taken
     }
@@ -182,7 +184,8 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
     CoordinationSchema.migrate(pg, upTo = "5").migrationsExecuted shouldBe 5
     val (table, takenAtVersion5) = asCommitPath(tableOfVersion5)
 
-    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 1
+    // V6, and V7 on top of it.
+    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 2
 
     val commitPath = CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)
     Using.resource(new PostgresCoordinationStore(commitPath)) { store =>
@@ -227,6 +230,94 @@ final class CoordinationSchemaUpgradeSpec extends AnyFunSuite with Matchers with
         "row for relation \"commit_entry\" violates check constraint \"changes_metadata_said\""
     )
     classified.getMessage should endWith("(SQLState 23514)")
+  }
+
+  test(
+    "V7: the rows of the log of before stay as they were, an epoch of then is in force and " +
+      "read, of no writer that asks from now on, and maintenance forgets none"
+  ) {
+    CoordinationSchema.drop(pg)
+    CoordinationSchema.migrate(pg, upTo = "6").migrationsExecuted shouldBe 6
+    val forget = "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+    val announce = "INSERT INTO delta_coordination.writer_epoch (epoch_key, epoch) VALUES (?, ?)"
+    asCommitPath { c =>
+      update(c, announce, "sales.forgotten/bronze", Long.box(3)) shouldBe 1
+      update(c, announce, "sales.orders/bronze", Long.box(12)) shouldBe 1
+    }
+    Using.resource(pg.connect(CoordinationSchema.MaintenanceRole, CoordinationSchema.Database)) {
+      c =>
+        // As V4 let it, and as an operator was told to until V7.
+        update(c, forget, "sales.forgotten/bronze") shouldBe 1
+        update(
+          c,
+          "INSERT INTO delta_coordination.maintenance_log " +
+            "(table_uri, operation, requested_by, reason, detail) " +
+            "VALUES ('file:/lake/of-before', 'collect_temps', 'ops.oncall', 'the weekly clean', '{}')"
+        ) shouldBe 1
+    }
+
+    CoordinationSchema.migrate(pg).migrationsExecuted shouldBe 1
+
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      Using.resource(c.createStatement()) { statement =>
+        Using.resource(
+          statement.executeQuery(
+            "SELECT table_uri, operation, epoch_key IS NULL FROM delta_coordination.maintenance_log"
+          )
+        ) { rows =>
+          rows.next() shouldBe true
+          (rows.getString(1), rows.getString(2), rows.getBoolean(3)) shouldBe
+            (("file:/lake/of-before", "collect_temps", true))
+          rows.next() shouldBe false
+        }
+      }
+    }
+    Using.resource(pg.connect(CoordinationSchema.MaintenanceRole, CoordinationSchema.Database)) {
+      c =>
+        intercept[SQLException](update(c, forget, "sales.orders/bronze")).getSQLState shouldBe
+          "42501"
+    }
+    val operator = CoordinationStores.settings(
+      pg.jdbcUrl(CoordinationSchema.Database),
+      pg,
+      role = CoordinationSchema.MaintenanceRole
+    )
+    Using.resource(new PostgresRegistryMaintenance(operator)) { maintenance =>
+      val inForce = WriterEpoch("sales.orders/bronze", 12)
+      maintenance.epochs() shouldBe Seq(inForce)
+      maintenance.takenUp(inForce, numberedFrom = 2, asked)
+      // Of the epoch that is in force, and of no other: a row says what the store has.
+      intercept[IOException](maintenance.takenUp(inForce.copy(epoch = 11), 2, asked))
+    }
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      Using.resource(c.createStatement()) { statement =>
+        Using.resource(
+          statement.executeQuery(
+            "SELECT count(*), min(detail::text) FROM delta_coordination.maintenance_log " +
+              "WHERE epoch_key = 'sales.orders/bronze' AND operation = 'align_epochs'"
+          )
+        ) { rows =>
+          rows.next() shouldBe true
+          (rows.getLong(1), rows.getString(2)) shouldBe
+            ((1L, """{"epoch": 12, "numbered_from": 2}"""))
+        }
+      }
+    }
+    // The epoch of then says no writer, and is of none: not of a run that names its number,
+    // at an announcement or at a claim, whether it is the writer of then or another that was
+    // numbered like it. The next epoch is of the run that announces it, as any is from here.
+    val commitPath = CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)
+    Using.resource(new PostgresCoordinationStore(commitPath)) { store =>
+      val table = newTable()
+      store.register(table, Registration.NotYetCreated, None): Unit
+      val ofThen = WriterEpoch("sales.orders/bronze", 12)
+      store.announce(ofThen, Writer) shouldBe EpochInForce(12, None)
+      store.take(claim(store, table, 0L).copy(epoch = Some(ofThen))) shouldBe
+        TakeResult.EpochOfAnotherWriter(ofThen, None)
+      val next = ofThen.copy(epoch = 13)
+      store.announce(next, Writer) shouldBe EpochInForce(13, Some(Writer))
+      store.take(claim(store, table, 0L).copy(epoch = Some(next))) shouldBe TakeResult.Taken
+    }
   }
 
   /** A claim of a writer that read the registration just now, and whose commit is an append. */

@@ -64,8 +64,8 @@ final class PostgresLogStoreVacuumSpec
     val conf = spark.sessionState.newHadoopConf()
     val key = s"staging.${UUID.randomUUID()}/silver"
     val epoch = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, epoch) shouldBe 1L
     val run = CommitContext.forRun(UUID.randomUUID(), epoch)
+    WriterEpochs.announce(conf, epoch, run.runId).epoch shouldBe 1L
 
     run.attribute(whole(path, rows(100L, 150L)))
     val temps = tempsOf(path)
@@ -94,10 +94,10 @@ final class PostgresLogStoreVacuumSpec
     val path = staged("fenced")
     val conf = spark.sessionState.newHadoopConf()
     val key = s"fenced.${UUID.randomUUID()}/silver"
-    WriterEpochs.announce(conf, WriterEpoch(key, 1L)) shouldBe 1L
     val zombie = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 1L))
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, WriterEpoch(key, 1L), zombie.runId).epoch shouldBe 1L
     val holder = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L))
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), holder.runId).epoch shouldBe 2L
 
     def refused(write: => Unit): Unit = {
       val failure = intercept[Exception](zombie.attribute(write))

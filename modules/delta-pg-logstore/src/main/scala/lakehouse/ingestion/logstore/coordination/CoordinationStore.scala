@@ -1,6 +1,7 @@
 package lakehouse.ingestion.logstore.coordination
 
 import java.io.IOException
+import java.util.UUID
 
 /**
  * The shared state of the commit protocol (ADR-0004 §3): which tables are coordinated and which
@@ -50,8 +51,9 @@ trait CoordinationStore {
   /**
    * Gives the claimed version to the claim if nobody has it, if the table's registration is
    * still of the generation the claim names, for a claim that names an epoch, if that epoch is
-   * the one in force under its key, and so is each epoch of another key that it is held to as
-   * well (ADR-0033 §3), and, for a claim that names a base, if every entry after
+   * the one in force under its key and the run of the claim is the one that announced it, and
+   * so is each epoch of another key that it is held to as well (ADR-0033 §3), and, for a claim
+   * that names a base, if every entry after
    * the base and before the version says that its commit does not change the metadata or the
    * protocol of the table: the linearisation point of a commit. Every condition is decided in
    * the one step that takes the version, also against an operator's change of the registration
@@ -64,8 +66,14 @@ trait CoordinationStore {
   def take(claim: Claim): TakeResult
 
   /**
-   * Announces that `epoch` is in force under its key (ADR-0019), unless a later one is. An
-   * epoch only grows: announcing one that is not beyond the one in force changes nothing.
+   * Announces that `epoch` is in force under its key (ADR-0019), as the epoch of the writer
+   * `by`, unless a later one is. An epoch only grows: announcing one that is not beyond the one
+   * in force changes nothing.
+   *
+   * An epoch is of the writer that announced it (ADR-0036 §4). The one that announces again
+   * the epoch that it has in force, as after a reply that was lost, is answered that it is in
+   * force. Another writer that announces the same number is answered whose it is: it is not in
+   * turn, and no claim of it under that epoch takes a version.
    *
    * It and `take` exclude each other, for a claim that names an epoch of the same key, as its
    * own or as one that it is held to as well. Once
@@ -74,11 +82,14 @@ trait CoordinationStore {
    * for ever. A writer that announces its epoch before it asks a table anything is therefore
    * answered for good, as far as the writers before it go.
    *
-   * @return the epoch in force under the key once this took effect: that of `epoch`, or a later
-   *   one that was announced before. A writer that is answered a later one has lost its turn
+   * @param by the run that announces: the one that the claims under the epoch name
+   * @return the epoch in force under the key once this took effect, and whose it is: that of
+   *   `epoch` as `by` announced it (`EpochInForce.isOf`), a later one that was announced
+   *   before, or the same number as another writer announced it. A writer that is answered
+   *   either of the last two is not in turn
    */
   @throws[IOException]
-  def announce(epoch: WriterEpoch): Long
+  def announce(epoch: WriterEpoch, by: UUID): EpochInForce
 
   /**
    * Marks the entry of `version` complete, provided it is the one that points to `tempPath`.
@@ -147,6 +158,19 @@ object TakeResult {
    * @param inForce the epoch in force under its key; none, if none was announced
    */
   final case class OtherEpochNotInForce(epoch: WriterEpoch, inForce: Option[Long])
+      extends TakeResult
+
+  /**
+   * The claim names an epoch, its own or one of another key that it is held to as well, whose
+   * number is the one in force under its key, and it was another writer that announced it
+   * (ADR-0036 §4): the application numbered two writers alike, and the turn is of the one that
+   * announced. It gets no version, and will get none: the writer of an epoch does not change.
+   *
+   * @param epoch the epoch that the claim names, and is of another writer
+   * @param announcedBy the run that announced it; none, for one announced before the store
+   *   kept who did
+   */
+  final case class EpochOfAnotherWriter(epoch: WriterEpoch, announcedBy: Option[UUID])
       extends TakeResult
 
   /**

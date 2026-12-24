@@ -11,7 +11,7 @@ import scala.util.{Failure, Try, Using}
 
 import eu.rekawek.toxiproxy.model.ToxicDirection
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, ProxiedPostgres}
-import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable}
+import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newTable, Writer}
 import lakehouse.ingestion.logstore.coordination.{
   PostgresCoordinationStore,
   RegisterResult,
@@ -144,8 +144,8 @@ final class PostgresCoordinationFaultSpec extends AnyFunSuite with Matchers with
       val table = register(store)
       val own = WriterEpoch(s"fault.${java.util.UUID.randomUUID()}/compaction", 1L)
       val other = WriterEpoch(s"fault.${java.util.UUID.randomUUID()}/silver", 1L)
-      store.announce(own) shouldBe 1L
-      store.announce(other) shouldBe 1L
+      store.announce(own, Writer).epoch shouldBe 1L
+      store.announce(other, Writer).epoch shouldBe 1L
       val mine = claim(store, table, 0L).copy(epoch = Some(own), alsoHeldTo = Seq(other))
 
       // Every reply is held back: the entry is on the server only once the transaction of the
@@ -166,7 +166,7 @@ final class PostgresCoordinationFaultSpec extends AnyFunSuite with Matchers with
 
       // A run takes the other key over meanwhile, and announces it. Repeated, the claim is its
       // own all the same: the version was taken while every epoch was in force.
-      store.announce(other.copy(epoch = 2L)) shouldBe 2L
+      store.announce(other.copy(epoch = 2L), Writer).epoch shouldBe 2L
       store.take(mine) shouldBe TakeResult.Taken
       store.entry(table, 0L).map(_.tempPath) shouldBe Some(mine.tempPath)
       // And nothing more is taken under what is in force no longer.

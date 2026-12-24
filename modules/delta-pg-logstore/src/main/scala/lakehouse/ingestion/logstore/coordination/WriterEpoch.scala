@@ -1,5 +1,7 @@
 package lakehouse.ingestion.logstore.coordination
 
+import java.util.UUID
+
 /**
  * The turn of a writer at some work that one writer at a time does (ADR-0019).
  *
@@ -22,4 +24,17 @@ final case class WriterEpoch(key: String, epoch: Long) {
   require(epoch >= 1, s"an epoch is 1 or more, not $epoch")
 
   override def toString: String = s"epoch $epoch of $key"
+}
+
+/**
+ * The epoch that is in force under a key, and the writer that it is of: the run that announced
+ * it. An epoch is of one writer: no other is in turn under it, though it names the same number.
+ *
+ * @param announcedBy none, for an epoch that was announced before a store kept who announced
+ *   one (V7 of its schema): it is of no writer that asks from then on
+ */
+final case class EpochInForce(epoch: Long, announcedBy: Option[UUID]) {
+
+  /** Whether `turn` is this epoch, as `by` announced it. */
+  def isOf(turn: WriterEpoch, by: UUID): Boolean = epoch == turn.epoch && announcedBy.contains(by)
 }

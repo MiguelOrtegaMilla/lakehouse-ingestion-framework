@@ -200,6 +200,18 @@ final private[logstore] class CommitProtocol(
         discard(log, temp)
         throw new EpochNotInForceException(log.table, version, epoch, inForce, ofAnotherKey = true)
 
+      // As the two before: the number is in force, and it is of another writer.
+      case TakeResult.EpochOfAnotherWriter(epoch, announcedBy) =>
+        discard(log, temp)
+        throw new EpochNotInForceException(
+          log.table,
+          version,
+          epoch,
+          Some(epoch.epoch),
+          ofAnotherKey = !claim.epoch.contains(epoch),
+          ofAnotherWriter = Some(announcedBy)
+        )
+
       // An answer too. The next version would be refused for the same commit, so it is not
       // the exception that has Delta try it, and nothing is lost to another writer.
       case TakeResult.ChangedSinceBase(changedAt) =>

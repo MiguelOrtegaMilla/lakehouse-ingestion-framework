@@ -897,6 +897,31 @@ It runs as `ingest_maintenance`, whose password, as the migrator's, is in no pro
 | 64 | The command line is not one: the operation first, and `--table` and `--reason` are required |
 | 70 | A mistake of the application, which nothing classified: the log has it whole. Alert |
 
+**A control plane that was made anew: `maintain-table align-epochs`.** The coordination store keeps the epoch in force of each lease, and the control plane numbers them. A control plane that is made again while the lake and the coordination database are kept numbers from 1, and every run is refused (4) with the command that mends it:
+
+```text
+error: the coordination store has the epoch 7 in force for sales.orders/bronze, and this run holds its lease under 1, which no run of this control plane gave up to a later one: the store remembers the epochs of another control plane, as it does when this one was made anew over it. Every run of the source is refused until an operator raises the epoch of its lease to the one in force, with the maintenance role (ADR-0036): lakehouse-ingestion maintain-table align-epochs --key sales.orders/bronze --profile <file> --password <reference> --reason <text>, or with --all in place of --key for every key that the store has an epoch of. Nothing was read or written
+```
+
+```bash
+sbt "cli/run maintain-table align-epochs --profile conf/app/local.yaml --password env:INGEST_MAINTENANCE_PASSWORD --all --reason 'the control database was restored from nothing'"
+```
+
+It raises the epoch of each lease to the one that the store has in force, and never lowers one, so that the next run takes the epoch after every one that a writer of before may hold. Nothing is deleted from the store: **the `DELETE FROM delta_coordination.writer_epoch` that the error of a run gave until P12.6 is not to be run**, as it lets a writer of the control plane of before commit once the new epochs come to its own ([ADR-0036](../adr/0036-the-epochs-of-another-control-plane-are-taken-up.md)), and the role of maintenance may no longer run it.
+
+A control plane that nobody aligns does not write beside a writer of before either: each run that is refused took the epoch after the one before, and the one that comes to the number in force is refused as well, since an epoch is of the run that announced it. That run says so, and that nothing is left to raise:
+
+```text
+error: the coordination store has the epoch 7 in force for sales.orders/bronze, as the epoch of another writer (the run 01a2…, which announced it), and this run holds its lease under the same number: […] The lease is at the epoch in force by now, so nothing is left to raise: the next run of the source takes the epoch after it. Nothing was read or written
+```
+
+The next run goes on. Counting up run by run is safe, and it is slow and leaves no record: `align-epochs` is one command, and the maintenance log keeps who asked for it and why.
+
+- `--key` is one lease, as the error names it; `--all`, every key that the store has an epoch of, which is what a control plane that was made anew needs: the leases of the sources in each layer, of the backfills, and of the compaction of each table.
+- It connects to the coordination database as `ingest_maintenance`, and to the control plane as the profile says, as a run does. Each lease that is raised has its row in `delta_coordination.maintenance_log`, written before the lease is raised.
+- A lease that a run holds is left as it is, and the command ends in 3 once it has raised the others: run it again when that run has ended, or its lease has run out. A lease that is at the epoch in force is left as it is, so the command may be run as often as needed.
+- **Before it is run, the control plane of before is gone**, or nothing runs against it: two control planes that give leases over one coordination store are one writer to it. The steps are in the runbook, [`align-epochs`](../runbooks/align-epochs.md).
+
 ### A table of a database: `sales.orders`
 
 The example source [`sales.orders`](../../conf/sources/sales.orders.yaml) reads `public.orders` of the database `sales` by `updated_at`, four weeks of changes a batch. The table is the source system's, and the engine makes none: a demo makes it and changes it as the source's applications would, as `sales_owner`. It is test code (`it.demo.SalesOrders`, with the generator of the tests), and is in no artifact of the application.

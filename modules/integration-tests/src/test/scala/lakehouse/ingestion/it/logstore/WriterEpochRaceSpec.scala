@@ -9,7 +9,12 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Using
 
 import lakehouse.ingestion.it.support.{BootstrappedPostgres, CoordinationSchema, CoordinationStores}
-import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{claim, newKey, newTable}
+import lakehouse.ingestion.logstore.coordination.CoordinationStoreContract.{
+  claim,
+  newKey,
+  newTable,
+  Writer
+}
 import lakehouse.ingestion.logstore.coordination.{
   PostgresCoordinationStore,
   RegisterResult,
@@ -66,7 +71,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
   test("an announcement waits for a claim under the epoch before it, and then finds its commit") {
     val (table, key) = (registered(), newKey())
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
     val zombie = claim(store, table, 0L).copy(epoch = Some(WriterEpoch(key, 1L)))
 
     // The claim of the run that lost its lease is held in the middle: it has read its epoch,
@@ -78,7 +83,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
       // The run that took the lease over announces its epoch, and reads the registry the
       // moment it is answered, as it asks its table.
       val announcing = Future {
-        val inForce = store.announce(WriterEpoch(key, 2L))
+        val inForce = store.announce(WriterEpoch(key, 2L), Writer).epoch
         (inForce, store.latestEntry(table).map(_.tempPath))
       }
       eventually(waitingForLock() == 2)
@@ -101,7 +106,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
   test("a claim that meets the announcement of the next epoch in flight waits, and is refused") {
     val (table, key) = (registered(), newKey())
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
     val zombie = claim(store, table, 0L).copy(epoch = Some(WriterEpoch(key, 1L)))
 
     val taking = Using.resource(inFlightAnnouncement(WriterEpoch(key, 2L))) { next =>
@@ -137,8 +142,8 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
     // (P11.10 c): the claim has locked the row of its own, and waits at that of the source.
     val (own, source) = twoKeysInOrder()
     val table = registered()
-    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
-    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(own, 1L), Writer).epoch shouldBe 1L
+    store.announce(WriterEpoch(source, 1L), Writer).epoch shouldBe 1L
     // A compaction under the lease of its table, which holds the lease of a source for its
     // commit (ADR-0033 §3).
     val compaction = claim(store, table, 0L)
@@ -154,7 +159,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
       // An announcement of its own key waits for the claim, which waits for the other: a
       // chain, and no ring.
-      val ofItsOwn = Future(store.announce(WriterEpoch(own, 2L)))
+      val ofItsOwn = Future(store.announce(WriterEpoch(own, 2L), Writer).epoch)
       eventually(waitingForLock() == 2)
       ofItsOwn.isCompleted shouldBe false
 
@@ -172,8 +177,8 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
     // The key of the source first in the order: the claim waits at it with nothing locked.
     val (source, own) = twoKeysInOrder()
     val table = registered()
-    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
-    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(own, 1L), Writer).epoch shouldBe 1L
+    store.announce(WriterEpoch(source, 1L), Writer).epoch shouldBe 1L
     val compaction = claim(store, table, 0L)
       .copy(epoch = Some(WriterEpoch(own, 1L)), alsoHeldTo = Seq(WriterEpoch(source, 1L)))
 
@@ -196,8 +201,8 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
   test("an announcement of a key that a claim in flight is held to waits for it, and finds it") {
     val (table, own, source) = (registered(), newKey(), newKey())
-    store.announce(WriterEpoch(own, 1L)) shouldBe 1L
-    store.announce(WriterEpoch(source, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(own, 1L), Writer).epoch shouldBe 1L
+    store.announce(WriterEpoch(source, 1L), Writer).epoch shouldBe 1L
     val compaction = claim(store, table, 0L)
       .copy(epoch = Some(WriterEpoch(own, 1L)), alsoHeldTo = Seq(WriterEpoch(source, 1L)))
 
@@ -209,7 +214,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
       // The run of the source that took its lease announces, and reads the registry the moment
       // it is answered.
       val announcing = Future {
-        val inForce = store.announce(WriterEpoch(source, 2L))
+        val inForce = store.announce(WriterEpoch(source, 2L), Writer).epoch
         (inForce, store.latestEntry(table).map(_.tempPath))
       }
       eventually(waitingForLock() == 2)
@@ -228,7 +233,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
   test("a claim that waited for an announcement that is called off takes its version") {
     val (table, key) = (registered(), newKey())
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
     val mine = claim(store, table, 0L).copy(epoch = Some(WriterEpoch(key, 1L)))
 
     val taking = Using.resource(inFlightAnnouncement(WriterEpoch(key, 2L))) { next =>
@@ -240,12 +245,12 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
     }
 
     Await.result(taking, Patience) shouldBe TakeResult.Taken
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
   }
 
   test("claims under one epoch do not wait for each other, nor does a claim under none") {
     val (held, free, key) = (registered(), registered(), newKey())
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
     val turn = Some(WriterEpoch(key, 1L))
 
     // One claim of the key is in flight, with the row of its epoch locked.
@@ -265,7 +270,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
 
   test("an announcement that changes nothing has waited for the claims in flight all the same") {
     val (table, key) = (registered(), newKey())
-    store.announce(WriterEpoch(key, 3L)) shouldBe 3L
+    store.announce(WriterEpoch(key, 3L), Writer).epoch shouldBe 3L
     val mine = claim(store, table, 0L).copy(epoch = Some(WriterEpoch(key, 3L)))
 
     val (taking, announcing) = Using.resource(inFlightClaim(table, 0L, ".tmp/in-flight")) { other =>
@@ -273,7 +278,7 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
       eventually(waitingForLock() == 1)
       // A run that is told again what it announced, or an earlier epoch that comes late.
       val announcing = Future {
-        val inForce = store.announce(WriterEpoch(key, 2L))
+        val inForce = store.announce(WriterEpoch(key, 2L), Writer).epoch
         (inForce, store.entry(table, 0L).map(_.tempPath))
       }
       eventually(waitingForLock() == 2)
@@ -327,15 +332,16 @@ final class WriterEpochRaceSpec extends AnyFunSuite with Matchers with BeforeAnd
     announcer.setAutoCommit(false)
     Using.resource(
       announcer.prepareStatement(
-        """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch)
-          |VALUES (?, ?)
+        """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
+          |VALUES (?, ?, ?)
           |ON CONFLICT (epoch_key) DO UPDATE
-          |   SET epoch = EXCLUDED.epoch, announced_at = now()
+          |   SET epoch = EXCLUDED.epoch, announced_at = now(), announced_by = EXCLUDED.announced_by
           | WHERE held.epoch < EXCLUDED.epoch""".stripMargin
       )
     ) { statement =>
       statement.setString(1, epoch.key)
       statement.setLong(2, epoch.epoch)
+      statement.setObject(3, Writer)
       statement.executeUpdate() shouldBe 1
     }
     announcer

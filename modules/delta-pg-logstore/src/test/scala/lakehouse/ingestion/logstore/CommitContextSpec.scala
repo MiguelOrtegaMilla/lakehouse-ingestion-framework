@@ -311,7 +311,9 @@ final class CommitContextSpec extends AnyFunSuite with Matchers with LakeFixture
 
   test("a commit under an epoch is refused for its epoch alone: it is no contention") {
     val lake = new Lake().withCommits(last = 0)
-    lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L)) shouldBe 2L
+    lake.memory
+      .announce(WriterEpoch("sales.orders/bronze", 2L), UUID.randomUUID())
+      .epoch shouldBe 2L
     val late = CommitContext.forRun(UUID.randomUUID(), WriterEpoch("sales.orders/bronze", 1L))
 
     an[EpochNotInForceException] should be thrownBy late.attribute(lake.commit(1)(append(1)))
