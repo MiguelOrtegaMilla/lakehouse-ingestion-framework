@@ -185,6 +185,8 @@ Nothing is shown by a mock: the tests run against a real PostgreSQL, real Delta 
 | Concurrency between instances | [ADR-0004](../adr/0004-postgresql-coordinated-delta-logstore.md), [0006](../adr/0006-source-leases-with-epoch-fencing.md), [0010](../adr/0010-concurrent-write-conflict-handling.md), [0019](../adr/0019-a-commit-names-the-epoch-of-its-lease.md), [0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md) |
 | Audit, lineage and observability | [Running it](../operations/running-a-source.md); [ADR-0032](../adr/0032-a-commit-is-held-to-the-rows-that-its-run-counted.md) |
 | Security and governance | [The threat model](../security/threat-model.md), [ADR-0013](../adr/0013-application-security-baseline.md), [ADR-0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) |
+| Everything that it guarantees, and the test of each | [The guarantees](guarantees.md) |
+| How it is run, from an empty lake to an erasure | [The demo](../demo.md), with the report of a run |
 | Testing | [Tests and CI](../testing/tests-and-ci.md) |
 | Performance | Measured where a decision needed a number, and not tuned: the plan leaves it to a phase of its own (E3) |
 | Trade-offs | The alternatives of each [decision record](../adr/README.md) |

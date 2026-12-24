@@ -18,8 +18,8 @@ import org.apache.spark.sql.SparkSession
 /**
  * The table of the example source `sales.orders` (`conf/sources/sales.orders.yaml`), in the
  * database `sales` of the local PostgreSQL (`docker/docker-compose.yml`): made, filled and
- * changed by `TableGenerator`, as the applications of the source would (README, "Running a
- * source").
+ * changed by `TableGenerator`, as the applications of the source would (`docs/demo.md`,
+ * `scripts/demo.sh`).
  *
  * It is test code, run with `integration-tests/Test/runMain`, and is in no artifact of the
  * application: the engine never writes to a source. It connects as `sales_owner`, the role of

@@ -1,6 +1,6 @@
 # Running it: the services, a source, and what an operator does
 
-How the framework is run on one machine: the PostgreSQL that it needs, the command that an orchestrator starts for each source, its exit codes, and the commands of an operator for a source that is stuck, whose configuration changed, whose files are to be read again, or whose history is to be loaded. The [README](../../README.md) has the short way through all of it.
+How the framework is run on one machine: the PostgreSQL that it needs, the command that an orchestrator starts for each source, its exit codes, and the commands of an operator for a source that is stuck, whose configuration changed, whose files are to be read again, or whose history is to be loaded. [The demo](../demo.md) goes through most of it once, with a script that checks itself.
 
 This guide goes command by command. For a command that failed, [the runbooks](../runbooks/README.md) go the other way: from the exit code and the message to what to do, in order.
 
