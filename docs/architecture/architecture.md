@@ -175,7 +175,7 @@ Nothing is shown by a mock: the tests run against a real PostgreSQL, real Delta 
 
 | Question | Read |
 |---|---|
-| What problem it solves, and why not an existing tool | The [README](../../README.md) |
+| What problem it solves, and why not an existing tool | The [README](../../README.md); [the comparison](comparison.md) |
 | The flow of data, and the layers | This document; [ADR-0008](../adr/0008-layer-responsibilities.md) |
 | The engine and the contract of a connector | This document; [discovery §12](00-architecture-discovery.md#12-engine-and-connector-contract) |
 | The metadata of a source | [Adding a source](../configuration/adding-a-source.md), [the reference](../configuration/reference.md), [ADR-0007](../adr/0007-metadata-format.md) |
