@@ -188,5 +188,5 @@ Nothing is shown by a mock: the tests run against a real PostgreSQL, real Delta 
 | Testing | [Tests and CI](../testing/tests-and-ci.md) |
 | Performance | Measured where a decision needed a number, and not tuned: the plan leaves it to a phase of its own (E3) |
 | Trade-offs | The alternatives of each [decision record](../adr/README.md) |
-| What it does not do, and what is known to be limited | [The open items](00-architecture-discovery.md#open-items-and-accepted-exceptions) |
+| What it does not do, and what is known to be limited | [Known limitations](known-limitations.md) |
 | What comes next | [The plan of phases](00-architecture-discovery.md#17-revised-phase-plan) |
