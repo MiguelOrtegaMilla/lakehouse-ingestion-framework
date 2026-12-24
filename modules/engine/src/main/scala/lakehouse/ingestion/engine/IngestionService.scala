@@ -34,6 +34,7 @@ import lakehouse.ingestion.engine.control.{
   Application,
   Backfills,
   Batches,
+  BatchesNotRememberedException,
   ConfigSnapshots,
   ControlDatabase,
   LeasedRun,
@@ -1145,7 +1146,36 @@ final class IngestionService(
      * so after that version (`PlannedBatch.plannedAtVersion`). None, where there is no table yet.
      */
     private def planned(plan: Json, reprocessOf: Option[BatchSeq] = None): PlannedBatch = {
-      val batch = leased.plan(plan, table, reprocessOf, tables.shapeOf(table).map(_.version))
+      val batch =
+        try
+          leased.plan(
+            plan,
+            table,
+            reprocessOf,
+            tables.shapeOf(table).map(_.version),
+            // Asked before the plan is written: a batch that is planned under a number that
+            // the table has is finished by this run, or by the next, as one that was written.
+            tables.lastVersion(table, start.txnAppId)
+          )
+        catch {
+          case unknown: BatchesNotRememberedException =>
+            throw RunFailedException.permanent(
+              s"the table at ${table.uri} has the batches of ${start.txnAppId} up to " +
+                s"#${unknown.tableHas}, and the control plane of this run " +
+                unknown.known.fold("has none of them")(last => s"knows them up to #$last") +
+                ": they were written under another control plane, or under this one before " +
+                "it was restored from a copy that is earlier than the table. The batch that " +
+                "this run was to plan would take a number that the table has: Delta writes " +
+                "no batch under such a number, and its rows would be taken for written, so " +
+                "that what the source has that the table does not would be read by no run. " +
+                "Nothing was planned, read or written. Run the source with the control " +
+                "plane that wrote the table, restored from a copy that is later than the " +
+                s"last batch of the table; or give the source a table of its own " +
+                s"(${sequence.tableField}), which it is read into from its start. No command " +
+                "makes the state of a sequence again from its table",
+              unknown
+            )
+        }
       LogContext.batch(Some(batch.id.seq), spark.sparkContext)
       batch
     }

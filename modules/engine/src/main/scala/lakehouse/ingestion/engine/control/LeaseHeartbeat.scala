@@ -3,12 +3,29 @@ package lakehouse.ingestion.engine.control
 import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
-import lakehouse.ingestion.core.control.{LeaseLoss, LeaseTiming}
+import lakehouse.ingestion.core.control.{BatchSeq, LeaseLoss, LeaseTiming, TxnAppId}
 import org.slf4j.{LoggerFactory, MDC}
 
 /** A run went on after its lease was lost, and was stopped where it asked. */
 final class LeaseLostException(val lease: String, val loss: LeaseLoss)
     extends RuntimeException(s"the lease of $lease is lost: ${loss.reason}")
+
+/**
+ * The table of a sequence has a batch after the last that the control plane knows of it, and no
+ * batch was planned (`LeasedRun.plan`).
+ *
+ * @param known the last batch of the sequence that the control plane has, whatever became of
+ *   it; none, if it has none
+ * @param tableHas the number of the last batch of the sequence in its table
+ */
+final class BatchesNotRememberedException(
+    val sequence: TxnAppId,
+    val known: Option[BatchSeq],
+    val tableHas: Long
+) extends RuntimeException(
+      s"the table of $sequence has its batches up to #$tableHas, and the control plane " +
+        known.fold("has none of them")(last => s"knows them up to #$last")
+    )
 
 /**
  * Keeps a lease alive while its run works, and says when the run must stop (ADR-0006).
