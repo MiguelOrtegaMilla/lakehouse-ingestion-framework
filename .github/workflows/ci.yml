@@ -51,6 +51,12 @@ jobs:
       - name: Migrations of the base
         if: github.event_name == 'pull_request'
         run: python3 -I scripts/check_migrations.py HEAD^1 HEAD
+      # Every link between the documents names a file that git tracks, and a heading that the
+      # file has (scripts/check_links.py): no test reads a document, and a file that is moved or
+      # a heading that is written again leaves them pointing at nothing. No link is followed
+      # over the network.
+      - name: Links of the documents
+        run: python3 -I scripts/check_links.py
       # In this job, which the gate requires: a script of CI that is broken fails the pull request.
       - name: Test the scripts
         run: python3 -I -B -m unittest discover -s scripts

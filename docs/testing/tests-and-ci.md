@@ -82,7 +82,7 @@ GitHub Actions ([`ci.yml`](../../.github/workflows/ci.yml)) runs on every push t
 | Job | What it checks |
 |---|---|
 | Pinned images and actions | `scripts/check-pins.sh`: compose and Testcontainers images pinned by tag and digest, actions by commit SHA |
-| Format, boundaries and what production reaches | `scripts/check_decisions.py`; on a pull request, `scripts/check_migrations.py`, which fails where a migration of the base was changed, even in a comment, renamed or deleted, or where a new one has a version that is not above the last of its directory in the base, since a database that has the base applied would refuse either (the guide says what it does not see); the tests of the scripts; the formatting, the dependency rules between modules, and `checkUnconnected`, which compiles every module with its tests |
+| Format, boundaries and what production reaches | `scripts/check_decisions.py`; `scripts/check_links.py`, which fails where a link of a document names a file that git does not track, or a heading that its document does not have, and follows no link over the network; on a pull request, `scripts/check_migrations.py`, which fails where a migration of the base was changed, even in a comment, renamed or deleted, or where a new one has a version that is not above the last of its directory in the base, since a database that has the base applied would refuse either (the guide says what it does not see); the tests of the scripts; the formatting, the dependency rules between modules, and `checkUnconnected`, which compiles every module with its tests |
 | Unit tests | The tests of `core`, `delta-pg-logstore`, `engine` and `cli`, which need no service |
 | Integration tests (1 of 13 to 13 of 13) | The tests of `integration-tests`, PostgreSQL through Testcontainers, in thirteen parts side by side: twelve of them each a list of suites by their whole names, the heaviest shared between them so that no part comes near the time that a job has, the staging of Silver and its matrix of faults in one of its own, a table of a database taken to Silver by command in another, and the demo of several processes at its least in the ninth; and the eighth every other suite, so that a suite added to the module runs without being listed, and is then to be listed in a part with room for it. A part is shared by the longest time that each of its suites has taken on a runner: the same suites take from a quarter to two fifths longer on some runners than on others, and by those times no part takes more than 19 of the 30 minutes of its job, nor its step past the budget of 20 minutes that the job warns of. Stress runs are not part of it |
 | Format, boundaries, compile and test | The check that `main` requires: it runs whatever the jobs above ended in, and fails unless each of them succeeded. A required check that is skipped counts as passed, so a gate that ran only when they succeeded would let a pull request with a test in red through |
@@ -105,6 +105,7 @@ The workflow token is read-only; only the submission job may write, to the depen
 
 ```bash
 scripts/check-pins.sh
+python3 -I scripts/check_decisions.py && python3 -I scripts/check_links.py
 sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # needs Docker
 ```
 
