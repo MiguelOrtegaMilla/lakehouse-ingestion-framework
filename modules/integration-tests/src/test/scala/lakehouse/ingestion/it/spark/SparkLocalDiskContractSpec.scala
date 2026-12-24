@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.spark
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.lang.ref.Reference
 import java.nio.file.{Files, Path}
 
 import scala.concurrent.duration._
@@ -8,7 +9,9 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import lakehouse.ingestion.it.support.{CommandProcess, LocalSparkSuite}
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, concat, lit}
 import org.apache.spark.storage.StorageLevel
@@ -34,6 +37,11 @@ import org.scalatest.matchers.should.Matchers
  * session says is not looked at. A session that stops leaves no file under its directory, and
  * the session after it in the same JVM writes nothing there: a run may make a directory for
  * its session and delete it when the session has stopped (P12.5).
+ *
+ * The files of a shuffle are there for as long as something refers to the shuffle, and Spark
+ * deletes them when the JVM collects it: those of a query that has ended go at any moment. So
+ * each case holds the shuffle that it looks at, through the RDD that ran it, until it has
+ * looked, and takes a file that went after it was listed for one that is not there.
  *
  * Each case is a session of its own, as the two settings are of a context and not of a
  * session: no code of the engine is in them. Characterisation tests, for an upgrade of Spark
@@ -73,20 +81,24 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
     }
 
   /** What a run does with the rows of a read, and a pass that shuffles them: the two held. */
-  private def keptAndShuffled(spark: SparkSession): (DataFrame, DataFrame) = {
+  private def keptAndShuffled(spark: SparkSession): Held = {
     val held = SparkLocalDiskContractSpec.keptAndShuffled(spark)
-    held._2.count() shouldBe Rows
+    held.shuffledRows shouldBe Rows
     held
   }
 
-  /** The files under a directory, each with whether the value is in its bytes. */
+  /**
+   * The files under a directory that have something in them, each with whether the value is in
+   * its bytes. A file that went after it was listed is not among them: it is of a shuffle that
+   * nothing holds, and no case looks for one.
+   */
   private def files(local: Path): Seq[(Path, Boolean)] =
-    Using
-      .resource(Files.walk(local)) { all =>
-        all.iterator().asScala.filter(Files.isRegularFile(_)).toVector
-      }
-      .filter(Files.size(_) > 0)
-      .map(file => file -> has(Files.readAllBytes(file), CanaryBytes))
+    everyFile(local).flatMap { file =>
+      LocalSparkSuite
+        .bytesIfThere(file)
+        .filter(_.nonEmpty)
+        .map(bytes => file -> has(bytes, CanaryBytes))
+    }
 
   private def named(found: Seq[(Path, Boolean)], prefix: String): Seq[(Path, Boolean)] =
     found.filter(_._1.getFileName.toString.startsWith(prefix))
@@ -100,7 +112,8 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
       named(found, "shuffle_").filter(_._1.toString.endsWith(".data")).map(_._2) should contain(
         true
       )
-      held._2.count() shouldBe Rows
+      // And the rows are read again of the shuffle that was held while they were looked at.
+      held.shuffle.count() shouldBe Rows
     }
   }
 
@@ -112,15 +125,15 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
       named(found, "shuffle_").filter(_._1.toString.endsWith(".data")) should not be empty
       found.filter(_._2).map(_._1.getFileName.toString) shouldBe empty
       // And the rows are read again of them, whole.
-      held._1.select("v").collect().map(_.getString(0)).toSet shouldBe
+      held.kept.select("v").collect().map(_.getString(0)).toSet shouldBe
         (0 until Rows).map(i => s"$Canary$i").toSet
-      held._2.count() shouldBe Rows
+      held.shuffle.count() shouldBe Rows
     }
   }
 
   test("the files of the blocks are as open as the process leaves any file: Spark narrows none") {
     inSession(Map.empty) { (spark, local) =>
-      keptAndShuffled(spark)
+      val held = keptAndShuffled(spark)
       val blocks = Using.resource(Files.list(local)) { all =>
         all.iterator().asScala.filter(_.getFileName.toString.startsWith("blockmgr-")).toVector
       }
@@ -133,6 +146,7 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
       Files.getPosixFilePermissions(block.getParent) shouldBe
         Files.getPosixFilePermissions(directory)
       Files.getPosixFilePermissions(block) shouldBe Files.getPosixFilePermissions(file)
+      Reference.reachabilityFence(held)
     }
   }
 
@@ -147,8 +161,9 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
 
       val one = open(dir, first, Map.empty)
       try {
-        keptAndShuffled(one)
+        val held = keptAndShuffled(one)
         named(files(first), "rdd_") should not be empty
+        Reference.reachabilityFence(held)
       } finally close(one)
       everyFile(first) shouldBe empty
       names(first).filter(_.startsWith("blockmgr-")) shouldBe empty
@@ -157,9 +172,10 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
 
       val two = open(dir, second, Map.empty)
       try {
-        keptAndShuffled(two)
+        val held = keptAndShuffled(two)
         named(files(second), "rdd_") should not be empty
         Files.exists(first) shouldBe false
+        Reference.reachabilityFence(held)
       } finally close(two)
       Files.exists(first) shouldBe false
     } finally LocalSparkSuite.deleteRecursively(dir)
@@ -216,12 +232,23 @@ object SparkLocalDiskContractSpec {
       .range(0L, Rows.toLong)
       .select(col("id"), concat(lit(Canary), col("id").cast("string")).as("v"))
 
-  /** The rows kept as a run keeps those of a read, and a pass that shuffles them. */
-  def keptAndShuffled(spark: SparkSession): (DataFrame, DataFrame) = {
+  /**
+   * The rows kept as a run keeps those of a read, and a pass that shuffled them.
+   *
+   * @param kept the rows kept: their blocks are on the disk for as long as this is referred to
+   * @param shuffle the RDD that ran the shuffle: the files of the shuffle are on the disk for as
+   *   long as this is referred to, and a count of it reads them again
+   * @param shuffledRows the rows that the pass gave
+   */
+  final case class Held(kept: DataFrame, shuffle: RDD[InternalRow], shuffledRows: Long)
+
+  /** The rows kept as a run keeps those of a read, and a pass that shuffles them, both held. */
+  def keptAndShuffled(spark: SparkSession): Held = {
     val kept = rows(spark).localCheckpoint(eager = true, StorageLevel.DISK_ONLY)
-    val shuffled = kept.repartition(4, col("v"))
-    shuffled.count(): Unit
-    (kept, shuffled)
+    // The RDD of the query, and not an action of the DataFrame: each action plans a shuffle of
+    // its own, which nothing refers to once it has ended.
+    val shuffle = kept.repartition(4, col("v")).queryExecution.toRdd
+    Held(kept, shuffle, shuffle.count())
   }
 }
 
@@ -239,13 +266,14 @@ object SparkLocalDirsProbe {
     val directories = arguments.toSeq.map(java.nio.file.Paths.get(_))
     val spark = SparkLocalDiskContractSpec.open(directories.head, directories(1), Map.empty)
     try {
-      SparkLocalDiskContractSpec.keptAndShuffled(spark)
+      val held = SparkLocalDiskContractSpec.keptAndShuffled(spark)
       directories.tail.foreach { directory =>
         val names = Using.resource(Files.list(directory)) {
           _.iterator().asScala.map(_.getFileName.toString).toVector
         }
         println(s"$Mark$directory ${names.mkString(",")}")
       }
+      Reference.reachabilityFence(held)
     } finally spark.stop()
   }
 
