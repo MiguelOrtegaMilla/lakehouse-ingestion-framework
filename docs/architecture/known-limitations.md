@@ -1,0 +1,77 @@
+# Known limitations
+
+What the framework does not do, what it is shown to do on one machine alone, and where what it does has a limit that is known. Each line says what the limit costs and what would close it.
+
+This is a selection, the limits that change what somebody can rely on. The whole register, with every item that a phase found, decided or left open and the phase that closes it, is [§20 of the discovery](00-architecture-discovery.md#20-verification-items-facts-to-confirm-in-code-with-the-phase-that-closes-them); what the security of a deployment accepts is in [the threat model](../security/threat-model.md#what-is-accepted-in-one-place).
+
+## Out of scope
+
+| Not done | Why, and what there is in its place |
+|---|---|
+| **Gold**: joins between sources, aggregates, rules of a business | It is the logic of each use, and an ingestion framework that has it is no longer generic ([ADR-0008](../adr/0008-layer-responsibilities.md)). Silver ends at one row for each key of a source |
+| **Streaming**, and change data capture | Batch alone. An incremental load reads by a column of the source, and does not see a delete: a full load marks the keys that its last snapshot lacks, and `reconcile-deletes` compares the keys as often as it is run ([ADR-0009](../adr/0009-delete-detection.md)). CDC from a replication slot is an extension (E8) |
+| **The history of a key** | Silver has the state of each key now. Its versions over time (SCD2), and exact versions of a table for reproducible snapshots, are an extension (E7) |
+| **A REST connector** | Files and JDBC are built. A new kind of source is a connector and no change to the engine, and this one is an extension (E6) |
+| **A scheduler, a server, a UI** | A run is a process with an exit code, for whatever schedules it. What happened is read by SQL, from views |
+| **A catalog** | Tables are addressed by path under the lake of the profile ([ADR-0011](../adr/0011-storage-profiles.md)) |
+| **Lineage of a column, and metrics outside the control plane** | Lineage is of a row, a batch and a version of a table. The numbers of a run are rows and views of PostgreSQL: OpenLineage, Prometheus and OpenTelemetry are extensions |
+| **Rules of data quality** | A batch checks that it can be read, that its schema is what its policy allows and how much of it was set apart, and nothing of what its values mean. Declarative rules in Silver are an extension (E9) |
+
+## Shown on one machine alone
+
+Everything is built and tested with several processes on one machine, Spark in local mode and a lake on a local disk. The design keeps nothing that correctness needs in one JVM, on one machine or by one clock of a client ([ADR-0011](../adr/0011-storage-profiles.md)), but these are not built, and nothing here claims them:
+
+| Not built | What it needs | Phase |
+|---|---|---|
+| **Object storage** (`s3a://`) | The step of the LogStore that publishes a commit is written for a local file system, by a hard link ([ADR-0015](../adr/0015-hard-link-publish-on-local-file-systems.md)); the one for `s3a://` is to be written and held to the same stress runs. `file://` is a lake for one machine only | E1 |
+| **A Spark cluster** | Each executor needs the secret of a source and a route to the coordination database, and its JVM set to UTC, which `run` does for its own process alone | E1 |
+| **Two clusters, or a cloud** | The PostgreSQL of the coordination is what says which writer has a version of a table: it needs high availability with synchronous replication. A replica that is promoted without the last entries would let two writers take one version | E2 |
+| **Performance at a size** | The volumes are of gigabytes. A cost was measured where a decision needed a number (the encryption of the local disk, the staging of Silver, a bounded read), and nothing is tuned: partitioned JDBC reads, the files that a `MERGE` writes again, Z-order | E3 |
+| **A release** | The commands are run through `sbt`. There is no jar of the application nor an image | E4 |
+
+## Limits of what is built
+
+### Coordination and recovery
+
+| Limit | What it costs | What would close it |
+|---|---|---|
+| **A control plane that is lost, with no copy later than its tables**, cannot go on in those tables | The run is refused before it plans, and says so: the source is given tables of its own, read from its start, and the old ones are left without maintenance ([the runbook](../runbooks/align-epochs.md)) | A command that makes the state of a sequence again from its table: designed, a phase of its own (E12) |
+| **The schemas are migrated with every run stopped**, and `migrate` sees only the runs that hold a lease | An operator stops every process before `migrate`. A process that holds no lease at that moment and goes on after it is refused by the version of `control`, and not by that of the coordination, which it reads once ([ADR-0036](../adr/0036-the-epochs-of-another-control-plane-are-taken-up.md), Consequences) | For later migrations, the version read with each announcement of an epoch (the close of P12) |
+| **A lease runs out by the clock of PostgreSQL**, and a run counts its own by a clock that stops while its machine sleeps | A run may work for a while with a lease that it has lost. It commits nothing: every commit names its epoch, and one of a lease that was taken over is refused ([ADR-0006](../adr/0006-source-leases-with-epoch-fencing.md), [ADR-0019](../adr/0019-a-commit-names-the-epoch-of-its-lease.md)) | Nothing: the epoch, and not the time, is what makes it safe |
+| **A run that died and that nothing takes over holds back the vacuums of its table** | `vacuum` ends in 3 and says how that run is ended: by a run of its source, or by giving its batch up ([ADR-0034](../adr/0034-the-vacuum-of-the-tables-of-the-engine.md)) | An operator does what the message says |
+| **PostgreSQL is killed as a process in the tests, and never by a loss of power** | What PostgreSQL acknowledged and had not synced is not tried | A test on machines that can be cut off (E1 at the earliest) |
+
+### Loading
+
+| Limit | What it costs | What would close it |
+|---|---|---|
+| **A watermark that is a `timestamp` without a zone, written in another zone than UTC**, loses rows without a word | The column is taken as UTC. The connector warns of such a column at every plan, and [the reference](../configuration/reference.md) says what to look at ([ADR-0020](../adr/0020-the-watermark-of-an-incremental-load.md)) | A column with a zone in the source |
+| **A row whose watermark is `infinity`, or null, is in no window** | It is never ingested. A column that may be null is warned of at every plan | A value that a column of the time of a change has no reason to hold |
+| **A change committed later than the margin of its source, with a moment before it**, is read only if the source has a `lookback` | The margin and the lookback are each source's to set, against how long its transactions stay open ([ADR-0020](../adr/0020-the-watermark-of-an-incremental-load.md)) | CDC (E8) |
+| **Fields of an object of JSON that differ only in their case** lose a value when the object is read as a struct | One of the two values, without a word | The typing of an object of JSON, a candidate for later |
+| **Parquet compressed with `LZ4`, and files ending in `.lz4`, `.snappy` and `.zst`**, are refused as files that cannot be read | The source admits a codec on purpose (`connector.admit_codecs`), with the risk that the guide says ([ADR-0023](../adr/0023-a-file-that-cannot-be-read.md)) | The upgrade of Spark and Delta, a phase of its own |
+
+### Silver
+
+| Limit | What it costs | What would close it |
+|---|---|---|
+| **Personal data is known by what the configuration declares** | A column that nobody declared `pii` reaches Bronze and Silver with no mask ([ADR-0028](../adr/0028-the-silver-of-a-source.md)) | A classification that is not the engine's to make |
+| **Masks, types and names are of the columns of the first level** | A struct keeps its fields as Bronze has them | — |
+| **A `MERGE` writes again the file of a row that it was given and does not change** | Late data and the images that a lookback reads again cost the files of their keys, though no row changes and none is counted | Deletion vectors, measured before and after (E3) |
+| **A small batch of Silver takes about two and a half seconds**, whichever way it keeps its rows | A floor for each batch, measured on one machine | E3 |
+| **What Silver set apart is not processed again** | A row that did not cast stays in the quarantine of Silver, for the time that its source keeps one: no command takes it into Silver once its cause is mended | Not planned |
+
+### Deletion
+
+| Limit | What it costs | What would close it |
+|---|---|---|
+| **A row that `erase` deleted is in the files of its table until the vacuums after** | For as long as the table keeps a file, and its log an entry: the view `deletions` says until when, and what to run ([ADR-0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)) | Nothing: it is how Delta deletes |
+| **`erase` reaches the lake, and not the source nor its landing zone** | Whoever owns them erases them first, or the next run brings the rows back ([the runbook](../runbooks/gdpr-erasure.md)) | — |
+| **A process that is killed leaves its directory on the local disk** | Disk, and not data: what Spark wrote there is encrypted under a key that the process had in memory alone | A procedure of the operator, in [the guide](../operations/running-a-source.md) |
+
+### Security and operation
+
+| Limit | What it costs | What would close it |
+|---|---|---|
+| **The operator is not authenticated** | Who asked for an action is what the command was told, and whoever can run a command can run any ([ADR-0021](../adr/0021-operator-actions-and-backfills.md)) | The access control of the machine and of the database, which are the deployment's |
+| **The error output of a command has lines of text among the lines of JSON of its log** | Whatever reads the log tells the two apart, as [the guide](../operations/running-a-source.md#where-a-command-logs) does with `jq` | — |
