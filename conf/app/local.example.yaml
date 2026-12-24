@@ -1,5 +1,5 @@
 # The profile of local development: every process on this machine, a lake on its disk, and the
-# PostgreSQL of docker/docker-compose.yml (README, "Local services").
+# PostgreSQL of docker/docker-compose.yml (docs/operations/running-a-source.md, "Local services").
 #
 # Copy this file to conf/app/local.yaml, which git ignores, and put the directories of your own
 # machine in it. A profile says where the application runs and on what. What it ingests is in
