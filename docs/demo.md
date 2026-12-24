@@ -25,7 +25,7 @@ It makes everything that it uses, anew each time, and touches nothing else:
 | Its configuration, its lake and its landing zone, what every command wrote (`out/`, the log of each among it) and its report (`report.txt`) | `target/demo/sales/` | `DEMO_DIR` |
 | The seconds that a command is given before it is taken for hung | 600 | `DEMO_COMMAND_SECONDS` |
 
-The database is left up when it ends, to look at what it made ([below](#looking-at-it-afterwards)).
+The directory is removed whole at each start, so it is to be the script's own: a `DEMO_DIR` that has files and was not made by the script is refused, and left as it is. The database is left up when it ends, to look at what it made ([below](#looking-at-it-afterwards)).
 
 ## What it does, step by step
 

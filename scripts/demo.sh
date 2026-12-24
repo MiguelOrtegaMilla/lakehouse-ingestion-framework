@@ -31,7 +31,14 @@ limit="${DEMO_COMMAND_SECONDS:-600}"
 compose=(docker compose -p lakehouse-demo -f docker/docker-compose.yml)
 export PG_HOST_PORT="$port"
 
+# The directory is removed whole, so it is one that this script made, or an empty one: one that
+# has anything else in it is left as it is, and the script says so.
+marker=".made-by-demo.sh"
 clean() {
+  if [[ -e "$dir" && ! -e "$dir/$marker" && -n "$(ls -A "$dir" 2> /dev/null)" ]]; then
+    echo "error: $dir has files and was not made by this script, which would remove it whole: give DEMO_DIR a directory of its own" >&2
+    exit 1
+  fi
   "${compose[@]}" down -v > /dev/null 2>&1 || true
   rm -rf "$dir"
 }
@@ -55,6 +62,7 @@ done
 
 clean
 mkdir -p "$dir/out" "$dir/conf/app" "$dir/conf/sources" "$dir/lake" "$dir/landing/sales/returns"
+: > "$dir/$marker"
 exec > >(tee "$dir/report.txt") 2>&1
 
 step=0
