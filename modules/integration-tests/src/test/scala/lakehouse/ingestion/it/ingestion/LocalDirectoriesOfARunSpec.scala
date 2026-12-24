@@ -12,7 +12,7 @@ import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.RootUri
 import lakehouse.ingestion.core.control.BatchStatus
 import lakehouse.ingestion.it.support.ControlPlaneSchema.query
-import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles, HeldMain}
+import lakehouse.ingestion.it.support.{CommandProcess, DeploymentFiles, HeldMain, LocalSparkSuite}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -46,7 +46,10 @@ final class LocalDirectoriesOfARunSpec extends AnyFunSuite with Matchers with In
       .resource(Files.walk(directory)) { all =>
         all.iterator().asScala.filter(Files.isRegularFile(_)).toVector
       }
-      .filter(file => Files.readAllBytes(file).indexOfSlice(Value.getBytes(UTF_8)) >= 0)
+      // A file of a shuffle that ended may go while this reads: it is not one that is there.
+      .filter { file =>
+        LocalSparkSuite.bytesIfThere(file).exists(_.indexOfSlice(Value.getBytes(UTF_8)) >= 0)
+      }
 
   /**
    * A run of a file with one row, held with the row kept, in a process of its own whose profile

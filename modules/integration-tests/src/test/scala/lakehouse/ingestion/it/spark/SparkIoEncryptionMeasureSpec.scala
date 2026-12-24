@@ -1,6 +1,6 @@
 package lakehouse.ingestion.it.spark
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, NoSuchFileException, Path}
 
 import lakehouse.ingestion.it.support.{LocalSparkSuite, StressTest}
 import org.apache.spark.sql.delta.DeltaLog
@@ -165,7 +165,15 @@ object SparkIoEncryptionMeasureSpec {
 
   private def bytesUnder(directory: Path): Long = {
     val all = Files.walk(directory)
-    try all.filter(Files.isRegularFile(_)).mapToLong(Files.size(_)).sum()
+    // The shuffle of a query that ended may go while this adds up: it is no longer there.
+    try
+      all
+        .filter(Files.isRegularFile(_))
+        .mapToLong { file =>
+          try Files.size(file)
+          catch { case _: NoSuchFileException => 0L }
+        }
+        .sum()
     finally all.close()
   }
 }

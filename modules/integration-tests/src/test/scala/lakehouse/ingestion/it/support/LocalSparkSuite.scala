@@ -1,6 +1,6 @@
 package lakehouse.ingestion.it.support
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, NoSuchFileException, Path}
 import java.util.Comparator
 
 import scala.util.Using
@@ -98,6 +98,19 @@ object LocalSparkSuite {
     "spark.databricks.delta.vacuum.logging.enabled" -> "true",
     "spark.sql.warehouse.dir" -> dir.resolve("warehouse").toString
   )
+
+  /**
+   * The bytes of a file under the local directories of a session that is open, or none if the
+   * file went after it was listed.
+   *
+   * Spark deletes the files of a shuffle when the JVM collects what referred to it, which for
+   * the shuffle of a query that has ended is at any moment: a listing of those directories
+   * names files that may not be there to read (measured on Spark 4.1: the shuffle of a query
+   * went with the first collection after the query that followed it).
+   */
+  def bytesIfThere(file: Path): Option[Array[Byte]] =
+    try Some(Files.readAllBytes(file))
+    catch { case _: NoSuchFileException => None }
 
   def deleteRecursively(root: Path): Unit =
     if (Files.exists(root))
