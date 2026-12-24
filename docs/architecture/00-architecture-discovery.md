@@ -1732,6 +1732,8 @@ Decisions taken with it:
 
 ## 19. Comparison with existing tools
 
+*As written in Phase 0, before anything was built. Reviewed in P12.7 against what was built and against the documentation of each tool, with what each gives managed and what this engine had to solve by hand: [`comparison.md`](comparison.md).*
+
 | Tool | What it solves and how | Same here | Different here, and why |
 |---|---|---|---|
 | **Airbyte** | Hundreds of connectors as containers speaking a JSON protocol; per-stream state; PostgreSQL config/state DB | Connector contract, per-source state, control plane in PostgreSQL | In-process Scala connectors on Spark, not containers; Airbyte does no Silver and no scaled transformation |
