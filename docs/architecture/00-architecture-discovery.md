@@ -1733,7 +1733,7 @@ Decisions taken with it:
 
 ## 19. Comparison with existing tools
 
-*As written in Phase 0, before anything was built. Reviewed in P12.7 against what was built and against the documentation of each tool, with what each gives managed and what this engine had to solve by hand: [`comparison.md`](comparison.md).*
+*As written in Phase 0, before anything was built and from no source: what this table says of each tool was not checked against its documentation, and where it differs from [`comparison.md`](comparison.md), that document holds. `comparison.md` was written in P12.7 against what was built and against the documentation of each tool, quoted and dated, with what each gives managed and what this engine had to solve by hand.*
 
 | Tool | What it solves and how | Same here | Different here, and why |
 |---|---|---|---|
