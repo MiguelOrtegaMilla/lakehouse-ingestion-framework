@@ -53,7 +53,13 @@ final class BatchesNotRememberedSpec extends AnyFunSuite with Matchers with Inge
           s"the table at ${bronze(of).uri} has the batches of ${sequenceOf(of)} up to #$has, " +
             s"and the control plane of this run $known"
         )
-        message should include("Nothing was planned, read or written"): Unit
+        message should include("Nothing was planned, read or written")
+        // The two ways out that there are, which the runbook quotes.
+        message should include(
+          "Run the source with the control plane that wrote the table, restored from a copy " +
+            "that is later than the last batch of the table; or give the source a table of " +
+            "its own (targets.bronze.table), which it is read into from its start"
+        ): Unit
       case other => fail(s"the run was not refused: $other")
     }
 

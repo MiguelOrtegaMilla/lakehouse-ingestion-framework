@@ -10,6 +10,7 @@
 | [A run is refused because the configuration of its source changed](reset-state.md) | `run` ends in 4: `the configuration of … changed in a way that what was ingested of it cannot follow` |
 | [The LogStore refuses a table that is tainted](untaint-table.md) | Every run that writes a table ends in 4: `is tainted and refuses writes until an operator verifies and re-adopts it` |
 | [A person asks to be forgotten](gdpr-erasure.md) | A request to erase the data of a person, with its reference: the source first, then `erase` by key, then the vacuums, until `observability.deletions` says that the files are gone |
+| [The control plane was made anew, or restored from an earlier copy](align-epochs.md) | Every command that takes a lease ends in 4: `the coordination store has the epoch … in force for …, and this run holds its lease under …`; and once that is mended, a source ends in 4: `the table at … has the batches of … up to #…, and the control plane of this run has none of them` |
 | [The LogStore refuses a table that its registry does not know, or knows otherwise](adopt-table.md) | Every run that writes a table ends in 4: `is not a coordinated table`, for one that was moved, copied in or restored; `is being written from an earlier version than its registry knows`, for one that was deleted |
 
 ## How one is read
