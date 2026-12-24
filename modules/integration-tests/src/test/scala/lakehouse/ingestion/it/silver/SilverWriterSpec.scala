@@ -326,8 +326,8 @@ final class SilverWriterSpec
     val conf = spark.sessionState.newHadoopConf()
     val key = s"out-of-turn.${UUID.randomUUID()}/silver"
     val lost = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, lost) shouldBe 1L
     val first = batch(orders, 1)
+    WriterEpochs.announce(conf, lost, first.run.uuid).epoch shouldBe 1L
     val zombie = new SilverWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
     zombie.rebuild(
       target,
@@ -337,7 +337,7 @@ final class SilverWriterSpec
       sharing(orders)
     ) shouldBe a[Written]
 
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), UUID.randomUUID()).epoch shouldBe 2L
     val failure = intercept[Throwable](
       zombie.rebuild(
         target,

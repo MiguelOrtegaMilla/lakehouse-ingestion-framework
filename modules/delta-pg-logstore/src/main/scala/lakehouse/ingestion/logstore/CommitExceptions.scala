@@ -1,6 +1,7 @@
 package lakehouse.ingestion.logstore
 
 import java.io.IOException
+import java.util.UUID
 
 import lakehouse.ingestion.logstore.coordination.{TableUri, WriterEpoch}
 
@@ -64,25 +65,41 @@ final class RegistrationChangedException(val table: TableUri)
  * (ADR-0033 §3): work of others that it held for the commit, and has lost. The message says
  * which: a writer commits under its own epoch, and holds its commit to the others.
  *
- * @param epoch the epoch that the commit named, and is not in force
+ * Or the number of the epoch is the one in force, and it is of another writer: the one that
+ * announced it (ADR-0036 §4). The application numbered two writers alike, as the writers of a
+ * control plane that was made anew are numbered like those of the one before; an epoch is of
+ * one writer, and this one never had the turn.
+ *
+ * @param epoch the epoch that the commit named, and is not in force for this writer
  * @param inForce the epoch in force under its key; none, if none was ever announced
  * @param ofAnotherKey whether `epoch` is of another key than the writer's own
+ * @param ofAnotherWriter for an epoch whose number is the one in force: the run that announced
+ *   it, or none inside for one that was announced before the store kept who did
  */
 final class EpochNotInForceException(
     val table: TableUri,
     val version: Long,
     val epoch: WriterEpoch,
     val inForce: Option[Long],
-    val ofAnotherKey: Boolean
+    val ofAnotherKey: Boolean,
+    val ofAnotherWriter: Option[Option[UUID]] = None
 ) extends IOException(
       s"version $version of $table was not committed: the writer " +
         (if (ofAnotherKey)
            s"held it to $epoch as well, the epoch of a key that is not the one that it " +
              "commits under"
          else s"commits under $epoch") +
-        ", and " + inForce.fold("no epoch of that key was announced")(now =>
-          s"the epoch in force is $now"
-        ) + (if (ofAnotherKey)
+        ", and " + ofAnotherWriter.fold(
+          inForce.fold("no epoch of that key was announced")(now => s"the epoch in force is $now")
+        )(by =>
+          "that epoch is in force as the epoch of another writer, " +
+            by.fold("which announced it before the store kept who announces one")(run =>
+              s"the run $run, which announced it"
+            )
+        ) + (if (ofAnotherWriter.nonEmpty)
+               ". An epoch is of the run that announced it: this writer never had the turn " +
+                 "under it, and no commit of it under that epoch will be taken"
+             else if (ofAnotherKey)
                ". The writer has lost what it held of that key, and no commit of it held to " +
                  "that epoch will be taken"
              else ". The writer has lost its turn, and no commit of it will be taken")

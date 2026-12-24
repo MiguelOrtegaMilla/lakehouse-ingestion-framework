@@ -438,11 +438,26 @@ final class MainSpec
     val reason = Seq("--reason", "its log was looked at")
     val wrong = Seq(
       run("maintain-table") ->
-        "error: maintain-table needs its operation first: adopt, readopt, reset, collect-temps",
+        ("error: maintain-table needs its operation first: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
       maintain()(table ++ reason: _*) ->
-        "error: maintain-table needs its operation first: adopt, readopt, reset, collect-temps",
+        ("error: maintain-table needs its operation first: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
       maintain("drop")(table ++ reason: _*) ->
-        "error: 'drop' is not an operation on a table: adopt, readopt, reset, collect-temps",
+        ("error: 'drop' is not an operation of maintain-table: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
+      // align-epochs is of the leases of the control plane: of a key, or of all, and of no table.
+      maintain("align-epochs")(reason: _*) -> "error: --key or --all must be given",
+      maintain("align-epochs")(Seq("--all", "--key", "sales.orders/bronze") ++ reason: _*) ->
+        "error: --key and --all are not given together",
+      maintain("align-epochs")("--all") -> "error: --reason must be given",
+      maintain("align-epochs")(Seq("--all") ++ table ++ reason: _*) ->
+        "error: '--table' is not an option of this command",
+      maintain("align-epochs")(Seq("--key", "sales.orders") ++ reason: _*) ->
+        ("error: --key 'sales.orders' is not the key of a lease, as the error of a run names " +
+          "it: " + LeaseKey.parse("sales.orders").swap.toOption.get),
+      maintain("align-epochs")(Seq("--all", "--reason", " "): _*) ->
+        "error: --reason says nothing: an operator's action says why it was asked for",
       maintain("readopt")(table: _*) -> "error: --reason must be given",
       maintain("readopt")(reason: _*) -> "error: --table must be given",
       maintain("readopt")(table ++ reason ++ Seq("--source", "sales.orders"): _*) ->
@@ -471,6 +486,11 @@ final class MainSpec
     unset.errors.last shouldBe
       "error: --password cannot read the secret env:MAINTENANCE_PASSWORD: the variable is not set"
     unset.out shouldBe empty
+
+    val ofEpochs = maintain("align-epochs")("--all", "--reason", "the control plane was made anew")
+    ofEpochs.exit shouldBe Main.Exit.Permanent
+    ofEpochs.errors.last shouldBe unset.errors.last
+    ofEpochs.out shouldBe empty
   }
 
   test("maintain-table: a failure ends in the code of its class, as a run does") {
@@ -479,6 +499,8 @@ final class MainSpec
     MaintainTableCommand.exitOf(FailureClass.Permanent) shouldBe Main.Exit.Permanent
     MaintainTableCommand.exitOf(FailureClass.Internal) shouldBe Main.Exit.Internal
     usage should include("maintain-table (adopt | readopt | reset | collect-temps)")
+    usage should include("maintain-table align-epochs --profile <file>")
+    usage should include("--password <reference> (--key <lease key> | --all)")
   }
 
   // What `run` does is tested against a database and a lake (RunCommandSpec, in the integration

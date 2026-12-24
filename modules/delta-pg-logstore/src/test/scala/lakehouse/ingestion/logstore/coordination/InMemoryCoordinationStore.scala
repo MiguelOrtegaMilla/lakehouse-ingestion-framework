@@ -1,6 +1,7 @@
 package lakehouse.ingestion.logstore.coordination
 
 import java.io.IOException
+import java.util.UUID
 
 /**
  * A `CoordinationStore` in one JVM's memory, for tests of the protocol that need no database,
@@ -14,7 +15,7 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
 
   private var registrations = Map.empty[TableUri, Registration]
   private var entries = Map.empty[(TableUri, Long), CommitEntry]
-  private var epochs = Map.empty[String, Long]
+  private var epochs = Map.empty[String, EpochInForce]
   private var lastGeneration = 0L
   private var log = Vector.empty[(TableUri, String, MaintenanceRequest)]
   private var collections = Vector.empty[(TableUri, Seq[(String, String)])]
@@ -71,14 +72,19 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
     // The first in the order of the keys, of the epochs that the claim is held to.
     val outOfTurn = (claim.epoch.toSeq ++ claim.alsoHeldTo)
       .sortBy(_.key)
-      .find(epoch => !epochs.get(epoch.key).contains(epoch.epoch))
+      .find(epoch => !epochs.get(epoch.key).exists(held => claim.runId.exists(held.isOf(epoch, _))))
     // A version that is the claim's already is its own whatever was announced since; and a
     // claim out of its turn is told so before anything else.
     if (owner.exists(_.tempPath == claim.tempPath)) TakeResult.Taken
+    else if (outOfTurn.exists(epoch => epochs.get(epoch.key).exists(_.epoch == epoch.epoch)))
+      TakeResult.EpochOfAnotherWriter(
+        outOfTurn.get,
+        epochs.get(outOfTurn.get.key).flatMap(_.announcedBy)
+      )
     else if (outOfTurn.exists(claim.epoch.contains))
-      TakeResult.EpochNotInForce(outOfTurn.flatMap(e => epochs.get(e.key)))
+      TakeResult.EpochNotInForce(outOfTurn.flatMap(e => epochs.get(e.key)).map(_.epoch))
     else if (outOfTurn.nonEmpty)
-      TakeResult.OtherEpochNotInForce(outOfTurn.get, epochs.get(outOfTurn.get.key))
+      TakeResult.OtherEpochNotInForce(outOfTurn.get, epochs.get(outOfTurn.get.key).map(_.epoch))
     else
       registrations.get(claim.table) match {
         case None => TakeResult.NotRegistered
@@ -118,8 +124,13 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
       }
     }
 
-  override def announce(epoch: WriterEpoch): Long = synchronized {
-    val inForce = math.max(epochs.getOrElse(epoch.key, 0L), epoch.epoch)
+  override def announce(epoch: WriterEpoch, by: UUID): EpochInForce = synchronized {
+    java.util.Objects.requireNonNull(by, "an epoch is announced by a run")
+    // A later epoch is in force as of whoever announces it; the same one stays whose it is.
+    val inForce = epochs
+      .get(epoch.key)
+      .filter(_.epoch >= epoch.epoch)
+      .getOrElse(EpochInForce(epoch.epoch, Some(by)))
     epochs += epoch.key -> inForce
     inForce
   }

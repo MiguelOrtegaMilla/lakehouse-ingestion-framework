@@ -2,7 +2,7 @@ package lakehouse.ingestion.logstore.coordination
 
 import java.io.IOException
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
-import java.util.UUID
+import java.util.{Objects, UUID}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -180,8 +180,10 @@ final class PostgresCoordinationStore(
           .sortBy(_.key)
           .iterator
           .map { epoch =>
-            val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(_.getLong(1))
-            Option.when(!inForce.contains(epoch.epoch))(OutOfTurn(epoch, inForce))
+            val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(inForceOf)
+            // In force, and this run's: an epoch is of the writer that announced it.
+            val itsOwn = inForce.exists(held => claim.runId.exists(held.isOf(epoch, _)))
+            Option.when(!itsOwn)(OutOfTurn(epoch, inForce))
           }
           .collectFirst { case Some(refused) => refused }
         outOfTurn.toLeft(()).flatMap { _ =>
@@ -205,28 +207,40 @@ final class PostgresCoordinationStore(
           val owned = run(action)(readEntry(_, claim.table, claim.version))
             .exists(_.tempPath == claim.tempPath)
           if (owned) TakeResult.Taken
-          else if (claim.epoch.contains(epoch)) TakeResult.EpochNotInForce(inForce)
-          else TakeResult.OtherEpochNotInForce(epoch, inForce)
+          else
+            inForce match {
+              // The number is the one in force, and so the writer is another.
+              case Some(held) if held.epoch == epoch.epoch =>
+                TakeResult.EpochOfAnotherWriter(epoch, held.announcedBy)
+              case _ if claim.epoch.contains(epoch) =>
+                TakeResult.EpochNotInForce(inForce.map(_.epoch))
+              case _ => TakeResult.OtherEpochNotInForce(epoch, inForce.map(_.epoch))
+            }
         // The INSERT was this call's: an earlier one would have left it nothing to insert.
         case Changed(version) => TakeResult.ChangedSinceBase(version)
       }
     }
   }
 
-  override def announce(epoch: WriterEpoch): Long =
+  override def announce(epoch: WriterEpoch, by: UUID): EpochInForce = {
+    Objects.requireNonNull(by, "an epoch is announced by a run")
     run(s"announce $epoch") { connection =>
       val announced = query(connection, Announce) { statement =>
         statement.setString(1, epoch.key)
         statement.setLong(2, epoch.epoch)
-      }(_.getLong(1))
-      // No row came back: the epoch in force is this one or a later one, and stays.
+        statement.setObject(3, by)
+      }(inForceOf)
+      // No row came back: the epoch in force is this one or a later one, and stays, with the
+      // writer that it is of. Which may be this one, in a call whose reply was lost.
       announced
-        .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(_.getLong(1)))
+        .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(inForceOf))
         .getOrElse {
-          // Only maintenance deletes an epoch, and not while its writers are running.
+          // Nobody but the owner of the schema deletes an epoch (V7), and not while its
+          // writers are running.
           throw new IOException(s"the epoch of ${epoch.key} was deleted while it was announced")
         }
     }
+  }
 
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
     run(s"complete entry $version of $table") { connection =>
@@ -437,8 +451,8 @@ final class PostgresCoordinationStore(
 
 object PostgresCoordinationStore {
 
-  /** The version of schema `delta_coordination` this code works with: its migrations up to V6. */
-  val SchemaVersion = 6
+  /** The version of schema `delta_coordination` this code works with: its migrations up to V7. */
+  val SchemaVersion = 7
 
   /** How far a claim that names an epoch got, in its transaction. */
   sealed private trait Attempt
@@ -447,7 +461,11 @@ object PostgresCoordinationStore {
   final private case class Inserted(rows: Option[Int]) extends Attempt
 
   /** An epoch that the claim is held to is not the one in force, and nothing was inserted. */
-  final private case class OutOfTurn(epoch: WriterEpoch, inForce: Option[Long]) extends Attempt
+  final private case class OutOfTurn(epoch: WriterEpoch, inForce: Option[EpochInForce])
+      extends Attempt
+
+  private def inForceOf(row: ResultSet): EpochInForce =
+    EpochInForce(row.getLong(1), Option(row.getObject(2, classOf[UUID])))
 
   /** A commit after the base of the claim may have changed the table: the INSERT is undone. */
   final private case class Changed(version: Long) extends Attempt
@@ -519,19 +537,22 @@ object PostgresCoordinationStore {
   // Shared: claims of one key do not wait for each other, and an announcement, which updates
   // the row, waits for every one of them and is waited for by the ones that come after it.
   private val LockEpoch =
-    "SELECT epoch FROM delta_coordination.writer_epoch WHERE epoch_key = ? FOR SHARE"
+    "SELECT epoch, announced_by FROM delta_coordination.writer_epoch " +
+      "WHERE epoch_key = ? FOR SHARE"
 
-  private val ReadEpoch = "SELECT epoch FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+  private val ReadEpoch =
+    "SELECT epoch, announced_by FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
 
   // The row is locked whether or not it is updated, so an announcement that changes nothing
-  // has also waited for the claims that were in flight. The time is the database's.
+  // has also waited for the claims that were in flight. The time is the database's. The writer
+  // of the row changes only with a later epoch: the same number is of whoever announced it.
   private val Announce =
-    """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch)
-      |VALUES (?, ?)
+    """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
+      |VALUES (?, ?, ?)
       |ON CONFLICT (epoch_key) DO UPDATE
-      |   SET epoch = EXCLUDED.epoch, announced_at = now()
+      |   SET epoch = EXCLUDED.epoch, announced_at = now(), announced_by = EXCLUDED.announced_by
       | WHERE held.epoch < EXCLUDED.epoch
-      |RETURNING epoch""".stripMargin
+      |RETURNING epoch, announced_by""".stripMargin
 
   // The completion time is the database's, and the first one stays.
   private val Complete =

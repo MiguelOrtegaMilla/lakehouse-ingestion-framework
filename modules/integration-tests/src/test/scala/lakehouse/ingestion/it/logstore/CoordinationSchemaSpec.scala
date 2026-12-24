@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.logstore
 
 import java.sql.{Connection, SQLException}
+import java.util.UUID
 
 import scala.util.Using
 
@@ -276,6 +277,54 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     }
   }
 
+  test("an epoch is of the run that announced it: its writer changes only with a later epoch") {
+    val key = "sales.writers/bronze"
+    val (first, other) = (UUID.randomUUID(), UUID.randomUUID())
+    // The statement of the store: the writer of the row changes where the epoch grows.
+    val announce =
+      """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
+        |VALUES (?, ?, ?)
+        |ON CONFLICT (epoch_key) DO UPDATE
+        |   SET epoch = EXCLUDED.epoch, announced_at = now(), announced_by = EXCLUDED.announced_by
+        | WHERE held.epoch < EXCLUDED.epoch""".stripMargin
+    val inForce =
+      "SELECT epoch, announced_by FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+    val give = "UPDATE delta_coordination.writer_epoch SET announced_by = ? WHERE epoch_key = ?"
+    as(CommitPath) { c =>
+      update(c, announce, key, Long.box(2), first) shouldBe 1
+      update(c, announce, key, Long.box(2), other) shouldBe 0
+      update(c, announce, key, Long.box(1), other) shouldBe 0
+      query(c, inForce, key) shouldBe Seq(Seq("2", first.toString))
+      // Whatever statement asks: the epoch in force is given to no other writer, nor to none.
+      sqlState(update(c, give, other, key)) shouldBe CheckViolation
+      sqlState(
+        update(
+          c,
+          "UPDATE delta_coordination.writer_epoch SET announced_by = NULL WHERE epoch_key = ?",
+          key
+        )
+      ) shouldBe CheckViolation
+      sqlState(
+        update(
+          c,
+          "UPDATE delta_coordination.writer_epoch SET epoch = 2, announced_by = ? " +
+            "WHERE epoch_key = ?",
+          other,
+          key
+        )
+      ) shouldBe CheckViolation
+      query(c, inForce, key) shouldBe Seq(Seq("2", first.toString))
+      // Its own writer again changes nothing, and a later epoch is of whoever announces it.
+      update(c, give, first, key) shouldBe 1
+      update(c, announce, key, Long.box(3), other) shouldBe 1
+      query(c, inForce, key) shouldBe Seq(Seq("3", other.toString))
+    }
+    // Nor to whoever may do everything, short of dropping the trigger.
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      sqlState(update(c, give, first, key)) shouldBe CheckViolation
+    }
+  }
+
   test("an entry says the epoch that it was taken under whole, or says none") {
     val table = "file:/lake/epochs"
     val withEpoch =
@@ -406,13 +455,14 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
       update(c, "DELETE FROM delta_coordination.commit_entry WHERE table_uri = ?", table) shouldBe 1
       update(c, registration, table) shouldBe 1
 
-      // Since V4: the epochs of a key are forgotten, when whoever numbers its writers starts
-      // its numbers again.
-      update(
+      // Since V7: the epochs of a key are read, for whoever numbers its writers again to take
+      // its numbers up from them, and that is written to the log, of a key and of no table.
+      query(
         c,
-        "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
+        "SELECT epoch >= 1 FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
         "sales.epochs/bronze"
-      ) shouldBe 1
+      ) shouldBe Seq(Seq("t"))
+      update(c, alignRow("'sales.epochs/bronze'")) shouldBe 1
 
       // Since V2: adopting a table registers it, and adopting it again moves its version.
       // Since V3: and gives it a new generation.
@@ -450,6 +500,10 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
         // An epoch is announced by the writers that it numbers, and by nobody else.
         "INSERT INTO delta_coordination.writer_epoch (epoch_key, epoch) VALUES ('by.hand/bronze', 1)",
         "UPDATE delta_coordination.writer_epoch SET epoch = 99",
+        // Since V7: and forgotten by nobody. V4 let maintenance delete one, which let a writer
+        // of before back in once the new numbers came to its own.
+        "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = 'sales.epochs/bronze'",
+        "TRUNCATE delta_coordination.writer_epoch",
         "TRUNCATE delta_coordination.commit_entry",
         "CREATE TABLE delta_coordination.scratch (id int)",
         "SELECT * FROM control.run"
@@ -467,7 +521,14 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
         logRow("'adopt'", "'{}'", why = "''"),
         logRow("'adopt'", "'{}'", why = "repeat('x', 1001)"),
         logRow("'adopt'", "'[]'"),
-        logRow("'adopt'", "'{}'", table = "''")
+        logRow("'adopt'", "'{}'", table = "''"),
+        // Since V7: a row is of a table, or it is of a key of epochs and says that they were
+        // taken up; never of both, and never of neither.
+        logRow("'align_epochs'", "'{}'"),
+        logRow("'adopt'", "'{}'", table = "NULL"),
+        alignRow("'sales.epochs/bronze'", operation = "'adopt'"),
+        alignRow("' '"),
+        alignRow("NULL")
       ).foreach { statement =>
         withClue(s"$statement: ") { sqlState(update(c, statement)) shouldBe CheckViolation }
       }
@@ -504,6 +565,13 @@ final class CoordinationSchemaSpec extends AnyFunSuite with Matchers with Before
     "INSERT INTO delta_coordination.maintenance_log " +
       "(table_uri, operation, requested_by, reason, detail) " +
       s"VALUES ($table, $operation, $by, $why, $detail::jsonb)"
+
+  /** A row of the maintenance log of a key of epochs, as SQL, with each value as a literal. */
+  private def alignRow(key: String, operation: String = "'align_epochs'"): String =
+    "INSERT INTO delta_coordination.maintenance_log " +
+      "(epoch_key, operation, requested_by, reason, detail) " +
+      s"VALUES ($key, $operation, 'ops.oncall', 'the control plane was made anew', " +
+      "'{\"epoch\": 7, \"numbered_from\": 1}'::jsonb)"
 
   private def as[T](role: String)(body: Connection => T): T =
     Using.resource(pg.connect(role, CoordinationSchema.Database))(body)

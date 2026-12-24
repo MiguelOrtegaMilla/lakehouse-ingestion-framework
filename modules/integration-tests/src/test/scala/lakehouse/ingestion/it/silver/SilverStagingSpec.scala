@@ -313,11 +313,11 @@ final class SilverStagingSpec
     val (orders, table) = source()
     val conf = spark.sessionState.newHadoopConf()
     val key = LeaseKey.of(orders, Layer.Silver).value
-    WriterEpochs.announce(conf, WriterEpoch(key, 1L)) shouldBe 1L
     val zombie = batch(orders, 1)
+    WriterEpochs.announce(conf, WriterEpoch(key, 1L), zombie.run.uuid).epoch shouldBe 1L
     val lost = stagingOf(zombie, Some(WriterEpoch(key, 1L)))
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
     val holder = batch(orders, 1)
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), holder.run.uuid).epoch shouldBe 2L
     val held = stagingOf(holder, Some(WriterEpoch(key, 2L)))
 
     def refused(write: => Any): Unit = {

@@ -85,7 +85,7 @@ final class TransactionFaultSpec extends AnyFunSuite with Matchers with BeforeAn
       val table = CoordinationStoreContract.newTable()
       store.register(table, Registration.NotYetCreated, deltaTableId = None): Unit
       val epoch = WriterEpoch(CoordinationStoreContract.newKey(), 1)
-      store.announce(epoch) shouldBe 1
+      store.announce(epoch, CoordinationStoreContract.Writer).epoch shouldBe 1
       // Under an epoch: the claim that is a transaction of its own.
       val claim = CoordinationStoreContract.claim(store, table, 0).copy(epoch = Some(epoch))
       store.take(claim) shouldBe TakeResult.Taken

@@ -7,6 +7,7 @@ import java.nio.file.{Files, Path, Paths}
 import java.time.{Clock, Instant, ZoneOffset}
 
 import scala.concurrent.duration._
+import scala.util.Using
 
 import io.circe.Json
 import lakehouse.ingestion.core.config.{
@@ -28,6 +29,7 @@ import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
+import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.SparkSession
 import org.scalatest.matchers.should.Matchers
@@ -192,6 +194,25 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       horizon: Option[Json] = None
   ): Outcome =
     by.run(of, versionOf(of), horizon)
+
+  /**
+   * What an operator does about the runs of a key that the LogStore refuses for the epochs of
+   * another control plane (ADR-0036): the lease of the key raised to the epoch in force, as
+   * the role of maintenance.
+   */
+  protected def epochsAligned(key: LeaseKey): Seq[EpochAlignment.Fate] =
+    Using.resource(
+      new PostgresRegistryMaintenance(
+        CoordinationStores.settings(
+          pg.jdbcUrl(CoordinationSchema.Database),
+          pg,
+          role = CoordinationSchema.MaintenanceRole
+        )
+      )
+    ) { store =>
+      val asked = MaintenanceRequest("an operator", "the control plane was made anew")
+      EpochAlignment.align(database, store, asked, Some(key))(_ => ()).map(_.fate)
+    }
 
   protected def ingested(outcome: Outcome): Outcome.Ingested = outcome match {
     case done: Outcome.Ingested => done

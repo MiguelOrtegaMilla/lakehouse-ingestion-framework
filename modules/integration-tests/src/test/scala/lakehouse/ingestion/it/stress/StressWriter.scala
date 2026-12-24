@@ -276,9 +276,9 @@ object StressWriter {
       runId: UUID
   ): Option[Long] = {
     val asked = System.nanoTime()
-    val inForce = WriterEpochs.announce(spark.sessionState.newHadoopConf(), epoch)
+    val inForce = WriterEpochs.announce(spark.sessionState.newHadoopConf(), epoch, runId)
     val announceMillis = (System.nanoTime() - asked).nanos.toMillis
-    Option.when(inForce == epoch.epoch) {
+    Option.when(inForce.isOf(epoch, runId)) {
       // The question of recovery: the last transaction of the writer that the table has.
       val told = DeltaLog
         .forTable(spark, run.tableUri)
@@ -339,7 +339,7 @@ object StressWriter {
             journal.ack(k)
             loop(k + 1, None)
           // Before anything else: a process whose turn is over stops, and repeats nothing.
-          case Failure(error) if turn.exists(outOfTurn(spark, _, error)) =>
+          case Failure(error) if turn.exists(outOfTurn(spark, _, commits.runId, error)) =>
             report(id, s"commit txnVersion=$k was not made: the turn is another's", error)
             ExitCode.OutOfTurn
           case Failure(error) =>
@@ -381,14 +381,19 @@ object StressWriter {
    * before it reaches the LogStore: Delta refuses a transaction when another has committed for
    * the same writer meanwhile. So a process whose commit failed asks which epoch is in force.
    */
-  private def outOfTurn(spark: SparkSession, turn: WriterEpoch, error: Throwable): Boolean = {
+  private def outOfTurn(
+      spark: SparkSession,
+      turn: WriterEpoch,
+      runId: UUID,
+      error: Throwable
+  ): Boolean = {
     val refused = Iterator
       .iterate(error)(_.getCause)
       .takeWhile(_ != null)
       .take(64)
       .exists(_.isInstanceOf[EpochNotInForceException])
-    refused || Try(WriterEpochs.announce(spark.sessionState.newHadoopConf(), turn)).toOption
-      .exists(_ != turn.epoch)
+    refused || Try(WriterEpochs.announce(spark.sessionState.newHadoopConf(), turn, runId)).toOption
+      .exists(!_.isOf(turn, runId))
   }
 
   /**

@@ -2,16 +2,23 @@ package lakehouse.ingestion.it.cli
 
 import java.nio.file.{Files, Path}
 
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import io.delta.storage.HDFSLogStore
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.Source
-import lakehouse.ingestion.core.control.OperatorRequest
+import lakehouse.ingestion.core.control.{Layer, LeaseKey, LeaseTiming, OperatorRequest}
+import lakehouse.ingestion.engine.control.{LeasedRun, Leases}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite.EmptyCommit
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CoordinationSchema, DeploymentFiles, LocalSparkSuite}
+import lakehouse.ingestion.it.support.{
+  CoordinationSchema,
+  DeploymentFiles,
+  LocalSparkSuite,
+  TakenAtItsWord
+}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.scalatest.funsuite.AnyFunSuite
@@ -68,6 +75,51 @@ final class MaintainTableCommandSpec
       "--reason",
       reason
     )
+
+  private def alignEpochs(
+      keys: Seq[String],
+      reason: String = "the control plane was made anew",
+      profile: Path = validProfile,
+      environment: Map[String, String] = maintenancePassword
+  ): Ran =
+    command(environment)(
+      Seq(
+        "maintain-table",
+        "align-epochs",
+        "--profile",
+        profile.toString,
+        "--password",
+        "env:MAINTENANCE_PASSWORD",
+        "--reason",
+        reason
+      ) ++ keys: _*
+    )
+
+  /** An epoch of a key that another control plane announced, and that the store has in force. */
+  private def rememberedOfAnother(key: LeaseKey, epoch: Long): Unit =
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      update(
+        c,
+        "INSERT INTO delta_coordination.writer_epoch (epoch_key, epoch) VALUES (?, ?)",
+        key.value,
+        Long.box(epoch)
+      )
+    } shouldBe 1: Unit
+
+  private def epochOfTheLease(key: LeaseKey): Option[Long] =
+    database.run(Leases.find(_, key)).map(_.epoch)
+
+  /** The rows of the maintenance log of a key: operation, who, why, the epoch, and from which. */
+  private def alignmentsOf(key: LeaseKey): Seq[Seq[String]] =
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      query(
+        c,
+        "SELECT operation, requested_by, reason, detail ->> 'epoch', " +
+          "detail ->> 'numbered_from' FROM delta_coordination.maintenance_log " +
+          "WHERE epoch_key = ? AND table_uri IS NULL ORDER BY entry_id",
+        key.value
+      )
+    }
 
   private def bronzeOf(of: Source): Path =
     files.lake.resolve(s"bronze/${of.id.value.replace('.', '/')}")
@@ -323,5 +375,185 @@ final class MaintainTableCommandSpec
     asCommitPath.exit shouldBe Main.Exit.Permanent
     said(asCommitPath).head should include("permission denied")
     loggedOf(uri, "version") shouldBe empty
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // align-epochs: the leases of a control plane that was made anew over its coordination store
+  // (ADR-0036). `EpochAlignmentSpec` has that no writer of before comes back through it.
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "the runs that the store refuses for the epochs of another control plane go on once the " +
+      "command that their error names has raised their lease"
+  ) {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    rememberedOfAnother(key, 7)
+    val refused = run(orders)
+    refused.exit shouldBe Main.Exit.Permanent
+    val error = said(refused).mkString("\n")
+    error should include(s"has the epoch 7 in force for $key")
+
+    // The command is said whole, with the key: an operator copies it.
+    val named = """maintain-table align-epochs --key (\S+) --profile""".r
+      .findFirstMatchIn(error)
+      .map(_.group(1))
+      .getOrElse(fail(s"the error names no command: $error"))
+    named shouldBe key.value
+
+    val aligned = alignEpochs(Seq("--key", named), reason = "the control database was restored")
+
+    withClue(aligned.err)(aligned.exit shouldBe Main.Exit.Ok)
+    aligned.lines shouldBe Seq(
+      s"$key: its lease was at the epoch 1, and is at 7, the one that the coordination store " +
+        "has in force. The next run that takes it takes 8.",
+      s"The lease that was raised is recorded in the maintenance log, as asked by $operator: " +
+        "the control database was restored"
+    )
+    said(aligned) shouldBe empty
+    epochOfTheLease(key) shouldBe Some(7L)
+    alignmentsOf(key) shouldBe Seq(
+      Seq("align_epochs", operator, "the control database was restored", "7", "1")
+    )
+
+    run(orders).exit shouldBe Main.Exit.Ok
+    epochOfTheLease(key) shouldBe Some(8L)
+    // Asked again, it finds nothing to raise, and records nothing.
+    val again = alignEpochs(Seq("--key", named))
+    again.exit shouldBe Main.Exit.Ok
+    again.lines shouldBe Seq(
+      s"$key: its lease is at the epoch 8, and the coordination store has 8 in force. " +
+        "Nothing to raise.",
+      "No lease was raised, and nothing was changed."
+    )
+    alignmentsOf(key) should have size 1
+    assertLedger(orders)
+  }
+
+  test(
+    "with --all, every key that the store has an epoch of is aligned, but the one whose " +
+      "lease is held: it ends in 3, and again in 0 once that lease has run out"
+  ) {
+    val (orders, returns) = (fileSource(), fileSource())
+    val (key, heldKey) =
+      (LeaseKey.of(orders.id, Layer.Bronze), LeaseKey.of(returns.id, Layer.Bronze))
+    Seq(orders, returns).foreach(drop(_, "a.csv", "id\n1\n"))
+    rememberedOfAnother(key, 4)
+    rememberedOfAnother(heldKey, 6)
+    val holder = LeasedRun
+      .open(database, starting(returns), versionOf(returns), LeaseTiming(2.minutes), TakenAtItsWord)
+      .value
+    holder.close()
+
+    val some = alignEpochs(Seq("--all"))
+
+    withClue(some.err)(some.exit shouldBe Main.Exit.Transient)
+    some.lines should contain(
+      s"$key: its lease was at the epoch 0, and is at 4, the one that the coordination store " +
+        "has in force. The next run that takes it takes 5."
+    )
+    some.lines.last shouldBe
+      s"The lease that was raised is recorded in the maintenance log, as asked by $operator: " +
+      "the control plane was made anew"
+    val errors = said(some)
+    errors.find(_.contains(heldKey.value)).value should (
+      startWith(s"error: $heldKey: its lease is held by the run ${holder.start.id} of ") and
+        endWith(", and was left at its epoch. The coordination store has 6 in force.")
+    )
+    errors.last shouldBe
+      "error: 1 lease is held, and a lease that is held is not raised. Run this again once " +
+      "the runs that hold them have ended, or their leases have run out."
+    (epochOfTheLease(key), epochOfTheLease(heldKey)) shouldBe ((Some(4L), Some(1L)))
+    alignmentsOf(heldKey) shouldBe empty
+
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        heldKey.value
+      )
+    } shouldBe 1
+    val rest = alignEpochs(Seq("--all"))
+    withClue(rest.err)(rest.exit shouldBe Main.Exit.Ok)
+    rest.lines should contain(
+      s"$heldKey: its lease was at the epoch 1, and is at 6, the one that the coordination " +
+        "store has in force. The next run that takes it takes 7."
+    )
+    rest.lines should contain(
+      s"$key: its lease is at the epoch 4, and the coordination store has 4 in force. " +
+        "Nothing to raise."
+    )
+    alignmentsOf(heldKey).map(_.drop(3)) shouldBe Seq(Seq("6", "1"))
+    Seq(orders, returns).foreach(run(_).exit shouldBe Main.Exit.Ok)
+    (epochOfTheLease(key), epochOfTheLease(heldKey)) shouldBe ((Some(5L), Some(7L)))
+  }
+
+  test("a key that the store has no epoch of changes nothing, and says so, in 0") {
+    val key = LeaseKey.of(fileSource().id, Layer.Bronze)
+
+    val nothing = alignEpochs(Seq("--key", key.value))
+
+    withClue(nothing.err)(nothing.exit shouldBe Main.Exit.Ok)
+    nothing.lines shouldBe Seq(
+      s"The coordination store has no epoch in force for $key: no run that takes its lease " +
+        "is refused for one. Nothing was changed."
+    )
+    epochOfTheLease(key) shouldBe None
+    alignmentsOf(key) shouldBe empty
+  }
+
+  test(
+    "align-epochs as a role that may not write the maintenance log raises nothing, and " +
+      "ends in 4; with a control plane that cannot be reached, in 3"
+  ) {
+    val orders = fileSource()
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    rememberedOfAnother(key, 5)
+
+    val unrecorded = command(
+      Map("COMMIT_PATH_PASSWORD" -> pg.password(CoordinationSchema.CommitPathRole))
+    )(
+      "maintain-table",
+      "align-epochs",
+      "--profile",
+      validProfile.toString,
+      "--user",
+      CoordinationSchema.CommitPathRole,
+      "--password",
+      "env:COMMIT_PATH_PASSWORD",
+      "--key",
+      key.value,
+      "--reason",
+      "as the wrong role"
+    )
+
+    unrecorded.exit shouldBe Main.Exit.Permanent
+    val errors = said(unrecorded)
+    errors.head should (
+      startWith(s"error: the coordination database, as ${CoordinationSchema.CommitPathRole}: ") and
+        include("permission denied")
+    )
+    errors.last shouldBe
+      "What is said above this of a key was done, and nothing else. Run this again: a lease " +
+      "that is at the epoch in force is left as it is."
+    unrecorded.out shouldBe empty
+    epochOfTheLease(key) shouldBe None
+    alignmentsOf(key) shouldBe empty
+
+    val unreachable = files.profileFile(control =
+      files.connection(
+        "ingest_control",
+        pg.password("ingest_control"),
+        url = "jdbc:postgresql://127.0.0.1:1/ingestion_control",
+        connect = "1s"
+      )
+    )
+    val away = alignEpochs(Seq("--key", key.value), profile = unreachable)
+    away.exit shouldBe Main.Exit.Transient
+    said(away).head should startWith("error: the control plane (")
+    said(away).last shouldBe "Nothing was changed."
+    alignmentsOf(key) shouldBe empty
   }
 }

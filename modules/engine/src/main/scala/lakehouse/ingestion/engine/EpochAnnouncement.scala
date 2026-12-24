@@ -18,7 +18,8 @@ import org.apache.hadoop.conf.Configuration
  * over: it ended this run, as `ABANDONED`, in the transaction that took the lease. Or another
  * control plane, whose epochs the coordination store remembers, as it does when this one was
  * made anew over it (ADR-0019): then the lease is still this run's, nobody ended it, and every
- * run of the source will be told the same until an operator forgets those epochs. The control
+ * run of the source will be told the same until an operator raises the epoch of its lease to
+ * the one in force (ADR-0036; `control.EpochAlignment`). The control
  * plane tells the two apart: the run asks it to record that it failed for good, with the message
  * that this gives. Taken over, the run was ended already, and it has lost its lease (3); not
  * taken over, the run is recorded as failed, its lease is given up, and it reports a failure that
@@ -52,7 +53,7 @@ private[engine] object EpochAnnouncement {
       s"the run ${start.id} announces the epoch of its lease, ${start.leaseKey}, not $turn"
     )
     val inForce =
-      try WriterEpochs.announce(hadoop, turn)
+      try WriterEpochs.announce(hadoop, turn, start.id.uuid)
       catch {
         case e: IOException =>
           throw RunFailedException.transient(
@@ -61,20 +62,38 @@ private[engine] object EpochAnnouncement {
             e
           )
       }
-    Either.cond(
-      inForce == turn.epoch,
-      (),
-      s"the coordination store has the epoch $inForce in force for ${turn.key}, and " +
-        s"this run holds its lease under ${turn.epoch}, which no run of this control plane " +
-        "gave up to a later one: the store remembers the epochs of another control plane, " +
-        s"as it does when this one was made anew over it. Every ${refusedOf(start, ofAWriter)} " +
-        "is refused until an operator forgets them with the maintenance role (ADR-0019): " +
-        "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = " +
-        s"'${turn.key}'. Nothing was read or written"
-    )
+    if (inForce.isOf(turn, start.id.uuid)) Right(())
+    else if (inForce.epoch == turn.epoch)
+      // The number of this run, and of another writer: no control plane numbers two runs alike.
+      Left(
+        s"the coordination store has the epoch ${inForce.epoch} in force for ${turn.key}, as " +
+          "the epoch of another writer (" +
+          inForce.announcedBy.fold("which announced it before the store kept who announces one")(
+            by => s"the run $by, which announced it"
+          ) + "), and this run holds its lease under the same number: the store has an " +
+          "epoch that this control plane did not give, as it does when this one was made " +
+          "anew over it, or restored from an earlier copy. An epoch is of the run that " +
+          "announced it, and this run commits nothing under it (ADR-0036). The lease is at " +
+          "the epoch in force by now, so nothing is left to raise: the next " +
+          s"${nextOf(start, ofAWriter)} takes the epoch after it. Nothing was read or written"
+      )
+    else
+      Left(
+        s"the coordination store has the epoch ${inForce.epoch} in force for ${turn.key}, and " +
+          s"this run holds its lease under ${turn.epoch}, which no run of this control plane " +
+          "gave up to a later one: the store remembers the epochs of another control plane, " +
+          s"as it does when this one was made anew over it. Every ${refusedOf(start, ofAWriter)} " +
+          "is refused until an operator raises the epoch of its lease to the one in force, " +
+          "with the maintenance role (ADR-0036): lakehouse-ingestion maintain-table " +
+          s"align-epochs --key ${turn.key} --profile <file> --password <reference> --reason " +
+          "<text>, or with --all in place of --key for every key that the store has an epoch " +
+          "of. Nothing was read or written"
+      )
   }
 
-  /** What takes a lease, again and again: the runs that are refused with it. */
+  private def nextOf(start: RunStart, ofAWriter: Boolean): String =
+    if (ofAWriter || start.holdsATable) "run that takes that lease" else "run of the source"
+
   private def refusedOf(start: RunStart, ofAWriter: Boolean): String =
     if (ofAWriter) "run of that sequence, and every compaction that takes its lease,"
     else if (start.holdsATable) "compaction of the table, and every vacuum of it,"
