@@ -124,5 +124,5 @@ It happens when a control plane is made anew over a lake that is kept, and when 
 - **A batch that a run left planned is finished as before**: its number is one that the control plane knows. So is one that a run of this control plane wrote and lost the answer of.
 - **It holds for every sequence**, since one step plans them all: the regular one of a source into Bronze and into Silver, a chunk of a backfill, and a batch that reads files again.
 - **Why no test saw it.** Every test of the engine makes its control plane and its tables together, and those of a control plane that is lost (`ControlPlaneFaultSpec`, the kills) bring the same one back. `BatchesNotRememberedSpec` has a table with batches of another, of both kinds, and that a batch left planned is still rolled forward.
-- **Open: making the state of a sequence again from its table**, so that a control plane that is made anew goes on where its tables are, and not in tables of its own (discovery §20; *decided 2026-12-24*, a step of its own, designed first).
+- **Open: making the state of a sequence again from its table**, so that a control plane that is made anew goes on where its tables are, and not in tables of its own (discovery §17, E12, and §20; *decided 2026-12-24*: a phase of its own right after P12, with its ADR).
 
