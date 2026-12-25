@@ -512,8 +512,9 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     runOf(done.run).vacuum.value shouldBe did
     done.message should include("found nothing to delete")
     done.message should include(
-      "1 directory that Delta counted among what it was to delete is still there, _change_data"
+      "1 directory that Delta counted among what it was to delete is still there: it holds"
     )
+    done.message should not include "_change_data"
     inIt shouldBe written
     dataFilesIn(table) shouldBe files
     // And it does what a vacuum does to the log: a checkpoint of the version of its last

@@ -557,17 +557,21 @@ final class Vacuums(
             s"the run ${start.id} did not delete all that it was to delete in $name, at " +
               s"${table.uri}: $said, and at version ${end.version} it says " +
               s"${files(end.filesDeleted)} deleted. "
+          // By how many, and by no path: one under a table has in it the values that the
+          // table is partitioned by, which are of the source (D-118). A dry run gives them.
           def toLookAt =
-            "Whether the process that vacuums may delete in every directory of the table is " +
-              "to be looked at. A vacuum that is asked for again deletes what is left"
+            s"A dry run gives the path of each, on its output alone (vacuum --source " +
+              s"${start.source} --layer ${start.layer.name}" +
+              s"${if (batchesFor.isEmpty) " --quarantine" else ""} --dry-run). Whether the " +
+              "process that vacuums may delete in every directory of the table is to be " +
+              "looked at. A vacuum that is asked for again deletes what is left"
           did.filesLeft.map(stillThere) match {
             case Some(there) if there.files.nonEmpty =>
               val left = there.files.size.toLong
               failed(
                 FailureClass.Transient,
                 notAll + s"${files(left)} that the storage did not let it delete " +
-                  (if (left == 1) "is" else "are") + s" still there: ${some(there.files)}. " +
-                  toLookAt
+                  (if (left == 1) "is" else "are") + " still there. " + toLookAt
               )
             case Some(there) if there.unexplained > 0 =>
               val empty = there.empty.size.toLong
@@ -579,10 +583,10 @@ final class Vacuums(
                   (if (empty == 0) ""
                    else
                      s": ${directories(empty)} with nothing in " +
-                       (if (empty == 1) "it is" else "them are") +
-                       s" still there, ${some(there.empty)}") + s". $toLookAt"
+                       (if (empty == 1) "it is" else "them are") + " still there") +
+                  s". $toLookAt"
               )
-            case there => done(did, end, there.fold(Seq.empty[String])(_.kept))
+            case there => done(did, end, there.fold(0)(_.kept.size))
           }
         case _ =>
           failed(
@@ -655,12 +659,26 @@ final class Vacuums(
         kept = found.collect { case (directory, true, true) => directory }.sorted,
         empty = found.collect { case (directory, true, false) => directory }.sorted
       )
+      // The paths at DEBUG alone, each of them: the name of a directory of a table says the
+      // values that the table is partitioned by, and no log from INFO up has a value of the
+      // source (D-118).
+      if (log.isDebugEnabled)
+        Seq(
+          "files that it did not delete" -> there.files,
+          "directories that hold files which the table keeps still" -> there.kept,
+          "directories with nothing in them" -> there.empty
+        ).foreach { case (what, paths) =>
+          if (paths.nonEmpty)
+            log.debug(
+              s"the VACUUM of the run ${start.id} in $name left ${paths.size} $what, under " +
+                s"${table.uri}: ${paths.mkString(", ")}"
+            )
+        }
       if (there.kept.nonEmpty)
         log.info(
           s"the VACUUM of the run ${start.id} in $name counted " +
             s"${directories(there.kept.size.toLong)} that it could not delete, for the files " +
-            s"in ${if (there.kept.size == 1) "it" else "them"} that the table keeps still: " +
-            some(there.kept)
+            s"in ${if (there.kept.size == 1) "it" else "them"} that the table keeps still"
         )
       there
     }
@@ -669,10 +687,10 @@ final class Vacuums(
      * Ends the run well, with what it did: as its two commits say it, and what it left of the
      * log of the table after them.
      *
-     * @param stayed the directories that its `VACUUM` counted and could not delete, for the
+     * @param stayed how many directories its `VACUUM` counted and could not delete, for the
      *   files in them that are not old enough (`stillThere`)
      */
-    private def done(did: Vacuum, end: Vacuum.End, stayed: Seq[String]): Outcome = {
+    private def done(did: Vacuum, end: Vacuum.End, stayed: Int): Outcome = {
       val left = logLeft(did)
       hooks.vacuuming(VacuumPoint.AfterItsLog, start)
       val whole = did.copy(log = Some(left))
@@ -688,12 +706,11 @@ final class Vacuums(
             s"version ${left.firstCommit} on, and ${temps(left.tempsRemoved)} of its commits " +
             (if (left.tempsRemoved == 1) "was" else "were") + " collected" +
             (if (left.tempsKept == 0) "" else s" (${left.tempsKept} left)") +
-            (if (stayed.isEmpty) ""
+            (if (stayed == 0) ""
              else
-               s". ${directories(stayed.size.toLong)} that Delta counted among what it was to " +
-                 s"delete ${if (stayed.size == 1) "is" else "are"} still there, " +
-                 s"${some(stayed)}: ${if (stayed.size == 1) "it holds" else "they hold"} " +
-                 "files that the table " +
+               s". ${directories(stayed.toLong)} that Delta counted among what it was to " +
+                 s"delete ${if (stayed == 1) "is" else "are"} still there: " +
+                 s"${if (stayed == 1) "it holds" else "they hold"} files that the table " +
                  "has had for less than that, and a vacuum deletes a directory once it finds " +
                  "nothing in it")
         (if (end.filesDeleted == 0)
@@ -1043,14 +1060,6 @@ object Vacuums {
 
   private def directories(count: Long): String =
     if (count == 1) "1 directory" else s"$count directories"
-
-  /** How many paths a message names at the most. */
-  private val Named = 5
-
-  /** The first of `paths`, and how many more there are: a message names no more than those. */
-  private def some(paths: Seq[String]): String =
-    paths.take(Named).mkString(", ") +
-      (if (paths.size > Named) s", and ${paths.size - Named} more" else "")
 
   /**
    * What is under a table of what its `VACUUM` was to delete and says that it did not
