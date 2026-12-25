@@ -955,7 +955,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         message should include(
           s"the epoch of the lease of ${LeaseKey.of(orders.id, Layer.Bronze)} could not be announced"
         )
-        message should include("nothing was read or written")
+        message should include("this attempt read and wrote nothing")
       case other => fail(s"the run did not fail: $other")
     }
     // Nothing was planned, and the lease is given up: the next run starts from nothing.

@@ -18,7 +18,7 @@ import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence, SilverStaging}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
+import lakehouse.ingestion.it.support.{CapturedLogs, Pace, StandardOutput, TakenAtItsWord}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo}
@@ -323,12 +323,12 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     // not see what is printed to that of the process: this one looks at that.
     val source = orders()
     toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
-    val printed = new java.io.ByteArrayOutputStream
 
-    Console.withOut(printed)(ingested(toSilver(source)))
+    // By `Console.out` or by `System.out`: a library may print by either.
+    val (_, printed) = StandardOutput.printedBy(ingested(toSilver(source)))
 
     operations(source) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
-    printed.toString("UTF-8") shouldBe ""
+    printed shouldBe ""
   }
 
   test("a batch stopped for the rows that it sets apart stays staged, and is finished with them") {

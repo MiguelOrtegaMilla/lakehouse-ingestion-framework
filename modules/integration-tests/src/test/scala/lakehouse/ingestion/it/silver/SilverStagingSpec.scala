@@ -13,7 +13,7 @@ import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableT
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.SilverStaging
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
-import lakehouse.ingestion.it.support.TasksRun
+import lakehouse.ingestion.it.support.{StandardOutput, TasksRun}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
 import org.apache.spark.sql.DataFrame
@@ -202,12 +202,12 @@ final class SilverStagingSpec
     val first = batch(orders, 1)
     val staging = stagingOf(first)
     staging.stage(table, first, plan(7))(made(0L, 100L))
-    val printed = new java.io.ByteArrayOutputStream
 
-    Console.withOut(printed)(staging.clear(table)) shouldBe true
+    val (cleared, printed) = StandardOutput.printedBy(staging.clear(table))
 
+    cleared shouldBe true
     dataFiles(table) shouldBe empty
-    printed.toString("UTF-8") shouldBe ""
+    printed shouldBe ""
   }
 
   test("a table is emptied in few tasks, with the session of the run as it was all the while") {
