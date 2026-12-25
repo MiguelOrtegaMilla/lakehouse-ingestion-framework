@@ -1009,9 +1009,11 @@ object Source {
               "targets.silver.partition_by its new columns, reset the source in Silver and " +
               s"run it there (reset-state --source ${source.id} --layer silver, run --source " +
               s"${source.id} --layer silver), and erase the rows of a person from then on; " +
-              "the directories of before are gone with the second vacuum of the table after " +
-              s"the time that it keeps its files for (vacuum --source ${source.id} --layer " +
-              "silver)"
+              "the directories of before are gone with the vacuums of the table after the " +
+              "time that it keeps its files for, the first of which deletes their files, and " +
+              "each one after it the directories that it finds with nothing in them: two, " +
+              "and one more for each column more that the table was partitioned by (vacuum " +
+              s"--source ${source.id} --layer silver)"
           )
       }
     }

@@ -724,6 +724,58 @@ final class DeltaVacuumContractSpec
     idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 3, 4)
   }
 
+  test(
+    "the directories of a table that was partitioned by two columns go with the VACUUMs after " +
+      "the one that deletes their files: those of the last column, and then those above them"
+  ) {
+    count += 1
+    val path = tablePath(s"nested-$count")
+    val session = spark
+    import session.implicits._
+    def rows =
+      (1 to 40).map(n => (n, s"p$n", s"q${n % 3}")).toDF("id", "first", "second").coalesce(1)
+    rows.write
+      .format("delta")
+      .option(KeepsFilesFor, "interval 0 hours")
+      .partitionBy("first", "second")
+      .save(path)
+    // Written again with no partition: every file of before is taken away, in its directory.
+    rows.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(path)
+    def directories: Seq[String] = Using.resource(Files.walk(directoryOf(path))) {
+      _.iterator.asScala
+        .filter(Files.isDirectory(_))
+        .map(directory => directoryOf(path).relativize(directory).toString)
+        .filterNot(name => name.isEmpty || name.startsWith("_delta_log"))
+        .toSeq
+        .sorted
+    }
+    def ofTheLast(names: Seq[String]): Seq[String] = names.filter(_.contains("/"))
+    def last: (Commit, Commit) = (vacuums(path).takeRight(2).head, vacuums(path).last)
+    directories should have size 80
+
+    // The first deletes the files, and no directory: each had a file when it was listed.
+    vacuum(spark, path)
+    last._2.metric("numDeletedFiles") shouldBe Some(40L)
+    dataFiles(path) should have size 1
+    directories should have size 80
+
+    // The one after it counts every directory, of both columns, since none has a file. It
+    // deletes each by itself, in no order, and one that has a directory in it still is not
+    // deleted: those of the last column go, all of them, and of those above them the ones
+    // that it came to after theirs.
+    vacuum(spark, path)
+    last._1.metrics("numFilesToDelete") shouldBe "80"
+    val deleted = last._2.metric("numDeletedFiles").value
+    deleted should (be >= 40L and be <= 80L)
+    ofTheLast(directories) shouldBe empty
+    directories should have size (80 - deleted)
+
+    // What was left goes with the next, which finds it with nothing in it.
+    vacuum(spark, path)
+    directories shouldBe empty
+    idsIn(spark.read.format("delta").load(path)) shouldBe (1 to 40)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
