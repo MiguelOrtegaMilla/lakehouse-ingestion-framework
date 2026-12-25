@@ -59,6 +59,14 @@ Then run `migrate`.
 
 It can be run again at any time: a schema that is at its version is left as it is. The engine and the LogStore run no DDL. Each checks the version of its schema before it touches a table, and refuses to work on another.
 
+**A migration of `delta_coordination` starts by keeping the version of the schema to itself.** Its first statement is
+
+```sql
+LOCK TABLE delta_coordination.schema_version IN ACCESS EXCLUSIVE MODE;
+```
+
+and it has no `COMMIT` or `ROLLBACK` of its own. Every claim of a version and every announcement of an epoch reads that table as it starts, and holds it until it ends, so a migration that starts so waits for those in flight, and those that come after it wait for it and are refused by the version that it leaves ([ADR-0036](../adr/0036-the-epochs-of-another-control-plane-are-taken-up.md), As built P12.8). `CoordinationMigrationFilesSpec` fails a migration after V7 that does not, and a file in that directory that is not a migration named for its version. It is a second line, for a process that was not stopped: the first is still to stop every run before `migrate`. With runs at work the migration stops each of their commits for as long as it lasts, and it waits itself for any session that holds that table, a dump or a transaction left open.
+
 **A migration is never changed once it is in `main`**, not even in a comment: a change goes in a new migration. Flyway keeps a checksum of each migration that it applied, and `migrate` refuses, in 4, a database whose checksum of a version is not that of its file, naming the version (`MigrateCommandSpec`):
 
 ```text
