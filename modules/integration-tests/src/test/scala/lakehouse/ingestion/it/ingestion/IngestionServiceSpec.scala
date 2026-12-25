@@ -1029,6 +1029,73 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     assertLedger(orders)
   }
 
+  test("a run whose epoch was announced before the store was migrated writes nothing after it") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val built = PostgresCoordinationStore.SchemaVersion
+    def at(version: Int): Unit =
+      Using.resource(pg.connect(CoordinationSchema.Migrator, CoordinationSchema.Database)) { c =>
+        update(c, s"UPDATE delta_coordination.schema_version SET version = $version") shouldBe 1
+        ()
+      }
+    def epochs(): Seq[String] =
+      Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+        query(
+          c,
+          "SELECT epoch::text FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
+          key.value
+        ).map(_.head)
+      }
+    // The run has its lease, its epoch announced and its rows read when the coordination
+    // schema is migrated: the turn is its own, and the announcement that reads the version is behind it.
+    val late = service(hookAt(FaultPoint.AfterRead) { _ =>
+      epochs() shouldBe Seq("1")
+      at(built + 1)
+    })
+
+    val outcome =
+      try launch(orders, late)
+      finally at(built)
+
+    // The claim of its commit read the version, and took nothing.
+    outcome match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          s"the coordination schema is at version ${built + 1}, and this LogStore was built " +
+            s"for version $built: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // The files that it wrote before its claim are there, and are no commit: no version of the
+    // table was taken, and its log has none.
+    def versionsTaken(): Int =
+      Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+        query(
+          c,
+          "SELECT count(*)::text FROM delta_coordination.commit_entry WHERE table_uri LIKE ?",
+          s"%${orders.targets.bronze.table.value}"
+        ).head.head.toInt
+      }
+    def versionsInTheLog(): Seq[String] = {
+      val log =
+        Paths.get(URI.create(bronze(orders).uri)).resolve("_delta_log")
+      Option(log.toFile.list()).toSeq.flatten.filter(_.endsWith(".json")).sorted
+    }
+    versionsTaken() shouldBe 0
+    versionsInTheLog() shouldBe empty
+    batchOf(batchId(orders, 1)).status shouldBe BatchStatus.Planned
+    runOf(outcome.run).status shouldBe RunStatus.Failed
+    holderOf(orders) shouldBe None
+    // With the schema at the version of the process again, the next run ends the batch.
+    ingested(launch(orders)).batch shouldBe batchId(orders, 1)
+    versionsTaken() should be > 0
+    versionsInTheLog() should not be empty
+    assertLedger(orders)
+  }
+
   test("a run told of an epoch that no run of its control plane announced fails for good") {
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
