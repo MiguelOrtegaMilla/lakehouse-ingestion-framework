@@ -69,7 +69,7 @@ As the role of the engine (`source scripts/dev-env.sh`).
 
    - **3, a batch is planned and not committed**: a run died with it ([a run died halfway](recover-run.md)). The message gives the run that finishes the batch and the command that gives it up.
    - **2**: a run of the source, a compaction, a vacuum, an expiry or another erasure holds a lease that it needs. Wait for it, and ask again.
-   - **4** is another matter: the file of keys is not one, a key is no value of its column, the key of the masks is another, or [the configuration of the source changed](reset-state.md). Nothing was deleted either.
+   - **4** is another matter: the file of keys is not one, a key is no value of its column or is not written exactly as one (the message says its line, and how a key is written), the key of the masks is another, or [the configuration of the source changed](reset-state.md). Nothing was deleted either.
 
 5. **Every other source that has the person**, each with the keys that it has. Sources that share a table are erased one by one: the same key under another source is another row.
 

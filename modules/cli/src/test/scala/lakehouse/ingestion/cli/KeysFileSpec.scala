@@ -52,6 +52,9 @@ final class KeysFileSpec extends AnyFunSuite with Matchers with EitherValues {
     val swapped = KeysFile.read(file(s"id,country\n$Anna,es\n$Anna,pt\n"), customers).value
     swapped.size shouldBe 2L
     KeysFile.read(file(s"Country , ID\nes,$Anna\n"), customers).value.size shouldBe 1L
+    // A key is said by its line, whatever the engine comes to say of it: the first is on line 2.
+    swapped.said(1) shouldBe "the key of line 2"
+    swapped.said(2) shouldBe "the key of line 3"
     // A value with a comma, or a quote, is between quotes, and is the value without them.
     KeysFile.fields("es,\"7, rue \"\"A\"\"\",x").value shouldBe
       Vector("es", "7, rue \"A\"", "x")
@@ -89,10 +92,9 @@ final class KeysFileSpec extends AnyFunSuite with Matchers with EitherValues {
       "line 2 has text after the quote that closes a value"
     refused("id,country\n" + Anna + "\"x,es\n") shouldBe
       "line 2 has a quote in a value that is not between quotes"
-    // What the engine refuses of the keys, by the place of each, which is said of the file.
+    // What the engine refuses of the keys, it says by the line of each.
     refused(s"id,country\n$Anna,es\n$Anna,\n") should
-      (startWith("the key 2 has no value for a column of the key of crm.customers") and
-        endWith("The key N of the file is on its line N + 1"))
+      startWith("the key of line 3 has no value for a column of the key of crm.customers")
     refused("id,country\n") should
       startWith("no key was given, and an erasure is of one key or more")
     refused("id\nx\n", source("")) should startWith("names 1 column in its first line")

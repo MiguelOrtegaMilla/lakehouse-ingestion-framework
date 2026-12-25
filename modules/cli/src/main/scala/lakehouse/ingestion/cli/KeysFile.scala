@@ -50,11 +50,9 @@ private[cli] object KeysFile {
           )
         } yield before :+ key
       }
-      // The key N of what the engine says is the key of line N + 1.
-      known <- Erasures.Keys
-        .of(source, keys)
-        .left
-        .map(why => s"$why. The key N of the file is on its line N + 1")
+      // Whatever the engine says of a key, now or once it has typed it, it says by its line:
+      // the key N is on the line N + 1, after the one that names the columns.
+      known <- Erasures.Keys.of(source, keys, place => s"the key of line ${place + 1}")
     } yield known
 
   private def linesOf(path: Path): Either[String, Vector[String]] =

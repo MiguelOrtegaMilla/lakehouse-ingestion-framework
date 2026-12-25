@@ -52,6 +52,14 @@ sealed trait SilverCast {
    * the type.
    */
   def of(value: Column): Column
+
+  /**
+   * Whether a text that the cast gives a value says that value and no other (`ExactText`). A
+   * decimal is rounded to its scale and a double is the nearest that there is: a row is the
+   * value that it was given, and a text that names a row, as the key of an erasure does, is to
+   * say its value whole. It is asked of a cast from text: any other has no text to be asked of.
+   */
+  def exactly(text: String): Boolean = true
 }
 
 object SilverCast {
@@ -92,6 +100,7 @@ object SilverCast {
   /** A text of a shape, by the cast of Spark. */
   final private case class Written(shape: String, to: DataType) extends SilverCast {
     override def of(value: Column): Column = when(value.rlike(shape), value.try_cast(to))
+    override def exactly(text: String): Boolean = ExactText.of(to, text)
   }
 
   /** A text of the shape of a number, as a double that is one. */
@@ -103,6 +112,7 @@ object SilverCast {
         number =!= lit(Double.NegativeInfinity)
       when(value.rlike(Texts.Number) && finite, number)
     }
+    override def exactly(text: String): Boolean = ExactText.of(DoubleType, text)
   }
 
   /** A text read by a format, as a moment and then as the type. */

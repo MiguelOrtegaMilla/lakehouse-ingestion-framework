@@ -329,6 +329,91 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     rowsIn(bronze(ours)).map(_._1) shouldBe Seq("730020")
   }
 
+  test(
+    "a key that is not written exactly as a value of its column is refused by its place, and " +
+      "the row of no other key is deleted"
+  ) {
+    // The key is a decimal in Bronze, as its files wrote it: a text with more digits than the
+    // column keeps is read as the value that it rounds to, which is the key of another row.
+    val ours = orders(format = "parquet")
+    dropParquet(
+      ours,
+      "a1.parquet",
+      spark.sql(
+        "SELECT * FROM VALUES (CAST(12.35 AS decimal(12,2)), '10'), " +
+          "(CAST(12.50 AS decimal(12,2)), '20'), (CAST(7.00 AS decimal(12,2)), '30') AS t(id, amount)"
+      )
+    )
+    ingested(launch(ours, service(at = later)))
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    val refused = notErased(erase(ours, Seq("12.50", "12.345", "12.3549")))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should (include(
+      "the key 2 is not written exactly as a value of the column id (decimal(12,2))"
+    ) and include("neither is 1 more") and include("This run deleted nothing") and
+      not include "12.345")
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("12.35", "12.50", "7.00")
+
+    // The same number written another way is the value of its row, and no other.
+    erased(erase(ours, Seq("12.5", "7", "12.350"))).erased.map(_.rows) shouldBe Seq(3L, 3L)
+    rowsIn(bronze(ours)) shouldBe empty
+  }
+
+  test("a date that is a year alone, or a day with more after it, is the key of no row") {
+    val ours = orders(format = "parquet")
+    dropParquet(
+      ours,
+      "a1.parquet",
+      spark.sql(
+        "SELECT * FROM VALUES (DATE'2026-01-01', '10'), (DATE'2026-03-05', '20') AS t(id, amount)"
+      )
+    )
+    ingested(launch(ours, service(at = later)))
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    Seq("2026", "2026-03", "2026-3-5", "2026-03-05 and more", "2026-03-05T10:00:00").foreach {
+      written =>
+        val refused = notErased(erase(ours, Seq(written)))
+        withClue(s"$written: ") {
+          refused.failure shouldBe FailureClass.Permanent
+          refused.message should include(
+            "the key 1 is not written exactly as a value of the column id (date)"
+          )
+        }
+    }
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+
+    erased(erase(ours, Seq("2026-03-05"))).erased.map(_.rows) shouldBe Seq(1L, 1L)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("2026-01-01")
+  }
+
+  test(
+    "a key that Silver would round to the key of another row is refused, where Bronze has " +
+      "it as text"
+  ) {
+    val ours = orders(columns = """id: { silver: { type: "decimal(12,2)" } }""")
+    toBronze(ours, "a1.csv", "id,amount\n12.35,10\n12.50,20\n")
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    val refused = notErased(erase(ours, Seq("12.345")))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should (include(
+      "the key 1 is not written exactly as a value of the column id (decimal(12,2))"
+    ) and include("as Silver types it") and not include "12.345")
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+
+    // The same number written another way is the key of the row that Silver reads as it.
+    erased(erase(ours, Seq("12.5"))).erased.map(_.rows) shouldBe Seq(1L, 1L)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("12.35")
+  }
+
   test("an erasure says how many of its keys Silver cannot type, which are of no row there") {
     val ours = orders(columns = "id: { silver: { type: long } }", rejected = "0.9")
     toBronze(ours, "a1.csv", s"id,amount\n730019,10\n$Anna,20\n")
