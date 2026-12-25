@@ -161,9 +161,11 @@ object Failures {
       )
     cause match {
       case tainted: TableTaintedException => refused(readoptIt(tainted.table))
-      case _: TableNotRegisteredException | _: StaleRegistrationException |
-          _: CommitMissingException | _: UnpublishableCommitException =>
-        refused()
+      // A refusal that an operation of an operator ends names the operation, whole (P12.8).
+      case unknown: TableNotRegisteredException => refused(adoptIt(unknown.table))
+      case stale: StaleRegistrationException => refused(resetIt(stale.table))
+      case missing: CommitMissingException => refused(resetIt(missing.table))
+      case lost: UnpublishableCommitException => refused(readoptIt(lost.table))
       case foreign: UncoordinatedWriteException =>
         refused(
           ". The table is tainted by it, and refuses every commit until an operator has looked " +
@@ -286,6 +288,24 @@ object Failures {
     s". Once its log has been looked at and is right, it is adopted again with: " +
       s"lakehouse-ingestion maintain-table readopt --table ${table.value} --profile <file> " +
       "--password <reference> --reason <text>"
+
+  /** How an operator gives the LogStore a table that it does not know: the command whole. */
+  private def adoptIt(table: TableUri): String =
+    ". Once what is at that path has been looked at, and its writers are stopped, a table " +
+      "that the engine made is given to the LogStore with: lakehouse-ingestion maintain-table " +
+      s"adopt --table ${table.value} --profile <file> --password <reference> --reason <text>"
+
+  /**
+   * How an operator ends the refusal of a table whose registry knows more than its log has:
+   * the command whole, for the table that is gone, and the other operation for one that is
+   * there, which `reset` refuses.
+   */
+  private def resetIt(table: TableUri): String =
+    ". If the table is gone, and is to be made again, its registry is reset with: " +
+      s"lakehouse-ingestion maintain-table reset --table ${table.value} --profile <file> " +
+      "--password <reference> --reason <text>. If it is there, with a log that was cut " +
+      "short, it is adopted again as it stands, once its log has been looked at, with " +
+      "readopt in place of reset"
 
   private def firstLine(message: String): String =
     Option(message).flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty)).getOrElse("no message")

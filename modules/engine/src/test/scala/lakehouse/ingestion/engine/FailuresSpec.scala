@@ -109,6 +109,44 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       .getMessage should include("the command migrate")
   }
 
+  test("a table that the registry does not know, or knows otherwise, is told its command whole") {
+    def said(refusal: Throwable): String = Failures.classify(refusal).value.getMessage
+    val refused = "the LogStore refused a table of the run, and running again does not mend it: "
+    val asked = s"--table ${table.value} --profile <file> --password <reference> --reason <text>"
+
+    said(new TableNotRegisteredException(table)) shouldBe refused +
+      s"${table.value} is not a coordinated table: it was not created through this LogStore " +
+      "and has not been adopted, or this is not the path it is registered under. Once what is " +
+      "at that path has been looked at, and its writers are stopped, a table that the engine " +
+      s"made is given to the LogStore with: lakehouse-ingestion maintain-table adopt $asked. " +
+      "Nothing was committed to it"
+
+    said(new StaleRegistrationException(table, "the registry has version 7")) shouldBe refused +
+      s"${table.value} is being written from an earlier version than its registry knows: the " +
+      "registry has version 7. If the table was deleted and created again, reset its registry " +
+      "first. If the table is gone, and is to be made again, its registry is reset with: " +
+      s"lakehouse-ingestion maintain-table reset $asked. If it is there, with a log that was " +
+      "cut short, it is adopted again as it stands, once its log has been looked at, with " +
+      "readopt in place of reset. Nothing was committed to it"
+
+    // A table that was made through the LogStore and is gone is told the same two ways.
+    said(new CommitMissingException(table, 2L)) shouldBe refused +
+      s"version 2 of ${table.value} is committed and acknowledged, and its file is not in the " +
+      "log: it was deleted, or this is not the storage its writers use. If the table was " +
+      "dropped, reset its registry. If the table is gone, and is to be made again, its " +
+      s"registry is reset with: lakehouse-ingestion maintain-table reset $asked. If it is " +
+      "there, with a log that was cut short, it is adopted again as it stands, once its log " +
+      "has been looked at, with readopt in place of reset. Nothing was committed to it"
+
+    // And a commit whose bytes are gone, which an adoption of the table as it stands frees.
+    said(new UnpublishableCommitException(table, 5L, "/lake/_delta_log/.tmp/5.json.x")) shouldBe
+      refused + s"version 5 of ${table.value} is committed, and its temporary file " +
+      "/lake/_delta_log/.tmp/5.json.x no longer exists: the commit cannot be published, and " +
+      "an operator has to resolve its entry. Once its log has been looked at and is right, " +
+      s"it is adopted again with: lakehouse-ingestion maintain-table readopt $asked. Nothing " +
+      "was committed to it"
+  }
+
   test("migrate is the way on for a coordination schema missing or behind, and not for a newer") {
     def said(state: CoordinationSchemaException.State, message: String): String =
       Failures.classify(new CoordinationSchemaException(state, message)).value.getMessage

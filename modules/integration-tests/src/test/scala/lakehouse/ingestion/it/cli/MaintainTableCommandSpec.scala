@@ -237,6 +237,111 @@ final class MaintainTableCommandSpec
     assertLedger(orders)
   }
 
+  /** The command that the error of a run names for a table, whole: the table that it names. */
+  private def namedBy(refused: Ran, operation: String): String = {
+    val error = said(refused).mkString("\n")
+    s"""maintain-table $operation --table (\\S+) --profile <file> --password <reference> --reason <text>""".r
+      .findFirstMatchIn(error)
+      .map(_.group(1))
+      .getOrElse(fail(s"the error names no command: $error"))
+  }
+
+  test("a table that the registry does not know is adopted by the command its run names") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    run(orders).exit shouldBe Main.Exit.Ok
+    val bronze = bronzeOf(orders)
+    // The registry of the table is lost, as that of a lake that was kept is with a
+    // coordination database that was made anew.
+    asSuperuser { c =>
+      update(c, "DELETE FROM delta_coordination.commit_entry WHERE table_uri = ?", keyOf(bronze))
+      update(
+        c,
+        "DELETE FROM delta_coordination.coordinated_table WHERE table_uri = ?",
+        keyOf(bronze)
+      ) shouldBe 1
+    }
+
+    drop(orders, "b.csv", "id\n2\n")
+    val refused = run(orders)
+    refused.exit shouldBe Main.Exit.Permanent
+    said(refused).mkString("\n") should include(
+      s"${keyOf(bronze)} is not a coordinated table: it was not created through this LogStore " +
+        "and has not been adopted, or this is not the path it is registered under. Once what " +
+        "is at that path has been looked at, and its writers are stopped, a table that the " +
+        "engine made is given to the LogStore with: lakehouse-ingestion maintain-table adopt " +
+        s"--table ${keyOf(bronze)} --profile <file> --password <reference> --reason <text>. " +
+        "Nothing was committed to it"
+    )
+    val named = namedBy(refused, "adopt")
+    named shouldBe keyOf(bronze)
+
+    val adopted = maintain("adopt", named, reason = "the registry was made anew")
+    withClue(adopted.err)(adopted.exit shouldBe Main.Exit.Ok)
+
+    // The batch that the refused run planned is committed by the next one.
+    run(orders).exit shouldBe Main.Exit.Ok
+    batchesOf(orders) shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
+    assertLedger(orders)
+  }
+
+  test("a table that is gone under its registry is reset by the command its run names") {
+    val reset = s"If the table is gone, and is to be made again, its registry is reset with: " +
+      "lakehouse-ingestion maintain-table reset --table %s --profile <file> --password " +
+      "<reference> --reason <text>. If it is there, with a log that was cut short, it is " +
+      "adopted again as it stands, once its log has been looked at, with readopt in place of " +
+      "reset. Nothing was committed to it"
+
+    /** The table of a source is deleted, its next run refused, and the command that it names run. */
+    def goneAndReset(orders: Source, said: String => String): Unit = {
+      val bronze = bronzeOf(orders)
+      val uri = keyOf(bronze)
+      LocalSparkSuite.deleteRecursively(bronze)
+      drop(orders, s"${java.util.UUID.randomUUID()}.csv", "id\n2\n")
+      val refused = run(orders)
+      refused.exit shouldBe Main.Exit.Permanent
+      this.said(refused).mkString("\n") should include(said(uri) + " " + reset.format(uri))
+      namedBy(refused, "reset") shouldBe uri
+
+      val mended = maintain("reset", uri, reason = "the table was deleted to be made again")
+      withClue(mended.err)(mended.exit shouldBe Main.Exit.Ok)
+      // The table is made again by the next run, with the batch that the refused one planned.
+      val again = run(orders)
+      withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
+      Files.isDirectory(bronze.resolve("_delta_log")) shouldBe true: Unit
+    }
+
+    // A table that was made through the LogStore: the registry has its commits.
+    val made = fileSource()
+    drop(made, "a.csv", "id\n1\n")
+    run(made).exit shouldBe Main.Exit.Ok
+    goneAndReset(
+      made,
+      uri =>
+        s"version 0 of $uri is committed and acknowledged, and its file is not in the log: it " +
+          "was deleted, or this is not the storage its writers use. If the table was dropped, " +
+          "reset its registry."
+    )
+
+    // A table that was adopted: the registry has the version that it was adopted at.
+    val adopted = fileSource()
+    drop(adopted, "a.csv", "id\n1\n")
+    run(adopted).exit shouldBe Main.Exit.Ok
+    val uri = keyOf(bronzeOf(adopted))
+    asSuperuser { c =>
+      update(c, "DELETE FROM delta_coordination.commit_entry WHERE table_uri = ?", uri)
+      update(c, "DELETE FROM delta_coordination.coordinated_table WHERE table_uri = ?", uri)
+    }
+    maintain("adopt", uri, reason = "the registry was made anew").exit shouldBe Main.Exit.Ok
+    goneAndReset(
+      adopted,
+      uri =>
+        s"$uri is being written from an earlier version than its registry knows: the table " +
+          "was adopted at version 0. If the table was deleted and created again, reset its " +
+          "registry first."
+    )
+  }
+
   test("a table made without the LogStore is adopted with the id of its first commit, once") {
     val elsewhere = files.lake.resolve("bronze/made_elsewhere")
     // With the columns that the engine adds to every row: a table that a run can write.
