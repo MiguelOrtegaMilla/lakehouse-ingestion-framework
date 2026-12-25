@@ -61,6 +61,17 @@ final class CoordinationMigrationFilesSpec extends AnyFunSuite with Matchers {
         "  RETURN NEW;\nEND;\n$$$$;\n"
     ).holdsTheVersionToItself shouldBe true
 
+    // Nor does a savepoint that is gone back to, or a word of those in a text or a comment.
+    Seq(
+      "SAVEPOINT here;\nROLLBACK TO SAVEPOINT here;",
+      "COMMENT ON TABLE x IS 'what a COMMIT; leaves';",
+      "-- END;",
+      s"CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS $$body$$\nBEGIN\n  RETURN 1;\nEND;\n$$body$$;"
+    ).foreach { keeps =>
+      val sql = s"$LockFirst;\n$keeps\nALTER TABLE x ADD COLUMN y int;\n"
+      withClue(sql)(migration(sql).holdsTheVersionToItself shouldBe true)
+    }
+
     Seq(
       "COMMIT;",
       "commit ;",
@@ -68,7 +79,12 @@ final class CoordinationMigrationFilesSpec extends AnyFunSuite with Matchers {
       "COMMIT TRANSACTION;",
       "COMMIT AND CHAIN;",
       "ROLLBACK;",
-      "ABORT;"
+      "ABORT;",
+      "END;",
+      "end transaction;",
+      "PREPARE TRANSACTION 'held';",
+      "COMMIT PREPARED 'held';",
+      "ALTER TABLE x ADD COLUMN z int; COMMIT;"
     ).foreach { ends =>
       val sql = s"$LockFirst;\n$ends\nALTER TABLE x ADD COLUMN y int;\n"
       withClue(sql) {

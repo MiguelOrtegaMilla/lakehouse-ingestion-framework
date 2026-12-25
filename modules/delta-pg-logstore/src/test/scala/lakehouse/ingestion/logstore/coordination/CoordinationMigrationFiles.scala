@@ -45,10 +45,11 @@ object CoordinationMigrationFiles {
 
     /**
      * Whether it leaves its transaction to end where the script does, and the lock with it: no
-     * statement of its own ends it. (`END` is not looked for: it also ends the body of a
-     * function, and is found in the migrations that have one.)
+     * statement of its own ends it, nor readies it to be ended elsewhere. Each statement is
+     * looked at by its first words, wherever on a line it starts; what is within a comment, a
+     * text or the body of a function, which ends with an `END` of its own, is none.
      */
-    def keepsItsTransaction: Boolean = EndsATransaction.findFirstIn(sql).isEmpty
+    def keepsItsTransaction: Boolean = !statements(sql).exists(EndsATransaction.matches)
 
     /** The rule, whole. */
     def holdsTheVersionToItself: Boolean = locksFirst && keepsItsTransaction
@@ -59,8 +60,25 @@ object CoordinationMigrationFiles {
 
   private val Named = """V(\d+)__.+\.sql""".r
 
+  // `ROLLBACK TO` a savepoint ends nothing.
   private val EndsATransaction =
-    """(?im)^\s*(?:COMMIT|ROLLBACK|ABORT)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*;""".r
+    """(?is)(?:COMMIT|ABORT|END|PREPARE\s+TRANSACTION|ROLLBACK(?!\s+TO\b))\b.*""".r
+
+  private val NotStatements = Seq(
+    // A comment to the end of its line, the body of a function between its dollars, a text.
+    """(?m)--.*$""".r,
+    """(?s)\$(\w*)\$.*?\$\1\$""".r,
+    """(?s)'(?:[^']|'')*'""".r
+  )
+
+  /** The statements of a script, each without what is no statement of it, and trimmed. */
+  def statements(sql: String): Seq[String] =
+    NotStatements
+      .foldLeft(sql)((left, not) => not.replaceAllIn(left, " "))
+      .split(';')
+      .toSeq
+      .map(_.trim)
+      .filter(_.nonEmpty)
 
   private val SetsTheVersion =
     """(?m)^(?:UPDATE delta_coordination\.schema_version SET version = |INSERT INTO delta_coordination\.schema_version \(version\) VALUES \()(\d+)\)?;""".r
