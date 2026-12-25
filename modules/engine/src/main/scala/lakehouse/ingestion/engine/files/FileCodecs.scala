@@ -59,10 +59,20 @@ object FileCodecs {
     "org.apache.hadoop.io.compress.ZStandardCodec" -> FileConnectorConfig.Codec.Zstd.name
   )
 
-  /** The codecs that the files of a source are read in: those of its format, and its own. */
-  def read(config: FileConnectorConfig): Set[String] =
-    (if (config.format == Format.Parquet) OfParquet else OfText) ++
-      config.admitCodecs.map(_.name)
+  /**
+   * The codecs that the files of a batch are read in: those of the format that the batch is
+   * read as, and those that its source admits.
+   *
+   * @param format the format that the files are read as: that of the plan of their batch,
+   *   which is read as it was planned (ADR-0024 §3), and not the one that the source says by
+   *   then. Read by the format of now, a batch of Parquet in snappy would be refused once its
+   *   source said CSV, and a file of text in snappy given to a decompressor once it said
+   *   Parquet
+   * @param admitted the codecs that the source admits, as it says now: what an operator lets
+   *   a library decompress is said for the source, and is not of a plan
+   */
+  def read(format: Format, admitted: Set[FileConnectorConfig.Codec]): Set[String] =
+    (if (format == Format.Parquet) OfParquet else OfText) ++ admitted.map(_.name)
 
   /**
    * The codec that a file of text is read in, as Spark's readers find it: by the ending of its
