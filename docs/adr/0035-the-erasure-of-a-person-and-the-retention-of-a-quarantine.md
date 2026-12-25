@@ -112,6 +112,8 @@ A record that was rejected is kept whole, as it came, with whatever it has of a 
 
 `erase --dry-run` says how many rows of the keys each table has now. It holds no lease, writes nothing and is no run; it refuses the configuration and the keys that an erasure refuses.
 
+**As built, P12.8** (found by the review in a clean session). It refuses the key of the masks that an erasure refuses too: with another key than the one that Silver was written with, the keys are those of no row of Silver, and the dry run counted none and ended well, which reads as a person who has no row there. It is refused as the erasure is, by the fingerprint of the key in the state of the sequence of Silver, with nothing asked under a lease. What an erasure asks under its leases, of a batch that is planned and of a Silver that is behind, a dry run still does not ask, and its line says so.
+
 ### 10. Its codes
 
 Discovery §14.1. Both commands give 0, 2, 3, 4, 64, 70 and 128 + n, and never 5. A signal ends an erasure before it starts or while it waits for the leases of the other sequences, with nothing deleted; one that comes after lets it go on to its end.

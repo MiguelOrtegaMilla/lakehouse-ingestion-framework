@@ -166,6 +166,22 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     refused.failure shouldBe FailureClass.Permanent
     refused.message should (include("masked with another key") and include("reset-state"))
     rowsIn(bronze(ours)).map(_._1) shouldBe Seq(Bob)
+
+    // Its dry run is refused as it is: with another key it would find no row of the key in
+    // Silver, and say that the person has none there.
+    val keys = Erasures.Keys.of(ours, Seq(Seq(Bob))).value
+    val wouldNot = the[RunFailedException] thrownBy
+      erasuresOn().wouldErase(ours, versionOf(ours), keys, Some(another))
+    wouldNot.failure shouldBe FailureClass.Permanent
+    wouldNot.getMessage should (include("masked with another key") and
+      include("reset-state") and include("Nothing was deleted"))
+    // And with none, where Silver was written with one.
+    (the[RunFailedException] thrownBy
+      erasuresOn().wouldErase(ours, versionOf(ours), keys, None)).getMessage should
+      include("masked with another key")
+    // With the key that masked them, it says the rows that there are.
+    erasuresOn().wouldErase(ours, versionOf(ours), keys, Some(key)).tables.map(_._3) shouldBe
+      Seq(1L, 1L)
   }
 
   test("an erasure of a source with no table of Silver deletes from Bronze alone") {
