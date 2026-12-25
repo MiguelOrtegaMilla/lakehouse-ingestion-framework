@@ -5,12 +5,10 @@ import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 import java.nio.charset.{Charset, CodingErrorAction}
 import java.nio.{ByteBuffer, CharBuffer}
 
-import scala.util.control.NonFatal
-
 import lakehouse.ingestion.core.config.CsvDialect
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
-import org.apache.hadoop.io.compress.CompressionCodecFactory
+import org.apache.spark.io.HadoopCodecStreams
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
@@ -221,22 +219,18 @@ object FileBytes {
   }
 
   /**
-   * A file as Spark's readers read it: with the codec of the ending of its name, if it has one,
-   * which gives what the file holds, decompressed. The stream is the caller's to close.
+   * A file as Spark's readers read it, opened by what they open it with
+   * (`HadoopCodecStreams`): with the codec of the ending of its name, if it has one, which
+   * gives what the file holds, decompressed. So what is looked at here is what Spark reads: a
+   * file whose name ends in `.gzip` or `.zstd`, which Hadoop knows no codec for and Spark
+   * does, and one in zstd where Hadoop's codec has no native library, which Spark reads by a
+   * codec of its own (`SparkFileCodecsContractSpec`). The stream is the caller's to close.
    *
    * @return the stream, and whether the file is compressed
    */
   private[files] def open(location: String, hadoop: Configuration): (InputStream, Boolean) = {
     val path = new HadoopPath(location)
-    val codec = Option(new CompressionCodecFactory(hadoop).getCodec(path))
-    val opened = path.getFileSystem(hadoop).open(path)
-    val in: InputStream =
-      try codec.fold[InputStream](opened)(_.createInputStream(opened))
-      catch {
-        case NonFatal(failed) =>
-          opened.close()
-          throw failed
-      }
-    (in, codec.nonEmpty)
+    val compressed = HadoopCodecStreams.getDecompressionCodec(hadoop, path).nonEmpty
+    (HadoopCodecStreams.createInputStream(hadoop, path), compressed)
   }
 }

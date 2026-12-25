@@ -9,9 +9,9 @@ import lakehouse.ingestion.core.config.FileConnectorConfig
 import lakehouse.ingestion.core.config.FileConnectorConfig.Format
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
-import org.apache.hadoop.io.compress.CompressionCodecFactory
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.spark.io.HadoopCodecStreams
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
@@ -21,7 +21,7 @@ import org.apache.spark.util.SerializableConfiguration
  *
  * A file says how it is decompressed, and neither its source nor the session that reads it
  * does: a file of Parquet by the codec of each of its columns, in its footer, and a file of
- * text by the ending of its name, which Hadoop finds a codec by. So whoever writes a file of a
+ * text by the ending of its name, which Spark finds a codec by. So whoever writes a file of a
  * landing zone chooses the library that is given its bytes, among those of the classpath
  * (`SparkFileCodecsContractSpec`). The engine reads a file in the codecs of a list, and a file
  * in another is one that cannot be read, before a byte of it is decompressed:
@@ -31,8 +31,10 @@ import org.apache.spark.util.SerializableConfiguration
  *    zstd-jni; Hadoop's gzip, in Java; and aircompressor;
  *  - '''a file of text''' not compressed, or in gzip, bzip2 or deflate: Hadoop's own, in Java;
  *  - and those that the source admits (`connector.admit_codecs`): `lz4`, which is `LZ4` of
- *    Parquet and the ending `.lz4`, both lz4-java; and for a file of text `snappy` and `zstd`,
- *    which are Hadoop's codecs, and not those that read a file of Parquet.
+ *    Parquet and the ending `.lz4`, both lz4-java; and for a file of text `snappy`, which is
+ *    Hadoop's codec, and not the one that reads a file of Parquet, and `zstd`, the endings
+ *    `.zst` and `.zstd`: Hadoop's codec where its native library is, and where it is not, as
+ *    here, the codec of Spark's own over zstd-jni.
  *
  * It is a list of what is read and not of what is refused: a codec that a later Parquet or
  * Hadoop brings is not read until it is looked at and added here.
@@ -75,14 +77,21 @@ object FileCodecs {
     (if (format == Format.Parquet) OfParquet else OfText) ++ admitted.map(_.name)
 
   /**
-   * The codec that a file of text is read in, as Spark's readers find it: by the ending of its
-   * name, among the codecs that the session has.
+   * The codec that a file of text is read in, as Spark's readers find it, asked of what they
+   * find it with (`HadoopCodecStreams`): by the ending of its name among the codecs that the
+   * session has, as Hadoop finds it, case aside; and where Hadoop knows none, by the two
+   * endings that Spark adds, `.gzip` and `.zstd` (`SparkFileCodecsContractSpec`).
+   *
+   * Asked of Spark, and not written again here: a file that Spark decompresses and that this
+   * took for one with no codec would be given to a library that its source does not admit, and
+   * looked at as its bytes are, compressed (P12.8).
    *
    * @param location the file, as Spark is given it to read
    * @return its name here, or the class of a codec that has none
    */
   def ofText(hadoop: Configuration, location: String): String =
-    Option(new CompressionCodecFactory(hadoop).getCodec(new HadoopPath(location)))
+    HadoopCodecStreams
+      .getDecompressionCodec(hadoop, new HadoopPath(location))
       .map(_.getClass.getName)
       .fold(Uncompressed)(name => OfHadoop.getOrElse(name, name))
 

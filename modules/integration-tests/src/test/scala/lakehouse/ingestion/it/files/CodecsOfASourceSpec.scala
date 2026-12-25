@@ -1,20 +1,23 @@
 package lakehouse.ingestion.it.files
 
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Path}
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.zip.GZIPOutputStream
 
 import scala.util.Using
 
+import com.github.luben.zstd.ZstdOutputStream
 import io.circe.Json
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control.FailureClass
 import lakehouse.ingestion.core.files.LandedFile
 import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.failure.RunFailedException
-import lakehouse.ingestion.engine.files.{FileCodecs, FileSourceConnector, Landing}
+import lakehouse.ingestion.engine.files.{FileCodecs, FileSourceConnector, Landing, LineLengths}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -278,7 +281,79 @@ final class CodecsOfASourceSpec
     )
   }
 
-  test("the codec of a file of text is that of the ending of its name, as Hadoop finds it") {
+  /** A file of text of the source, compressed as said, whatever the ending of its name. */
+  private def dropCompressed(root: Path, name: String, text: String)(
+      compressed: OutputStream => OutputStream
+  ): Path = {
+    val file = root.resolve("shop/orders").resolve(name)
+    Using.resource(compressed(Files.newOutputStream(file)))(_.write(text.getBytes(UTF_8)))
+    aged(file)
+  }
+
+  private val gzip = (out: OutputStream) => new GZIPOutputStream(out)
+  private val zstd = (out: OutputStream) => new ZstdOutputStream(out)
+
+  // The endings that Spark knows and Hadoop does not (`SparkFileCodecsContractSpec`): Spark
+  // decompresses such a file, whatever a look by Hadoop's endings alone makes of it.
+  test("a file of text whose name ends in .zstd is in zstd, and is given to no decompressor") {
+    Seq("csv" -> "id,name\n1,ann\n", "json" -> ("""{"id":"1"}""" + "\n")).foreach {
+      case (format, text) =>
+        Seq("zstd", "ZSTD").foreach { ending =>
+          val root = landingZone()
+          dropCompressed(root, s"a.$format.$ending", text)(zstd)
+
+          val message = refused(ingest(root, source(format)))
+
+          withClue(s"$format, $ending") {
+            message should include(
+              s"'a.$format.$ending' is in zstd, which its source does not read a file in"
+            )
+            message should include("(connector.admit_codecs: [zstd])")
+            message should not include "it failed each of"
+          }
+        }
+    }
+  }
+
+  test("a source that admits zstd reads a file of text in it, by either ending, as Spark does") {
+    val csv = landingZone()
+    dropCompressed(csv, "a.csv.zst", "id,name\n1,ann\n")(zstd)
+    dropCompressed(csv, "b.csv.zstd", "id,name\n2,bob\n")(zstd)
+    rows(ingest(csv, source("csv", admits = "zstd")).rows.select("id", "name")) shouldBe
+      Seq(Row("1", "ann"), Row("2", "bob"))
+
+    // Of JSON too, whose lines the engine looks at before Spark reads them: by what opens the
+    // file as Spark does, and not by Hadoop's codec, which is not on this classpath.
+    val json = landingZone()
+    dropCompressed(json, "a.json.zst", """{"id":"1"}""" + "\n")(zstd)
+    dropCompressed(json, "b.json.zstd", """{"id":"2"}""" + "\n")(zstd)
+    rows(ingest(json, source("json", admits = "zstd")).rows.select("id")) shouldBe
+      Seq(Row("1"), Row("2"))
+  }
+
+  test("a file of text whose name ends in .gzip is in gzip, and is looked at decompressed") {
+    val csv = landingZone()
+    dropCompressed(csv, "a.csv.gzip", "id,name\n1,ann\n")(gzip)
+    dropCompressed(csv, "b.csv.GZIP", "id,name\n2,bob\n")(gzip)
+    rows(ingest(csv, source("csv")).rows.select("id", "name")) shouldBe
+      Seq(Row("1", "ann"), Row("2", "bob"))
+
+    // What the engine looks at of a file before Spark reads it is what Spark will read: a line
+    // of JSON longer than the bound is found within the file, and not among its bytes as they
+    // are, compressed.
+    val bound = FileSourceConnector.MaxValueLength
+    val json = landingZone()
+    dropCompressed(
+      json,
+      "a.json.gzip",
+      """{"id":"1"}""" + "\n" + s"""{"id":"2","v":"${"x" * bound}"}""" + "\n"
+    )(gzip)
+    refused(ingest(json, source("json"))) should include(
+      s"'a.json.gzip' ${LineLengths.why(2, bound)}"
+    )
+  }
+
+  test("the codec of a file of text is that of the ending of its name, as Spark finds it") {
     val hadoop = new Configuration()
     def of(name: String): String = FileCodecs.ofText(hadoop, s"file:/landing/shop/orders/$name")
     of("a.csv") shouldBe "uncompressed"
@@ -290,10 +365,16 @@ final class CodecsOfASourceSpec
     of("a.csv.snappy") shouldBe "snappy"
     of("a.csv.zst") shouldBe "zstd"
     // By the last ending alone, and in whatever case it is written: Hadoop's own look, which
-    // is the one that Spark's readers go by.
+    // Spark's readers ask first.
     of("a.lz4.csv") shouldBe "uncompressed"
     of("a.csv.LZ4") shouldBe "lz4"
     of("a.csv.Gz") shouldBe "gzip"
+    // And by the two endings that Spark knows and Hadoop does not, which it decompresses too.
+    of("a.csv.gzip") shouldBe "gzip"
+    of("a.json.GZIP") shouldBe "gzip"
+    of("a.csv.zstd") shouldBe "zstd"
+    of("a.json.ZSTD") shouldBe "zstd"
+    of("a.gzip.csv") shouldBe "uncompressed"
   }
 
   test("a codec of Hadoop that has no name here is said by its class, and is read by no source") {
