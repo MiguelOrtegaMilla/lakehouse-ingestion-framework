@@ -554,9 +554,10 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r-xr-xr-x"))
     assume(!Files.isWritable(directory), "whoever runs this may write whatever a directory says")
 
-    val failed =
+    val (failed, logged) = CapturedLogs.under(classOf[Vacuums].getName, Level.DEBUG) {
       try notVacuumed(vacuum(orders, Layer.Bronze))
       finally Files.setPosixFilePermissions(directory, asItWas): Unit
+    }
 
     // Delta says that it completed, and of the files that it left nothing but a count: the
     // run says so, and fails for a reason that may pass.
@@ -576,8 +577,22 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     next.vacuum.value.end.value.filesDeleted shouldBe 3
     dataFilesIn(table) should have size 1
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
-    // And it named them, by their paths under the table.
-    takenAway.foreach(file => failed.message should include(file))
+    // It names none of them where a message is kept: a path under a table has in it the
+    // values that the table is partitioned by, which are of the source (D-118). Not in what
+    // the run says, nor in its row, nor in its log from INFO up; and it says where they are.
+    failed.message should include(
+      "A dry run gives the path of each, on its output alone (vacuum --source " +
+        s"${orders.id} --layer bronze --dry-run)"
+    )
+    takenAway.foreach { file =>
+      failed.message should not include file
+      record.failure.value.message should not include file
+      logged
+        .filter(_.level.isMoreSpecificThan(Level.INFO))
+        .foreach(_.message should not include file)
+      // At DEBUG it does, for who looks at the storage.
+      logged.filter(_.level == Level.DEBUG).map(_.message).mkString should include(file)
+    }
   }
 
   test(
@@ -596,13 +611,22 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     val stray = Files.write(young.resolve("part-00000-stray.snappy.parquet"), Array[Byte](1))
     Files.setLastModifiedTime(stray, FileTime.from(Instant.now().plus(1, ChronoUnit.HOURS)))
 
-    val done = vacuumed(vacuum(orders, Layer.Bronze))
+    val (done, logged) =
+      CapturedLogs.under(classOf[Vacuums].getName, Level.DEBUG)(
+        vacuumed(vacuum(orders, Layer.Bronze))
+      )
 
     val did = done.vacuum.value
     (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((1L, 0L))
+    // By how many, and never by its name, which a directory of a partition has a value in.
     done.message should include(
-      "1 directory that Delta counted among what it was to delete is still there, young"
+      "1 directory that Delta counted among what it was to delete is still there: it holds"
     )
+    done.message should not include "young"
+    logged
+      .filter(_.level.isMoreSpecificThan(Level.INFO))
+      .foreach(_.message should not include "young")
+    logged.filter(_.level == Level.DEBUG).map(_.message).mkString should include("young")
     did.log.value.checkpoint shouldBe versionAt(table)
     Files.exists(stray) shouldBe true
 
@@ -619,7 +643,8 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
 
     failed.failure shouldBe FailureClass.Transient
     failed.message should include("did not delete all that it was to delete")
-    failed.message should include("1 directory with nothing in it is still there, empty")
+    failed.message should include("1 directory with nothing in it is still there. ")
+    failed.message should not include "empty"
     val left = runOf(failed.run).vacuum.value
     (left.start.value.filesToDelete, left.end.value.filesDeleted) shouldBe ((2L, 0L))
     Files.exists(empty) shouldBe true

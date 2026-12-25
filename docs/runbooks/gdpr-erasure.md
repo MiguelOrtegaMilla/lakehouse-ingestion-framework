@@ -81,7 +81,7 @@ As the role of the engine (`source scripts/dev-env.sh`).
    ```
 
    ```text
-   The run 01a2a535-0459-… found nothing to delete in bronze/sales/orders, at file:///…/lake/bronze/sales/orders: it has no file that it has not had for 7d, which is what it keeps one for; its commits are the versions 16 and 17. Its log has a checkpoint of version 17 and the commits from version 0 on, and 18 temporary files of its commits were collected. 1 directory that Delta counted among what it was to delete is still there, _change_data: it holds files that the table has had for less than that, and a vacuum deletes a directory once it finds nothing in it.
+   The run 01a2a535-0459-… found nothing to delete in bronze/sales/orders, at file:///…/lake/bronze/sales/orders: it has no file that it has not had for 7d, which is what it keeps one for; its commits are the versions 16 and 17. Its log has a checkpoint of version 17 and the commits from version 0 on, and 18 temporary files of its commits were collected. 1 directory that Delta counted among what it was to delete is still there: it holds files that the table has had for less than that, and a vacuum deletes a directory once it finds nothing in it.
    ```
 
    The files are deleted by the first vacuum of each table that comes after `files_kept_until`, and what the log says of them by the first after `log_kept_until` ([below](#verify)). A table that is vacuumed every day needs nothing more than that.
