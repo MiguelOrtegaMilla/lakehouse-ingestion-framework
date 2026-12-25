@@ -146,4 +146,22 @@ final class LocalDirectoriesSpec extends AnyFunSuite with Matchers with EitherVa
       "the environment has SPARK_EXECUTOR_DIRS,"
     )
   }
+
+  test(
+    "a run is refused in what Spark takes for a container of YARN, whose directories it follows"
+  ) {
+    // With CONTAINER_ID, Spark keeps its blocks under LOCAL_DIRS, whatever its setting says, and
+    // does not start where there is none (`SparkLocalDiskContractSpec`).
+    val refused =
+      "the environment has CONTAINER_ID, which Spark takes for a container of YARN: it would " +
+        "keep the rows of a run under LOCAL_DIRS of the environment, in place of the directory " +
+        "that the engine makes for them and opens to its user alone, and would not start " +
+        "where there is no LOCAL_DIRS. Unset CONTAINER_ID, and say where that directory is to " +
+        "be made in the profile, as spark.local.dir of spark.settings"
+    LocalDirectories.refused(Map("CONTAINER_ID" -> "c1", "LOCAL_DIRS" -> "/tmp/yarn")) shouldBe
+      Seq(refused)
+    LocalDirectories.refused(Map("CONTAINER_ID" -> "c1")) shouldBe Seq(refused)
+    // LOCAL_DIRS alone is followed by nothing.
+    LocalDirectories.refused(Map("LOCAL_DIRS" -> "/tmp/yarn")) shouldBe empty
+  }
 }

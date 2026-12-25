@@ -181,6 +181,36 @@ final class SparkLocalDiskContractSpec extends AnyFunSuite with Matchers {
     } finally LocalSparkSuite.deleteRecursively(dir)
   }
 
+  test("with CONTAINER_ID in the environment, the blocks go under LOCAL_DIRS, as under YARN") {
+    val dir = Files.createTempDirectory("SparkLocalDiskContractSpec-")
+    try {
+      val said = Files.createDirectory(dir.resolve("said"))
+      val environment = Files.createDirectory(dir.resolve("environment"))
+      def probed(variables: Map[String, String], log: String) = CommandProcess
+        .start(
+          Seq(dir.toString, said.toString, environment.toString),
+          dir.resolve(log),
+          main = SparkLocalDirsProbe.getClass.getName.stripSuffix("$"),
+          environment = variables
+        )
+        .await(2.minutes)
+      val both =
+        probed(Map("CONTAINER_ID" -> "c1", "LOCAL_DIRS" -> environment.toString), "both.log")
+      withClue(both.log) {
+        both.exit shouldBe 0
+        val found = SparkLocalDirsProbe.read(both.log)
+        found(environment.toString).filter(_.startsWith("blockmgr-")) should have size 1
+        found(said.toString) shouldBe empty
+      }
+      // And with no LOCAL_DIRS, the session does not start.
+      val alone = probed(Map("CONTAINER_ID" -> "c1"), "alone.log")
+      withClue(alone.log) {
+        alone.exit should not be 0
+        alone.log should include("Yarn Local dirs can't be empty")
+      }
+    } finally LocalSparkSuite.deleteRecursively(dir)
+  }
+
   Seq("SPARK_LOCAL_DIRS", "SPARK_EXECUTOR_DIRS").foreach { variable =>
     test(s"$variable of the environment is where the blocks go, whatever the session says") {
       val dir = Files.createTempDirectory("SparkLocalDiskContractSpec-")
