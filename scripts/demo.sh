@@ -234,7 +234,9 @@ run 0 backfill "$ingest" backfill "${conf[@]}" --source sales.orders --backfill 
 says "the backfill committed its two chunks, as a sequence of its own" "committed the chunk 2 of the backfill"
 says "and is complete" "^The backfill weeks-5-and-6 of sales.orders is complete"
 run 0 run-silver "$ingest" run "${conf[@]}" --source sales.orders --layer silver
-says "every image that was read again has the values of its row: 0 written" "rows read, 0 written, 0 rejected"
+# Rows were read, and not none: "0 rows read, 0 written" would say nothing of what Silver skips.
+says "every image that was read again has the values of its row: 0 written" \
+  "[^0-9][1-9][0-9]* rows read, 0 written, 0 rejected"
 
 # ---------------------------------------------------------------------------------------------
 title "The tables compacted and vacuumed, beside the runs"
@@ -255,9 +257,15 @@ says "Silver and Bronze hold to the table of the source" "^The lake holds to the
 title "Three keys are erased: from the source first, then from Silver and Bronze by a command"
 
 keys="$dir/keys.csv"
-(umask 077 && { echo order_id; value sales_owner sales "SELECT order_id FROM public.orders ORDER BY order_id LIMIT 3"; } > "$keys")
+# One statement deletes the three rows from the source and gives their keys, which go from it
+# to the file: a key is in no command line, that of psql neither.
+(umask 077 && {
+  echo order_id
+  value sales_owner sales "DELETE FROM public.orders WHERE order_id IN
+    (SELECT order_id FROM public.orders ORDER BY order_id LIMIT 3) RETURNING order_id"
+} > "$keys")
+[[ "$(wc -l < "$keys")" -eq 4 ]] || fail "the source did not give the three keys that it deleted"
 echo "  keys.csv: a first line that names the key, and three keys. A key is in no command line, output or log."
-value sales_owner sales "DELETE FROM public.orders WHERE order_id IN ($(tail -n +2 "$keys" | paste -sd,))" > /dev/null
 run 0 erase-dry-run "$ingest" erase "${conf[@]}" --source sales.orders --keys-file "$keys" --dry-run
 says "the dry run says what it would delete, and deletes nothing" "would delete now: 3 rows from silver/sales/orders"
 run 0 erase "$ingest" erase "${conf[@]}" --source sales.orders --keys-file "$keys" --reason "demo request 1"
