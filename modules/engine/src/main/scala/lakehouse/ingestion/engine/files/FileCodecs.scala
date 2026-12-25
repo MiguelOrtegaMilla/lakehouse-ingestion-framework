@@ -104,7 +104,8 @@ object FileCodecs {
    *
    * @param locations each file, as Spark is given it to read
    * @return for each, in their order, the codecs of its columns; none for a file whose footer
-   *   cannot be read, which is Spark's to say when it reads the file
+   *   could not be read, which is given to nothing that decompresses it until it can
+   *   (`FileSourceConnector`)
    */
   def ofParquet(spark: SparkSession, locations: Vector[String]): Vector[Option[Set[String]]] =
     if (locations.isEmpty) Vector.empty
@@ -121,17 +122,25 @@ object FileCodecs {
     }
 
   private def codecsOf(location: String, hadoop: Configuration): Option[Set[String]] =
-    try {
-      val reader =
-        ParquetFileReader.open(HadoopInputFile.fromPath(new HadoopPath(location), hadoop))
-      try
-        Some(
-          reader.getFooter.getBlocks.asScala
-            .flatMap(_.getColumns.asScala.map(_.getCodec.name().toLowerCase(Locale.ROOT)))
-            .toSet
-        )
-      finally reader.close()
-    } catch { case NonFatal(_) => None }
+    try Some(ofParquetAlone(hadoop, location))
+    catch { case NonFatal(_) => None }
+
+  /**
+   * The codecs of the columns of one file of Parquet, as its footer has them, read here: the
+   * footer alone, which no codec is in.
+   *
+   * @throws Exception whatever its footer could not be read with: the file is not there or
+   *   cannot be opened, or it does not end as a file of Parquet does
+   */
+  def ofParquetAlone(hadoop: Configuration, location: String): Set[String] = {
+    val reader =
+      ParquetFileReader.open(HadoopInputFile.fromPath(new HadoopPath(location), hadoop))
+    try
+      reader.getFooter.getBlocks.asScala
+        .flatMap(_.getColumns.asScala.map(_.getCodec.name().toLowerCase(Locale.ROOT)))
+        .toSet
+    finally reader.close()
+  }
 
   /**
    * Why a file is not read, if it is in a codec that its source does not read.

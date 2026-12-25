@@ -1480,8 +1480,10 @@ final class FileSourceConnectorSpec
     cannot.unreadable shouldBe Seq(
       UnreadableFilesException.Unreadable(
         "b.parquet",
-        "unreadable: it failed each of 3 reads of it alone: " +
-          "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER, from java.lang.RuntimeException"
+        // Spark is not asked for it (P12.8): the look at its footer says it, alone.
+        "unreadable: its footer could not be read at any of 3 looks at it alone " +
+          "(from java.lang.RuntimeException), and a file of Parquet is given to nothing " +
+          "that decompresses it before its footer says the codecs that it is in"
       )
     )
     cannot.summary should include("1 file of the batch of shop/orders cannot be read")
