@@ -524,7 +524,8 @@ final class FileSourceConnector(
       as: ReadAs,
       each: Vector[(LandedFile, Path)]
   ): Vector[(LandedFile, Set[String], String)] = {
-    val read = FileCodecs.read(config)
+    // By the format that the batch is read as, which is that of its plan.
+    val read = FileCodecs.read(as.format, config.admitCodecs)
     val locations = each.map { case (_, path) => s"file:$path" }
     val in: Vector[Set[String]] =
       if (as.format == FileConnectorConfig.Format.Parquet)

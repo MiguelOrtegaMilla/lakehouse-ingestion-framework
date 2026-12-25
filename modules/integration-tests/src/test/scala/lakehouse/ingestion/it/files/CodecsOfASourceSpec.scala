@@ -242,6 +242,27 @@ final class CodecsOfASourceSpec
     }
   }
 
+  test("a batch is held to the codecs of the format that it was planned as, not of the one now") {
+    // Planned as Parquet, in snappy, and the source says CSV by the time that it is read: the
+    // batch is read as it was planned (ADR-0024 §3), and snappy is a codec of Parquet.
+    val root = landingZone()
+    dropParquet(root, "a.parquet", "snappy", 0 until 3)
+    val asParquet = plan(root, source("parquet"))
+    val csvNow = source("csv")
+    val read = connector(root).read(csvNow, configOf(csvNow), asParquet, ReadContext(spark))
+    rows(read.rows.select("id")).map(_.getLong(0)) shouldBe Seq(0, 1, 2)
+
+    // Planned as CSV, with a file whose name ends in .snappy, and the source says Parquet by
+    // then: the file is of text, which no source reads in snappy unless it admits it.
+    val other = landingZone()
+    dropOfNoCodec(other, "b.csv.snappy")
+    val asCsv = plan(other, source("csv"))
+    val parquetNow = source("parquet")
+    refused(
+      connector(other).read(parquetNow, configOf(parquetNow), asCsv, ReadContext(spark))
+    ) should include("'b.csv.snappy' is in snappy, which its source does not read a file in")
+  }
+
   test("a source that admits lz4 and snappy reads a file of text in each") {
     val root = landingZone()
     dropText(root, "a.json.lz4", """{"id":1,"name":"ann"}""" + "\n")
@@ -282,7 +303,10 @@ final class CodecsOfASourceSpec
     in shouldBe classOf[CodecsOfASourceSpec.Another].getName
     FileCodecs.refused(
       Set(in),
-      FileCodecs.read(configOf(source("csv", admits = "lz4, snappy, zstd")))
+      FileCodecs.read(
+        FileConnectorConfig.Format.Csv,
+        configOf(source("csv", admits = "lz4, snappy, zstd")).admitCodecs
+      )
     ) shouldBe Some(s"is in $in, which its source does not read a file in")
   }
 
