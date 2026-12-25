@@ -5,7 +5,7 @@ import java.io.IOException
 import lakehouse.ingestion.core.control.RunStart
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.WriterEpochs
-import lakehouse.ingestion.logstore.coordination.WriterEpoch
+import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, WriterEpoch}
 import org.apache.hadoop.conf.Configuration
 
 /**
@@ -40,7 +40,8 @@ private[engine] object EpochAnnouncement {
    *   not its own
    * @return why the run cannot go on, if a later epoch is in force: what it is to fail for good
    *   with, unless the control plane says that it was ended already
-   * @throws RunFailedException a transient failure, if the coordination store could not be told
+   * @throws RunFailedException a transient failure, if the coordination store could not be told;
+   *   a permanent one, if its schema is not at the version that this process was built for
    */
   def announce(
       hadoop: Configuration,
@@ -55,6 +56,20 @@ private[engine] object EpochAnnouncement {
     val inForce =
       try WriterEpochs.announce(hadoop, turn, start.id.uuid)
       catch {
+        // The store reads the version of its schema with each announcement (ADR-0036, As built
+        // P12.8), and found another than the one of this process. Running again as this process
+        // does not mend it. A version that is later is of a migration that was applied while
+        // the process went on; what is said of the others is what the store says of them.
+        case schema: CoordinationSchemaException =>
+          val said = schema.getMessage.stripSuffix(".")
+          throw RunFailedException.permanent(
+            s"the epoch of the lease of ${turn.key} was not announced to the coordination " +
+              "store, and the run did nothing after that: " +
+              (if (schema.state == CoordinationSchemaException.State.Newer)
+                 s"the schema of the store was migrated while this process went on: $said"
+               else s"$said. The schema is brought to its version by the command migrate"),
+            schema
+          )
         case e: IOException =>
           throw RunFailedException.transient(
             s"the epoch of the lease of ${turn.key} could not be announced to the " +
