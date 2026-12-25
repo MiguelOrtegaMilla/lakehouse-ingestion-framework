@@ -1,13 +1,15 @@
 package lakehouse.ingestion.it.spark
 
-import java.io.{ByteArrayInputStream, DataInputStream, PrintWriter, StringWriter}
+import java.io.{ByteArrayInputStream, DataInputStream, OutputStream, PrintWriter, StringWriter}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.util.zip.GZIPOutputStream
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.{Try, Using}
 
+import com.github.luben.zstd.ZstdOutputStream
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import net.jpountz.lz4.LZ4Factory
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -16,6 +18,7 @@ import org.apache.parquet.format.{Util => ParquetFormat}
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.CompressionCodecName
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.spark.io.{HadoopCodecStreams, ZStdCompressionCodec}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -203,7 +206,8 @@ final class SparkFileCodecsContractSpec extends AnyFunSuite with Matchers with L
     // Over lz4-java and snappy-java.
     of("lz4").get shouldBe "org.apache.hadoop.io.compress.lz4.Lz4Decompressor"
     of("snappy").get shouldBe "org.apache.hadoop.io.compress.snappy.SnappyDecompressor"
-    // Hadoop's zstd is of its native library, which is not here: such a file is read by nothing.
+    // Hadoop's zstd is of its native library, which is not here. Spark reads such a file all
+    // the same, by a codec of its own (the test after the next two).
     of("zst").failed.get.getMessage should include("native")
   }
 
@@ -240,6 +244,73 @@ final class SparkFileCodecsContractSpec extends AnyFunSuite with Matchers with L
       val read = spark.read.text(file.toUri.toString).collect().map(_.getString(0)).toSeq
       withClue(ending)(read shouldBe lines)
     }
+  }
+
+  test(
+    "Spark finds the codec of a file of text by more endings than Hadoop's, case aside, and " +
+      "reads zstd by a codec of its own"
+  ) {
+    val Gzip = "org.apache.hadoop.io.compress.GzipCodec"
+    val Zstd = "org.apache.hadoop.io.compress.ZStandardCodec"
+    val codecs = new CompressionCodecFactory(hadoop)
+    def hadoops(name: String): Option[String] =
+      Option(codecs.getCodec(new HadoopPath(s"file:/landing/$name"))).map(_.getClass.getName)
+    def sparks(name: String): Option[String] =
+      HadoopCodecStreams
+        .getDecompressionCodec(hadoop, new HadoopPath(s"file:/landing/$name"))
+        .map(_.getClass.getName)
+    // Hadoop goes by the endings of its codecs, case aside, and knows neither .gzip nor .zstd.
+    hadoops("orders.csv.GZ") shouldBe Some(Gzip)
+    hadoops("orders.csv.zst") shouldBe Some(Zstd)
+    hadoops("orders.csv.gzip") shouldBe None
+    hadoops("orders.csv.zstd") shouldBe None
+    // Spark asks Hadoop, and where it knows none goes by two endings more, case aside.
+    Seq("gz", "GZ", "gzip", "GZIP", "Gzip").foreach { ending =>
+      withClue(ending)(sparks(s"orders.csv.$ending") shouldBe Some(Gzip))
+    }
+    Seq("zst", "ZST", "zstd", "ZSTD", "Zstd").foreach { ending =>
+      withClue(ending)(sparks(s"orders.csv.$ending") shouldBe Some(Zstd))
+    }
+    sparks("orders.csv") shouldBe None
+    sparks("orders.csv.xyz") shouldBe None
+    sparks("orders.gzip.csv") shouldBe None
+    sparks("orders.csv.lz4") shouldBe hadoops("orders.csv.lz4")
+
+    // Every reader of text reads such a file decompressed: by lines, CSV with a record to a
+    // line and with records of many, and JSON. One in zstd too, which Hadoop's codec cannot.
+    val lines = (0 until 50).map(i => s"""{"id":$i,"v":"value-$i"}""")
+    val text = lines.mkString("", "\n", "\n").getBytes(UTF_8)
+    val gzip = (out: OutputStream) => new GZIPOutputStream(out)
+    val zstd = (out: OutputStream) => new ZstdOutputStream(out)
+    Seq("gzip" -> gzip, "GZIP" -> gzip, "zst" -> zstd, "zstd" -> zstd, "ZSTD" -> zstd).foreach {
+      case (ending, compressed) =>
+        val file =
+          Files.createDirectories(workDir.resolve(s"by-$ending")).resolve(s"o.json.$ending")
+        Using.resource(compressed(Files.newOutputStream(file)))(_.write(text))
+        val location = file.toUri.toString
+        withClue(ending) {
+          spark.read.text(location).collect().map(_.getString(0)).toSeq shouldBe lines
+          spark.read.json(location).select("id").collect().map(_.getLong(0)).toSeq.sorted shouldBe
+            (0L until 50L)
+          spark.read.csv(location).count() shouldBe 50L
+          spark.read.option("multiLine", "true").csv(location).count() shouldBe 50L
+          // As what opens a file for the reader of records of many lines gives it.
+          Using.resource(HadoopCodecStreams.createInputStream(hadoop, new HadoopPath(location))) {
+            in => in.readAllBytes().toSeq shouldBe text.toSeq
+          }
+        }
+    }
+
+    // The codec of its own is the one that Spark names zstd, which is over zstd-jni: the
+    // library that reads a file of Parquet in zstd.
+    val opener = SparkFileCodecsContractSpec
+      .calls(Class.forName("org.apache.spark.io.HadoopCodecStreams$"))
+      .collect { case ("org.apache.spark.io.CompressionCodec$", method, _) => method }
+    opener shouldBe Set("ZSTD", "createCodec")
+    SparkFileCodecsContractSpec
+      .calls(classOf[ZStdCompressionCodec])
+      .map(_._1)
+      .filter(_.startsWith("com.github.luben.zstd.")) should not be empty
   }
 }
 
