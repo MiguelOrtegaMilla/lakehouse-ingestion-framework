@@ -103,6 +103,9 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
    * @param broken makes it, and says how to make it one that reads: written again with another
    *   time, for a file that is cut short
    * @param closed whether it is one that may not be opened, for as long as a run reads it
+   * @param said why it cannot be read, as its run says it: what failed each read of it alone,
+   *   but for a file of Parquet, whose footer is looked at before any reader is given the
+   *   file, and which is given to none where the look fails (ADR-0023, as built in P12.8)
    */
   final private class Broken(
       val what: String,
@@ -111,7 +114,8 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
       val sound: Source => Unit,
       val broken: Source => Path,
       val writtenAgain: Source => Unit,
-      val closed: Boolean = false
+      val closed: Boolean = false,
+      val said: String = "it failed each of 3 reads of it alone: "
   )
 
   private val cases = Seq(
@@ -121,7 +125,8 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
       "b.parquet",
       of => dropParquet(of, "a.parquet", 1 to 1): Unit,
       of => cutShort(dropParquet(of, "b.parquet", 2 to 1001)),
-      of => dropParquet(of, "b.parquet", 2 to 1001, at = later): Unit
+      of => dropParquet(of, "b.parquet", 2 to 1001, at = later): Unit,
+      said = "its footer could not be read at any of 3 looks at it alone (from "
     ),
     new Broken(
       "a file of CSV in gzip cut short",
@@ -162,7 +167,7 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
       launchWith(c, file, of) match {
         case Outcome.Failed(run, FailureClass.Permanent, message) =>
           message should include(s"has 1 file that cannot be read, and nothing of it was written")
-          message should include(s"'${c.name}' unreadable: it failed each of 3 reads of it alone")
+          message should include(s"'${c.name}' unreadable: ${c.said}")
           message should include("connector.on_unreadable_file: fail")
           runOf(run).status shouldBe RunStatus.Failed
         case other => fail(s"the run did not fail as permanent: $other")
@@ -200,7 +205,7 @@ final class UnreadableFilesSpec extends AnyFunSuite with Matchers with Ingestion
       val (run, why) = launchWith(c, file, of) match {
         case Outcome.FilesSkipped(run, batch, Seq(Unreadable(item, why))) =>
           item shouldBe c.name
-          why should startWith("unreadable: it failed each of 3 reads of it alone: ")
+          why should startWith(s"unreadable: ${c.said}")
           batch.seq shouldBe BatchSeq.First
           run -> why
         case other => fail(s"no file was skipped: $other")
