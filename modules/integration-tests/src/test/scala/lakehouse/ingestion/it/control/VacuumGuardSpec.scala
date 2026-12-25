@@ -185,7 +185,8 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
       s"Another run took its lease, of $key, and ended it, and announced no epoch of its own: " +
       "the epoch that it announced, 7, is in force still, and a process of it that goes on " +
       "commits what it wrote. It is put out of turn by a run of its sequence " +
-      s"(run --source ${ours.id}), which announces a later epoch"
+      s"(run --source ${ours.id}), which announces a later epoch. Where ${ours.id} is " +
+      "disabled (enabled: false), it is enabled first: a run of it does nothing while it is"
     // A run that ended by itself writes no more, whatever epoch is in force: the one that took
     // the lease over, which ended as failed, and any that ended well.
     old(Seq(ours), inTurn = Seq(turnOf(relief))) shouldBe None
@@ -210,7 +211,8 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
       s"It is put out of turn by a run of its sequence (run --source ${ours.id}), which " +
         s"announces a later epoch and finishes its batch ${batch.seq}, or by giving that " +
         s"batch up (abandon-batch --source ${ours.id} --batch ${batch.seq} " +
-        "--reason <text>), which announces one as well"
+        s"--reason <text>), which announces one as well. Where ${ours.id} is disabled " +
+        "(enabled: false), it is enabled first: a run of it does nothing while it is"
     )
     val byItsBatch =
       old(Seq(theirs), table = Some(table), inTurn = Seq(turnOf(next, epoch = 9L))).value
@@ -294,11 +296,13 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
       s"It holds the lease of ${ours.id}/bronze. If it has died, its lease runs out, and it " +
       s"is ended then by a run of its sequence (run --source ${ours.id}), which takes the " +
       s"lease over, ends it and finishes its batch $batch, or by giving that batch up " +
-      s"(abandon-batch --source ${ours.id} --batch $batch --reason <text>)"
+      s"(abandon-batch --source ${ours.id} --batch $batch --reason <text>). Where ${ours.id} " +
+      "is disabled (enabled: false), it is enabled first: a run of it does nothing while it is"
     ofBronze.copy(leaseRanOut = true, planned = None).wayOn shouldBe
       s"Its lease, of ${ours.id}/bronze, ran out, and no run has taken it over: it may have " +
       s"died. It is ended by a run of its sequence (run --source ${ours.id}), which takes " +
-      "the lease over and ends it"
+      s"the lease over and ends it. Where ${ours.id} is disabled (enabled: false), it is " +
+      "enabled first: a run of it does nothing while it is"
     ofBronze.copy(byItsBatchAlone = true).writes shouldBe
       s"writes the table, which its batch $batch was planned for, though the configuration " +
       s"does not give the table to ${ours.id} now"
@@ -309,7 +313,13 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     ofSilver.copy(planned = Some(BatchSeq.First)).wayOn should include(
       s"(abandon-batch --source ${ours.id} --batch 1 --reason <text> --layer silver)"
     )
+    ofSilver.wayOn should endWith(
+      s"Where ${ours.id} is disabled (enabled: false), it is enabled first: a run of it does " +
+        "nothing while it is"
+    )
+    // A backfill is asked for by an operator, and goes on for a source that is disabled.
     val ofTheBackfill = old(Seq(theirs)).value
+    ofTheBackfill.wayOn should not include "disabled"
     ofTheBackfill.wayOn should include(
       s"(backfill --source ${theirs.id} --backfill $History, with the range that it was " +
         "created with), which"

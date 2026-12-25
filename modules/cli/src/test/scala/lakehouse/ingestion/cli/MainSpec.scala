@@ -1250,7 +1250,8 @@ final class MainSpec
       "is not after the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by " +
       "more than vacuum.guard_margin. It holds the lease of sales.orders/bronze. If it has " +
       "died, its lease runs out, and it is ended then by a run of its sequence (run --source " +
-      "sales.orders), which takes the lease over and ends it."
+      "sales.orders), which takes the lease over and ends it. Where sales.orders is disabled " +
+      "(enabled: false), it is enabled first: a run of it does nothing while it is."
     // One that may have died, with how it is ended: by a run of its sequence, or by giving
     // its batch up; and one of a source that the configuration gives the table to no longer.
     val dead = writer.copy(leaseRanOut = true, planned = Some(BatchSeq.of(7).value))
@@ -1258,7 +1259,8 @@ final class MainSpec
       "Its lease, of sales.orders/bronze, ran out, and no run has taken it over: it may have " +
         "died. It is ended by a run of its sequence (run --source sales.orders), which takes " +
         "the lease over, ends it and finishes its batch 7, or by giving that batch up " +
-        "(abandon-batch --source sales.orders --batch 7 --reason <text>)."
+        "(abandon-batch --source sales.orders --batch 7 --reason <text>). Where sales.orders " +
+        "is disabled (enabled: false), it is enabled first: a run of it does nothing while it is."
     )
     VacuumCommand
       .would(orders, found(3, keptFor = Some(dead.copy(byItsBatchAlone = true))))(1) should

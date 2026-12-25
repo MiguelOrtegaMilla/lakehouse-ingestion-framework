@@ -136,6 +136,11 @@ object VacuumGuard {
           (s"run --source $source --layer silver", " --layer silver")
         case _ => (s"run --source $source", "")
       }
+      // A backfill is asked for by an operator, and goes on for a source that is disabled.
+      val enabled = lease.sequence match {
+        case Some((_, _, Some(_))) => ""
+        case _ => s". ${DisabledSource.enabledFirst(source)}"
+      }
       def givenUp(batch: BatchSeq) =
         s"abandon-batch --source $source --batch $batch --reason <text>$ofItsSequence"
       val ended = planned match {
@@ -156,13 +161,13 @@ object VacuumGuard {
         s"Another run took its lease, of $lease, and ended it, and announced no epoch of its " +
           s"own: the epoch that it announced, ${abandonedInTurn.get}, is in force still, and " +
           "a process of it that goes on commits what it wrote. It is put out of turn by " +
-          outOfTurn
+          outOfTurn + enabled
       else if (leaseRanOut)
         s"Its lease, of $lease, ran out, and no run has taken it over: it may have died. It " +
-          s"is ended by $ended"
+          s"is ended by $ended$enabled"
       else
         s"It holds the lease of $lease. If it has died, its lease runs out, and it is ended " +
-          s"then by $ended"
+          s"then by $ended$enabled"
     }
   }
 
