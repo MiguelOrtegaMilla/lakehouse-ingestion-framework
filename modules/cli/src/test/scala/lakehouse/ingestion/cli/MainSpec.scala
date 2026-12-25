@@ -1268,6 +1268,19 @@ final class MainSpec
         "(backfill) writes the table, which its batch 7 was planned for, though the " +
           "configuration does not give the table to sales.orders now, and has been in flight"
       )
+    // One that another run ended, and is in turn still, is not said to be in flight: it
+    // started then, and is put out of turn by the run that announces a later epoch.
+    val inTurn = writer.copy(abandonedInTurn = Some(4L))
+    VacuumCommand.would(orders, found(3, keptFor = Some(inTurn)))(1) shouldBe
+      s"warning: a vacuum would delete nothing now: the run ${writer.run} of sales.orders " +
+      "(backfill) writes the table, and started at 2026-12-01T08:00:00Z, which is not after " +
+      "the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by more than " +
+      "vacuum.guard_margin. Another run took its lease, of sales.orders/bronze, and ended " +
+      "it, and announced no epoch of its own: the epoch that it announced, 4, is in force " +
+      "still, and a process of it that goes on commits what it wrote. It is put out of turn " +
+      "by a run of its sequence (run --source sales.orders), which announces a later epoch. " +
+      "Where sales.orders is disabled (enabled: false), it is enabled first: a run of it " +
+      "does nothing while it is."
     VacuumCommand.would(orders, found(3, 1.minute, below = Some(5.minutes)))(1) shouldBe
       "warning: no vacuum deletes anything in this table as it is: it keeps a file for 1m " +
       "(delta.deletedFileRetentionDuration), which is less than vacuum.guard_margin, 5m."
