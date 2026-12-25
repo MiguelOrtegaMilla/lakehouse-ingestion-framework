@@ -58,10 +58,16 @@ object StatisticsColumns {
   private def personalOf(source: Source): Seq[String] =
     source.columns.toSeq.sortBy(_._1).collect { case (name, spec) if spec.personal => name }
 
-  /** The columns of the source itself, by their names in Bronze, in the order that it says them. */
+  /**
+   * The columns of the source itself, by their names in Bronze, in the order that it says them.
+   * The keys and the columns under `columns` are named so by the configuration. The watermark
+   * column is named as the source has it, which a batch is read by, and Bronze has it under
+   * the rename that takes it (`SchemaPolicy.nameInBronze`).
+   */
   private def ofTheSource(source: Source): Seq[String] = {
     val watermark = source.load match {
-      case Load.Incremental(watermark, _) => Seq(watermark.column.value)
+      case Load.Incremental(watermark, _) =>
+        Seq(SchemaPolicy.nameInBronze(source.schema.renames, watermark.column.value))
       case _ => Nil
     }
     val said = source.columns.toSeq.sortBy(_._1).collect {
