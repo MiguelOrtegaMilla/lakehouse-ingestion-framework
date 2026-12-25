@@ -46,6 +46,22 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
       Seq(EngineColumns.RescuedData)
   }
 
+  test("the watermark column is named as its table has it, under the rename that takes it") {
+    // The source names the column as it has it, which is what a batch is read by; Bronze has
+    // it under the name of its rename, and Silver under what it makes of that one.
+    val renamed = source(Orders + "schema:\n  renames: { UpdatedAt: ChangedAt }\n")
+    StatisticsColumns.ofBronze(renamed) shouldBe OfTheEngine ++ Seq("OrderId", "line", "ChangedAt")
+    StatisticsColumns.ofSilver(renamed) shouldBe
+      OfTheEngine ++ Seq("order_id", "line", "changed_at")
+    // In another case, as a rename takes a column (P9.11).
+    val inAnotherCase = source(Orders + "schema:\n  renames: { updatedat: ChangedAt }\n")
+    StatisticsColumns.ofBronze(inAnotherCase) shouldBe
+      OfTheEngine ++ Seq("OrderId", "line", "ChangedAt")
+    // A rename of another column changes nothing of it.
+    val another = source(Orders + "schema:\n  renames: { Note: remark }\n")
+    StatisticsColumns.ofBronze(another) shouldBe OfTheEngine ++ Seq("OrderId", "line", "UpdatedAt")
+  }
+
   test("a source keeps statistics of its keys and its watermark column, and of what it says") {
     val orders = source(Orders)
     StatisticsColumns.ofBronze(orders) shouldBe OfTheEngine ++ Seq("OrderId", "line", "UpdatedAt")
