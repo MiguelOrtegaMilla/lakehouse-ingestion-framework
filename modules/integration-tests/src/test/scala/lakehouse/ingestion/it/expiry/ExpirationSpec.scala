@@ -164,6 +164,41 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
     looked should be < Instant.now().minus(3649, ChronoUnit.DAYS)
   }
 
+  test("a record that was rejected at the very moment that an expiry deletes before is kept") {
+    val orders = rejecting()
+    val table = quarantine(orders)
+    var moment = Option.empty[Instant]
+    // The moment is written before anything is deleted, and every attempt deletes by it: a
+    // batch of the source that reads at that moment sets a record apart then, before the
+    // DELETE of the expiry takes its version.
+    val hooks = expiringAt(ExpiryPoint.BeforeItsDelete) { run =>
+      val before = deletionsOf(run.id).loneElement.deletion.rejectedBefore.value
+      moment = Some(before)
+      bronzeElsewhere(orders, "f4.csv", withARejected(4), before.minusSeconds(3600)) match {
+        case _: IngestionService.Outcome.Ingested => ()
+        case other => fail(s"the batch of the source was not written: $other")
+      }
+    }
+
+    val done = expired(expiry(orders, hooks = hooks))
+
+    val before = moment.value
+    done.expired.value.before shouldBe before
+    // The record is of that moment, to its last digit.
+    spark.read
+      .format("delta")
+      .load(table.uri)
+      .where("source_file LIKE '%f4.csv'")
+      .select("quarantined_at")
+      .collect()
+      .map(_.getTimestamp(0).toInstant)
+      .toSeq shouldBe Seq(before)
+    // Before it, and not at it: the two of November go, and the one of the moment stays.
+    done.expired.value.deleted.delete.value.rows shouldBe 2L
+    quarantinedOf(orders).map(_._2) shouldBe Seq("f3.csv", "f4.csv")
+    assertLedger(orders)
+  }
+
   test("a quarantine that is not there yet has nothing to expire: the run ends well") {
     val orders = fileSource()
     toBronze(orders, "f1.csv", "id,name\n1,a\n")
