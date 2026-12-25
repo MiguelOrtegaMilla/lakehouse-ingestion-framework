@@ -2,13 +2,14 @@ package lakehouse.ingestion.it.compaction
 
 import scala.concurrent.duration._
 
-import lakehouse.ingestion.core.config.Profile
+import lakehouse.ingestion.core.config.{Profile, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{FaultPoint, RunEnded}
 import lakehouse.ingestion.engine.compaction.Compactions
 import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -101,6 +102,34 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     compacted(compact(theirs, Layer.Silver)).compaction.value.commit.value.filesRemoved shouldBe 2L
     (filesOf(table, Some(ours)), filesOf(table, Some(theirs))) shouldBe ((1, 1))
     silverRows(theirs) shouldBe theirsBefore
+  }
+
+  test(
+    "a compaction of Bronze writes again the files that keep the statistics of a column that " +
+      "came to be of a person"
+  ) {
+    // The least and greatest values of a file are in the log for as long as the file is of the
+    // table. A column that its source comes to say is of a person is taken out of what the
+    // table keeps them of by the batch after, and the files of before keep theirs: a
+    // compaction writes them again, with what the table says by then.
+    def kept(of: Source): Seq[String] =
+      DeltaLog.forTable(spark, bronze(of).uri).update().allFiles.collect().toSeq.map(_.stats)
+    val source = orders(columns = "amount: { statistics: true }")
+    toBronze(source, "f1.csv", "id,amount\n1,10\n")
+    toBronze(source, "f2.csv", "id,amount\n2,20\n", later)
+    val personal = orders(id = source.id.value, columns = "amount: { pii: salary }")
+    toBronze(personal, "f3.csv", "id,amount\n3,30\n", laterStill)
+    kept(personal).count(_.contains("\"amount\"")) shouldBe 2
+
+    compacted(
+      compact(personal, Layer.Bronze)
+    ).compaction.value.commit.value.filesRemoved shouldBe 3L
+
+    val now = kept(personal).loneElement
+    now should (include("\"id\"") and not include "\"amount\"")
+    // A file that is alone in what is compacted is not written again: the compaction after it
+    // finds nothing to put together.
+    compacted(compact(personal, Layer.Bronze)).compaction.value.commit shouldBe None
   }
 
   test("a table that is not partitioned by its source is compacted whole") {

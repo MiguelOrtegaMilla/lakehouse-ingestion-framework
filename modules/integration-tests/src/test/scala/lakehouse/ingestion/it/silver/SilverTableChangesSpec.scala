@@ -141,5 +141,19 @@ final class SilverTableChangesSpec extends AnyFunSuite with Matchers with Silver
         Vector(BatchTableChange(personal.targets.silver.value.table, told, TableChange.Statistics))
       )
     silverRows(personal).map(_._1) shouldBe Seq("1", "2")
+
+    // The file of the row that the batch did not change keeps the least and greatest values
+    // that it was written with. Silver made again (`reset-state --layer silver`, and a run)
+    // writes every file of the source again, with what the table says by then.
+    def kept: Seq[String] =
+      DeltaLog.forTable(spark, silver(personal).uri).update().allFiles.collect().toSeq.map(_.stats)
+    kept.exists(_.contains("\"amount\"")) shouldBe true
+    actions.resetSilver(personal, versionOf(personal), asked) shouldBe
+      a[OperatorActions.Outcome.Done]
+    ingested(toSilver(personal))
+    kept should not be empty
+    kept.exists(stats => stats.contains("\"amount\"") || stats.contains("\"id\"")) shouldBe false
+    kept.exists(_.contains("\"city\"")) shouldBe true
+    silverRows(personal).map(_._1) shouldBe Seq("1", "2")
   }
 }
