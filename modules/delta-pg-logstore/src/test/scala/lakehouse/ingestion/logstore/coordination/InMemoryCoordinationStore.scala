@@ -135,6 +135,8 @@ final class InMemoryCoordinationStore extends CoordinationStore with RegistryMai
     inForce
   }
 
+  override def epochsInForce(): Map[String, EpochInForce] = synchronized(epochs)
+
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
     synchronized {
       entries.get((table, version)).filter(_.tempPath == tempPath) match {

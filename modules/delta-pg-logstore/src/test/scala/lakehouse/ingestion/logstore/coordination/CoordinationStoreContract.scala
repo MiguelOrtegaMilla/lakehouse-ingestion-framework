@@ -237,6 +237,23 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     store.announce(WriterEpoch(newKey(), 1L), Writer).epoch shouldBe 1L
   }
 
+  test("the epochs in force are read, each under its key and with the run that it is of") {
+    val (one, other) = (newKey(), newKey())
+    val later = UUID.randomUUID()
+    store.announce(WriterEpoch(one, 2L), Writer)
+    store.announce(WriterEpoch(other, 1L), Writer)
+
+    val read = store.epochsInForce()
+    read.get(one) shouldBe Some(EpochInForce(2L, Some(Writer)))
+    read.get(other) shouldBe Some(EpochInForce(1L, Some(Writer)))
+    read.get(newKey()) shouldBe None
+
+    // The one that took the work over is in turn from its announcement, and the other no more.
+    store.announce(WriterEpoch(one, 3L), later)
+    store.epochsInForce().get(one) shouldBe Some(EpochInForce(3L, Some(later)))
+    store.epochsInForce().get(other) shouldBe Some(EpochInForce(1L, Some(Writer)))
+  }
+
   test("an epoch is 1 or more, and is of a key") {
     an[IllegalArgumentException] should be thrownBy WriterEpoch(newKey(), 0L)
     an[IllegalArgumentException] should be thrownBy WriterEpoch("  ", 1L)

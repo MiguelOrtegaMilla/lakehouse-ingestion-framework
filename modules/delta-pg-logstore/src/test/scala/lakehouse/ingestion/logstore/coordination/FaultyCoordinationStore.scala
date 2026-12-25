@@ -64,6 +64,9 @@ final class FaultyCoordinationStore(underlying: CoordinationStore) extends Coord
   override def announce(epoch: WriterEpoch, by: UUID): EpochInForce =
     call(Announce)(underlying.announce(epoch, by))
 
+  override def epochsInForce(): Map[String, EpochInForce] =
+    call(ReadEpochs)(underlying.epochsInForce())
+
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
     call(Complete)(underlying.complete(table, version, tempPath))
 
@@ -116,6 +119,7 @@ object FaultyCoordinationStore {
   case object ReadLatestEntry extends Operation
   case object Take extends Operation
   case object Announce extends Operation
+  case object ReadEpochs extends Operation
   case object Complete extends Operation
   case object Taint extends Operation
 

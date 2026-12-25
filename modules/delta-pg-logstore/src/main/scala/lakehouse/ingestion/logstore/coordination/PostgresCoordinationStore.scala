@@ -289,6 +289,11 @@ final class PostgresCoordinationStore(
     }
   }
 
+  override def epochsInForce(): Map[String, EpochInForce] =
+    run("read the epochs in force") { connection =>
+      queryAll(connection, ReadEpochs)(_ => ())(row => row.getString(3) -> inForceOf(row)).toMap
+    }
+
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
     run(s"complete entry $version of $table") { connection =>
       update(connection, Complete) { statement =>
@@ -680,6 +685,10 @@ object PostgresCoordinationStore {
 
   private val ReadEpoch =
     "SELECT epoch, announced_by FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+
+  // Every one: a row for each key that had a writer, which is a lease of the application.
+  private val ReadEpochs =
+    "SELECT epoch, announced_by, epoch_key FROM delta_coordination.writer_epoch"
 
   // The row is locked whether or not it is updated, so an announcement that changes nothing
   // has also waited for the claims that were in flight. The time is the database's. The writer

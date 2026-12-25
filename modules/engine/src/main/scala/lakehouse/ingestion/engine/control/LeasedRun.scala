@@ -413,9 +413,11 @@ final class LeasedRun private (
    * What keeps this vacuum from deleting, as the control plane has it now (`VacuumGuard`): the
    * horizon of a table that keeps its files for `retention`, and the run in flight that writes
    * the table, in the layer of this run, since before the horizon and `margin`, if there is
-   * one: for one of `sources`, or with a batch planned for `table`.
+   * one: for one of `sources`, or with a batch planned for `table`. One that another run ended
+   * counts while it is among `inTurn`.
    *
    * @param table where the table is, as the plan of a batch says it; none, for a quarantine
+   * @param inTurn the runs that the coordination store has in turn, as it said before this
    * @throws LeaseLostException if the lease is another run's by now
    */
   @throws[SQLException]
@@ -424,9 +426,10 @@ final class LeasedRun private (
       sources: Seq[SourceId],
       table: Option[String],
       retention: FiniteDuration,
-      margin: FiniteDuration
+      margin: FiniteDuration,
+      inTurn: Seq[VacuumGuard.InTurn]
   ): VacuumGuard.Looked =
-    holding(VacuumGuard.look(_, sources, start.layer, table, retention, margin))
+    holding(VacuumGuard.look(_, sources, start.layer, table, retention, margin, inTurn))
 
   /**
    * The files of `directory` with these names that batches of the source have taken: what a

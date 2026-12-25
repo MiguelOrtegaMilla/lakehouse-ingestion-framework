@@ -44,4 +44,16 @@ object WriterEpochs {
   @throws[IOException]
   def announce(conf: Configuration, epoch: WriterEpoch, by: UUID): EpochInForce =
     PostgresLogStore.sharedCoordination(conf).announce(epoch, by)
+
+  /**
+   * The epoch in force under each key that has one, and the run that it is of, in the store
+   * that the LogStores of this JVM with the settings of `conf` commit through: the writers
+   * that it takes a commit of. A read of one moment, by which a later epoch may be in force.
+   *
+   * @throws java.io.IOException the settings of the store are not usable, or the store did not
+   *   answer: nothing is known of who is in turn
+   */
+  @throws[IOException]
+  def inForce(conf: Configuration): Map[String, EpochInForce] =
+    PostgresLogStore.sharedCoordination(conf).epochsInForce()
 }
