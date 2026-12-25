@@ -4,18 +4,22 @@ The LogStore commits only to a table that it registered: one that was created th
 
 ## Symptom
 
-Every run that writes the table ends in **4**, and running again gives the same. There are two messages, and each has its operation.
+Every run that writes the table ends in **4**, and running again gives the same. There are three messages, and each names its operation, whole and with the table.
 
 A table that is there, and that the registry does not know: **`adopt`**.
 
 ```text
-error: The run 01a2a493-913c-… of sales.returns failed (permanent): the LogStore refused a table of the run, and running again does not mend it: file:/…/lake/bronze/returns/sales is not a coordinated table: it was not created through this LogStore and has not been adopted, or this is not the path it is registered under. Nothing was committed to it
+error: The run 01a2a493-913c-… of sales.returns failed (permanent): the LogStore refused a table of the run, and running again does not mend it: file:/…/lake/bronze/returns/sales is not a coordinated table: it was not created through this LogStore and has not been adopted, or this is not the path it is registered under. Once what is at that path has been looked at, and its writers are stopped, a table that the engine made is given to the LogStore with: lakehouse-ingestion maintain-table adopt --table file:/…/lake/bronze/returns/sales --profile <file> --password <reference> --reason <text>. Nothing was committed to it
 ```
 
-A table that the registry knows, and that is gone or was made again from nothing: **`reset`**.
+A table that the registry knows, and that is gone or was made again from nothing: **`reset`**. The first message is of a table that had been adopted, and the second of one that was made through the LogStore, whose commits the registry has.
 
 ```text
-error: The run 01a2a491-edb1-… of sales.returns failed (permanent): the LogStore refused a table of the run, and running again does not mend it: file:/…/lake/bronze/sales/returns is being written from an earlier version than its registry knows: the table was adopted at version 1. If the table was deleted and created again, reset its registry first. Nothing was committed to it
+error: The run 01a2a491-edb1-… of sales.returns failed (permanent): the LogStore refused a table of the run, and running again does not mend it: file:/…/lake/bronze/sales/returns is being written from an earlier version than its registry knows: the table was adopted at version 1. If the table was deleted and created again, reset its registry first. If the table is gone, and is to be made again, its registry is reset with: lakehouse-ingestion maintain-table reset --table file:/…/lake/bronze/sales/returns --profile <file> --password <reference> --reason <text>. If it is there, with a log that was cut short, it is adopted again as it stands, once its log has been looked at, with readopt in place of reset. Nothing was committed to it
+```
+
+```text
+error: The run 01a2ad3d-72e5-… of sales.returns failed (permanent): the LogStore refused a table of the run, and running again does not mend it: version 0 of file:/…/lake/bronze/sales/returns is committed and acknowledged, and its file is not in the log: it was deleted, or this is not the storage its writers use. If the table was dropped, reset its registry. If the table is gone, and is to be made again, its registry is reset with: lakehouse-ingestion maintain-table reset --table file:/…/lake/bronze/sales/returns --profile <file> --password <reference> --reason <text>. If it is there, with a log that was cut short, it is adopted again as it stands, once its log has been looked at, with readopt in place of reset. Nothing was committed to it
 ```
 
 A table that `is tainted` is neither: [another runbook](untaint-table.md).
@@ -87,4 +91,4 @@ Both end in 0 for an operation made and recorded, in 3 while the table is writte
 
 On 2026-12-23, at `131da08c`, with `sales.returns`. A table of Bronze moved to another path, with the configuration of the source: the run (4, its configuration changed), `reset-state --keep-watermark` (0), the run (4, the first refusal above), `maintain-table adopt` (0), the run (0, the next version), `maintain-table reset` of the path that it left (0), and `adopt` asked again (4). And a table deleted under its registry: the run (4, the second refusal above), `maintain-table reset` (0), and the run (0, the table made again with its planned batch). A table made by hand, without the columns of the engine, was adopted then (0), and the run after it refused (4): since P12.8 the adoption itself refuses such a table (4), and names the columns that it lacks, which `MaintainTableCommandSpec` runs.
 
-Held by tests: `MaintainTableCommandSpec` (the operations, what they say and record), `TableMaintenanceSpec` (what each refuses), `PostgresRegistryMaintenanceSpec`. The text of the two refusals of a run quoted above is held by no test: the tests hold the kind of the refusal, and its code.
+Held by tests: `MaintainTableCommandSpec` (the operations, what they say and record), `TableMaintenanceSpec` (what each refuses), `PostgresRegistryMaintenanceSpec`. The text of the three refusals of a run quoted above, with the command that each names, is held by `FailuresSpec` and, from the run to the command that it names and the run after it, by `MaintainTableCommandSpec` (since P12.8: until then the refusals named no command, and the two that were run on 2026-12-23 ended at `Nothing was committed to it` right after what the LogStore says).

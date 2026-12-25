@@ -24,7 +24,7 @@ The exit code, and the words of the message that tell one case from another. A m
 | 4 | `the configuration of … changed in a way that what was ingested of it cannot follow` | [The configuration of its source changed](reset-state.md) |
 | 4 | `is tainted and refuses writes until an operator verifies and re-adopts it` | [A table that is tainted](untaint-table.md) |
 | 4 | `is not a coordinated table` | [A table that the registry does not know](adopt-table.md) |
-| 4 | `is being written from an earlier version than its registry knows` | [A table that the registry knows otherwise](adopt-table.md) |
+| 4 | `is being written from an earlier version than its registry knows`, or `is committed and acknowledged, and its file is not in the log` | [A table that the registry knows otherwise](adopt-table.md) |
 | 4 | `the coordination store has the epoch … in force for …, and this run holds its lease under …` | [The control plane was made anew](align-epochs.md) |
 | 4 | `has the batches of … up to #…, and the control plane of this run` | [The control plane was made anew, or restored from an earlier copy](align-epochs.md) |
 | None: a request | A person asks for their data to be erased | [A person asks to be forgotten](gdpr-erasure.md) |
