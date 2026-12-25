@@ -195,6 +195,21 @@ final class SilverStagingSpec
     stagingOf(second).holdsSomething(table) shouldBe true
   }
 
+  test("what Delta prints of the VACUUM that empties a table is not on the standard output") {
+    // Delta prints what a VACUUM deleted to the standard output of its process
+    // (`DeltaVacuumContractSpec`), which is what a command writes, and nothing else (D-119).
+    val (orders, table) = source()
+    val first = batch(orders, 1)
+    val staging = stagingOf(first)
+    staging.stage(table, first, plan(7))(made(0L, 100L))
+    val printed = new java.io.ByteArrayOutputStream
+
+    Console.withOut(printed)(staging.clear(table)) shouldBe true
+
+    dataFiles(table) shouldBe empty
+    printed.toString("UTF-8") shouldBe ""
+  }
+
   test("a table is emptied in few tasks, with the session of the run as it was all the while") {
     val (orders, table) = source()
     val first = batch(orders, 1)

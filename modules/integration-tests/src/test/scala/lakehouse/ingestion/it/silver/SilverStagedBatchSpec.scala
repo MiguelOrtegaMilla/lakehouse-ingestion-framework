@@ -316,6 +316,21 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     operations(source) should have size 8
   }
 
+  test("a run that stages its rows and empties its staging prints nothing of its own") {
+    // What a command writes to its standard output is its own lines alone (D-119), and a run
+    // of the engine prints none: Delta prints what a VACUUM deleted, and the staging is
+    // emptied by one. A test of a command gives it the stream that it writes to, and so does
+    // not see what is printed to that of the process: this one looks at that.
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    val printed = new java.io.ByteArrayOutputStream
+
+    Console.withOut(printed)(ingested(toSilver(source)))
+
+    operations(source) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
+    printed.toString("UTF-8") shouldBe ""
+  }
+
   test("a batch stopped for the rows that it sets apart stays staged, and is finished with them") {
     val strict = typed(rejected = "0.1")
     toBronze(strict, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n")
