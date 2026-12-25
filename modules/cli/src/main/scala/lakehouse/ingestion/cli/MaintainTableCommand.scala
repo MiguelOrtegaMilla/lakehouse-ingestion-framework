@@ -1,15 +1,16 @@
 package lakehouse.ingestion.cli
 
-import java.io.PrintStream
+import java.io.{FileNotFoundException, PrintStream}
 import java.nio.file.Path
 import java.sql.SQLException
+import java.util.Locale
 
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config._
-import lakehouse.ingestion.core.control.{FailureClass, LeaseKey, OperatorRequest}
+import lakehouse.ingestion.core.control.{FailureClass, LeaseKey, OperatorRequest, Quarantine}
 import lakehouse.ingestion.engine.Failures
 import lakehouse.ingestion.engine.control.EpochAlignment.{Aligned, Fate}
 import lakehouse.ingestion.engine.control.{
@@ -18,7 +19,7 @@ import lakehouse.ingestion.engine.control.{
   EpochAlignment,
   LogStoreSettings
 }
-import lakehouse.ingestion.engine.delta.Lake
+import lakehouse.ingestion.engine.delta.{Lake, LoggedSchema}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.coordination.{
   CoordinationSettings,
@@ -123,7 +124,8 @@ private[cli] object MaintainTableCommand {
     val hadoop = hadoopOf(profile)
     val asked = MaintenanceRequest(request.requestedBy, request.reason)
     try {
-      new Lake(profile.lake.uri, hadoop).confine(table)
+      val lake = new Lake(profile.lake.uri, hadoop)
+      lake.confine(table)
       val settings = settingsOf(coordination, profile.logStore.claimIdle)
       Using.resource(new PostgresRegistryMaintenance(settings, environment)) { registry =>
         val maintenance = new TableMaintenance(registry)
@@ -131,6 +133,9 @@ private[cli] object MaintainTableCommand {
         val fs = path.getFileSystem(hadoop)
         operation match {
           case Operation.Adopt =>
+            notTheEngines(lake, table, path, hadoop).foreach { why =>
+              throw new MaintenanceRefusedException(why)
+            }
             val id = maintenance.firstCommitId(path, fs)
             val adopted = maintenance.adopt(path, fs, id, asked)
             out.println(
@@ -196,6 +201,56 @@ private[cli] object MaintainTableCommand {
         }
         err.println(s"error: $said")
         exitOf(classed.failure)
+    }
+  }
+
+  /**
+   * Why a table is not adopted, if it is not one that the engine can write: a table that is
+   * adopted is written by the engine from then on, and a table of a source without the columns
+   * that the engine adds to every row takes no batch, which its run is told by Delta, with
+   * neither the columns nor a way on. So the schema of the table is looked at first, in its log
+   * and with no session (`LoggedSchema`), and the columns that it lacks are named.
+   *
+   * Which columns, is by where the table is in the lake: those of a quarantine under the
+   * directory of the quarantines, and those that every row of Bronze and of Silver has
+   * anywhere else. A table under the directory of the stagings is given its columns anew by
+   * each batch, and is not looked at. A path with no table is left for the adoption to refuse.
+   */
+  private def notTheEngines(
+      lake: Lake,
+      table: TableLocation,
+      path: HadoopPath,
+      hadoop: Configuration
+  ): Option[String] = {
+    val asked = lake.directoryOf(table) match {
+      case RelativePath.Staging => None
+      case RelativePath.Quarantine => Some(Quarantine.Columns -> "a quarantine")
+      case _ => Some(EngineColumns.OfEveryTable -> "a table of a source")
+    }
+    def caseAside(name: String): String = name.toLowerCase(Locale.ROOT)
+    asked.flatMap { case (columns, ofWhat) =>
+      val found =
+        try Some(LoggedSchema.columns(path, hadoop))
+        catch { case _: FileNotFoundException => None }
+      found.flatMap {
+        case Left(unread) =>
+          Some(
+            s"${table.uri} is not adopted: its columns could not be looked at, since $unread. " +
+              s"The engine adds columns of its own to every row of $ofWhat " +
+              s"(${columns.mkString(", ")}), and a table is adopted once it is seen to have them"
+          )
+        case Right(has) =>
+          val there = has.map(caseAside).toSet
+          val lacking = columns.filterNot(column => there(caseAside(column)))
+          Option.when(lacking.nonEmpty)(
+            s"${table.uri} is not adopted: it lacks " +
+              (if (lacking.size == 1) "the column " else "the columns ") +
+              s"${lacking.mkString(", ")}, which the engine adds to every row of $ofWhat. It " +
+              "is not a table that the engine made, and no run could write it: an adoption " +
+              "gives a table to the engine, which writes it from then on. A table that " +
+              "somebody else made stays theirs, and the source is given a table of its own"
+          )
+      }
     }
   }
 

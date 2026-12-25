@@ -32,7 +32,7 @@ A table that `is tainted` is neither: [another runbook](untaint-table.md).
 
   A table of the engine has the run and the batch of each commit in `observability.table_versions`, under the path that it had.
 - **Are its writers stopped, the one that made it among them?** An adoption takes the table at the version that its log is at. A writer without the LogStore that goes on [taints it](untaint-table.md) at its next commit.
-- **Is it a table that a source can write?** An adoption registers any table of Delta. But a source writes its rows with the columns of the engine (`_run_id`, `_batch_seq`, `_ingested_at`, `_source_id`, and the rest), and a table that was made by hand without them is adopted and then not written: the run after it ends in 4, `the table at … does not take the rows of sales.returns/bronze#1 as they are, and nothing was written: [DELTA_METADATA_MISMATCH]`. Give the source a table of its own, and leave that one to whoever made it.
+- **Is it a table that the engine made?** An adoption gives a table to the engine, which writes it from then on, and a source writes its rows with the columns of the engine (`_run_id`, `_batch_seq`, `_source_id`, and the rest). So `adopt` looks at the columns of the table first, in its log, and refuses one that lacks them, with the columns that it lacks: `is not adopted: it lacks the columns _run_id, _batch_seq, _source_id, which the engine adds to every row of a table of a source`. Under `_quarantine/` it asks for the columns of a quarantine; a table under `_staging/` is given its columns by each batch, and is not looked at. A table that is refused is somebody else's: give the source a table of its own, and leave that one to whoever made it.
 - **For a table that is gone: is it meant to be gone?** `reset` forgets the commits that the registry knew of it. If the directory was deleted by mistake, restore it first: with the table back as it was, there is nothing to reset.
 
 ## Do
@@ -59,7 +59,7 @@ It is recorded in the maintenance log, as asked by <user>: the table was moved t
 
 Then run the source again. After a `reset` alone, of a table that was deleted to be made again, the next run creates the table at its first version, with the batch that it had planned.
 
-Both end in 0 for an operation made and recorded, in 3 while the table is written or the coordination database does not answer, and in 4 for one that the log or the registry of the table does not bear out, with nothing changed. A table asked for twice is one of those: `is registered already. A registered table is adopted again. Nothing was changed`.
+Both end in 0 for an operation made and recorded, in 3 while the table is written or the coordination database does not answer, and in 4 for one that the log or the registry of the table does not bear out, with nothing changed. A table asked for twice is one of those: `is registered already. A registered table is adopted again. Nothing was changed`. So is one without the columns of the engine, or whose log does not say its columns in a way that the command reads: `is not adopted: its columns could not be looked at`.
 
 ## Verify
 
@@ -73,7 +73,7 @@ Both end in 0 for an operation made and recorded, in 3 while the table is writte
 
 ## Do not
 
-- **Do not adopt a table to get a run through.** What is adopted is written by the engine from then on. A table that is somebody else's stays theirs, and the source is given another.
+- **Do not adopt a table to get a run through.** What is adopted is written by the engine from then on. A table that is somebody else's stays theirs, and the source is given another. Nor give such a table the columns that `adopt` asks for, to get it through: they are what tells a table that the engine made.
 - **Do not adopt under a writer.** The version that is registered is the one that the log is at when the operation looks, and a commit that lands after it without the LogStore taints the table.
 - **Do not reset the registry of a table that is there**, to make a refusal go away: the registry is what tells a commit that is the table's from one that is not.
 - **Do not write a row of `delta_coordination.coordinated_table` by hand.** The operations look at the log of the table first, refuse what it does not bear out, and record who asked. An `INSERT` does none of the three.
@@ -85,6 +85,6 @@ Both end in 0 for an operation made and recorded, in 3 while the table is writte
 
 ## Run for real
 
-On 2026-12-23, at `131da08c`, with `sales.returns`. A table of Bronze moved to another path, with the configuration of the source: the run (4, its configuration changed), `reset-state --keep-watermark` (0), the run (4, the first refusal above), `maintain-table adopt` (0), the run (0, the next version), `maintain-table reset` of the path that it left (0), and `adopt` asked again (4). And a table deleted under its registry: the run (4, the second refusal above), `maintain-table reset` (0), and the run (0, the table made again with its planned batch). A table made by hand, without the columns of the engine, was adopted (0), and the run after it refused (4), as *Check first* says.
+On 2026-12-23, at `131da08c`, with `sales.returns`. A table of Bronze moved to another path, with the configuration of the source: the run (4, its configuration changed), `reset-state --keep-watermark` (0), the run (4, the first refusal above), `maintain-table adopt` (0), the run (0, the next version), `maintain-table reset` of the path that it left (0), and `adopt` asked again (4). And a table deleted under its registry: the run (4, the second refusal above), `maintain-table reset` (0), and the run (0, the table made again with its planned batch). A table made by hand, without the columns of the engine, was adopted then (0), and the run after it refused (4): since P12.8 the adoption itself refuses such a table (4), and names the columns that it lacks, which `MaintainTableCommandSpec` runs.
 
 Held by tests: `MaintainTableCommandSpec` (the operations, what they say and record), `TableMaintenanceSpec` (what each refuses), `PostgresRegistryMaintenanceSpec`. The text of the two refusals of a run quoted above is held by no test: the tests hold the kind of the refusal, and its code.
