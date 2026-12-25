@@ -45,6 +45,19 @@ object StatisticsColumns {
   def ofSilver(source: Source): Seq[String] =
     distinct(OfTheEngine ++ ofTheSource(source).map(SilverName.of))
 
+  /**
+   * The columns that the source says are of a person, or hides, by the names that they have in
+   * its table of Bronze: a table that says that it keeps statistics of one says so no longer,
+   * as one that the source came to say so of after the table was told (`BatchWrite`).
+   */
+  def notOfBronze(source: Source): Seq[String] = distinct(personalOf(source))
+
+  /** And by the names that Silver gives them, in its table of Silver. */
+  def notOfSilver(source: Source): Seq[String] = distinct(personalOf(source).map(SilverName.of))
+
+  private def personalOf(source: Source): Seq[String] =
+    source.columns.toSeq.sortBy(_._1).collect { case (name, spec) if spec.personal => name }
+
   /** The columns of the source itself, by their names in Bronze, in the order that it says them. */
   private def ofTheSource(source: Source): Seq[String] = {
     val watermark = source.load match {
