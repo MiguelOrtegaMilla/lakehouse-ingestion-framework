@@ -1,10 +1,23 @@
 package lakehouse.ingestion.it.ingestion
 
-import lakehouse.ingestion.core.config.Source
+import java.net.URI
+import java.nio.file.Paths
+
+import scala.util.Using
+
+import lakehouse.ingestion.core.config.{Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.it.support.Died
+import lakehouse.ingestion.it.support.{
+  CoordinationSchema,
+  CoordinationStores,
+  Died,
+  LocalSparkSuite
+}
+import lakehouse.ingestion.logstore.TableMaintenance
+import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
+import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -44,6 +57,27 @@ final class BatchesNotRememberedSpec extends AnyFunSuite with Matchers with Inge
   }
 
   private def idsOf(of: Source): Seq[String] = rowsOf(of).map(_._1).sorted
+
+  /** A table is deleted, and its registry reset, as an operator does with the maintenance role. */
+  private def gone(table: TableLocation): Unit = {
+    val path = new HadoopPath(table.uri)
+    LocalSparkSuite.deleteRecursively(Paths.get(URI.create(table.uri)))
+    Using.resource(
+      new PostgresRegistryMaintenance(
+        CoordinationStores.settings(
+          pg.jdbcUrl(CoordinationSchema.Database),
+          pg,
+          role = CoordinationSchema.MaintenanceRole
+        )
+      )
+    ) { registry =>
+      new TableMaintenance(registry).reset(
+        path,
+        path.getFileSystem(spark.sparkContext.hadoopConfiguration),
+        MaintenanceRequest("an operator", "the quarantine of another control plane was put away")
+      )
+    }
+  }
 
   private def refused(outcome: Outcome, of: Source, known: String, has: Long): Unit =
     outcome match {
@@ -112,6 +146,62 @@ final class BatchesNotRememberedSpec extends AnyFunSuite with Matchers with Inge
     refused(outcome, orders, "has none of them", has = 1)
     batchesOf(orders) shouldBe empty
     tableVersion(orders) shouldBe 0L
+  }
+
+  /** The quarantine of `of` as another control plane left it: with a batch `seq` of its sequence. */
+  private def quarantineWrittenUnderAnother(of: Source, seq: Long): Unit = {
+    // The records of a source of its own, which a run of this control plane set apart.
+    val other = fileSource(rejected = Some("0.5"))
+    drop(other, "a.csv", "id,amount\n1,2\n3\n")
+    ingested(launch(other)).counts.rowsRejected shouldBe Some(1L)
+    spark.read
+      .format("delta")
+      .load(quarantine(other).uri)
+      .write
+      .format("delta")
+      .option("txnAppId", sequenceOf(of))
+      .option("txnVersion", seq)
+      .save(quarantine(of).uri)
+  }
+
+  test(
+    "a control plane that was made anew plans no batch while the quarantine of its source has " +
+      "batches of its sequence, whatever its table has"
+  ) {
+    // The way out of the runbook for a table with batches of before: a table of its own. Its
+    // quarantine is of the source, and not of the table: it has the batches of before still.
+    val orders = fileSource(rejected = Some("0.5"))
+    quarantineWrittenUnderAnother(orders, 1)
+    val before = quarantinedOf(orders)
+    drop(orders, "a.csv", "id,amount\n1,2\n3\n")
+
+    val outcome = launch(orders)
+
+    // Planned as #1, the batch would have its record taken for set apart: Delta writes nothing
+    // under a number that the quarantine has, and the run would say 1 rejected, and end in 0.
+    outcome match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          s"the quarantine at ${quarantine(orders).uri} has the batches of " +
+            s"${sequenceOf(orders)} up to #1, and the control plane of this run has none of them"
+        )
+        message should include("Nothing was planned, read or written")
+        message should include("maintain-table reset")
+      case other => fail(s"the run was not refused: $other")
+    }
+    batchesOf(orders) shouldBe empty
+    tableIsThere(orders) shouldBe false
+    quarantinedOf(orders) shouldBe before
+
+    // The way out that the message gives: what the quarantine has was looked at, its directory
+    // is deleted, and its registry reset. The batch is planned then, and its record set apart.
+    gone(quarantine(orders))
+    val done = ingested(launch(orders))
+    done.batch shouldBe batchId(orders, 1)
+    done.counts.rowsRejected shouldBe Some(1L)
+    quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
+    idsOf(orders) shouldBe Seq("1")
   }
 
   test("a batch that a run left planned and written is still committed by the next, unread") {

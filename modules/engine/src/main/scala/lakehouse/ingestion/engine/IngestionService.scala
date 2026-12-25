@@ -1146,6 +1146,12 @@ final class IngestionService(
      * so after that version (`PlannedBatch.plannedAtVersion`). None, where there is no table yet.
      */
     private def planned(plan: Json, reprocessOf: Option[BatchSeq] = None): PlannedBatch = {
+      // Asked before the plan is written, of every table that the sequence writes under the
+      // number of a batch: a batch that is planned under a number that one of them has is
+      // finished by this run, or by the next, as one that was written there.
+      val has = underItsBatches.flatMap { written =>
+        tables.lastVersion(written.at, start.txnAppId).map(written -> _)
+      }
       val batch =
         try
           leased.plan(
@@ -1153,31 +1159,95 @@ final class IngestionService(
             table,
             reprocessOf,
             tables.shapeOf(table).map(_.version),
-            // Asked before the plan is written: a batch that is planned under a number that
-            // the table has is finished by this run, or by the next, as one that was written.
-            tables.lastVersion(table, start.txnAppId)
+            has.map(_._2).maxOption
           )
         catch {
           case unknown: BatchesNotRememberedException =>
-            throw RunFailedException.permanent(
-              s"the table at ${table.uri} has the batches of ${start.txnAppId} up to " +
-                s"#${unknown.tableHas}, and the control plane of this run " +
-                unknown.known.fold("has none of them")(last => s"knows them up to #$last") +
-                ": they were written under another control plane, or under this one before " +
-                "it was restored from a copy that is earlier than the table. The batch that " +
-                "this run was to plan would take a number that the table has: Delta writes " +
-                "no batch under such a number, and its rows would be taken for written, so " +
-                "that what the source has that the table does not would be read by no run. " +
-                "Nothing was planned, read or written. Run the source with the control " +
-                "plane that wrote the table, restored from a copy that is later than the " +
-                s"last batch of the table; or give the source a table of its own " +
-                s"(${sequence.tableField}), which it is read into from its start. No command " +
-                "makes the state of a sequence again from its table",
-              unknown
-            )
+            throw notRemembered(unknown, has.filter(_._2 > unknown.known.fold(0L)(_.value)))
         }
       LogContext.batch(Some(batch.id.seq), spark.sparkContext)
       batch
+    }
+
+    /**
+     * The tables that the sequence writes under the number of a batch (ADR-0005, As built
+     * P12.8): its own; the quarantine of its source in the layer, which is of the source
+     * whatever table it is given; and the table that it keeps the rows of a batch in, if it
+     * keeps them in one. Delta writes nothing under a number that a table has for the
+     * sequence, without a word, in any of them.
+     */
+    private def underItsBatches: Seq[UnderItsBatches] =
+      Seq(
+        UnderItsBatches("table", table, kept = false),
+        UnderItsBatches("quarantine", quarantine, kept = true)
+      ) ++ sequence.keepsItsRowsIn.map { staging =>
+        UnderItsBatches("staging", locator.locate(staging), kept = false)
+      }
+
+    /**
+     * Why no batch is planned: a table of the sequence has batches that the control plane does
+     * not know, and what to do about each such table.
+     *
+     * @param beyond the tables that have a batch after the last that the control plane knows,
+     *   each with the number of its last
+     */
+    private def notRemembered(
+        unknown: BatchesNotRememberedException,
+        beyond: Seq[(UnderItsBatches, Long)]
+    ): RunFailedException = {
+      val knows = unknown.known.fold("has none of them")(last => s"knows them up to #$last")
+      val restore = "Run the source with the control plane that wrote the table, restored " +
+        "from a copy that is later than the last batch of the table"
+      // What is of the source, and not of the table that it is given: it is there whatever
+      // table the source is given, and is put out of the way by hand.
+      def outOfTheWay(written: UnderItsBatches): String =
+        (if (written.kept)
+           s"look at what it has, which the control plane of before set apart (quarantine " +
+             s"--source ${source.id} --layer ${start.layer.name}), and delete its directory, " +
+             "or move it out of the lake"
+         else "delete its directory, which holds nothing that is kept") +
+          ", and reset its registry (lakehouse-ingestion maintain-table reset --table " +
+          s"${written.at.uri} --profile <file> --password <reference> --reason <text>): the " +
+          "next run makes it again"
+      val others = beyond.filterNot(_._1.at == table)
+      val message = beyond.find(_._1.at == table) match {
+        case Some((_, last)) =>
+          s"the table at ${table.uri} has the batches of ${start.txnAppId} up to #$last, and " +
+            s"the control plane of this run $knows: they were written under another control " +
+            "plane, or under this one before it was restored from a copy that is earlier " +
+            "than the table. The batch that this run was to plan would take a number that " +
+            "the table has: Delta writes no batch under such a number, and its rows would " +
+            "be taken for written, so that what the source has that the table does not " +
+            s"would be read by no run. Nothing was planned, read or written. $restore; or " +
+            s"give the source a table of its own (${sequence.tableField}), which it is read " +
+            "into from its start. No command makes the state of a sequence again from its " +
+            "table" +
+            others.map { case (written, has) =>
+              s". The ${written.named} of the source, at ${written.at.uri}, has them up to " +
+                s"#$has as well, and a table of its own gives the source no other: " +
+                outOfTheWay(written)
+            }.mkString
+        case None =>
+          val (first, last) = others.headOption.getOrElse {
+            throw new IllegalStateException(s"no table has a batch after ${unknown.known}")
+          }
+          s"the ${first.named} at ${first.at.uri} has the batches of ${start.txnAppId} up to " +
+            s"#$last, and the control plane of this run $knows: they were written under " +
+            "another control plane, or under this one before it was restored from a copy " +
+            s"that is earlier than them. It is the ${first.named} of the source, whatever " +
+            "table the source is given. The batch that this run was to plan would take a " +
+            "number that it has: Delta writes nothing under such a number, without a word, " +
+            "and what the batch was to write there would be taken for written. Nothing was " +
+            s"planned, read or written. $restore; or ${outOfTheWay(first)}" +
+            others
+              .drop(1)
+              .map { case (written, has) =>
+                s". The ${written.named} of the source, at ${written.at.uri}, has them up to " +
+                  s"#$has as well: ${outOfTheWay(written)}"
+              }
+              .mkString
+      }
+      RunFailedException.permanent(message, unknown)
     }
 
     /**
@@ -2001,6 +2071,14 @@ final class IngestionService(
 object IngestionService {
 
   private val log = LoggerFactory.getLogger(classOf[IngestionService])
+
+  /**
+   * A table that a sequence writes under the number of a batch.
+   *
+   * @param named what it is of the source, as a message says it
+   * @param kept whether what it has is kept for somebody to look at, as what a run set apart
+   */
+  final private case class UnderItsBatches(named: String, at: TableLocation, kept: Boolean)
 
   /** How a run ended, for whoever started it. */
   sealed trait Outcome {

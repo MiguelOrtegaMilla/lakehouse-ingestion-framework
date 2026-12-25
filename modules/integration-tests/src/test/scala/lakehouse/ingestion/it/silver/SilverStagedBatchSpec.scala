@@ -16,7 +16,7 @@ import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence}
+import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence, SilverStaging}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
 import org.apache.logging.log4j.Level
@@ -764,5 +764,36 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
       "was deleted"
     cursorOf(strict) shouldBe None
+  }
+
+  test("no batch is planned while the staging of its source has batches of another control plane") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n")
+    // The staging as the control plane of before left it, emptied: its log has the batches of
+    // the sequence that were staged there, and the control plane of this run has none of them.
+    SilverStaging.Properties
+      .foldLeft(spark.range(0).toDF("id").write.format("delta")) { case (writer, (name, value)) =>
+        writer.option(name, value)
+      }
+      .option("txnAppId", app(source).value)
+      .option("txnVersion", 3L)
+      .save(staging(source).uri)
+
+    val refused = failed(toSilver(source))
+
+    // Planned as #1, the batch would be staged by nothing: Delta writes nothing under a number
+    // that the table has, and the batch would stay planned, for a staging that cannot be used.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(
+      s"the staging at ${staging(source).uri} has the batches of ${app(source)} up to #3, and " +
+        "the control plane of this run has none of them"
+    )
+    refused.message should include("Nothing was planned, read or written")
+    refused.message should include(
+      "delete its directory, which holds nothing that is kept, and reset its registry " +
+        s"(lakehouse-ingestion maintain-table reset --table ${staging(source).uri} " +
+        "--profile <file> --password <reference> --reason <text>)"
+    )
+    statuses(source) shouldBe empty
   }
 }

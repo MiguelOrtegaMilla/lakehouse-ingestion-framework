@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.config.{
   Load,
   PathTableLocator,
   Profile,
+  RelativePath,
   RootUri,
   Source,
   SourceId,
@@ -106,6 +107,10 @@ final class SilverSequence private (
    */
   override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
     bronze.letGo(batch.plan, by.run, by.spark, by.commits, by.verify)
+
+  /** The staging of the source, which a batch is staged in under its number (ADR-0029). */
+  override def keepsItsRowsIn: Option[RelativePath] =
+    Some(Staging.table(source.id, Layer.Silver))
 
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
