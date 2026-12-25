@@ -487,9 +487,14 @@ final class Vacuums(
             saidOfTheOthers = true
           }
           // What an attempt of this run did whole before the run failed is not done again.
+          // It is held to the time that the attempt looked for the runs in flight with, and
+          // not to what the table keeps its files for by now, which may be longer.
           before.flatMap(tables.vacuumBy(table, start.id, _)) match {
             case Some(did) if did.end.exists(_.completed) =>
-              settled(did.copy(horizon = went.flatMap(_.horizon)), kept.retention)
+              settled(
+                did.copy(horizon = went.flatMap(_.horizon)),
+                went.fold(kept.retention)(_.retentionMillis.millis)
+              )
             case _ if kept.retention < settings.guardMargin =>
               fail(leased, FailureClass.Permanent, keptForTooLittle(kept.retention), ending)
             case _ => guarded(turn, kept)

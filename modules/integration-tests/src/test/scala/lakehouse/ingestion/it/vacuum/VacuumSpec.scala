@@ -743,6 +743,33 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
   }
 
   test(
+    "a vacuum that is tried again once its VACUUM has ended is held to the time that it " +
+      "looked with, and not to what its table keeps its files for by then"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val reached = new AtomicInteger
+    // The table comes to keep its files for longer once the VACUUM has ended, and the run
+    // fails there, for a reason that passes.
+    val hooks = vacuumingAt(VacuumPoint.AfterItsVacuum) { _ =>
+      if (reached.getAndIncrement() == 0) {
+        keeps(table, Keeps * 2)
+        throw RunFailedException.transient("the storage gave no answer")
+      }
+    }
+
+    val done = vacuumed(vacuumsOn(hooks = hooks).vacuum(orders, versionOf(orders), Layer.Bronze))
+
+    // Its VACUUM went by the time that it looked for the runs in flight with: it did all, well.
+    reached.get shouldBe 1
+    val did = done.vacuum.value
+    (did.retentionMillis, did.end.value.filesDeleted) shouldBe ((Keeps.toMillis, 3L))
+    runOf(done.run).status shouldBe RunStatus.Succeeded
+    dataFilesIn(table) should have size 1
+  }
+
+  test(
     "a vacuum that fails once it has looked at the log of its table, for a reason that " +
       "passes, is tried again: it vacuums no more, looks at the log again, and says what it left"
   ) {
