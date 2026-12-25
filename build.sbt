@@ -7,7 +7,7 @@ Global / onChangedBuildSource := ReloadOnSourceChanges
 // The publisher identity: the only place the GitHub handle appears (ADR-0012).
 ThisBuild / organization := "io.github.miguelortegamilla"
 ThisBuild / licenses := Seq(License.Apache2)
-ThisBuild / version := "0.1.0-SNAPSHOT"
+ThisBuild / version := "1.0.0"
 ThisBuild / scalaVersion := Versions.scala
 
 // `-Xlint` plus selective fatal warnings (ADR-0002): every warning fails the build except
