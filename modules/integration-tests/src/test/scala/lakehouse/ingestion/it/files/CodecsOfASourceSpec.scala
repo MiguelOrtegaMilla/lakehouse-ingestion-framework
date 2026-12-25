@@ -391,14 +391,98 @@ final class CodecsOfASourceSpec
     ) shouldBe Some(s"is in $in, which its source does not read a file in")
   }
 
-  test("a file of Parquet whose footer cannot be read is said as Spark says it, and not here") {
+  test("a file of Parquet whose footer cannot be read cannot be read, and Spark is not asked") {
     val root = landingZone()
     dropOfNoCodec(root, "a.parquet")
+    val orders = source("parquet")
+    var alone = 0
+    val counting = new FileSourceConnector(
+      new Landing(RootUri.parse(root.toUri.toString).value),
+      beforeAlone = (_, _) => alone += 1
+    )
 
-    val message = refused(ingest(root, source("parquet")))
+    val message =
+      refused(counting.read(orders, configOf(orders), plan(root, orders), ReadContext(spark)))
 
-    message should include("'a.parquet' unreadable")
+    // Looked at alone as many times as a file is read alone, and given to nothing.
+    alone shouldBe FileSourceConnector.AloneReads
+    message should include(
+      "'a.parquet' unreadable: its footer could not be read at any of 3 looks at it alone"
+    )
+    message should include(
+      "a file of Parquet is given to nothing that decompresses it before its footer says the " +
+        "codecs that it is in"
+    )
+    message should not include "it failed each of 3 reads of it alone"
     message should not include "which its source does not read a file in"
+
+    // And under skip it is what the engine records of the file.
+    val skips = source("parquet", policy = "skip")
+    val cannot = the[UnreadableFilesException] thrownBy
+      connector(root).read(skips, configOf(skips), plan(root, skips), ReadContext(spark))
+    cannot.unreadable.map(_.item) shouldBe Seq("a.parquet")
+    cannot.unreadable.head.why should startWith("unreadable: its footer could not be read")
+  }
+
+  /** A file of the landing zone with other bytes, of the size and the time that it had. */
+  private def rewritten(file: Path, bytes: Array[Byte]): Unit = {
+    val at = Files.getLastModifiedTime(file)
+    Files.write(file, bytes)
+    Files.setLastModifiedTime(file, at): Unit
+  }
+
+  /**
+   * A connector over a file whose footer cannot be read when its batch is looked at, and can
+   * by the time that the file is looked at alone: what a storage that fails and then answers
+   * gives. The file has the size and the time that it was planned with throughout.
+   */
+  private def healedWhenAlone(root: Path, file: Path): FileSourceConnector = {
+    val whole = Files.readAllBytes(file)
+    rewritten(file, whole.dropRight(4) ++ Array.fill[Byte](4)(0))
+    new FileSourceConnector(
+      new Landing(RootUri.parse(root.toUri.toString).value),
+      beforeAlone = (_, n) => if (n == 1) rewritten(file, whole)
+    )
+  }
+
+  test(
+    "a file of Parquet whose footer could not be read when its batch was looked at is given " +
+      "to nothing that decompresses it until its footer says the codecs that it is in"
+  ) {
+    val root = landingZone()
+    val file = dropParquet(root, "a.parquet", "lz4", 0 until 3)
+    val orders = source("parquet")
+    val planned = plan(root, orders)
+
+    val message = refused(
+      healedWhenAlone(root, file).read(orders, configOf(orders), planned, ReadContext(spark))
+    )
+
+    // Spark would have read it by then, in LZ4: its footer is looked at first, alone.
+    message should include("'a.parquet' is in lz4, which its source does not read a file in")
+    message should include("(connector.admit_codecs: [lz4])")
+  }
+
+  test("a footer that could not be read, and then can, is a failure that passed") {
+    val root = landingZone()
+    val file = dropParquet(root, "a.parquet", "snappy", 0 until 3)
+    val orders = source("parquet")
+    val planned = plan(root, orders)
+
+    val passed = the[RunFailedException] thrownBy
+      healedWhenAlone(root, file).read(orders, configOf(orders), planned, ReadContext(spark))
+
+    passed.failure shouldBe FailureClass.Transient
+    passed.getMessage should include(
+      "the footer of 1 file of Parquet could not be read when the codecs of the batch were " +
+        "looked at, and the footer of each can be read when the file is looked at alone: a " +
+        "failure that passed. Nothing was written"
+    )
+    // The next read of the plan reads it.
+    rows(
+      connector(root).read(orders, configOf(orders), planned, ReadContext(spark)).rows.select("id")
+    )
+      .map(_.getLong(0)) shouldBe Seq(0, 1, 2)
   }
 }
 
