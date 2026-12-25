@@ -135,7 +135,13 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     }
 
     refused.getMessage should (include("targets.silver.partition_by[0] is email") and
-      include("which is masked in Silver (columns.email.silver.mask)"))
+      include("which is masked in Silver (columns.email.silver.mask)") and
+      // How a lake that has such a table goes on, and how many vacuums take its directories
+      // (`DeltaVacuumContractSpec`).
+      include(
+        "each one after it the directories that it finds with nothing in them: two, and one " +
+          "more for each column more that the table was partitioned by"
+      ))
   }
 
   test("a type and a partitioning that the configuration changes are given in any session") {
