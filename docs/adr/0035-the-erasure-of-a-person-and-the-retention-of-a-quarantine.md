@@ -62,6 +62,12 @@ Looked at under its leases, before the first delete (*decided 2026-12-22*, D5), 
 
 A run that stops for one of these once it has deleted from a table, in an attempt after the first, says how many rows it had deleted from each.
 
+**As built, P12.8: a key is written exactly as a value of its column, or it is refused** (*decided 2026-12-25*; found by the review in a clean session). A key is text, and it is told in a table by the type that its column has there. The cast of Spark that gives a text that type takes more than a value written whole (`SparkSilverTypesContractSpec`): `12.345` is 12.35 in a column of `decimal(12,2)`, `2026` is the first day of that year in a column of dates, a day with anything after it is that day, and a double is the nearest one to whatever was written. A key written so was the key of another row, and the erasure deleted that row and said that it had deleted the person's. A whole number was never taken so: `12.7` is no value of one.
+
+So a key is refused, with 4 and nothing deleted, unless the value that it is read as is the one that it says (`ExactText`): a whole number as digits; a decimal with no digit after those that its column keeps, but zeros (`12.5` and `12.350` are 12.50, and `12.345` is not); a float or a double as the number that Java writes its value as; a date as `yyyy-MM-dd` and no more; a moment with its hour and its minutes at the least, to the microsecond, with its offset after the seconds or none. It is asked of the text of the key, with no session: as the type of the column in Bronze, and, of a column that Bronze has as text, as the type that Silver gives it, where Silver gives the text a value at all. A text that Silver gives no value stays the key of the rows that have it as it is, which Silver set apart. Every row is still reached: by the value that its table has it under, written whole. The dry run refuses the same keys.
+
+**A key is said by its line.** Whatever the engine says of a key, when it is given or once it has typed it, it says by the line of the file that the key is on (`the key of line 3`), which the command tells it; before this, what the engine said once it had typed a key was by its place among the keys, one less than its line.
+
 ### 5. What a table keeps of a row beyond its rows, and what takes each away
 
 | Where | What takes it away | When |
