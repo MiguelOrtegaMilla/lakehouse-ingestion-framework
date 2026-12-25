@@ -398,8 +398,10 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
       s"Another run took its lease, of $key, and ended it, and announced no epoch of its own: " +
         s"the epoch that it announced, ${turn.epoch}, is in force still, and a process of it " +
         "that goes on commits what it wrote. It is put out of turn by a run of its sequence " +
-        s"(run --source ${orders.id}), which announces a later epoch. A vacuum that is asked " +
-        "for once a later epoch of that lease is in force deletes what there is to delete"
+        s"(run --source ${orders.id}), which announces a later epoch. Where ${orders.id} is " +
+        "disabled (enabled: false), it is enabled first: a run of it does nothing while it " +
+        "is. A vacuum that is asked for once a later epoch of that lease is in force deletes " +
+        "what there is to delete"
     )
     vacuumsIn(table) shouldBe empty
     dataFilesIn(table) should have size 4

@@ -238,6 +238,11 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     refused.message should (include("is planned and not committed") and
       include(s"(run --source ${ours.id} --layer silver)") and
       include regex s"\\(abandon-batch --source ${ours.id} --batch \\d+ --reason <text> --layer silver\\)" and
+      // A run does nothing for a source that is disabled, and an erasure goes on for one.
+      include(
+        s"Where ${ours.id} is disabled (enabled: false), it is enabled first: a run of it " +
+          "does nothing while it is"
+      ) and
       not include Anna)
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
     (runOf(refused.run).status, deletionsOf(refused.run)) shouldBe ((RunStatus.Failed, Nil))
@@ -259,7 +264,12 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
 
     refused.failure shouldBe FailureClass.Transient
     refused.message should (include("is behind Bronze") and include("1 row of the source") and
-      include(s"(run --source ${ours.id} --layer silver)"))
+      include(s"(run --source ${ours.id} --layer silver)") and
+      // An erasure goes on for a source that is disabled, and the run that it asks for does not.
+      include(
+        s"with the same keys. Where ${ours.id} is disabled (enabled: false), it is enabled " +
+          "first: a run of it does nothing while it is"
+      ))
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
 
     ingested(toSilver(ours))

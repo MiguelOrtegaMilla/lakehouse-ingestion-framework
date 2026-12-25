@@ -24,6 +24,7 @@ import lakehouse.ingestion.engine.control.{
   Application,
   ConfigSnapshots,
   ControlDatabase,
+  DisabledSource,
   LeasedRun,
   LeaseLostException,
   SourceStates,
@@ -790,7 +791,7 @@ final class Erasures(
         .map(why => FailureClass.Permanent -> s"$why. $nothing")
         .orElse(planned(now, nothing, again))
         .orElse(behind(now.silver).map { case (failure, why) =>
-          failure -> s"$why; $again. $nothing"
+          failure -> s"$why; $again. ${DisabledSource.enabledFirst(source.id)}. $nothing"
         })
     }
 
@@ -815,13 +816,16 @@ final class Erasures(
               (s"run --source ${source.id} --layer silver", " --layer silver")
             case None => (s"run --source ${source.id}", "")
           }
+          // An erasure goes on for a source that is disabled, and a run of it does not.
+          val enabled =
+            batch.app.backfill.fold(s". ${DisabledSource.enabledFirst(source.id)}")(_ => "")
           FailureClass.Transient ->
             (s"the batch $batch of ${source.id} is planned and not committed" +
               (if (others > 0) s", and $others more" else "") +
               ": it may have read the rows that this erasure is to delete, and the run that " +
               s"finishes it would write them after it. $nothing. Run its sequence, which " +
               s"finishes the batch ($run), or give the batch up (abandon-batch --source " +
-              s"${source.id} --batch ${batch.seq} --reason <text>$ofItsSequence); $again")
+              s"${source.id} --batch ${batch.seq} --reason <text>$ofItsSequence); $again$enabled")
         }
 
     /** Why the sequence of Silver of the source has not every row that Bronze has of it. */
