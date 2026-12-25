@@ -254,4 +254,49 @@ final class MigrateBesideRunsSpec extends AnyFunSuite with Matchers with Control
     database.run(Runs.find(_, start.id)) shouldBe None
     database.run(Leases.find(_, start.leaseKey)) shouldBe None
   }
+
+  test("a run that asks again for a lease whose answer it lost is held to the migrations too") {
+    val orders = source(newSourceId().value)
+    def at(version: Int): Unit = Using.resource(pg.connect(Migrator, Database)) { c =>
+      update(c, s"UPDATE control.schema_version SET version = $version") shouldBe 1: Unit
+    }
+    val start = starting(orders)
+    // The transaction that opened the run was made, and its answer was lost: the process has
+    // no lease in its hands, and asks again, as its retry does.
+    LeasedRun.open(database, start, versionOf(orders), Timing, TakenAtItsWord).value
+    def leaseOf = database.run(Leases.find(_, start.leaseKey)).map(lease => lease.epoch)
+    leaseOf shouldBe Some(1L)
+
+    // While the schemas are migrated: its lease ran out before, or migrate would have seen it.
+    val whileMigrating = Using.resource(pg.connect(Migrator, Database)) { migrating =>
+      MigrationLock.takeAlone(migrating)
+      the[RunFailedException] thrownBy
+        LeasedRun.open(database, start, versionOf(orders), Timing, TakenAtItsWord)
+    }
+    whileMigrating.failure shouldBe FailureClass.Transient
+    whileMigrating.getMessage should startWith(
+      "the schemas of the control plane are being migrated"
+    )
+
+    // And once they were: the process was built for another version than the one that is there.
+    at(ControlSchema.Version + 1)
+    val after =
+      try
+        the[RunFailedException] thrownBy
+          LeasedRun.open(database, start, versionOf(orders), Timing, TakenAtItsWord)
+      finally at(ControlSchema.Version)
+    after.failure shouldBe FailureClass.Permanent
+    after.getMessage should startWith(
+      "the control plane was migrated after this process started: the schema control is at " +
+        s"version ${ControlSchema.Version + 1}"
+    )
+    // The lease is as the first asking left it.
+    leaseOf shouldBe Some(1L)
+
+    // With the schemas as the process was built for, it is told what its first asking did.
+    val heard =
+      LeasedRun.open(database, start, versionOf(orders), Timing, TakenAtItsWord).value
+    heard.epoch shouldBe epoch(1)
+    heard.finish(RunEnd.Succeeded()) shouldBe true
+  }
 }
