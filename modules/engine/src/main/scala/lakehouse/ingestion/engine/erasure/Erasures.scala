@@ -590,6 +590,7 @@ final class Erasures(
           s"the run ${start.id} asks for the leases of the other sequences that write the " +
             s"tables of ${source.id}: ${keys.map(_.value).sorted.mkString(", ")}"
         )
+        hooks.erasing(ErasurePoint.BeforeItsMarks, start)
         leased.writers(keys)
       }
     }

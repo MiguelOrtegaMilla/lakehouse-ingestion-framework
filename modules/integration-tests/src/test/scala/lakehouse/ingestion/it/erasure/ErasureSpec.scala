@@ -768,6 +768,64 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
   }
 
   test(
+    "a backfill that starts between the asking of an erasure and its marks is found once the " +
+      "erasure holds every lease that it asked for: it deletes nothing, and says to ask again"
+  ) {
+    // Two sources into one table of Bronze: a backfill of the other writes the table that the
+    // erasure deletes from.
+    val shared = Some(s"bronze/shared/${newSourceId().value.replace('.', '_')}")
+    val ours = orders(bronzeTable = shared)
+    val theirs = orders(bronzeTable = shared)
+    toBronze(ours, "a1.csv", s"id,amount\n$Anna,10\n$Bob,20\n")
+    toBronze(theirs, "b1.csv", s"id,amount\n$Anna,77\n")
+    ingested(toSilver(ours))
+    ingested(toSilver(theirs))
+    val versions = (tablesOf(ours) :+ silver(theirs)).map(versionAt)
+    val start = ofABackfill(theirs, "history-2021")
+    var first = Option.empty[LeasedRun]
+    var asked = Seq.empty[Option[RunId]]
+    val theirLeases = Seq(LeaseKey.of(theirs.id, Layer.Bronze), silverKey(ours))
+    def marks =
+      theirLeases.map(key => database.run(Leases.find(_, key)).flatMap(_.holder).map(_.run))
+
+    // The erasure has asked which sequences there are, and has the lease of none of them, nor
+    // its mark on any: nothing keeps the backfill from starting, and its first run creates it
+    // and goes on, as one that writes a chunk.
+    val hooks = erasingAt(ErasurePoint.BeforeItsMarks) { _ =>
+      asked = marks
+      val run = LeasedRun.open(database, start, versionOf(theirs), timing, TakenAtItsWord).value
+      val from = java.time.Instant.parse("2021-01-01T00:00:00Z")
+      run.backfill(from, from.plusSeconds(86400L * 30), 7.days) shouldBe
+        a[LeasedRun.Backfill.Created]
+      first = Some(run)
+    }
+
+    val refused =
+      try notErased(erase(ours, Seq(Anna), hooks = hooks, sharing = Seq(theirs, ours)))
+      finally first.foreach(_.finish(RunEnd.Succeeded()))
+
+    asked shouldBe Seq(None, None)
+    refused.failure shouldBe FailureClass.Transient
+    refused.message shouldBe
+      s"the run ${refused.run} holds the leases that it asked for, and a backfill that it did " +
+      s"not ask for started meanwhile, which may write a table of ${ours.id} beside it " +
+      s"(${start.leaseKey.value}). This run deleted nothing: ask for the erasure again, with " +
+      "the same keys, and it waits for it"
+    // It had every lease that it asked for by then, and gave them up: no table was looked at.
+    (runOf(refused.run).status, deletionsOf(refused.run)) shouldBe ((RunStatus.Failed, Nil))
+    (tablesOf(ours) :+ silver(theirs)).map(versionAt) shouldBe versions
+    marks shouldBe Seq(None, None)
+    theirLeases.map(epochOf) shouldBe Seq(2L, 2L)
+
+    // Asked for again, it asks for the lease of the backfill with the others, and deletes.
+    val done = erased(erase(ours, Seq(Anna), sharing = Seq(theirs, ours)))
+    done.erased.map(_.rows) shouldBe Seq(1L, 1L)
+    epochOf(start.leaseKey) shouldBe 2L
+    rowsIn(silver(ours)) shouldBe Seq(Bob -> "20")
+    rowsIn(silver(theirs)) shouldBe Seq(Anna -> "77")
+  }
+
+  test(
     "an erasure that finds something in its way when it is tried again, having deleted from " +
       "a table, says what it deleted, and not that it deleted nothing"
   ) {

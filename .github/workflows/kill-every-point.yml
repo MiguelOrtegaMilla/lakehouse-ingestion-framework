@@ -195,7 +195,7 @@ jobs:
   kill-every-point-erasure:
     name: erase and expire-quarantine killed with -9 at every point
     runs-on: ubuntu-24.04
-    # Fifteen cells of an erasure, each two processes beside the runs of this JVM that make
+    # Sixteen cells of an erasure, each two processes beside the runs of this JVM that make
     # its three tables ready and the erasure after it, and six of an expiry, of two processes.
     timeout-minutes: 75
     env:
