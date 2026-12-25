@@ -217,6 +217,13 @@ final class BronzeAsSourceSpec
     refused.failure shouldBe FailureClass.Permanent
     refused.getMessage should include(s"up to the version ${head + 5}")
     refused.getMessage should include(s"is at the version $head")
+    // And it says the way on: Silver is made again from the table as it is.
+    refused.getMessage should endWith(
+      "or it was taken back to a version of before. Where Silver is to follow the table as it " +
+        s"is, it is made again from it: reset-state --source ${source.id} --layer silver " +
+        s"--reason <text>, and then run --source ${source.id} --layer silver. Nothing was " +
+        "planned, read or written"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------

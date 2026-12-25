@@ -268,7 +268,9 @@ final class BronzeAsSource(
           s"Silver has the changes of ${of.id} up to the version $cursor of its table of " +
             s"Bronze, and the table at ${bronze.uri} is at the version $last: it is not the " +
             "table that Silver was made of, or it was taken back to a version of before. " +
-            "Nothing was planned, read or written"
+            "Where Silver is to follow the table as it is, it is made again from it: " +
+            s"reset-state --source ${of.id} --layer silver --reason <text>, and then run " +
+            s"--source ${of.id} --layer silver. Nothing was planned, read or written"
         )
     }
   }
