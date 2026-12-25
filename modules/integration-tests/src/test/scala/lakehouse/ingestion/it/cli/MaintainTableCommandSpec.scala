@@ -21,6 +21,7 @@ import lakehouse.ingestion.it.support.{
 }
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -34,6 +35,7 @@ import org.scalatest.matchers.should.Matchers
 final class MaintainTableCommandSpec
     extends AnyFunSuite
     with Matchers
+    with LoneElement
     with RunCommandQueries
     with CommandLedger {
 
@@ -144,6 +146,41 @@ final class MaintainTableCommandSpec
     )
   }
 
+  /**
+   * A table made by a process with Delta's own LogStore, at its first version.
+   *
+   * @param columns the names of its columns, each of text
+   */
+  private def madeElsewhere(table: Path, id: String, columns: String*): Unit = {
+    Files.createDirectories(table.resolve("_delta_log"))
+    val fields = columns
+      .map(name =>
+        s"""{\\"name\\":\\"$name\\",\\"type\\":\\"string\\",""" +
+          """\"nullable\":true,\"metadata\":{}}"""
+      )
+      .mkString(",")
+    foreignCommit(
+      table,
+      0L,
+      """{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}""",
+      s"""{"metaData":{"id":"$id","format":{"provider":"parquet",""" +
+        s""""options":{}},"schemaString":"{\\"type\\":\\"struct\\",\\"fields\\":[$fields]}",""" +
+        """"partitionColumns":[],"configuration":{},"createdTime":1763200000000}}"""
+    )
+  }
+
+  /** A copy of a table of the lake at another path of it, files and log. */
+  private def copied(table: Path, to: Path): Path = {
+    Using.resource(Files.walk(table)) { all =>
+      all.iterator.asScala.foreach { file =>
+        val target = to.resolve(table.relativize(file).toString)
+        if (Files.isDirectory(file)) Files.createDirectories(target): Unit
+        else Files.copy(file, target): Unit
+      }
+    }
+    to
+  }
+
   /** The rows of the maintenance log of the table at `uri`: operation, who, why, and a field. */
   private def loggedOf(uri: String, field: String): Seq[Seq[String]] = asSuperuser { c =>
     query(
@@ -202,15 +239,8 @@ final class MaintainTableCommandSpec
 
   test("a table made without the LogStore is adopted with the id of its first commit, once") {
     val elsewhere = files.lake.resolve("bronze/made_elsewhere")
-    Files.createDirectories(elsewhere.resolve("_delta_log"))
-    foreignCommit(
-      elsewhere,
-      0L,
-      """{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}""",
-      """{"metaData":{"id":"5f3c2a1e-made-elsewhere","format":{"provider":"parquet",""" +
-        """"options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}",""" +
-        """"partitionColumns":[],"configuration":{},"createdTime":1763200000000}}"""
-    )
+    // With the columns that the engine adds to every row: a table that a run can write.
+    madeElsewhere(elsewhere, "5f3c2a1e-made-elsewhere", "id", "_run_id", "_batch_seq", "_source_id")
     val uri = keyOf(elsewhere)
 
     val adopted = maintain("adopt", uri, reason = "made by the team before go-live")
@@ -228,6 +258,98 @@ final class MaintainTableCommandSpec
     said(again).head should include("is registered already")
     said(again).head should endWith("Nothing was changed")
     loggedOf(uri, "version") should have size 1
+  }
+
+  test("a table without the columns of the engine is not adopted, and is told which it lacks") {
+    val refusedAs = "which the engine adds to every row of a table of a source. It is not a " +
+      "table that the engine made, and no run could write it: an adoption gives a table to " +
+      "the engine, which writes it from then on. A table that somebody else made stays " +
+      "theirs, and the source is given a table of its own. Nothing was changed"
+    // A table of somebody else: with columns of its own, and none of the engine's.
+    val theirs = files.lake.resolve("bronze/of_another_team")
+    madeElsewhere(theirs, "0d1e2f3a-theirs", "id", "amount")
+    val refused = maintain("adopt", keyOf(theirs), reason = "the run was refused")
+
+    refused.exit shouldBe Main.Exit.Permanent
+    said(refused) shouldBe Seq(
+      s"error: ${keyOf(theirs)} is not adopted: it lacks the columns _run_id, _batch_seq, " +
+        s"_source_id, $refusedAs"
+    )
+    refused.out shouldBe empty
+    loggedOf(keyOf(theirs), "version") shouldBe empty
+
+    // One column is enough, and a name of another case is the column: Delta takes it for it.
+    val nearly = files.lake.resolve("bronze/nearly")
+    madeElsewhere(nearly, "0d1e2f3a-nearly", "id", "_RUN_ID", "_source_id")
+    val lacking = maintain("adopt", keyOf(nearly))
+    lacking.exit shouldBe Main.Exit.Permanent
+    said(lacking) shouldBe Seq(
+      s"error: ${keyOf(nearly)} is not adopted: it lacks the column _batch_seq, $refusedAs"
+    )
+
+    // Under the directory of the quarantines, the columns are those of a quarantine.
+    val apart = files.lake.resolve("_quarantine/bronze/of_another_team")
+    madeElsewhere(apart, "0d1e2f3a-apart", "run_id", "batch_seq", "raw_record")
+    val notOne = maintain("adopt", keyOf(apart))
+    notOne.exit shouldBe Main.Exit.Permanent
+    said(notOne).loneElement should startWith(
+      s"error: ${keyOf(apart)} is not adopted: it lacks the columns source_file, error_type, " +
+        "error_detail, quarantined_at, which the engine adds to every row of a quarantine."
+    )
+
+    // A table whose log does not say its columns in a way that can be read is not adopted
+    // unseen.
+    val unread = files.lake.resolve("bronze/unread")
+    Files.createDirectories(unread.resolve("_delta_log"))
+    foreignCommit(unread, 0L, """{"commitInfo":{"operation":"WRITE"}}""")
+    val unseen = maintain("adopt", keyOf(unread))
+    unseen.exit shouldBe Main.Exit.Permanent
+    said(unseen).loneElement should startWith(
+      s"error: ${keyOf(unread)} is not adopted: its columns could not be looked at, since its " +
+        "log says its schema in no commit, and has no checkpoint. The engine adds columns of " +
+        "its own to every row of a table of a source (_run_id, _batch_seq, _source_id), and a " +
+        "table is adopted once it is seen to have them. Nothing was changed"
+    )
+
+    // A path with no table is refused as it was: there is nothing to look at.
+    val nothing = maintain("adopt", s"file:${files.lake.toRealPath()}/bronze/never_made")
+    nothing.exit shouldBe Main.Exit.Permanent
+    said(nothing).loneElement should include("there is no table to adopt")
+  }
+
+  test("every table that the engine makes of a source is one that it adopts") {
+    val orders = files.mergedSource(newSourceId())
+    // A record that Bronze sets apart, for its fields, and one that Silver does, for its type.
+    drop(orders, "a.csv", "id,amount\n1,10\n2,ten\n3,30,more\n")
+    val toBronze = run(orders)
+    withClue(toBronze.err)(toBronze.exit shouldBe Main.Exit.Ok)
+    val toSilver = command(Map.empty)(arguments(orders) ++ Seq("--layer", "silver"): _*)
+    withClue(toSilver.err)(toSilver.exit shouldBe Main.Exit.Ok)
+
+    val path = orders.id.value.replace('.', '/')
+    val made = Seq(
+      s"bronze/$path" -> "bronze/copied_orders",
+      s"silver/$path" -> "silver/copied_orders",
+      s"_quarantine/bronze/${orders.id.value}" -> "_quarantine/bronze/copied.orders",
+      s"_quarantine/silver/${orders.id.value}" -> "_quarantine/silver/copied.orders"
+    )
+    made.foreach { case (table, copy) =>
+      withClue(s"$table: ") {
+        Files.isDirectory(files.lake.resolve(table).resolve("_delta_log")) shouldBe true
+        // As a lake that was kept, with a registry that was not: at a path that it does not know.
+        val uri = keyOf(copied(files.lake.resolve(table), files.lake.resolve(copy)))
+        val adopted = maintain("adopt", uri, reason = "the registry was made anew")
+        withClue(adopted.err)(adopted.exit shouldBe Main.Exit.Ok)
+        adopted.out should include(s"$uri was adopted at version")
+      }
+    }
+
+    // The table where a batch keeps its rows is given its columns by each batch: it is
+    // adopted whatever it has.
+    val staging = files.lake.resolve("_staging/silver/copied.orders")
+    madeElsewhere(staging, "0d1e2f3a-staging")
+    val adopted = maintain("adopt", keyOf(staging), reason = "the registry was made anew")
+    withClue(adopted.err)(adopted.exit shouldBe Main.Exit.Ok)
   }
 
   test("the registry of a table is reset once it is dropped, and not while it has its log") {

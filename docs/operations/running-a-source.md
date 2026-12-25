@@ -884,7 +884,7 @@ sbt "cli/run maintain-table readopt --profile conf/app/local.yaml --password env
 
 | Operation | For |
 |---|---|
-| `adopt` | A table made without the LogStore: it is registered at the version its log is at, with the id of its first commit |
+| `adopt` | A table of the engine that the registry does not know, as one that was moved or whose registry was lost: it is registered at the version its log is at, with the id of its first commit. A table without the columns that the engine adds to every row is refused (4), with the columns that it lacks: no run could write it |
 | `readopt` | A tainted table, or one whose registry and log disagree, once its log has been looked at and is right |
 | `reset` | A table that was dropped: its registry is removed, so that one can be created at its path again |
 | `collect-temps` | Any table: removes the temporary files that nothing needs, and keeps, with a warning for each, those that something may. A role that cannot write the maintenance log removes nothing |

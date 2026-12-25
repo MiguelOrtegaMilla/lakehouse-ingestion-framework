@@ -60,6 +60,13 @@ object EngineColumns {
    */
   val OfSilver: Seq[String] = Seq(SourceOrder, BronzeVersion, IsDeleted, DeletedAt)
 
+  /**
+   * The columns of the engine that every row of a table of a source has, in Bronze and in
+   * Silver: what a table that the engine did not make lacks, and a run cannot write without
+   * (`maintain-table adopt`).
+   */
+  val OfEveryTable: Seq[String] = Seq(RunId, BatchSeq, SourceId)
+
   private def caseAside(names: Seq[String]): Map[String, String] =
     names.map(name => name.toLowerCase(Locale.ROOT) -> name).toMap
 
