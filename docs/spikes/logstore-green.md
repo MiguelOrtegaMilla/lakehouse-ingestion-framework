@@ -172,7 +172,7 @@ Three writers, 200 commits each, no delay.
 
 In every GREEN run: no anomaly, no sidecar on a commit file, both readers read the table, and 601 complete entries under three runs, one for each writer.
 
-**The natural run of RED on the same day lost nothing.** Set next to any one GREEN run, it looks the same: 600 commits acknowledged, none lost, both readers reading. Only over several days does the default LogStore show what it does, in 2 runs of 6. This is why the natural race is not what the result rests on.
+**The natural run of RED on the same day lost nothing.** Set next to any one GREEN run, it looks the same: 600 commits acknowledged, none lost, both readers reading. Only over several days does the default LogStore show what it does, in 2 runs of 7, that of CI among them. This is why the natural race is not what the result rests on.
 
 ### What the contention numbers say
 

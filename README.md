@@ -4,7 +4,7 @@
 
 A metadata-driven ingestion framework on Apache Spark and Delta Lake: adding a source is writing configuration, not code. It takes tables of a relational database (JDBC) and files that are dropped in a directory into the Bronze layer of a lakehouse, as they were sent, and makes the Silver layer of them: one row for each key, typed, named and masked. It is built to stay correct when a run dies halfway and when several instances run at once, and to show it.
 
-> **Scope: one machine and a local disk.** Everything here is built and tested with Spark in local mode, Delta Lake on a local file system and one PostgreSQL in Docker. Object storage (`s3a://`) with a cluster is the next phase (E1), and two clusters and a cloud the one after (E2): neither is claimed. It is batch, and it ends at Silver. [What is out of scope, and what is known not to be done](docs/architecture/known-limitations.md).
+> **Scope: one machine and a local disk.** Everything here is built and tested with Spark in local mode, Delta Lake on a local file system and one PostgreSQL in Docker. Object storage (`s3a://`) with a cluster is a phase of its own (E1), and two clusters and a cloud the one after it (E2), both after [what comes first](docs/architecture/00-architecture-discovery.md#17-revised-phase-plan): neither is claimed. It is batch, and it ends at Silver. [What is out of scope, and what is known not to be done](docs/architecture/known-limitations.md).
 
 ## What is checked
 
@@ -12,9 +12,9 @@ Three things that it is built for, each with its number and with what anyone can
 
 | | The number | What shows it |
 |---|---|---|
-| **Several processes write one Delta table, and no commit is lost** | **10,954 commits acknowledged in 33 runs, none lost**; 4,000 of them by eight writers at once. With the same harness Delta's own LogStore, on a local file system, lost an acknowledged commit in 7 runs of 7 when the race was held open, and in 2 of 7 when it was left to chance | The write-ups of [the result](docs/spikes/logstore-green.md) and of [what it is compared with](docs/spikes/logstore-red.md); `sbt stress`, which [a workflow](.github/workflows/stress.yml) runs every week |
-| **A command killed with `kill -9` at any point is finished by the next** | **113 cells**: the real commands (`run` into Bronze and into Silver, `reconcile-deletes`, `compact`, `vacuum`, `erase`, `expire-quarantine`), each killed at one point of its protocol or inside one of its commits, and then run again and held to what the tables and the control plane are to have | [`KilledRunSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/ingestion/KilledRunSpec.scala) and five more like it, whole in [a workflow of their own](.github/workflows/kill-every-point.yml) every week; the same points in one JVM, in [the matrices of faults](docs/testing/tests-and-ci.md) |
-| **A person who is erased is in no file of the lake** | After `erase` and the vacuums of each table, every file under the lake is searched, in its bytes and in the rows of each file of Parquet read back, for the key of the person, a value and the mask of the value: **none is found**, where the same search finds them in each table and in its log before | [`ErasedBytesSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/erasure/ErasedBytesSpec.scala); [ADR-0035](docs/adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) |
+| **Several processes write one Delta table, and no commit is lost** | **10,954 commits acknowledged in 33 runs, none lost** (of November 2026; four of them are controls of one writer); 4,000 of them by eight writers at once. With the same harness Delta's own LogStore, on a local file system, lost an acknowledged commit in 7 runs of 7 when the race was held open, and in 2 of 7 when it was left to chance | The write-ups of [the result](docs/spikes/logstore-green.md) and of [what it is compared with](docs/spikes/logstore-red.md); `sbt stress`, which [a workflow](.github/workflows/stress.yml) runs every week |
+| **A command killed with `kill -9` at any point is finished by the next** | **113 cells**: the real commands (`run` into Bronze and into Silver, `reconcile-deletes`, `abandon-batch`, `compact`, `vacuum`, `erase`, `expire-quarantine`), each killed at one point of its protocol or inside one of its commits, and then run again and held to what the tables and the control plane are to have | [`KilledRunSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/ingestion/KilledRunSpec.scala) and five more like it. All 113 run in [a workflow of their own](.github/workflows/kill-every-point.yml) every week, and 14 of them on every pull request; the same points in one JVM, in [the matrices of faults](docs/testing/tests-and-ci.md) |
+| **A person who is erased is in no file of the lake**, once no table keeps the files and the log of before | After `erase`, a vacuum of each table once it has not had a file for the time that it keeps one (a week unless the table says another; seconds in the test), and one more once its log is older than the time that it keeps it for (thirty days unless the table says another; a day in the test, which ages the log), every file under the lake is searched, in its bytes and in the rows of each file of Parquet read back, for the key of the person, a value and the mask of the value: **none of the three is found**, where the same search finds them before in the files of Bronze, of Silver and of what Silver set apart, and in the logs of the first two. What Bronze rejected is text that no key tells: it goes by its age (`expire-quarantine`), and the test has none | [`ErasedBytesSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/erasure/ErasedBytesSpec.scala); [ADR-0035](docs/adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) |
 
 [Everything else that it guarantees](docs/architecture/guarantees.md), each with the test that fails if it does not, and [the 261 decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) with the code that enforces each: CI fails when a row names something that is no longer there.
 
@@ -51,33 +51,41 @@ A run of a source is one process, started by whatever schedules it, and its exit
 4. It **reads** what the plan says and **writes** it to Delta under the number of the batch: a second write of the same batch adds nothing.
 5. It **commits**, in one transaction of PostgreSQL: the state of the source, the batch, the run and the lease.
 
-A run into Silver is the same protocol on a sequence of its own, and so is everything that an operator does: a backfill, a compaction, a vacuum, an erasure. The two things that the rest stands on are the lease with its epoch, which a commit names and the table refuses once a later run has announced its own, and the Delta `LogStore` that takes each version of a table in PostgreSQL before the commit exists. [The architecture in one read](docs/architecture/architecture.md); [why not a tool that exists](docs/architecture/comparison.md).
+A run into Silver is the same protocol on a sequence of its own, and so is a backfill. A compaction, a vacuum and an erasure plan no batch: each is a run under leases, recorded as a run is. The two things that the rest stands on are the lease with its epoch, which a commit names and the table refuses once a later run has announced its own, and the Delta `LogStore` that takes each version of a table in PostgreSQL before the commit exists. [The architecture in one read](docs/architecture/architecture.md); [why not a tool that exists](docs/architecture/comparison.md).
 
 ## A source is a file
 
-Adding a source is writing one file. This is [`conf/sources/sales.orders.yaml`](conf/sources/sales.orders.yaml), without its comments:
+Adding a source is writing one file. This is [`conf/sources/sales.orders.yaml`](conf/sources/sales.orders.yaml), without the lines of its comments. The password is said by where it is, and never written:
 
 ```yaml
 id: sales.orders
+owner: team-sales
 connector:
   type: jdbc
   connection:
     url: "jdbc:postgresql://localhost:5432/sales"
     user: sales_ro
-    password: { secretRef: "env:SALES_RO_PASSWORD" }   # where the secret is, never the secret
+    password: { secretRef: "env:SALES_RO_PASSWORD" }
+    tls: { mode: disable }   # the database is on this machine
   table: public.orders
 load:
   mode: incremental
-  watermark: { column: updated_at, safety_margin: 1m, start: "2026-01-01T00:00:00Z" }
+  watermark:
+    column: updated_at
+    safety_margin: 1m
+    lookback: 0s
+    start: "2026-01-01T00:00:00Z"
   max_batch_range: 28d
 keys: [order_id]
 deletes: { strategy: key_reconciliation }
 schema: { on_new_column: add, on_missing_column: "null", on_type_change: fail }
 columns:
   customer_email: { pii: email, silver: { mask: hmac } }
+quality: { max_rejected_ratio: 0.01 }
 targets:
   bronze: { table: bronze/sales/orders }
   silver: { table: silver/sales/orders, partition_by: [_source_id] }
+freshness_sla: 2h
 ```
 
 Where the application runs is another file, the profile ([`conf/app/local.example.yaml`](conf/app/local.example.yaml)): its lake, its databases, how long it waits. `validate` reads the profile and every source and says everything that is wrong in them, each mistake with its file and its field, without opening a connection:
@@ -125,15 +133,15 @@ scripts/demo-engine.sh   # up to half an hour
 
 ## How it is tested
 
-Nothing is shown by a mock: the tests run against a real PostgreSQL, real Delta tables and real files, and a fault is the real thing broken. There are the tests of the logic, which need nothing; those of each component against real services; a matrix of faults at every point of the engine in one JVM; the real commands killed with `kill -9`; the stress harness with its verifier, which reads the commit files as bytes; contract tests of what Spark and Delta are assumed to do, with no code of the engine; and the two demos. CI runs all but the stress runs and the demos whole on every pull request, with the formatting, the rules of dependency between modules, a rule against code that only tests reach, the links of these documents and a review of the dependencies. [Every suite, what CI does and the results of the stress runs](docs/testing/tests-and-ci.md).
+What is claimed here is shown against the real thing: the tests of the engine and of its commands run against a real PostgreSQL, real Delta tables and real files, and a fault is the real thing broken where it can be (a connection cut by a proxy, a file cut short, a process killed), and a point of the code at which a run is made to die where it cannot. Two doubles exist, each held to the suite of tests of what it stands for: a coordination store in memory, with which the protocol of the LogStore is tested in one JVM with every fault of its store (`FaultyCoordinationStore`), and a simulated Delta, with which the decision of recovery was tested before the engine wrote a table (`ProtocolInvariantsSpec`, `BatchesSpec`). There are the tests of the logic, which need nothing; those of each component against real services; a matrix of faults at every point of the engine in one JVM; the real commands killed with `kill -9`; the stress harness with its verifier, which reads the commit files as bytes; contract tests of what Spark and Delta are assumed to do, with no code of the engine; and the two demos. CI runs all of them on every pull request but the stress runs, the demos whole and the commands killed with `kill -9`, of which it runs 14 cells of the 113 and a weekly workflow all of them, with the formatting, the rules of dependency between modules, a rule against code that only tests reach, the links of these documents and a review of the dependencies. [Every suite, what CI does and the results of the stress runs](docs/testing/tests-and-ci.md).
 
 ```bash
-sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # what CI runs: needs Docker
+sbt scalafmtCheckAll scalafmtSbtCheck checkBoundaries checkUnconnected Test/compile test   # the sbt part of what CI runs, which runs the tests in parts: needs Docker
 ```
 
 ## What is in the repository
 
-Java 17 · Scala 2.13.17 · Apache Spark 4.1.4 · Delta Lake 4.4.1 · sbt 1.13.1 · PostgreSQL 17 ([why these](docs/adr/0014-stack-versions-pinned-at-p1.md)).
+Java 17 · Scala 2.13.17 · Apache Spark 4.1.4 · Delta Lake 4.4.1 · sbt 1.13.1 · PostgreSQL 17 ([why these](docs/adr/0014-stack-versions-pinned-at-p1.md), and [PostgreSQL](docs/adr/0002-technology-stack.md)).
 
 | Module | Responsibility |
 |---|---|

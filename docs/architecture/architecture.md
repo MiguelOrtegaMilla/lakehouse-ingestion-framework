@@ -11,7 +11,7 @@ Two things were asked of it beyond loading data, and the design follows from the
 - **A run may die at any moment**, and the next one leaves the tables and the state as if it had not.
 - **Several processes run at once**, on one source by mistake and on one table on purpose, and no commit, row or count is lost or written twice.
 
-**Scope of what is shown.** Everything here is built and tested on one machine: several processes of the engine, Spark in local mode, Delta tables on a local disk (`file://`), and one PostgreSQL. Nothing in the design keeps correctness in one JVM, one machine or one clock; but a Spark cluster over object storage (`s3a://`) and two clusters in a cloud are the phases after this one (E1 and E2 of [the plan](00-architecture-discovery.md#17-revised-phase-plan)), and are not claimed.
+**Scope of what is shown.** Everything here is built and tested on one machine: several processes of the engine, Spark in local mode, Delta tables on a local disk (`file://`), and one PostgreSQL. The design keeps what it coordinates in PostgreSQL, and not in a JVM, a machine or the clock of a client ([ADR-0011](../adr/0011-storage-profiles.md)), so that it is not a design of one machine; but that is said, and not shown: a Spark cluster over object storage (`s3a://`) and two clusters in a cloud are later phases (E1 and E2 of [the plan](00-architecture-discovery.md#17-revised-phase-plan)), and are not claimed.
 
 ## The parts
 
@@ -95,7 +95,7 @@ What a batch reads is decided when it is planned, and never by what it happened 
 
 ## A commit
 
-Delta needs the storage to refuse a second writer of the same version of a table. A local file system, and S3, do not: two writers each see version N free, each write it, and one commit is replaced by the other with no error to either. On a local disk this was measured before anything was built ([the RED spike](../spikes/logstore-red.md)): commits that their writers were told had succeeded were lost.
+Delta needs the storage to refuse a second writer of the same version of a table. A local file system does not, and neither does S3 with Delta's default LogStore for it, by Delta's own documentation and code ([ADR-0004](../adr/0004-postgresql-coordinated-delta-logstore.md) §1.2): two writers each see version N free, each write it, and one commit is replaced by the other with no error to either. On a local disk this was measured before anything was built ([the RED spike](../spikes/logstore-red.md)): commits that their writers were told had succeeded were lost. On S3 it was read, and not run.
 
 ```mermaid
 sequenceDiagram
@@ -113,7 +113,7 @@ sequenceDiagram
 
 `PostgresLogStore` is an implementation of Delta's `LogStore` interface, the same extension point and the same protocol family as Delta's own `S3DynamoDBLogStore`, with PostgreSQL as what says who has a version ([ADR-0004](../adr/0004-postgresql-coordinated-delta-logstore.md)). A writer that dies after its entry and before its file is finished by the next writer or reader, from the temporary file; a table that was written around the LogStore is marked and refused until an operator has looked at it. It is a module of its own, with no dependency on the rest of the engine.
 
-The same entry is where the engine holds a commit to more than a version: the **epoch** of the lease it was made under, refused once a later run has announced its own, and of the run that announced it ([ADR-0019](../adr/0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0036](../adr/0036-the-epochs-of-another-control-plane-are-taken-up.md)); the **version of the table** that its rows were shaped against, refused if the schema moved since ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)); and the **counts** that its run said, refused if the commit has others ([ADR-0032](../adr/0032-a-commit-is-held-to-the-rows-that-its-run-counted.md)). Whatever several writers could do to one another is refused there, at the one point that all of them pass.
+The same claim is where the engine holds a commit to more than a version, by what the entry names (the epoch and the base) and by what the LogStore reads in the commit before it claims (the counts): the **epoch** of the lease it was made under, refused once a later run has announced its own, and of the run that announced it ([ADR-0019](../adr/0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0036](../adr/0036-the-epochs-of-another-control-plane-are-taken-up.md)); the **version of the table** that its rows were shaped against, refused if the schema moved since ([ADR-0026](../adr/0026-a-commit-names-the-version-its-rows-were-shaped-against.md)); and the **counts** that its run said, refused if the commit has others ([ADR-0032](../adr/0032-a-commit-is-held-to-the-rows-that-its-run-counted.md)). Whatever several writers could do to one another is refused there, at the one point that all of them pass.
 
 ## The decisions that shape the rest
 
@@ -127,7 +127,7 @@ The same entry is where the engine holds a commit to more than a version: the **
 
 **What an operator does is a run, under the same lease** ([ADR-0021](../adr/0021-operator-actions-and-backfills.md)). Giving a batch up, resetting the state, reading files again, loading a stretch of history: each is audited with who asked and why, and cannot meet a run of the source halfway. A backfill is a sequence of its own, and runs beside the regular load of the same table.
 
-**The engine maintains every table that it writes** ([ADR-0031](../adr/0031-a-compaction-beside-ingestion.md), [0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md), [0034](../adr/0034-the-vacuum-of-the-tables-of-the-engine.md), [0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)). `compact`, `vacuum`, `expire-quarantine` and `erase` are runs too, beside the runs that write: under a lease of the table, and for a table that a `MERGE` writes, under the leases of its writers. `erase` deletes the rows of a person from Silver, from Bronze and from the quarantines by key, with the keys in no log, commit or row of the control plane, and the views say until when a table still has the bytes.
+**The engine maintains every table that it writes** ([ADR-0031](../adr/0031-a-compaction-beside-ingestion.md), [0033](../adr/0033-how-a-compaction-takes-the-leases-of-its-writers.md), [0034](../adr/0034-the-vacuum-of-the-tables-of-the-engine.md), [0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)). `compact`, `vacuum`, `expire-quarantine` and `erase` are runs too, beside the runs that write, each under a lease of its table. Two of them take the leases of the writers as well: a compaction of a table that a `MERGE` writes, in its last attempt, and an erasure, always. `erase` deletes the rows of a person by key from Silver, from Bronze and from what Silver set apart, with the keys in no log, commit or row of the control plane, and the views say until when a table still has the bytes. What Bronze rejected is text that no key tells: it goes by its age, with `expire-quarantine`.
 
 **A failure is classified once, where the run ends** ([ADR-0022](../adr/0022-the-classification-of-failures-and-the-retries-of-a-run.md)). What may pass is tried again from where the run is durable, within a budget of time; what will not pass ends at once, in a code that says so, with a message that says what to do. A run whose last answer from PostgreSQL was lost reads its own row before it says how it ended.
 
@@ -136,9 +136,9 @@ The same entry is where the engine holds a commit to more than a version: the **
 | Where | What | Written by |
 |---|---|---|
 | `control` (PostgreSQL) | Runs and the configuration each ran with; batches, with their plans; the state of each sequence (watermark, cursor, files taken); leases; backfills; what an erasure, a compaction and a vacuum did. Rows are added and ended, and not rewritten | The engine, as one role with no DDL |
-| `delta_coordination` (PostgreSQL) | One entry for each commit of each table; the tables that the LogStore knows, and those it refuses; the epoch in force of each lease; the log of what an operator mended | The LogStore, as another role |
+| `delta_coordination` (PostgreSQL) | One entry for each commit of each table; the tables that the LogStore knows, and those it refuses; the epoch in force of each lease; the log of what an operator mended | The LogStore, as another role; what an operator mends (`maintain-table`), as a third |
 | `observability` (PostgreSQL) | Views of the two above, read by a role that reads nothing else: `runs`, `batches`, `table_versions`, `files`, `commits`, `freshness`, `runs_in_flight`, `compactions`, `paused_sources`, `vacuums`, `deletions` | Nobody: they are views |
-| Bronze tables | The rows of a source as sent, with `_run_id`, `_batch_seq`, `_ingested_at`, `_source_id`, `_source_order`, and `_source_file` for files | A run, by append |
+| Bronze tables | The rows of a source as sent, with `_run_id`, `_batch_seq`, `_ingested_at`, `_source_id`, `_source_file` for files, and `_rescued_data` for what of a record did not fit its columns | A run, by append |
 | Silver tables | One row for each key, with `_source_order`, `_bronze_version`, `_is_deleted`, `_deleted_at`, and the run and batch that last wrote it | A run, by `MERGE` |
 | Quarantines | What a batch set apart, whole, with why; kept for as long as its source says | A run |
 
@@ -156,16 +156,16 @@ The schemas are changed by migrations alone, applied by a command (`migrate`) as
 | `cli` | One `Main`: arguments, wiring, exit codes | `engine` |
 | `integration-tests` | Every test that needs PostgreSQL, Delta or a process of its own | all |
 
-The build fails on a dependency between modules that this table does not have, on a cycle between packages, and on production code that no command reaches ([ADR-0012](../adr/0012-module-structure.md)). I/O is at the edges: what a batch is and what a policy decides are functions of values, tested without a session.
+The build fails on a library that a module is not to have (Spark in `core` or in the LogStore, which depends on no other module either), on a cycle between the packages of `core` or of `engine`, and on production code that no command reaches ([ADR-0012](../adr/0012-module-structure.md)). I/O is at the edges: what a batch is and what a policy decides are functions of values, tested without a session.
 
 ## How it is shown
 
-Nothing is shown by a mock: the tests run against a real PostgreSQL, real Delta tables and real files, and a fault is the real thing broken where it is reasonable to break it ([how the tests are organised](../testing/tests-and-ci.md)).
+What is claimed is shown against the real thing: the tests run against a real PostgreSQL, real Delta tables and real files, and a fault is the real thing broken where it is reasonable to break it, and a point of the code at which a run is made to die where it is not ([how the tests are organised](../testing/tests-and-ci.md)). The two doubles that exist, a coordination store in memory and a simulated Delta, are each held to the tests of what it stands for, and show the protocol of the LogStore in one JVM and the decision of recovery of the control plane; nothing below is shown by them alone.
 
 | Claim | What shows it |
 |---|---|
 | No commit is lost with several writers | The same harness on Delta's own LogStore and on this one, with a verifier that reads the commit files as bytes: [RED](../spikes/logstore-red.md) and [GREEN](../spikes/logstore-green.md), and a workflow that repeats it every week |
-| A run that dies at any point is finished by the next | A matrix of faults at every point of the engine, and the real commands killed with `kill -9` at each of those points, in a workflow of their own; a ledger compares the control plane with the tables after each |
+| A run that dies at any point is finished by the next | A matrix of faults at every point of the engine, and the real commands killed with `kill -9` at each of those points, in a workflow of their own, whole every week and a few cells on every pull request; a ledger compares the control plane with the tables after each (before the erasure, in the cells of one: what it deletes is no batch's to account for) |
 | Several processes on shared tables, with a compaction beside them | The demo of several processes: sources, a compactor and random kills, held to a verifier ([what it does](../testing/tests-and-ci.md#the-demo-of-several-processes)) |
 | A person erased is in no file | A test that reads the bytes of every file of the lake after the erasure and the vacuums |
 | What Spark and Delta are assumed to do | Contract tests with no code of the engine, which fail on an upgrade that breaks an assumption |
