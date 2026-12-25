@@ -246,7 +246,6 @@ final class Vacuums(
     }
   }
 
-  /** The table that is vacuumed, by the name that the configuration of its source gives it. */
   /**
    * Each path that a `VACUUM` of the table would delete now, as Delta says it with one that
    * deletes nothing and commits nothing: every one, however many (`DeltaVacuumContractSpec`).
@@ -264,6 +263,7 @@ final class Vacuums(
     told.toSeq.map(_.getString(0))
   }
 
+  /** The table that is vacuumed, by the name that the configuration of its source gives it. */
   private def named(source: Source, layer: Layer, quarantine: Boolean): RelativePath =
     if (quarantine) Quarantine.table(source.id, layer)
     else

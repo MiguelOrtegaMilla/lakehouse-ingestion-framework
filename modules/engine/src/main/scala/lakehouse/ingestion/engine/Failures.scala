@@ -70,6 +70,9 @@ import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, T
  */
 object Failures {
 
+  /** What mends a schema of the coordination store that is behind the one of this process. */
+  val MigrateIt = "The schema is brought to its version by the command migrate"
+
   /**
    * @return the failure with its class and a message for a person, which says nothing that the
    *   failure did not say of itself (no secret, no value of a row); none, if nothing knows what
@@ -177,7 +180,7 @@ object Failures {
           if schema.state == CoordinationSchemaException.State.Newer =>
         refused()
       case _: CoordinationSchemaException =>
-        refused(". The schema is brought to its version by the command migrate")
+        refused(s". $MigrateIt")
       // A write that names the version its rows were shaped against shapes them again when the
       // LogStore refuses it for that (`BatchWrite`, ADR-0026). One that comes here may pass once
       // the table is left alone, as the run tries it again.

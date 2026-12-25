@@ -254,7 +254,6 @@ private[cli] object MaintainTableCommand {
     }
   }
 
-  /** The code of a failure of the command, by its class (discovery §14.1). */
   /**
    * Raises the epochs of the leases of the control plane to those that the coordination store
    * has in force (ADR-0036; `EpochAlignment`): of the lease of one key, or of every key that

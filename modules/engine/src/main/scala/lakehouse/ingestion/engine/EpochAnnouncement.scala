@@ -56,11 +56,12 @@ private[engine] object EpochAnnouncement {
         case (key, EpochInForce(epoch, Some(by))) => VacuumGuard.InTurn(by, key, epoch)
       }
     catch {
+      // As an announcement that finds another version: a later one is mended by no migration.
       case schema: CoordinationSchemaException =>
         throw RunFailedException.permanent(
-          s"$read: ${schema.getMessage.stripSuffix(".")}. The schema is brought to its " +
-            "version by the command migrate, and one that is later than this process needs a " +
-            "process of that version",
+          s"$read: ${schema.getMessage.stripSuffix(".")}" +
+            (if (schema.state == CoordinationSchemaException.State.Newer) ""
+             else s". ${Failures.MigrateIt}"),
           schema
         )
       case e: IOException => throw RunFailedException.transient(s"$read: ${e.getMessage}", e)
@@ -101,13 +102,13 @@ private[engine] object EpochAnnouncement {
               "store, and the run did nothing after that: " +
               (if (schema.state == CoordinationSchemaException.State.Newer)
                  s"the schema of the store was migrated while this process went on: $said"
-               else s"$said. The schema is brought to its version by the command migrate"),
+               else s"$said. ${Failures.MigrateIt}"),
             schema
           )
         case e: IOException =>
           throw RunFailedException.transient(
             s"the epoch of the lease of ${turn.key} could not be announced to the " +
-              s"coordination store, and nothing was read or written: ${e.getMessage}",
+              s"coordination store, and this attempt read and wrote nothing: ${e.getMessage}",
             e
           )
       }
@@ -124,7 +125,7 @@ private[engine] object EpochAnnouncement {
           "anew over it, or restored from an earlier copy. An epoch is of the run that " +
           "announced it, and this run commits nothing under it (ADR-0036). The lease is at " +
           "the epoch in force by now, so nothing is left to raise: the next " +
-          s"${nextOf(start, ofAWriter)} takes the epoch after it. Nothing was read or written"
+          s"${nextOf(start, ofAWriter)} takes the epoch after it. This attempt read and wrote nothing"
       )
     else
       Left(
@@ -136,7 +137,7 @@ private[engine] object EpochAnnouncement {
           "with the maintenance role (ADR-0036): lakehouse-ingestion maintain-table " +
           s"align-epochs --key ${turn.key} --profile <file> --password <reference> --reason " +
           "<text>, or with --all in place of --key for every key that the store has an epoch " +
-          "of. Nothing was read or written"
+          "of. This attempt read and wrote nothing"
       )
   }
 

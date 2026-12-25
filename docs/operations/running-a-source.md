@@ -913,7 +913,7 @@ It runs as `ingest_maintenance`, whose password, as the migrator's, is in no pro
 **A control plane that was made anew: `maintain-table align-epochs`.** The coordination store keeps the epoch in force of each lease, and the control plane numbers them. A control plane that is made again while the lake and the coordination database are kept numbers from 1, and every run is refused (4) with the command that mends it:
 
 ```text
-error: the coordination store has the epoch 7 in force for sales.orders/bronze, and this run holds its lease under 1, which no run of this control plane gave up to a later one: the store remembers the epochs of another control plane, as it does when this one was made anew over it. Every run of the source is refused until an operator raises the epoch of its lease to the one in force, with the maintenance role (ADR-0036): lakehouse-ingestion maintain-table align-epochs --key sales.orders/bronze --profile <file> --password <reference> --reason <text>, or with --all in place of --key for every key that the store has an epoch of. Nothing was read or written
+error: the coordination store has the epoch 7 in force for sales.orders/bronze, and this run holds its lease under 1, which no run of this control plane gave up to a later one: the store remembers the epochs of another control plane, as it does when this one was made anew over it. Every run of the source is refused until an operator raises the epoch of its lease to the one in force, with the maintenance role (ADR-0036): lakehouse-ingestion maintain-table align-epochs --key sales.orders/bronze --profile <file> --password <reference> --reason <text>, or with --all in place of --key for every key that the store has an epoch of. This attempt read and wrote nothing
 ```
 
 ```bash
@@ -925,7 +925,7 @@ It raises the epoch of each lease to the one that the store has in force, and ne
 A control plane that nobody aligns does not write beside a writer of before either: each run that is refused took the epoch after the one before, and the one that comes to the number in force is refused as well, since an epoch is of the run that announced it. That run says so, and that nothing is left to raise:
 
 ```text
-error: the coordination store has the epoch 7 in force for sales.orders/bronze, as the epoch of another writer (the run 01a2…, which announced it), and this run holds its lease under the same number: […] The lease is at the epoch in force by now, so nothing is left to raise: the next run of the source takes the epoch after it. Nothing was read or written
+error: the coordination store has the epoch 7 in force for sales.orders/bronze, as the epoch of another writer (the run 01a2…, which announced it), and this run holds its lease under the same number: […] The lease is at the epoch in force by now, so nothing is left to raise: the next run of the source takes the epoch after it. This attempt read and wrote nothing
 ```
 
 The next run goes on. Counting up run by run is safe, and it is slow and leaves no record: `align-epochs` is one command, and the maintenance log keeps who asked for it and why.
