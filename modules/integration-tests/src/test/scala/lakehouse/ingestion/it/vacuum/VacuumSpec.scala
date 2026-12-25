@@ -19,7 +19,8 @@ import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, TakenAtItsWord}
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, WriterEpochs}
+import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
@@ -358,6 +359,65 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     // Neither of those that deleted nothing left anything for another to look for.
     vacuumFoundOf(kept.run) shouldBe None
     vacuumFoundOf(stillKept.run) shouldBe None
+  }
+
+  test(
+    "a vacuum deletes nothing while a run that another ended is in turn still: the epoch " +
+      "that it announced is in force, and it would commit what it wrote"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val conf = spark.sessionState.newHadoopConf()
+    // A run of the source into Bronze that announced its epoch, and stalled in the middle of
+    // its batch, for longer than the table keeps a file less the margin.
+    val stalled = openedBy(starting(orders, Layer.Bronze), orders)
+    val turn = WriterEpoch(key.value, stalled.epoch.value)
+    val by = stalled.start.id.uuid
+    WriterEpochs.announce(conf, turn, by).isOf(turn, by) shouldBe true
+    inFlightFor(stalled.start.id, Keeps - Margin + 500.millis)
+    // Its lease runs out, and the run that takes it over ends before it announces an epoch of
+    // its own: its configuration was refused, the store did not answer, or it was killed.
+    runsOut(key)
+    val relief = openedBy(starting(orders, Layer.Bronze), orders)
+    runOf(stalled.start.id).status shouldBe RunStatus.Abandoned
+    relief.finish(RunEnd.Failed(FailureClass.Permanent, "its configuration was refused")) shouldBe
+      true
+    // No run is in flight, and the store holds the one that stalled in turn: it commits yet.
+    WriterEpochs.announce(conf, turn, by).isOf(turn, by) shouldBe true
+
+    val kept = keptBack(vacuum(orders, Layer.Bronze))
+    kept.writer.run shouldBe stalled.start.id
+    (kept.writer.source, kept.writer.kind, kept.writer.abandonedInTurn) shouldBe
+      ((orders.id, RunKind.Regular, Some(turn.epoch)))
+    kept.message should include(s"deleted nothing in ${orders.targets.bronze.table}")
+    kept.message should include(s"the run ${stalled.start.id} of ${orders.id} (regular)")
+    // Why it counts, and what puts it out of turn: the command, whole.
+    kept.message should include(
+      s"Another run took its lease, of $key, and ended it, and announced no epoch of its own: " +
+        s"the epoch that it announced, ${turn.epoch}, is in force still, and a process of it " +
+        "that goes on commits what it wrote. It is put out of turn by a run of its sequence " +
+        s"(run --source ${orders.id}), which announces a later epoch. A vacuum that is asked " +
+        "for once a later epoch of that lease is in force deletes what there is to delete"
+    )
+    vacuumsIn(table) shouldBe empty
+    dataFilesIn(table) should have size 4
+    val record = runOf(kept.run)
+    (record.status, record.failure.map(_.failure), record.keptFor) shouldBe
+      ((RunStatus.Failed, Some(FailureClass.Transient), Some(stalled.start.id)))
+    // And a dry run says the same of it.
+    val dry = vacuumsOn().wouldVacuum(orders, Layer.Bronze)(_ => ()).found.value
+    dry.keptFor.map(_.run) shouldBe Some(stalled.start.id)
+
+    // A run of the source that announces its epoch puts it out of turn: the vacuum deletes.
+    val next = openedBy(starting(orders, Layer.Bronze), orders)
+    val later = WriterEpoch(key.value, next.epoch.value)
+    WriterEpochs.announce(conf, later, next.start.id.uuid).isOf(later, next.start.id.uuid) shouldBe
+      true
+    next.finish(RunEnd.Succeeded()) shouldBe true
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
+    dataFilesIn(table) should have size 1
   }
 
   test(

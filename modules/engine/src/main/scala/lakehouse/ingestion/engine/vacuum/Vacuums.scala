@@ -207,6 +207,8 @@ final class Vacuums(
         log.info(s"there is no table at ${table.uri}: a vacuum of $name would find nothing")
         DryRun(name, table, None)
       case Some(kept) =>
+        // The store before the control plane, as a vacuum asks them.
+        val inTurn = EpochAnnouncement.inTurn(hadoop)
         val looked = database.run(
           VacuumGuard.look(
             _,
@@ -214,7 +216,8 @@ final class Vacuums(
             layer,
             plannedFor(table, quarantine),
             kept.retention,
-            settings.guardMargin
+            settings.guardMargin,
+            inTurn
           )
         )
         val paths = wouldDeleteNow(table)
@@ -223,8 +226,8 @@ final class Vacuums(
           s"a vacuum of $name, at ${table.uri}, would delete ${files(paths.length.toLong)} " +
             s"now, which the table has not had for ${Durations.render(kept.retention)}" +
             looked.inFlight.fold("")(writer =>
-              s"; it would delete none while the run ${writer.run} of ${writer.source} is in " +
-                "flight"
+              s"; it would delete none while the run ${writer.run} of ${writer.source} " +
+                writer.state
             ) + ". Nothing was deleted, and nothing is recorded"
         )
         DryRun(
@@ -501,7 +504,12 @@ final class Vacuums(
     private def guarded(turn: WriterEpoch, kept: DeltaTableTransactions.Kept): Outcome = {
       // Before the control plane is asked: its clock reads after this.
       val askedAt = System.nanoTime()
-      val looked = leased.guarded(writers, batchesFor, kept.retention, settings.guardMargin)
+      // The store before the control plane: a run that announces after this wrote no file
+      // before it, and one that is in turn now and is ended by the time that the control
+      // plane is asked counts, as one that it has in flight does.
+      val inTurn = EpochAnnouncement.inTurn(hadoop)
+      val looked =
+        leased.guarded(writers, batchesFor, kept.retention, settings.guardMargin, inTurn)
       went = Some(Vacuum(kept.retention.toMillis, Some(looked.horizon), start = None, end = None))
       looked.inFlight match {
         case Some(writer) => keptBack(writer, looked.horizon, kept.retention)
@@ -802,7 +810,7 @@ final class Vacuums(
           s"than vacuum.guard_margin, ${Durations.render(settings.guardMargin)}. A file of " +
           "its write that no commit names yet may be older than the table keeps one for, " +
           s"and a VACUUM would delete it. ${writer.wayOn}. A vacuum that is asked for once " +
-          "that run has ended deletes what there is to delete"
+          s"${writer.gone} deletes what there is to delete"
       def end = RunEnd.Failed(
         FailureClass.Transient,
         message,

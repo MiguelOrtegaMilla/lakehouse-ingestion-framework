@@ -3,9 +3,14 @@ package lakehouse.ingestion.engine
 import java.io.IOException
 
 import lakehouse.ingestion.core.control.RunStart
+import lakehouse.ingestion.engine.control.VacuumGuard
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.WriterEpochs
-import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, WriterEpoch}
+import lakehouse.ingestion.logstore.coordination.{
+  CoordinationSchemaException,
+  EpochInForce,
+  WriterEpoch
+}
 import org.apache.hadoop.conf.Configuration
 
 /**
@@ -32,6 +37,35 @@ import org.apache.hadoop.conf.Configuration
  * table (ADR-0034): the one that lost it, a compaction or a vacuum, commits nothing after.
  */
 private[engine] object EpochAnnouncement {
+
+  /**
+   * The runs that the coordination store has in turn: each the one that announced the epoch in
+   * force of a lease, which the store takes a commit of, whatever the control plane says of the
+   * run. For a vacuum, which asks who may commit a file yet (`VacuumGuard`), before it asks the
+   * control plane. An epoch that was announced before the store kept who announces one is of
+   * no run, and no commit is taken under it.
+   *
+   * @throws RunFailedException a transient failure, if the coordination store did not answer;
+   *   a permanent one, if its schema is not at the version that this process was built for
+   */
+  def inTurn(hadoop: Configuration): Seq[VacuumGuard.InTurn] = {
+    val read =
+      "the runs that are in turn were not read from the coordination store, and nothing was deleted"
+    try
+      WriterEpochs.inForce(hadoop).toSeq.sortBy(_._1).collect {
+        case (key, EpochInForce(epoch, Some(by))) => VacuumGuard.InTurn(by, key, epoch)
+      }
+    catch {
+      case schema: CoordinationSchemaException =>
+        throw RunFailedException.permanent(
+          s"$read: ${schema.getMessage.stripSuffix(".")}. The schema is brought to its " +
+            "version by the command migrate, and one that is later than this process needs a " +
+            "process of that version",
+          schema
+        )
+      case e: IOException => throw RunFailedException.transient(s"$read: ${e.getMessage}", e)
+    }
+  }
 
   /**
    * @param turn the epoch of a lease that the run holds, under the key of that lease: its own,

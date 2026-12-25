@@ -175,8 +175,9 @@ private[cli] object VacuumCommand {
           s"is less than vacuum.guard_margin, ${Durations.render(margin)}."
       } ++ found.keptFor.map { writer =>
         s"warning: a vacuum would delete nothing now: the run ${writer.run} of " +
-          s"${writer.source.value} (${writer.kind}) ${writer.writes}, and has been in flight " +
-          s"since ${writer.startedAt}, which is not after the moment from which the table " +
+          s"${writer.source.value} (${writer.kind}) ${writer.writes}, and " +
+          (if (writer.abandonedInTurn.isEmpty) "has been in flight since" else "started at") +
+          s" ${writer.startedAt}, which is not after the moment from which the table " +
           s"keeps its files, ${found.horizon}, by more than vacuum.guard_margin. " +
           s"${writer.wayOn}."
       }

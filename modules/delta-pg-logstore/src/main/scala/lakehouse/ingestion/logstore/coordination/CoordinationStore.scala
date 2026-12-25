@@ -96,6 +96,18 @@ trait CoordinationStore {
   def announce(epoch: WriterEpoch, by: UUID): EpochInForce
 
   /**
+   * The epoch in force under each key that has one, and the writer that it is of: the writers
+   * that are in turn, of which a claim takes a version.
+   *
+   * A read of one moment, outside the path of a commit: a later epoch may be in force by the
+   * time that it is answered, and only a later one. It is for whoever asks which writers may
+   * commit yet, whatever else says that they ended: one that is in turn here commits what it
+   * wrote, until another announces a later epoch of its key.
+   */
+  @throws[IOException]
+  def epochsInForce(): Map[String, EpochInForce]
+
+  /**
    * Marks the entry of `version` complete, provided it is the one that points to `tempPath`.
    *
    * @return whether that entry exists; if it does, it is complete from now on
