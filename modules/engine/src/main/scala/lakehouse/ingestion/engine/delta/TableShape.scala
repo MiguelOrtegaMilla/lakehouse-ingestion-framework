@@ -117,6 +117,10 @@ object TableShape {
       (entries :+ last).map(_.trim).filter(_.nonEmpty)
     }
 
+  /** Whether an entry of the property is the column `column`, or a field within it, case aside. */
+  def statisticsWithin(entry: String, column: String): Boolean =
+    statisticsPath(entry).headOption.exists(_.equalsIgnoreCase(column))
+
   /** A name of a column as the property takes it, whatever it has in it: in grave accents. */
   def statisticsName(column: String): String = "`" + column.replace("`", "``") + "`"
 

@@ -88,7 +88,8 @@ final class BronzeWriter(
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
     warnings: TableWarnings = TableWarnings.InTheLogAlone,
-    statistics: Seq[String] = Nil
+    statistics: Seq[String] = Nil,
+    noStatistics: Seq[String] = Nil
 ) {
   import BronzeWriter._
 
@@ -144,7 +145,8 @@ final class BronzeWriter(
           BatchWrite.Shaped(
             withEngineColumns(adjusted(rows, adjustment), batch),
             adjustment.change,
-            statistics = statistics
+            statistics = statistics,
+            noStatistics = noStatistics
           )
       }
     }

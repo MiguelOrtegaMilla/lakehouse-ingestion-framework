@@ -84,6 +84,11 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
     )
     StatisticsColumns.ofBronze(personal) shouldBe OfTheEngine ++ Seq("UpdatedAt", "amount")
     StatisticsColumns.ofSilver(personal) shouldBe OfTheEngine ++ Seq("updated_at", "amount")
+    // And they are the ones that a table which says that it keeps them is told to keep no
+    // longer, by the names that they have in each table.
+    StatisticsColumns.notOfBronze(personal) shouldBe Seq("LINE", "orderid")
+    StatisticsColumns.notOfSilver(personal) shouldBe Seq("line", "orderid")
+    StatisticsColumns.notOfBronze(source(Orders)) shouldBe empty
     // A watermark column is none that a source says is of a person: its value is kept in a
     // column of the engine, with its statistics, and the configuration refuses it (`SourceSpec`).
     Source

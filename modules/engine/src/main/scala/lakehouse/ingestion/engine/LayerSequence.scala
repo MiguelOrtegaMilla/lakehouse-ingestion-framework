@@ -348,8 +348,10 @@ object LayerSequence {
         rows.afterShape,
         held(rows),
         rows.warnings,
-        // The columns that the table of the source keeps statistics of (ADR-0035).
-        StatisticsColumns.ofBronze(source)
+        // The columns that the table of the source keeps statistics of (ADR-0035), and those
+        // that it keeps none of, whatever it said.
+        StatisticsColumns.ofBronze(source),
+        StatisticsColumns.notOfBronze(source)
       )
         .write(
           rows.to,

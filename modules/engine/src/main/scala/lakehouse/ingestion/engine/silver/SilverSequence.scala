@@ -153,7 +153,8 @@ final class SilverSequence private (
       rows.afterShape,
       held,
       rows.warnings,
-      StatisticsColumns.ofSilver(source)
+      StatisticsColumns.ofSilver(source),
+      StatisticsColumns.notOfSilver(source)
     )
 
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
@@ -163,7 +164,8 @@ final class SilverSequence private (
       rows.commits,
       rows.afterShape,
       warnings = rows.warnings,
-      statistics = StatisticsColumns.ofSilver(source)
+      statistics = StatisticsColumns.ofSilver(source),
+      noStatistics = StatisticsColumns.notOfSilver(source)
     )
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession

@@ -785,6 +785,14 @@ final class BatchWrite(
    * they held, and from here on keeps them of these alone: the files that it has keep the ones
    * that they were written with, until they are written again.
    *
+   * But for a column that the source of the rows says is of a person, or hides
+   * (`Shaped.noStatistics`), which the table says no longer: one that the source came to say
+   * so of after the table was told, as a key that turns out to be a number of a person. No
+   * source of the table asks for statistics of it then, which the configuration refuses of
+   * two sources of one table. The files that the table has keep the least and the greatest of
+   * the column that they were written with, until they are written again, as an erasure
+   * writes those of the rows that it deletes.
+   *
    * A column that the rows bring to the table with this write is not one that the table has
    * yet, and Delta refuses a table that names it: the next write to the table says it.
    *
@@ -816,7 +824,9 @@ final class BatchWrite(
       def saidAfter(entry: String): Boolean = after.forall { case (schema, partitionedBy) =>
         TableShape.canSayStatisticsOf(entry, schema, partitionedBy)
       }
-      val kept = shape.statistics.map(_.filter(saidAfter))
+      def ofAPerson(entry: String): Boolean =
+        shaped.noStatistics.exists(TableShape.statisticsWithin(entry, _))
+      val kept = shape.statistics.map(_.filter(entry => saidAfter(entry) && !ofAPerson(entry)))
       val added = TableShape
         .statisticsNotSaid(
           shape.statistics,
@@ -824,7 +834,8 @@ final class BatchWrite(
         )
         .filter(column => saidAfter(TableShape.statisticsName(column)))
       val dropped = shape.statistics.toSeq.flatten.filterNot(saidAfter)
-      if (added.isEmpty && dropped.isEmpty) Turning.AsItIs
+      val hidden = shape.statistics.toSeq.flatten.filter(saidAfter).filter(ofAPerson)
+      if (added.isEmpty && dropped.isEmpty && hidden.isEmpty) Turning.AsItIs
       else
         try {
           context.basedOn(table.uri, shape.version) {
@@ -847,8 +858,14 @@ final class BatchWrite(
                 ", and of no other column: it said none, and kept them of its first columns"
               )(_ => s", besides the ${kept.fold(0)(_.size)} that it said")
           )
+          val hides = Option.when(hidden.nonEmpty)(
+            s"says no longer that it keeps statistics of ${columns(hidden)}, which the source " +
+              s"${batch.source} says now ${if (hidden.size == 1) "is" else "are"} of a person, " +
+              "or hides: the files that it has keep those that they were written with, " +
+              "until they are written again"
+          )
           log.info(
-            s"the table at ${table.uri} ${(drops ++ adds).mkString(", and ")}. Said by the " +
+            s"the table at ${table.uri} ${(drops ++ hides ++ adds).mkString(", and ")}. Said by the " +
               s"run ${batch.run}, for ${batch.id}"
           )
           Turning.TurnedOn
@@ -1515,7 +1532,8 @@ object BatchWrite {
       sourceClock: Option[Instant] = None,
       plan: Option[String] = None,
       notAfter: Option[NotAfter] = None,
-      statistics: Seq[String] = Nil
+      statistics: Seq[String] = Nil,
+      noStatistics: Seq[String] = Nil
   )
 
   /**
