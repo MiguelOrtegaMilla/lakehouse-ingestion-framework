@@ -71,16 +71,33 @@ object LocalDirectories {
   val OfTheEnvironment: Seq[String] = Seq("SPARK_LOCAL_DIRS", "SPARK_EXECUTOR_DIRS")
 
   /**
+   * The variable by which Spark takes its process for a container of YARN: it then keeps its
+   * blocks under `LOCAL_DIRS` of the environment, before any of `OfTheEnvironment` and
+   * whatever its setting says, and does not start where there is none (pinned by
+   * `SparkLocalDiskContractSpec`). Other tools set it too, for a container of their own.
+   */
+  val OfAContainer = "CONTAINER_ID"
+
+  /**
    * Why a run may not start, for each variable of the environment that would have Spark keep
    * its rows somewhere else than in the directories of the run, with nothing said.
    */
   def refused(environment: Map[String, String] = sys.env): Seq[String] =
-    OfTheEnvironment.filter(environment.contains).map { variable =>
-      s"the environment has $variable, and Spark would keep the rows of a run under it, in " +
-        "place of the directory that the engine makes for them and opens to its user alone. " +
-        s"Unset $variable, and say where that directory is to be made in the profile, as " +
-        s"$Setting of spark.settings"
-    }
+    Option
+      .when(environment.contains(OfAContainer)) {
+        s"the environment has $OfAContainer, which Spark takes for a container of YARN: it " +
+          "would keep the rows of a run under LOCAL_DIRS of the environment, in place of the " +
+          "directory that the engine makes for them and opens to its user alone, and would " +
+          s"not start where there is no LOCAL_DIRS. Unset $OfAContainer, and say where that " +
+          s"directory is to be made in the profile, as $Setting of spark.settings"
+      }
+      .toSeq ++
+      OfTheEnvironment.filter(environment.contains).map { variable =>
+        s"the environment has $variable, and Spark would keep the rows of a run under it, in " +
+          "place of the directory that the engine makes for them and opens to its user alone. " +
+          s"Unset $variable, and say where that directory is to be made in the profile, as " +
+          s"$Setting of spark.settings"
+      }
 
   /**
    * Under what the directories of a run are made: what the profile names, as Spark would read
