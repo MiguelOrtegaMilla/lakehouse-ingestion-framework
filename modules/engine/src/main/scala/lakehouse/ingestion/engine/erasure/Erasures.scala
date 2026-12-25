@@ -196,7 +196,9 @@ final class Erasures(
    * its leases, of a batch that is planned and of a Silver that is behind, it does not ask.
    *
    * @throws RunFailedException what an erasure is refused for with no lease asked: a
-   *   configuration that what was ingested cannot follow, a key that is no value of its column
+   *   configuration that what was ingested cannot follow, another key of the masks than the
+   *   one that Silver was written with, a key that is no value of its column or is not written
+   *   exactly as one
    */
   def wouldErase(
       source: Source,
@@ -212,6 +214,14 @@ final class Erasures(
     changed(source, config, silver).foreach { why =>
       throw RunFailedException.permanent(s"$why. $nothing")
     }
+    // And by the key of the masks, which an erasure is refused for as well: with another the
+    // keys are those of no row of Silver, and what is counted there would be none, said as if
+    // the person had none.
+    for {
+      _ <- targets.find(_.what == What.Silver)
+      state <- silver
+      why <- maskedWithAnother(source, cursorOf(source, state), maskKey, "this dry run")
+    } throw RunFailedException.permanent(s"$why. $nothing")
     val there = targets.filter(target => tables.standing(target.table).nonEmpty)
     val shapes = Shapes.of(source, there, tables, maskKey, nothing)
     val session = spark.newSession()
@@ -282,6 +292,41 @@ final class Erasures(
       )
     else None
   }
+
+  /** Where the sequence of Silver of a source is, as its state says it. */
+  private def cursorOf(source: Source, state: io.circe.Json): SilverCursor =
+    SilverCursor
+      .of(state)
+      .fold(
+        reason => throw new IllegalStateException(s"the state of ${source.id} in Silver $reason"),
+        identity
+      )
+
+  /**
+   * Why the keys of an erasure are those of no row of Silver: its rows are masked with another
+   * key than the one that was given, or one of the two has none. As a run of the source into
+   * Silver is held to it: by the fingerprint of the key, and by none where it has none.
+   *
+   * It is asked by an erasure, which deletes nothing then, and by its dry run, which would
+   * count no row of a key and say so as if the person had none there.
+   *
+   * @param by who was given the key: "this run", or what a dry run is
+   */
+  private def maskedWithAnother(
+      source: Source,
+      cursor: SilverCursor,
+      mine: Option[MaskKey],
+      by: String
+  ): Option[String] =
+    Option.when(cursor.hmacKey != mine.map(_.fingerprint))(
+      s"the rows of ${source.id} in Silver are masked with another key than the " +
+        s"one that $by has, or one of the two has none (masks.hmac_key), by " +
+        "their fingerprints: a key " +
+        "of the erasure, masked with this one, is that of no row there. Give " +
+        "it the key that masked them; or reset the sequence " +
+        s"(reset-state --source ${source.id} --layer silver) and run the " +
+        "source, which writes its rows again under the key that there is"
+    )
 
   /**
    * Why the run deletes nothing for the keys that it was given: one of them is no value of a
@@ -797,50 +842,32 @@ final class Erasures(
                   s"that the run masks with, nor of what Bronze has. $runIt")
             )
           case Some(json) =>
-            val cursor = SilverCursor
-              .of(json)
-              .fold(
-                reason =>
-                  throw new IllegalStateException(
-                    s"the state of ${source.id} in Silver $reason"
-                  ),
-                identity
+            val cursor = cursorOf(source, json)
+            maskedWithAnother(source, cursor, maskKeyOf, "this run")
+              .map(FailureClass.Permanent -> _)
+              .orElse(
+                ranges.rowsAfter(bronze.table, source.id, cursor.bronzeVersion, head) match {
+                  case Right(0L) if cursor.bronzeVersion <= head => None
+                  case Right(rows) =>
+                    Some(
+                      FailureClass.Transient ->
+                        (s"the sequence of Silver of ${source.id} is behind Bronze: it has read " +
+                          s"${bronze.name} up to version ${cursor.bronzeVersion}, the table is " +
+                          s"at version $head, and ${if (rows == 1) "1 row" else s"$rows rows"} " +
+                          "of the source came after. Silver reads them by the files that those " +
+                          "versions had, in which a row that is deleted from Bronze still is: " +
+                          s"it would write it. $runIt")
+                    )
+                  case Left(unknown) =>
+                    Some(
+                      FailureClass.Transient ->
+                        (s"the sequence of Silver of ${source.id} has read ${bronze.name} up to " +
+                          s"version ${cursor.bronzeVersion}, the table is at version $head, and " +
+                          "whether a row of the source came after is not known: " +
+                          s"$unknown. $runIt")
+                    )
+                }
               )
-            val mine = maskKeyOf.map(_.fingerprint)
-            // As a run of the source into Silver is held to it: by none, where it has none.
-            if (cursor.hmacKey != mine)
-              Some(
-                FailureClass.Permanent ->
-                  (s"the rows of ${source.id} in Silver are masked with another key than the " +
-                    "one that this run has, or one of the two has none (masks.hmac_key), by " +
-                    "their fingerprints: a key " +
-                    "of the erasure, masked with this one, is that of no row there. Give " +
-                    "the run the key that masked them; or reset the sequence " +
-                    s"(reset-state --source ${source.id} --layer silver) and run the " +
-                    "source, which writes its rows again under the key that there is")
-              )
-            else
-              ranges.rowsAfter(bronze.table, source.id, cursor.bronzeVersion, head) match {
-                case Right(0L) if cursor.bronzeVersion <= head => None
-                case Right(rows) =>
-                  Some(
-                    FailureClass.Transient ->
-                      (s"the sequence of Silver of ${source.id} is behind Bronze: it has read " +
-                        s"${bronze.name} up to version ${cursor.bronzeVersion}, the table is " +
-                        s"at version $head, and ${if (rows == 1) "1 row" else s"$rows rows"} " +
-                        "of the source came after. Silver reads them by the files that those " +
-                        "versions had, in which a row that is deleted from Bronze still is: " +
-                        s"it would write it. $runIt")
-                  )
-                case Left(unknown) =>
-                  Some(
-                    FailureClass.Transient ->
-                      (s"the sequence of Silver of ${source.id} has read ${bronze.name} up to " +
-                        s"version ${cursor.bronzeVersion}, the table is at version $head, and " +
-                        "whether a row of the source came after is not known: " +
-                        s"$unknown. $runIt")
-                  )
-              }
         }
       } yield why
 
