@@ -168,6 +168,13 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * longer planned left there, once the run is asked for its lease, as for `afterItsRows`.
    */
   def beforeItsPlan(by: LayerSequence.Run): Unit = ()
+
+  /**
+   * Where the sequence keeps the rows of a batch while it writes them, if that is a table of
+   * the lake, relative to it: a table that it writes under the number of the batch, as it does
+   * its own and the quarantine of its source. None, for a sequence that keeps them in no table.
+   */
+  def keepsItsRowsIn: Option[RelativePath] = None
 }
 
 object LayerSequence {

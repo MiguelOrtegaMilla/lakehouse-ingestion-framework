@@ -90,6 +90,26 @@ No lease was raised, and nothing was changed.
 
   The source is read from its start: a table from its `start`, and a landing zone with the files that it still has. **What the source no longer has is in the tables of before alone**: rows that were deleted from a database, files that were taken out of the landing zone. Those tables stay where they are, readable, and nothing of the engine maintains them from here on, since no source names them: `compact`, `vacuum` and `erase` reach the tables of the configuration. Whoever reads the lake is pointed at the new tables, and the tables of before are removed once nothing is needed of them. Until then **a request to erase a person does not reach them** ([the runbook](gdpr-erasure.md)).
 
+**3. Put away what is of the source, and not of its tables.** Two tables of the lake are of a source whatever tables it is given: its quarantine in each layer (`_quarantine/<layer>/<source>`), with the records that its runs set apart, and the staging of its Silver (`_staging/silver/<source>`), where a batch keeps its rows while it writes them. They have the batches of before as well, under the same numbers, and a table of its own gives the source no other. From P12.8 a run plans no batch under a number that one of them has, and ends in 4: before, its batch ended in 0 with its records counted as set apart and none of them written. The message of step 2 names each beside the table, and a source whose tables are its own by now is told of them alone:
+
+```text
+error: The run 01a2ae65-… of sales.orders failed (permanent): the quarantine at file:/…/lake/_quarantine/bronze/sales.orders has the batches of sales.orders/bronze up to #13, and the control plane of this run has none of them: they were written under another control plane, or under this one before it was restored from a copy that is earlier than them. It is the quarantine of the source, whatever table the source is given. … Nothing was planned, read or written. Run the source with the control plane that wrote the table, restored from a copy that is later than the last batch of the table; or look at what it has, which the control plane of before set apart (quarantine --source sales.orders --layer bronze), and delete its directory, or move it out of the lake, and reset its registry (lakehouse-ingestion maintain-table reset --table file:/…/lake/_quarantine/bronze/sales.orders --profile <file> --password <reference> --reason <text>): the next run makes it again
+```
+
+For each table that a message names:
+
+- **A quarantine**: read what it has first, with [`quarantine`](../operations/running-a-source.md#what-a-source-had-set-apart-quarantine), which reads it as it is. Then delete its directory, or move it out of the lake. Moved, it is nobody's from then on, as the tables of before: `expire-quarantine` reaches the quarantine of the configuration, so its records are kept for as long as the directory is, and they are text of the source that a request to erase a person does not reach.
+- **A staging** holds nothing that is kept: delete its directory.
+- **Then reset the registry of the table**, with the maintenance role, and run the source: the run makes the table again.
+
+  ```bash
+  sbt "cli/run maintain-table reset --profile conf/app/local.yaml --password env:INGEST_MAINTENANCE_PASSWORD --table file:/…/lake/_quarantine/bronze/sales.orders --reason 'the quarantine of sales.orders of the control plane that was lost on 2026-12-24, looked at and deleted'"
+  ```
+
+  ```text
+  The registry of the table at file:/…/lake/_quarantine/bronze/sales.orders was reset: a table can be created at its path again.
+  ```
+
 ## Verify
 
 - The leases are at the epochs in force, or one run beyond them:
@@ -112,7 +132,7 @@ No lease was raised, and nothing was changed.
    1 | align_epochs | sales.orders/bronze | <user> | the control database was lost … | {"epoch": 15, "numbered_from": 1}
    2 | align_epochs | sales.orders/silver | <user> | the control database was lost … | {"epoch": 1, "numbered_from": 0}
   ```
-- The next run of each source ends in 0 and commits a batch, or ends in 4 with the message of the batches, and never with that of the epochs.
+- The next run of each source ends in 0 and commits a batch, or ends in 4 with the message of the batches, of its table or of its quarantine or its staging, and never with that of the epochs.
 
 ## Do not
 
