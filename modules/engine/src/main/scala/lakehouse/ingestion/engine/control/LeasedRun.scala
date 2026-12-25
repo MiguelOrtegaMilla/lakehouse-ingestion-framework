@@ -1099,7 +1099,12 @@ object LeasedRun {
       // A run that has a row was opened already, by this very transaction, made before with
       // its answer lost: whoever asks again is told what that one did, and nothing is written.
       Runs.find(connection, start.id) match {
-        case Some(written) => heard(connection, start, written, timing, inOrder)
+        case Some(written) =>
+          // Under the lock of the migrations, as an asking that takes a lease: the lease that
+          // the first asking took may have run out since, with nothing then in the way of a
+          // migration, and a run goes on by the schemas that its process was built for.
+          MigrationLock.enterAgain(connection, start.id)
+          heard(connection, start, written, timing, inOrder)
         case None =>
           // What is taken before a lease that is busy is not taken: the leases, and the end of
           // the runs that had let them expire. The migrations are kept out from before it, so

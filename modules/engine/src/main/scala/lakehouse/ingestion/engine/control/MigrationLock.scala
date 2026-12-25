@@ -4,6 +4,7 @@ import java.sql.{Connection, SQLException}
 
 import scala.util.Using
 
+import lakehouse.ingestion.core.control.RunId
 import lakehouse.ingestion.engine.failure.RunFailedException
 
 /**
@@ -42,7 +43,32 @@ object MigrationLock {
    *   checked their version, as it started
    */
   @throws[SQLException]
-  def enter(connection: Connection): Unit = {
+  def enter(connection: Connection): Unit =
+    entered(connection)(
+      "This one took none, and did nothing",
+      "No lease was taken, and nothing was done"
+    )
+
+  /**
+   * As `enter`, for a run that asks again what an asking of its own did, whose answer it did not
+   * hear (`LeasedRun.open`): it has a row, and may have a lease, which it has done nothing
+   * under. The lease may have run out since, and a migration started with no lease in its way,
+   * or ended: the run is told nothing of its lease then, as a run that asks for one is given
+   * none. What its first asking wrote stands, and the run that takes the lease next ends it.
+   *
+   * @throws lakehouse.ingestion.engine.failure.RunFailedException as `enter`
+   */
+  @throws[SQLException]
+  def enterAgain(connection: Connection, run: RunId): Unit = {
+    val nothing = s"The run $run asked before, and did not hear what it was given: it has " +
+      "read and written nothing, and is told of no lease"
+    entered(connection)(
+      s"$nothing until then",
+      s"$nothing. What its first asking left is ended by the run that takes its lease next"
+    )
+  }
+
+  private def entered(connection: Connection)(whileMigrated: String, onceMigrated: String): Unit = {
     val entered = Using.resource(
       connection.prepareStatement("SELECT pg_try_advisory_xact_lock_shared(?)")
     ) { statement =>
@@ -52,13 +78,12 @@ object MigrationLock {
     if (!entered)
       throw RunFailedException.transient(
         "the schemas of the control plane are being migrated (the command migrate), and no run " +
-          "takes a lease until that has ended. This one took none, and did nothing"
+          s"takes a lease until that has ended. $whileMigrated"
       )
     // A statement of its own, after the lock: it sees what a migration that has ended left.
     ControlSchema.verify(connection).left.foreach { problem =>
       throw RunFailedException.permanent(
-        s"the control plane was migrated after this process started: $problem. No lease was " +
-          "taken, and nothing was done"
+        s"the control plane was migrated after this process started: $problem. $onceMigrated"
       )
     }
   }
