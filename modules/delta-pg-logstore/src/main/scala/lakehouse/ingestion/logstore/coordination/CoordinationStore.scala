@@ -82,6 +82,10 @@ trait CoordinationStore {
    * for ever. A writer that announces its epoch before it asks a table anything is therefore
    * answered for good, as far as the writers before it go.
    *
+   * A store whose state has a version, as a schema that is migrated, announces nothing while
+   * that version is not the one that it was built for, and throws: a process that outlived a
+   * migration takes no turn at any work after it.
+   *
    * @param by the run that announces: the one that the claims under the epoch name
    * @return the epoch in force under the key once this took effect, and whose it is: that of
    *   `epoch` as `by` announced it (`EpochInForce.isOf`), a later one that was announced

@@ -101,6 +101,16 @@ object CoordinationSchemaException {
  * tasks that never touch a `_delta_log` (ADR-0004 §3.9). The first operation opens the pool,
  * resolves the password reference in this JVM, and checks the schema version.
  *
+ * '''The schema version is read again with each epoch that is announced''' (ADR-0036, As built
+ * P12.8), by the statement that announces it, which announces nothing on a schema of another
+ * version. A process lives longer than its first operation, and the schema may be migrated
+ * under one that was not stopped for it, against the rule: such a process takes no turn at any
+ * work from then on, since a writer announces its epoch before it asks a table anything. The
+ * turn that it has goes on: a claim under an epoch that was announced before the migration
+ * reads no version, and is taken until a later epoch is announced under its key. A store that
+ * found another version, or whose announcement the database refused, reads the version again
+ * before its next operation, and that one answers nothing on a version that is not its own.
+ *
  * @param environment how the password reference looks up a variable
  */
 final class PostgresCoordinationStore(
@@ -225,20 +235,48 @@ final class PostgresCoordinationStore(
   override def announce(epoch: WriterEpoch, by: UUID): EpochInForce = {
     Objects.requireNonNull(by, "an epoch is announced by a run")
     run(s"announce $epoch") { connection =>
-      val announced = query(connection, Announce) { statement =>
-        statement.setString(1, epoch.key)
-        statement.setLong(2, epoch.epoch)
-        statement.setObject(3, by)
-      }(inForceOf)
-      // No row came back: the epoch in force is this one or a later one, and stays, with the
-      // writer that it is of. Which may be this one, in a call whose reply was lost.
-      announced
-        .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(inForceOf))
-        .getOrElse {
-          // Nobody but the owner of the schema deletes an epoch (V7), and not while its
-          // writers are running.
-          throw new IOException(s"the epoch of ${epoch.key} was deleted while it was announced")
+      // The version of the schema as the statement that announces finds it, and what that
+      // statement announced, which is nothing on a schema of another version.
+      val answered =
+        try
+          query(connection, Announce) { statement =>
+            statement.setString(1, epoch.key)
+            statement.setLong(2, epoch.epoch)
+            statement.setObject(3, by)
+            statement.setInt(4, SchemaVersion)
+          } { row =>
+            val announced = Option(row.getObject(2, classOf[java.lang.Long])).map { inForce =>
+              EpochInForce(inForce.longValue, Option(row.getObject(3, classOf[UUID])))
+            }
+            (row.getInt(1), announced)
+          }
+        catch {
+          // A statement that the database refuses may be one that a migration left behind: a
+          // column that it renamed, a grant that it took. The version is read again before the
+          // next operation of this store, which is refused by it if that is what happened.
+          case e: SQLException =>
+            schemaVerified.set(false)
+            throw e
         }
+      answered match {
+        // Nothing announced: the epoch in force is this one or a later one, and stays, with
+        // the writer that it is of. Which may be this one, in a call whose reply was lost.
+        case Some((SchemaVersion, announced)) =>
+          announced
+            .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(inForceOf))
+            .getOrElse {
+              // Nobody but the owner of the schema deletes an epoch (V7), and not while its
+              // writers are running.
+              throw new IOException(
+                s"the epoch of ${epoch.key} was deleted while it was announced"
+              )
+            }
+        // The schema was migrated under this store: what it found as it opened no longer
+        // holds, for this operation or for the next.
+        case another =>
+          schemaVerified.set(false)
+          throw notItsVersion(another.map(_._1))
+      }
     }
   }
 
@@ -324,7 +362,11 @@ final class PostgresCoordinationStore(
     opened.getConnection
   }
 
-  /** Once per store: nothing is read or written on a schema of another version. */
+  /**
+   * Nothing is read or written on a schema of another version. It is read once per store, and
+   * again once an announcement, which reads it each time, has found another or was refused by
+   * the database (`announce`).
+   */
   private def verifySchema(connection: Connection): Unit =
     if (!schemaVerified.get) {
       val found =
@@ -338,25 +380,32 @@ final class PostgresCoordinationStore(
               e
             )
         }
-      found match {
-        case Some(SchemaVersion) => ()
-        // Migrated past what this code was built for: what is behind is the process, and a
-        // migration would change nothing.
-        case Some(newer) if newer > SchemaVersion =>
-          throw new CoordinationSchemaException(
-            CoordinationSchemaException.State.Newer,
-            s"the coordination schema is at version $newer, and this LogStore was built for " +
-              s"version $SchemaVersion: it is older than the database. Run the version of the " +
-              "application that the schema was migrated for."
-          )
-        case _ =>
-          throw new CoordinationSchemaException(
-            CoordinationSchemaException.State.Behind,
-            s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
-              s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
-          )
-      }
+      if (!found.contains(SchemaVersion)) throw notItsVersion(found)
       schemaVerified.set(true)
+    }
+
+  /**
+   * The refusal of a schema at a version that is not the one of this code.
+   *
+   * @param found the version that the schema says; none, if it says none
+   */
+  private def notItsVersion(found: Option[Int]): CoordinationSchemaException =
+    found match {
+      // Migrated past what this code was built for: what is behind is the process, and a
+      // migration would change nothing.
+      case Some(newer) if newer > SchemaVersion =>
+        new CoordinationSchemaException(
+          CoordinationSchemaException.State.Newer,
+          s"the coordination schema is at version $newer, and this LogStore was built for " +
+            s"version $SchemaVersion: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for."
+        )
+      case _ =>
+        new CoordinationSchemaException(
+          CoordinationSchemaException.State.Behind,
+          s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
+            s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
+        )
     }
 
   /**
@@ -546,13 +595,24 @@ object PostgresCoordinationStore {
   // The row is locked whether or not it is updated, so an announcement that changes nothing
   // has also waited for the claims that were in flight. The time is the database's. The writer
   // of the row changes only with a later epoch: the same number is of whoever announced it.
+  //
+  // One statement, which says the version of the schema that it found and announces only on
+  // the one that it is given: the two are of one snapshot, and no round trip is added. The
+  // snapshot is taken once the statement has its tables, so one that waited for a migration
+  // that altered the table of the epochs reads the version that the migration left
+  // (`CoordinationSchemaCheckSpec`). It answers one row: the schema has one version.
   private val Announce =
-    """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
-      |VALUES (?, ?, ?)
-      |ON CONFLICT (epoch_key) DO UPDATE
-      |   SET epoch = EXCLUDED.epoch, announced_at = now(), announced_by = EXCLUDED.announced_by
-      | WHERE held.epoch < EXCLUDED.epoch
-      |RETURNING epoch, announced_by""".stripMargin
+    """WITH found AS (SELECT version FROM delta_coordination.schema_version),
+      |announced AS (
+      |  INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
+      |  SELECT ?::text, ?::bigint, ?::uuid FROM found WHERE found.version = ?
+      |  ON CONFLICT (epoch_key) DO UPDATE
+      |     SET epoch = EXCLUDED.epoch, announced_at = now(),
+      |         announced_by = EXCLUDED.announced_by
+      |   WHERE held.epoch < EXCLUDED.epoch
+      |  RETURNING epoch, announced_by)
+      |SELECT found.version, announced.epoch, announced.announced_by
+      |FROM found LEFT JOIN announced ON true""".stripMargin
 
   // The completion time is the database's, and the first one stays.
   private val Complete =

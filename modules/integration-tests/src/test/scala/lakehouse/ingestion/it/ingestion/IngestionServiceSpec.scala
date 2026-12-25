@@ -966,6 +966,69 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     assertLedger(orders)
   }
 
+  test("a run of a process that opened its store before the store was migrated fails for good") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val built = PostgresCoordinationStore.SchemaVersion
+    def at(version: Int): Unit =
+      Using.resource(pg.connect(CoordinationSchema.Migrator, CoordinationSchema.Database)) { c =>
+        update(c, s"UPDATE delta_coordination.schema_version SET version = $version") shouldBe 1
+        ()
+      }
+    // The store of this process is open, and found its version, with the run of another
+    // source. Then a migration of the coordination schema alone, which the lease does not
+    // see: the control plane is at the version that it was.
+    val before = fileSource()
+    drop(before, "a.csv", "id\n1\n")
+    ingested(launch(before)).batch shouldBe batchId(before, 1)
+    def refusedAt(version: Int): Outcome = {
+      at(version)
+      try launch(orders)
+      finally at(built)
+    }
+    val announced = s"the epoch of the lease of $key was not announced to the coordination " +
+      "store, and the run did nothing after that: "
+
+    val outcome = refusedAt(built + 1)
+    outcome match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          announced + "the schema of the store was migrated while this process went on: the " +
+            s"coordination schema is at version ${built + 1}, and this LogStore was built for " +
+            s"version $built: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // A schema that is behind the process is said as the store says it, with what mends it.
+    refusedAt(built - 1) match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          announced + s"the coordination schema is at version ${built - 1}, and this LogStore " +
+            s"needs version $built. Apply the migrations of delta-pg-logstore. The schema is " +
+            "brought to its version by the command migrate"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // Nothing was announced or planned, and the lease is given up.
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      query(
+        c,
+        "SELECT count(*)::text FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
+        key.value
+      ).head.head shouldBe "0"
+    }
+    batchesOf(orders) shouldBe empty
+    runOf(outcome.run).status shouldBe RunStatus.Failed
+    holderOf(orders) shouldBe None
+    // With the schema at the version of the process again, the source goes on.
+    ingested(launch(orders)).batch shouldBe batchId(orders, 1)
+    assertLedger(orders)
+  }
+
   test("a run told of an epoch that no run of its control plane announced fails for good") {
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
