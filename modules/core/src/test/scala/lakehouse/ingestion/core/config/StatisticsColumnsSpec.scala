@@ -84,8 +84,10 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
     )
     StatisticsColumns.ofBronze(personal) shouldBe OfTheEngine ++ Seq("UpdatedAt", "amount")
     StatisticsColumns.ofSilver(personal) shouldBe OfTheEngine ++ Seq("updated_at", "amount")
-    // A watermark column that is said to be of a person keeps none either.
-    val moment = source(Orders + "columns:\n  updatedat: { pii: last_seen }\n")
-    StatisticsColumns.ofBronze(moment) shouldBe OfTheEngine ++ Seq("OrderId", "line")
+    // A watermark column is none that a source says is of a person: its value is kept in a
+    // column of the engine, with its statistics, and the configuration refuses it (`SourceSpec`).
+    Source
+      .load("source.yaml", Orders + "columns:\n  updatedat: { pii: last_seen }\n")
+      .isLeft shouldBe true
   }
 }

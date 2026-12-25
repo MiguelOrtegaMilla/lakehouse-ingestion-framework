@@ -14,9 +14,12 @@ import java.util.Locale
  * So the engine says which columns, and they are the ones that it needs and the ones that
  * whoever owns the source says:
  *
- *  - '''the columns of the engine''', which hold nothing of a row of the source: but for the
- *    one that keeps what a row had and its table has no column for (`_rescued_data`), which is
- *    values of the source;
+ *  - '''the columns of the engine''', which hold nothing of a row of the source, but for two.
+ *    The one that keeps what a row had and its table has no column for (`_rescued_data`) is
+ *    values of the source, and keeps none. The order of a row (`_source_order`) is the value of
+ *    the watermark column of its source, and keeps them: it is what Silver tells the last
+ *    image of a row by, and the configuration refuses a watermark column that the source says
+ *    is of a person (`Source`);
  *  - '''the keys and the watermark column of the source''', which the engine reads its tables
  *    by;
  *  - '''the columns that the source says''' (`columns.<name>.statistics`): a date, an amount, a
