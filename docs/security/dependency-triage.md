@@ -10,10 +10,27 @@ The register of known vulnerabilities in this project's dependencies that are **
 | Stack | Spark 4.1.4 · Delta 4.4.1 · Hadoop 3.4.2 · log4j 2.24.3 |
 | Open Dependabot alerts, at the baseline | **91**: 3 critical, 41 high, 45 moderate, 2 low |
 | Advisories on the graph on 2026-12-23 | **92**: 3 critical, 42 high, 45 moderate, 2 low, by the public GitHub Advisory Database matched against the graph of `98c63cb2` by this review, and not read from the alerts of the repository ([the review](#review-of-2026-12-23-p125)) |
-| Accepted | **92**, in 8 groups (T-01 to T-08) |
+| Advisories on the graph on 2026-12-26 | **94**: 3 critical, 44 high, 45 moderate, 2 low, by the same count against the graph of `5470b111` ([the count](#count-of-2026-12-26-p128)). The two more came into the database on the evening of 2026-12-23, after the count of that day |
+| Accepted | **92**, in 8 groups (T-01 to T-08). **Two not triaged yet**, counted on 2026-12-26, each with what was read of it and what is proposed |
 | Fixed | none by a version (see [Why no version overrides](#why-no-version-overrides)). **One closed by a control of the engine**: what a file of a landing zone reached of `lz4-java` (T-06) |
-| Reviewed | **2026-12-23**, whole, at `98c63cb2` (P12.5), beside [the threat model](threat-model.md). Before it: 2026-11-28, at `5bb8663` (end of P8) |
+| Reviewed | **2026-12-23**, whole, at `98c63cb2` (P12.5), beside [the threat model](threat-model.md). Before it: 2026-11-28, at `5bb8663` (end of P8). Counted again, and no more, on 2026-12-26 at `5470b111` (P12.8) |
 | Next review | **2027-03-23**, or earlier on a [trigger](#review-triggers) |
+
+## Count of 2026-12-26 (P12.8)
+
+The count alone, made again at the close of P12 as that of 2026-12-23 was made: the graph that CI submits (`scripts/dependency-snapshot.sh`, 229 versions of packages at `5470b111`), matched by package and range of versions against the public GitHub Advisory Database. It is no review of the register: every entry stands as the review of 2026-12-23 left it.
+
+- **94**, the number that GitHub gives of the alerts of the repository on that day: 3 critical, 44 high, 45 moderate, 2 low. No package and no version of the graph changed since 2026-12-23. The two more are advisories that the database reviewed on the evening of that day (21:34 and 21:47 UTC), after the count.
+- **GHSA-pm27-vjq7-f5fv**, `snappy-java` up to 1.1.10.8 (high; fixed in 1.1.10.9): `Snappy.compress(ByteBuffer, ByteBuffer)` writes past the end of a destination that is smaller than what it compresses needs. It belongs to T-07.
+  - *The call is reached, and its fault is not, as read.* It is the call by which Parquet 1.16.0 compresses every page of every table that the engine writes, snappy being the codec of Parquet unless said. Parquet's compressor makes its destination as large as `Snappy.maxCompressedLength` of what it is to compress before it calls (`NonBlockedCompressor.compress`: the length, the capacity of its buffer against it, a buffer allocated anew, and then the call), which is the size that the library itself gives for a destination that is large enough. What is compressed is a page that the engine wrote, and no bytes of a file of somebody else.
+  - *Read from the bytecode of `parquet-hadoop` 1.16.0, and held by no test*: `SparkFileCodecsContractSpec` holds what Parquet's decompressor asks of the library, and not its compressor.
+  - *Proposed:* accepted under T-07, with the same test extended to the compressor, so that a later Parquet that calls it otherwise is told.
+- **GHSA-j78m-9g88-c867**, `jjwt-impl` up to 0.13.0 (high; no version fixes it yet): a compressed JWE given to `DefaultJwtParser` is decompressed with no bound, to the memory of the process. The package is new to this register.
+  - *Not reachable as the engine runs.* Spark 4.1.4 brings `jjwt` 0.12.6 for one class, `org.apache.spark.ui.JWSFilter`, the only one of `spark-core` that names the library (read from the jar): a filter that a deployment puts before the UI of Spark by `spark.ui.filters`. The engine serves no UI (D-245) and names no filter, and nothing of the engine parses a token.
+  - *What would expose it:* a profile that turns the UI on with that filter, to whoever reaches the port of the UI, which [the threat model](threat-model.md) has as closed unless a profile says otherwise.
+  - *Proposed:* accepted as a group of its own, T-09, with that as its trigger.
+
+Neither is accepted by this count: the two are for the next look at the register, which a new alert asks for before 2027-03-23 ([triggers](#review-triggers)).
 
 ## Review of 2026-12-23 (P12.5)
 
