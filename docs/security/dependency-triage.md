@@ -238,6 +238,8 @@ Review the register on **2027-03-23** at the latest. Review it earlier when:
 - [the threat model](threat-model.md#what-would-change-this-model) is read again for one of its own;
 - a new alert appears. The pull-request gate blocks new ones that a change introduces. A new advisory against an existing package appears as an alert and is triaged here.
 
+*To look at in the review of 2027-03-23* (decided 2026-12-25): a file of CSV or JSON whose name ends in `.zst` or `.zstd` is read by a codec of Spark's own over `zstd-jni` (`org.apache.spark.io.ZStdCompressionCodec`, reached through `HadoopCodecStreams`; `SparkFileCodecsContractSpec`), the library that reads `ZSTD` of Parquet by default, and it is read only under `connector.admit_codecs: [zstd]`. Read that class and its advisories then, and those of `zstd-jni` at its version: if it is clean, zstd of text goes to the codecs that every source of CSV and JSON reads.
+
 *Triggers that were met, and when they were answered:* structured logging in P11 (T-08, 2026-12-09); files that the project did not generate, and Parquet as a source format, from P5 (T-03, T-06, T-07, 2026-12-23).
 
 ## Procedure
