@@ -4,7 +4,6 @@ import java.io.IOException
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
 import java.util.{Objects, UUID}
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.duration._
 import scala.util.Using
@@ -139,12 +138,9 @@ final class PostgresCoordinationStore(
   // operation tries again.
   private lazy val pool: HikariDataSource = openPool(settings, environment)
   @volatile private var poolOpened = false
-  // The schema was found at the version of this code, and nothing has put that in doubt since
-  // it was read: the two counts are equal. A statement that puts it in doubt counts one more
-  // (`readTheVersionAgain`), so a read of the version that was under way when it did, on
-  // another thread, and found the version of before, leaves the store to read it again.
-  private val versionDoubted = new AtomicLong(0L)
-  private val versionFoundAt = new AtomicLong(-1L)
+  // Whether the schema was found at the version of this code, with nothing that put it in
+  // doubt since.
+  private val itsVersion = new SchemaVersionHeld
 
   override def registration(table: TableUri): Option[Registration] =
     run(s"read the registration of $table")(readRegistration(_, table))
@@ -382,8 +378,7 @@ final class PostgresCoordinationStore(
    * refused by the database (`onItsVersion`).
    */
   private def verifySchema(connection: Connection): Unit =
-    if (versionFoundAt.get != versionDoubted.get) {
-      val asOf = versionDoubted.get
+    itsVersion.orRead {
       val found =
         try query(connection, SchemaVersionQuery)(_ => ())(_.getInt(1))
         catch {
@@ -396,11 +391,10 @@ final class PostgresCoordinationStore(
             )
         }
       if (!found.contains(SchemaVersion)) throw notItsVersion(found)
-      versionFoundAt.set(asOf)
     }
 
   /** What the store found of its schema no longer holds: its next operation reads the version. */
-  private def readTheVersionAgain(): Unit = versionDoubted.incrementAndGet(): Unit
+  private def readTheVersionAgain(): Unit = itsVersion.doubt()
 
   /**
    * A statement that reads the version of the schema as it does its work, and does the work
