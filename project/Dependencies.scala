@@ -27,6 +27,9 @@ object Dependencies {
     val univocity = "2.9.1"
     // The Parquet line bundled with Spark 4.1.4 (spark-parent `parquet.version`).
     val parquet = "1.16.0"
+    // Not the one bundled with Spark 4.1.4, which is 1.1.10.8 (spark-parent `snappy.version`):
+    // the one that Spark's master names, the build raises it to (`snappyRaised`).
+    val snappy = "1.1.10.12"
 
     // Built with Scala 2.13.16. The releases from 0.14.16 on are built with 2.13.18, which is
     // newer than the build's Scala, and that one is Spark's.
@@ -133,6 +136,17 @@ object Dependencies {
       "log4j-layout-template-json"
     )
       .map("org.apache.logging.log4j" % _ % Versions.log4j)
+
+  /**
+   * snappy-java, raised above the version that Spark 4.1.4 and Hadoop 3.4.2 bring (1.1.10.8 and
+   * 1.1.10.4), which every advisory of the library is in up to 1.1.10.8 (T-07 of
+   * docs/security/dependency-triage.md). It is the one library that the build raises so: one jar
+   * with no module to keep it in step with, at a later patch of the same line, and with the calls
+   * that Parquet and Hadoop make of it as they were. What the tests, the demo and `cli/run` run is
+   * this one; an installation of Spark 4.1.4 brings its own, which comes first under
+   * `spark-submit`. `checkBoundaries` fails on any other version (ModuleBoundaries).
+   */
+  val snappyRaised: ModuleID = "org.xerial.snappy" % "snappy-java" % Versions.snappy
 
   // `provided` dependencies are not inherited through `dependsOn`, so a module that runs Spark in
   // its tests declares the runtime itself, in the Test configuration.

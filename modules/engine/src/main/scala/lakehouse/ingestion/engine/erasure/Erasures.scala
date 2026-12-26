@@ -24,6 +24,7 @@ import lakehouse.ingestion.engine.control.{
   Application,
   ConfigSnapshots,
   ControlDatabase,
+  DisabledSource,
   LeasedRun,
   LeaseLostException,
   SourceStates,
@@ -33,6 +34,7 @@ import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableT
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{
   BronzeRanges,
+  ExactText,
   MaskKey,
   SilverChanges,
   SilverCursor,
@@ -195,7 +197,9 @@ final class Erasures(
    * its leases, of a batch that is planned and of a Silver that is behind, it does not ask.
    *
    * @throws RunFailedException what an erasure is refused for with no lease asked: a
-   *   configuration that what was ingested cannot follow, a key that is no value of its column
+   *   configuration that what was ingested cannot follow, another key of the masks than the
+   *   one that Silver was written with, a key that is no value of its column or is not written
+   *   exactly as one
    */
   def wouldErase(
       source: Source,
@@ -211,11 +215,19 @@ final class Erasures(
     changed(source, config, silver).foreach { why =>
       throw RunFailedException.permanent(s"$why. $nothing")
     }
+    // And by the key of the masks, which an erasure is refused for as well: with another the
+    // keys are those of no row of Silver, and what is counted there would be none, said as if
+    // the person had none.
+    for {
+      _ <- targets.find(_.what == What.Silver)
+      state <- silver
+      why <- maskedWithAnother(source, cursorOf(source, state), maskKey, "this dry run")
+    } throw RunFailedException.permanent(s"$why. $nothing")
     val there = targets.filter(target => tables.standing(target.table).nonEmpty)
     val shapes = Shapes.of(source, there, tables, maskKey, nothing)
     val session = spark.newSession()
-    val read = shapes.read(keys.in(session))
-    noValues(source, read, nothing).foreach(why => throw RunFailedException.permanent(why))
+    val read = shapes.read(keys, session)
+    notKeys(source, keys, read, nothing).foreach(why => throw RunFailedException.permanent(why))
     Would(
       keys.size,
       there.map { target =>
@@ -282,24 +294,83 @@ final class Erasures(
     else None
   }
 
+  /** Where the sequence of Silver of a source is, as its state says it. */
+  private def cursorOf(source: Source, state: io.circe.Json): SilverCursor =
+    SilverCursor
+      .of(state)
+      .fold(
+        reason => throw new IllegalStateException(s"the state of ${source.id} in Silver $reason"),
+        identity
+      )
+
+  /**
+   * Why the keys of an erasure are those of no row of Silver: its rows are masked with another
+   * key than the one that was given, or one of the two has none. As a run of the source into
+   * Silver is held to it: by the fingerprint of the key, and by none where it has none.
+   *
+   * It is asked by an erasure, which deletes nothing then, and by its dry run, which would
+   * count no row of a key and say so as if the person had none there.
+   *
+   * @param by who was given the key: "this run", or what a dry run is
+   */
+  private def maskedWithAnother(
+      source: Source,
+      cursor: SilverCursor,
+      mine: Option[MaskKey],
+      by: String
+  ): Option[String] =
+    Option.when(cursor.hmacKey != mine.map(_.fingerprint))(
+      s"the rows of ${source.id} in Silver are masked with another key than the " +
+        s"one that $by has, or one of the two has none (masks.hmac_key), by " +
+        "their fingerprints: a key " +
+        "of the erasure, masked with this one, is that of no row there. Give " +
+        "it the key that masked them; or reset the sequence " +
+        s"(reset-state --source ${source.id} --layer silver) and run the " +
+        "source, which writes its rows again under the key that there is"
+    )
+
   /**
    * Why the run deletes nothing for the keys that it was given: one of them is no value of a
-   * column of the key, as the table of Bronze has it. It is the key of no row, in any table,
-   * and a run that left it out would say that the person has no row: a date in another
-   * notation, the values of a key in another order, a token where the value goes.
+   * column of the key, as the table of Bronze has it, or is not written exactly as one.
+   *
+   * '''No value''': it is the key of no row, in any table, and a run that left it out would say
+   * that the person has no row: a date in another notation, the values of a key in another
+   * order, a token where the value goes.
+   *
+   * '''Not written exactly''' (`ExactText`): a cast reads it as another value than the one that
+   * it says, a decimal rounded to the digits that the column keeps or a year alone as its
+   * first day, and that value is the key of another row. A run that went on would delete the
+   * rows of somebody else, and say that it deleted those of the person.
+   *
+   * A key is said by where it was given (`Keys.said`), and never by a value of it.
    */
-  private def noValues(source: Source, read: Read, nothing: String): Option[String] =
-    read.noValues.headOption.map { case (place, column) =>
-      val others = read.noValues.size - 1
-      s"the key $place is no value of the column $column, as the table of Bronze of " +
-        s"${source.id} has it" +
-        (if (others == 1) ", and neither is 1 more of its column"
-         else if (others > 1) s", and neither are $others more of theirs"
-         else "") +
-        s": it is the key of no row. $nothing. A key is given as the source " +
-        "has it, with a value for each column of the key in the order of the configuration " +
-        s"(${source.keys.map(_.value).mkString(", ")})"
-    }
+  private def notKeys(source: Source, keys: Keys, read: Read, nothing: String): Option[String] = {
+    def others(more: Int): String =
+      if (more == 1) ", and neither is 1 more of its column"
+      else if (more > 1) s", and neither are $more more of theirs"
+      else ""
+    val asGiven = "A key is given as the source " +
+      "has it, with a value for each column of the key in the order of the configuration " +
+      s"(${source.keys.map(_.value).mkString(", ")})"
+    read.noValues.headOption
+      .map { case (place, column) =>
+        s"${keys.said(place)} is no value of the column $column, as the table of Bronze of " +
+          s"${source.id} has it" + others(read.noValues.size - 1) +
+          s": it is the key of no row. $nothing. $asGiven"
+      }
+      .orElse(read.notExact.headOption.map { inexact =>
+        s"${keys.said(inexact.place)} is not written exactly as a value of the column " +
+          s"${inexact.column} (${inexact.kind}), as " +
+          (if (inexact.ofSilver) "Silver types it"
+           else s"the table of Bronze of ${source.id} has it") +
+          others(read.notExact.size - 1) +
+          ": read as that type it is another value than the one that it says, which may be " +
+          s"the key of another row. $nothing. $asGiven: a number with no more digits than its " +
+          "column keeps, a date as yyyy-MM-dd and no more, a moment with its hour and its " +
+          "minutes at the least (yyyy-MM-dd HH:mm:ss, with the fraction of its seconds and " +
+          "its offset if it has them)"
+      })
+  }
 
   /**
    * The tables that an erasure of `source` deletes from, in the order in which it does, each
@@ -525,8 +596,8 @@ final class Erasures(
               hooks.erasing(ErasurePoint.BeforeItsDeletes, start)
               val shapes =
                 Shapes.of(source, targets, tables, maskKey, s"The run ${start.id} deleted nothing")
-              val read = shapes.read(keys.in(spark.newSession()))
-              noValues(source, read, "This run deleted nothing") match {
+              val read = shapes.read(keys, spark.newSession())
+              notKeys(source, keys, read, "This run deleted nothing") match {
                 case Some(why) => fail(leased, FailureClass.Permanent, why, ending)
                 case None =>
                   val erased = targets.flatMap { target =>
@@ -590,6 +661,7 @@ final class Erasures(
           s"the run ${start.id} asks for the leases of the other sequences that write the " +
             s"tables of ${source.id}: ${keys.map(_.value).sorted.mkString(", ")}"
         )
+        hooks.erasing(ErasurePoint.BeforeItsMarks, start)
         leased.writers(keys)
       }
     }
@@ -719,7 +791,7 @@ final class Erasures(
         .map(why => FailureClass.Permanent -> s"$why. $nothing")
         .orElse(planned(now, nothing, again))
         .orElse(behind(now.silver).map { case (failure, why) =>
-          failure -> s"$why; $again. $nothing"
+          failure -> s"$why; $again. ${DisabledSource.enabledFirst(source.id)}. $nothing"
         })
     }
 
@@ -744,13 +816,16 @@ final class Erasures(
               (s"run --source ${source.id} --layer silver", " --layer silver")
             case None => (s"run --source ${source.id}", "")
           }
+          // An erasure goes on for a source that is disabled, and a run of it does not.
+          val enabled =
+            batch.app.backfill.fold(s". ${DisabledSource.enabledFirst(source.id)}")(_ => "")
           FailureClass.Transient ->
             (s"the batch $batch of ${source.id} is planned and not committed" +
               (if (others > 0) s", and $others more" else "") +
               ": it may have read the rows that this erasure is to delete, and the run that " +
               s"finishes it would write them after it. $nothing. Run its sequence, which " +
               s"finishes the batch ($run), or give the batch up (abandon-batch --source " +
-              s"${source.id} --batch ${batch.seq} --reason <text>$ofItsSequence); $again")
+              s"${source.id} --batch ${batch.seq} --reason <text>$ofItsSequence); $again$enabled")
         }
 
     /** Why the sequence of Silver of the source has not every row that Bronze has of it. */
@@ -771,50 +846,32 @@ final class Erasures(
                   s"that the run masks with, nor of what Bronze has. $runIt")
             )
           case Some(json) =>
-            val cursor = SilverCursor
-              .of(json)
-              .fold(
-                reason =>
-                  throw new IllegalStateException(
-                    s"the state of ${source.id} in Silver $reason"
-                  ),
-                identity
+            val cursor = cursorOf(source, json)
+            maskedWithAnother(source, cursor, maskKeyOf, "this run")
+              .map(FailureClass.Permanent -> _)
+              .orElse(
+                ranges.rowsAfter(bronze.table, source.id, cursor.bronzeVersion, head) match {
+                  case Right(0L) if cursor.bronzeVersion <= head => None
+                  case Right(rows) =>
+                    Some(
+                      FailureClass.Transient ->
+                        (s"the sequence of Silver of ${source.id} is behind Bronze: it has read " +
+                          s"${bronze.name} up to version ${cursor.bronzeVersion}, the table is " +
+                          s"at version $head, and ${if (rows == 1) "1 row" else s"$rows rows"} " +
+                          "of the source came after. Silver reads them by the files that those " +
+                          "versions had, in which a row that is deleted from Bronze still is: " +
+                          s"it would write it. $runIt")
+                    )
+                  case Left(unknown) =>
+                    Some(
+                      FailureClass.Transient ->
+                        (s"the sequence of Silver of ${source.id} has read ${bronze.name} up to " +
+                          s"version ${cursor.bronzeVersion}, the table is at version $head, and " +
+                          "whether a row of the source came after is not known: " +
+                          s"$unknown. $runIt")
+                    )
+                }
               )
-            val mine = maskKeyOf.map(_.fingerprint)
-            // As a run of the source into Silver is held to it: by none, where it has none.
-            if (cursor.hmacKey != mine)
-              Some(
-                FailureClass.Permanent ->
-                  (s"the rows of ${source.id} in Silver are masked with another key than the " +
-                    "one that this run has, or one of the two has none (masks.hmac_key), by " +
-                    "their fingerprints: a key " +
-                    "of the erasure, masked with this one, is that of no row there. Give " +
-                    "the run the key that masked them; or reset the sequence " +
-                    s"(reset-state --source ${source.id} --layer silver) and run the " +
-                    "source, which writes its rows again under the key that there is")
-              )
-            else
-              ranges.rowsAfter(bronze.table, source.id, cursor.bronzeVersion, head) match {
-                case Right(0L) if cursor.bronzeVersion <= head => None
-                case Right(rows) =>
-                  Some(
-                    FailureClass.Transient ->
-                      (s"the sequence of Silver of ${source.id} is behind Bronze: it has read " +
-                        s"${bronze.name} up to version ${cursor.bronzeVersion}, the table is " +
-                        s"at version $head, and ${if (rows == 1) "1 row" else s"$rows rows"} " +
-                        "of the source came after. Silver reads them by the files that those " +
-                        "versions had, in which a row that is deleted from Bronze still is: " +
-                        s"it would write it. $runIt")
-                  )
-                case Left(unknown) =>
-                  Some(
-                    FailureClass.Transient ->
-                      (s"the sequence of Silver of ${source.id} has read ${bronze.name} up to " +
-                        s"version ${cursor.bronzeVersion}, the table is at version $head, and " +
-                        "whether a row of the source came after is not known: " +
-                        s"$unknown. $runIt")
-                  )
-              }
         }
       } yield why
 
@@ -1197,11 +1254,22 @@ object Erasures {
   final class Keys private (
       columns: Vector[String],
       values: Vector[Vector[String]],
-      places: Vector[Int]
+      places: Vector[Int],
+      where: Int => String
   ) {
 
     /** How many keys they are. */
     def size: Long = values.size.toLong
+
+    /** How the key at a place among those given is said: by where it was given, and no value. */
+    def said(place: Int): String = where(place)
+
+    /**
+     * Each key with its place among those given, the first time that it was: the text of each
+     * of its columns, as it was given. For what is asked of a text with no session
+     * (`ExactText`), and for nothing that is said or written anywhere.
+     */
+    private[erasure] def given: Vector[(Int, Vector[String])] = places.zip(values)
 
     /**
      * The keys as rows of `session`, each column under its place (`givenAs`), as text, with the
@@ -1225,17 +1293,24 @@ object Erasures {
     /**
      * @param values the keys, each with one value for each column of the key of `source`, in
      *   the order in which the configuration says them
+     * @param where how the key at a place among those given, from 1, is said to whoever gave
+     *   them: by that place, unless they were given some other way that says more, as the
+     *   lines of a file do
      * @return the keys, each once; or what is wrong with them, by the place of a key among
      *   those given and never by a value of it
      */
-    def of(source: Source, values: Seq[Seq[String]]): Either[String, Keys] = {
+    def of(
+        source: Source,
+        values: Seq[Seq[String]],
+        where: Int => String = place => s"the key $place"
+    ): Either[String, Keys] = {
       val columns = source.keys.map(_.value)
       val wrong = values.zipWithIndex.collectFirst {
         case (key, index) if key.size != columns.size =>
-          s"the key ${index + 1} has ${key.size} values, and the key of ${source.id} has " +
+          s"${where(index + 1)} has ${key.size} values, and the key of ${source.id} has " +
             s"${columns.size} (${columns.mkString(", ")})"
         case (key, index) if key.exists(value => value == null || value.isEmpty) =>
-          s"the key ${index + 1} has no value for a column of the key of ${source.id} " +
+          s"${where(index + 1)} has no value for a column of the key of ${source.id} " +
             s"(${columns.mkString(", ")}): a row with nothing in its key is the row of no key"
       }
       if (columns.isEmpty)
@@ -1247,7 +1322,7 @@ object Erasures {
       else
         wrong.toLeft {
           val once = values.map(_.toVector).zipWithIndex.distinctBy(_._1).toVector
-          new Keys(columns, once.map(_._1), once.map(_._2 + 1))
+          new Keys(columns, once.map(_._1), once.map(_._2 + 1), where)
         }
     }
   }
@@ -1261,10 +1336,26 @@ object Erasures {
    *
    * @param noValues the keys that are no value of a column of the key as the table of Bronze
    *   has it, each by its place among those given and the column: the keys of no row
+   * @param notExact the keys that are a value of each column and are not written exactly as
+   *   one (`ExactText`): read as its type, such a key is another value
    * @param notOfSilver how many of the others Silver cannot type as it types its key: the
    *   keys of rows that Silver set apart, if of any, and of no row of its table
    */
-  final private case class Read(noValues: Seq[(Int, String)], notOfSilver: Long)
+  final private case class Read(
+      noValues: Seq[(Int, String)],
+      notExact: Seq[Inexact],
+      notOfSilver: Long
+  )
+
+  /**
+   * A key that is not written exactly as a value of a column of the key.
+   *
+   * @param place its place among the keys that were given
+   * @param kind the type that it is read as there, as Spark says it
+   * @param ofSilver whether the type is the one that Silver gives the column, of a column that
+   *   Bronze has as text; else it is the type of the column in Bronze
+   */
+  final private case class Inexact(place: Int, column: String, kind: String, ofSilver: Boolean)
 
   /** The column of the rows of the keys that has the value of the column `index` of a key. */
   private def givenAs(index: Int): String = s"g$index"
@@ -1328,38 +1419,85 @@ object Erasures {
         }
       }
 
+    // What Silver reads each column of the key by, where it takes the column.
+    private def readBySilver(columns: StructType): Vector[Option[SilverSchema.Read]] =
+      fields(columns).map { field =>
+        silver.flatMap { schema =>
+          schema.columns
+            .find(column => caseAside(column.bronze) == caseAside(field.name))
+            .map(_.read)
+        }
+      }
+
     /**
      * What the keys are to the tables, with nothing deleted: collected of their rows, which are
      * fixed, as places and counts alone. Nothing, for a source with no table of Bronze.
      *
-     * @param asked the keys, as text, each column under its place, with the place of each
+     * A key is first a value of each of its columns, as Bronze has them, by the cast of Spark.
+     * Then it is written exactly as one (`ExactText`), which is asked of its text here: as the
+     * type of the column in Bronze, and, of a column that Bronze has as text, as the type that
+     * Silver gives it, where Silver gives the text a value at all. A text that Silver gives no
+     * value is the key of the rows that have it as it is, which Silver set apart.
      */
-    def read(asked: DataFrame): Read = bronze.fold(Read(Nil, 0L)) { columns =>
-      val ofBronze = fields(columns)
-      val nothing = ofBronze.indices.map { index =>
-        col(Erasures.givenAs(index)).try_cast(ofBronze(index).dataType).isNull.as(s"n$index")
-      }
-      val noValues = asked
-        .select(col(Erasures.Place) +: nothing: _*)
-        .where(ofBronze.indices.map(index => col(s"n$index")).reduce(_ || _))
-        .collect()
-        .toSeq
-        .map { row =>
-          val index = ofBronze.indices.find(index => row.getBoolean(index + 1)).getOrElse(0)
-          row.getInt(0) -> ofBronze(index).name
+    def read(keys: Keys, session: SparkSession): Read =
+      bronze.fold(Read(Nil, Nil, 0L)) { columns =>
+        val asked = keys.in(session)
+        val ofBronze = fields(columns)
+        val bySilver = readBySilver(columns)
+        val looked = ofBronze.indices.flatMap { index =>
+          val value = col(Erasures.givenAs(index)).try_cast(ofBronze(index).dataType)
+          Seq(
+            value.isNull.as(s"n$index"),
+            // Whether Silver gives it a value: none, of a column that Silver does not take.
+            bySilver(index).fold(lit(false))(_.cast.of(value).isNotNull).as(s"t$index")
+          )
         }
-        .sortBy(_._1)
-      val notOfSilver = silver.filter(_ => noValues.isEmpty).fold(0L) { schema =>
-        val named = asked.select(names.indices.map { index =>
-          col(Erasures.givenAs(index)).as(names(index))
-        }: _*)
-        SilverChanges
-          .keysOf(named, source.id, schema, columns, maskKey)
-          .where(!col(SilverChanges.Told))
-          .count()
+        // For each key, by its place: of each column, whether it is no value of it in Bronze,
+        // and whether Silver gives it one.
+        val found = asked
+          .select(col(Erasures.Place) +: looked: _*)
+          .collect()
+          .toSeq
+          .map { row =>
+            row.getInt(0) -> ofBronze.indices.map { index =>
+              (row.getBoolean(1 + 2 * index), row.getBoolean(2 + 2 * index))
+            }
+          }
+          .toMap
+        val each = keys.given.sortBy(_._1)
+        val noValues = each.flatMap { case (place, _) =>
+          ofBronze.indices
+            .find(index => found(place)(index)._1)
+            .map(index => place -> ofBronze(index).name)
+        }
+        val notExact = each
+          .filterNot { case (place, _) => noValues.exists(_._1 == place) }
+          .flatMap { case (place, texts) =>
+            ofBronze.indices.iterator
+              .flatMap { index =>
+                val field = ofBronze(index)
+                if (!ExactText.of(field.dataType, texts(index)))
+                  Some(Inexact(place, field.name, field.dataType.simpleString, ofSilver = false))
+                else
+                  bySilver(index)
+                    .filter(_ => found(place)(index)._2)
+                    .filterNot(_.cast.exactly(texts(index)))
+                    .map(read => Inexact(place, field.name, read.to.simpleString, ofSilver = true))
+              }
+              .nextOption()
+          }
+        val notOfSilver =
+          silver.filter(_ => noValues.isEmpty && notExact.isEmpty).fold(0L) { schema =>
+            val named = asked.select(names.indices.map { index =>
+              col(Erasures.givenAs(index)).as(names(index))
+            }: _*)
+            SilverChanges
+              .keysOf(named, source.id, schema, columns, maskKey)
+              .where(!col(SilverChanges.Told))
+              .count()
+          }
+        Read(noValues, notExact, notOfSilver)
       }
-      Read(noValues, notOfSilver)
-    }
 
     /**
      * @param asked the keys, as text, each column under its place

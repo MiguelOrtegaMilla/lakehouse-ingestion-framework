@@ -1,5 +1,6 @@
 package lakehouse.ingestion.engine.silver
 
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 
@@ -274,7 +275,12 @@ final class SilverStaging(
         context.attribute {
           if (DeltaLog.forTable(spark, new Path(table.uri)).update().numOfFiles > 0)
             emptied(table, shape, said)
-          DeltaTable.forPath(forItsVacuum(said), table.uri).vacuum(NoRetention): Unit
+          // Delta prints what a `VACUUM` deleted to the standard output of its process
+          // (`DeltaVacuumContractSpec`), which is what its command writes, and nothing else:
+          // the run says what was deleted, from the commit that ends the `VACUUM`.
+          Console.withOut(NotPrinted) {
+            DeltaTable.forPath(forItsVacuum(said), table.uri).vacuum(NoRetention): Unit
+          }
         }
         true
     }
@@ -375,6 +381,9 @@ object SilverStaging {
    * table that it vacuums: of a session, and 10,000 where none says.
    */
   private val ListedIn = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
+
+  /** Where what Delta prints of a `VACUUM` goes. */
+  private val NotPrinted: OutputStream = OutputStream.nullOutputStream()
 
   /** What Delta calls the commit that ends a `VACUUM`. */
   private val EndOfAVacuum = "VACUUM END"

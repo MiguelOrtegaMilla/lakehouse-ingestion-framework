@@ -2,9 +2,8 @@ package lakehouse.ingestion.logstore.coordination
 
 import java.io.IOException
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
-import java.util.UUID
+import java.util.{Objects, UUID}
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.duration._
 import scala.util.Using
@@ -47,8 +46,8 @@ object CoordinationSchemaException {
  * The `CoordinationStore` in PostgreSQL, on schema `delta_coordination` (ADR-0004 §3.1).
  *
  * '''Every operation but one is one statement, or an insert that does nothing on conflict
- * followed by a read.''' Each runs in its own transaction, at PostgreSQL's default
- * `READ COMMITTED`. That is enough: an `INSERT … ON CONFLICT DO NOTHING` waits for a concurrent
+ * followed by a read.''' Each runs in its own transaction, at `READ COMMITTED`, which the
+ * pool asks for. That is enough: an `INSERT … ON CONFLICT DO NOTHING` waits for a concurrent
  * insert of the same key to commit or roll back before it answers, so the primary key
  * linearises the claims, and nothing on this path deletes the row that the following read looks
  * for. No operation needs two rows to change together. Registering a table and taking its first
@@ -101,6 +100,30 @@ object CoordinationSchemaException {
  * tasks that never touch a `_delta_log` (ADR-0004 §3.9). The first operation opens the pool,
  * resolves the password reference in this JVM, and checks the schema version.
  *
+ * '''The schema version is read again with each epoch that is announced and with each version
+ * that is claimed''' (ADR-0036, As built P12.8): by the statement that announces, and by the
+ * first statement of a claim, which is its only one for a claim that names no epoch and no
+ * base. Neither does anything on a schema of another version. A process lives longer than its
+ * first operation, and the schema may be migrated under one that was not stopped for it,
+ * against the rule: such a process takes no turn at any work from then on, since a writer
+ * announces its epoch before it asks a table anything, and the turn that it had takes no
+ * version more. A store that found another version, or whose statement the database refused,
+ * reads the version again before its next operation, and that one answers nothing on a version
+ * that is not its own.
+ *
+ * '''Each of the two holds the table of the version, shared, until it ends''': the announcement
+ * for its statement, the claim for its transaction. A migration of this schema starts by asking
+ * for that table to itself (`CoordinationMigrationFilesSpec` holds every one after V7 to it),
+ * so it waits for the claims and the announcements in flight, which are of the schema of
+ * before, and those that come after it wait for it, with nothing else locked, and read the
+ * version that it left: at `READ COMMITTED`, a statement reads what was committed before it had
+ * its tables. So this code takes no version and announces no epoch on the schema that a
+ * migration which keeps to that left. A claim whose entry was committed before the migration
+ * is one made before it, and is published and marked after: what reads no version each time is
+ * what takes no turn and no version, a read, a registration, the mark of an entry that was
+ * published, a taint. A process of a build that has no such statements is held by none of
+ * this (ADR-0036, As built P12.8).
+ *
  * @param environment how the password reference looks up a variable
  */
 final class PostgresCoordinationStore(
@@ -115,7 +138,9 @@ final class PostgresCoordinationStore(
   // operation tries again.
   private lazy val pool: HikariDataSource = openPool(settings, environment)
   @volatile private var poolOpened = false
-  private val schemaVerified = new AtomicBoolean(false)
+  // Whether the schema was found at the version of this code, with nothing that put it in
+  // doubt since.
+  private val itsVersion = new SchemaVersionHeld
 
   override def registration(table: TableUri): Option[Registration] =
     run(s"read the registration of $table")(readRegistration(_, table))
@@ -163,7 +188,7 @@ final class PostgresCoordinationStore(
   override def take(claim: Claim): TakeResult = {
     val action = s"take version ${claim.version} of ${claim.table}"
     if (claim.epoch.isEmpty && claim.base.isEmpty)
-      run(action)(connection => settled(connection, claim, insert(connection, claim)))
+      run(action)(connection => settled(connection, claim, insertAtItsVersion(connection, claim)))
     else {
       // The lock on the epoch, the INSERT and the look at the entries after the base are one
       // transaction. An announcement of a later epoch waits for it to end, and finds the entry
@@ -171,17 +196,22 @@ final class PostgresCoordinationStore(
       // lock reads.
       val attempt = transactionUnless[Attempt](action) { connection =>
         // First, for this transaction alone: the server ends it if its process stops in it.
-        query(connection, BoundIdleClaim)(
-          _.setString(1, settings.claimIdleTimeout.toMillis.toString)
-        )(_ => ()): Unit
+        // And the version of the schema, which the transaction holds as it is until it ends.
+        onItsVersion {
+          query(connection, BoundIdleClaim)(
+            _.setString(1, settings.claimIdleTimeout.toMillis.toString)
+          )(row => Option(row.getObject(2, classOf[Integer])).map(_.intValue)).flatten
+        }
         // Every epoch that the claim is held to, in the order of the keys. The first that is
         // not in force ends the claim: no row after it is locked for a claim that takes nothing.
         val outOfTurn = (claim.epoch.toSeq ++ claim.alsoHeldTo)
           .sortBy(_.key)
           .iterator
           .map { epoch =>
-            val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(_.getLong(1))
-            Option.when(!inForce.contains(epoch.epoch))(OutOfTurn(epoch, inForce))
+            val inForce = query(connection, LockEpoch)(_.setString(1, epoch.key))(inForceOf)
+            // In force, and this run's: an epoch is of the writer that announced it.
+            val itsOwn = inForce.exists(held => claim.runId.exists(held.isOf(epoch, _)))
+            Option.when(!itsOwn)(OutOfTurn(epoch, inForce))
           }
           .collectFirst { case Some(refused) => refused }
         outOfTurn.toLeft(()).flatMap { _ =>
@@ -197,6 +227,10 @@ final class PostgresCoordinationStore(
         }
       }
       attempt match {
+        // The entry is committed, and the version is this claim's: it is told so as it is,
+        // with nothing more asked of the store, which may have found another version of its
+        // schema meanwhile and would refuse a commit that the table has.
+        case Inserted(Some(1)) => TakeResult.Taken
         case Inserted(rows) => run(action)(settled(_, claim, rows))
         // Unless the version is this claim's already: an earlier call took it while its epoch
         // was in force, and its reply was lost. The commit exists, and its writer is told so,
@@ -205,27 +239,55 @@ final class PostgresCoordinationStore(
           val owned = run(action)(readEntry(_, claim.table, claim.version))
             .exists(_.tempPath == claim.tempPath)
           if (owned) TakeResult.Taken
-          else if (claim.epoch.contains(epoch)) TakeResult.EpochNotInForce(inForce)
-          else TakeResult.OtherEpochNotInForce(epoch, inForce)
+          else
+            inForce match {
+              // The number is the one in force, and so the writer is another.
+              case Some(held) if held.epoch == epoch.epoch =>
+                TakeResult.EpochOfAnotherWriter(epoch, held.announcedBy)
+              case _ if claim.epoch.contains(epoch) =>
+                TakeResult.EpochNotInForce(inForce.map(_.epoch))
+              case _ => TakeResult.OtherEpochNotInForce(epoch, inForce.map(_.epoch))
+            }
         // The INSERT was this call's: an earlier one would have left it nothing to insert.
         case Changed(version) => TakeResult.ChangedSinceBase(version)
       }
     }
   }
 
-  override def announce(epoch: WriterEpoch): Long =
+  override def announce(epoch: WriterEpoch, by: UUID): EpochInForce = {
+    Objects.requireNonNull(by, "an epoch is announced by a run")
     run(s"announce $epoch") { connection =>
-      val announced = query(connection, Announce) { statement =>
-        statement.setString(1, epoch.key)
-        statement.setLong(2, epoch.epoch)
-      }(_.getLong(1))
-      // No row came back: the epoch in force is this one or a later one, and stays.
+      // The version of the schema as the statement that announces finds it, and what that
+      // statement announced, which is nothing on a schema of another version.
+      var announced = Option.empty[EpochInForce]
+      onItsVersion {
+        query(connection, Announce) { statement =>
+          statement.setString(1, epoch.key)
+          statement.setLong(2, epoch.epoch)
+          statement.setObject(3, by)
+          statement.setInt(4, SchemaVersion)
+        } { row =>
+          announced = Option(row.getObject(2, classOf[java.lang.Long])).map { inForce =>
+            EpochInForce(inForce.longValue, Option(row.getObject(3, classOf[UUID])))
+          }
+          row.getInt(1)
+        }
+      }
+      // Nothing announced: the epoch in force is this one or a later one, and stays, with the
+      // writer that it is of. Which may be this one, in a call whose reply was lost.
       announced
-        .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(_.getLong(1)))
+        .orElse(query(connection, ReadEpoch)(_.setString(1, epoch.key))(inForceOf))
         .getOrElse {
-          // Only maintenance deletes an epoch, and not while its writers are running.
+          // Nobody but the owner of the schema deletes an epoch (V7), and not while its
+          // writers are running.
           throw new IOException(s"the epoch of ${epoch.key} was deleted while it was announced")
         }
+    }
+  }
+
+  override def epochsInForce(): Map[String, EpochInForce] =
+    run("read the epochs in force") { connection =>
+      queryAll(connection, ReadEpochs)(_ => ())(row => row.getString(3) -> inForceOf(row)).toMap
     }
 
   override def complete(table: TableUri, version: Long, tempPath: String): Boolean =
@@ -310,9 +372,13 @@ final class PostgresCoordinationStore(
     opened.getConnection
   }
 
-  /** Once per store: nothing is read or written on a schema of another version. */
+  /**
+   * Nothing is read or written on a schema of another version. It is read once per store, and
+   * again once an announcement or a claim, which read it each time, has found another or was
+   * refused by the database (`onItsVersion`).
+   */
   private def verifySchema(connection: Connection): Unit =
-    if (!schemaVerified.get) {
+    itsVersion.orRead {
       val found =
         try query(connection, SchemaVersionQuery)(_ => ())(_.getInt(1))
         catch {
@@ -324,25 +390,61 @@ final class PostgresCoordinationStore(
               e
             )
         }
-      found match {
-        case Some(SchemaVersion) => ()
-        // Migrated past what this code was built for: what is behind is the process, and a
-        // migration would change nothing.
-        case Some(newer) if newer > SchemaVersion =>
-          throw new CoordinationSchemaException(
-            CoordinationSchemaException.State.Newer,
-            s"the coordination schema is at version $newer, and this LogStore was built for " +
-              s"version $SchemaVersion: it is older than the database. Run the version of the " +
-              "application that the schema was migrated for."
-          )
-        case _ =>
-          throw new CoordinationSchemaException(
-            CoordinationSchemaException.State.Behind,
-            s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
-              s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
-          )
+      if (!found.contains(SchemaVersion)) throw notItsVersion(found)
+    }
+
+  /** What the store found of its schema no longer holds: its next operation reads the version. */
+  private def readTheVersionAgain(): Unit = itsVersion.doubt()
+
+  /**
+   * A statement that reads the version of the schema as it does its work, and does the work
+   * only on the version of this code: the statement that announces an epoch, and the one that
+   * a claim starts with. `statement` answers the version that it found; none, if the schema
+   * says none.
+   *
+   * On another version the schema was migrated under this store, and what the store found as it
+   * opened no longer holds, for this operation or for the next: the store reads the version
+   * again before whatever it is asked after. So it does after a statement that the database
+   * refuses, which may be one that a migration left behind, by a column that it renamed or a
+   * grant that it took: the operation after it is refused by the version, if that is what
+   * happened.
+   */
+  private def onItsVersion(statement: => Option[Int]): Unit = {
+    val found =
+      try statement
+      catch {
+        case e: SQLException =>
+          readTheVersionAgain()
+          throw e
       }
-      schemaVerified.set(true)
+    if (!found.contains(SchemaVersion)) {
+      readTheVersionAgain()
+      throw notItsVersion(found)
+    }
+  }
+
+  /**
+   * The refusal of a schema at a version that is not the one of this code.
+   *
+   * @param found the version that the schema says; none, if it says none
+   */
+  private def notItsVersion(found: Option[Int]): CoordinationSchemaException =
+    found match {
+      // Migrated past what this code was built for: what is behind is the process, and a
+      // migration would change nothing.
+      case Some(newer) if newer > SchemaVersion =>
+        new CoordinationSchemaException(
+          CoordinationSchemaException.State.Newer,
+          s"the coordination schema is at version $newer, and this LogStore was built for " +
+            s"version $SchemaVersion: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for."
+        )
+      case _ =>
+        new CoordinationSchemaException(
+          CoordinationSchemaException.State.Behind,
+          s"the coordination schema is at version ${found.getOrElse("none")}, and this " +
+            s"LogStore needs version $SchemaVersion. Apply the migrations of delta-pg-logstore."
+        )
     }
 
   /**
@@ -353,32 +455,55 @@ final class PostgresCoordinationStore(
    *   registration, if one was in flight
    */
   private def insert(connection: Connection, claim: Claim): Option[Int] =
-    try
-      Some(update(connection, Take) { statement =>
-        statement.setString(1, claim.table.value)
-        statement.setLong(2, claim.version)
-        statement.setString(3, claim.tempPath)
-        statement.setString(4, claim.writerInstance)
-        claim.runId match {
-          case Some(run) => statement.setObject(5, run)
-          case None => statement.setNull(5, Types.OTHER)
-        }
-        statement.setLong(6, claim.generation)
-        claim.epoch match {
-          case Some(epoch) =>
-            statement.setString(7, epoch.key)
-            statement.setLong(8, epoch.epoch)
-          case None =>
-            statement.setNull(7, Types.VARCHAR)
-            statement.setNull(8, Types.BIGINT)
-        }
-        statement.setBoolean(9, claim.changesMetadata)
-        claim.base match {
-          case Some(base) => statement.setLong(10, base)
-          case None => statement.setNull(10, Types.BIGINT)
-        }
-      })
+    try Some(update(connection, Take)(entryOf(claim, _)))
     catch { case e: SQLException if e.getSQLState == ForeignKeyViolation => None }
+
+  /**
+   * As `insert`, for the claim that is one statement: the statement reads the version of the
+   * schema, and inserts only on the version of this code (`onItsVersion`). A refusal by the
+   * foreign key is of an INSERT that was tried, and so of a schema at that version.
+   */
+  private def insertAtItsVersion(connection: Connection, claim: Claim): Option[Int] = {
+    var rows = Option.empty[Int]
+    onItsVersion {
+      try
+        query(connection, TakeAtItsVersion) { statement =>
+          entryOf(claim, statement)
+          statement.setInt(11, SchemaVersion)
+        } { row =>
+          rows = Some(row.getInt(2))
+          row.getInt(1)
+        }
+      catch { case e: SQLException if e.getSQLState == ForeignKeyViolation => Some(SchemaVersion) }
+    }
+    rows
+  }
+
+  /** The entry of a claim, as the ten values of the statements that insert one. */
+  private def entryOf(claim: Claim, statement: PreparedStatement): Unit = {
+    statement.setString(1, claim.table.value)
+    statement.setLong(2, claim.version)
+    statement.setString(3, claim.tempPath)
+    statement.setString(4, claim.writerInstance)
+    claim.runId match {
+      case Some(run) => statement.setObject(5, run)
+      case None => statement.setNull(5, Types.OTHER)
+    }
+    statement.setLong(6, claim.generation)
+    claim.epoch match {
+      case Some(epoch) =>
+        statement.setString(7, epoch.key)
+        statement.setLong(8, epoch.epoch)
+      case None =>
+        statement.setNull(7, Types.VARCHAR)
+        statement.setNull(8, Types.BIGINT)
+    }
+    statement.setBoolean(9, claim.changesMetadata)
+    claim.base match {
+      case Some(base) => statement.setLong(10, base)
+      case None => statement.setNull(10, Types.BIGINT)
+    }
+  }
 
   /**
    * The first version after the base of the claim, and before its version, whose entry says
@@ -437,8 +562,8 @@ final class PostgresCoordinationStore(
 
 object PostgresCoordinationStore {
 
-  /** The version of schema `delta_coordination` this code works with: its migrations up to V6. */
-  val SchemaVersion = 6
+  /** The version of schema `delta_coordination` this code works with: its migrations up to V7. */
+  val SchemaVersion = 7
 
   /** How far a claim that names an epoch got, in its transaction. */
   sealed private trait Attempt
@@ -447,7 +572,11 @@ object PostgresCoordinationStore {
   final private case class Inserted(rows: Option[Int]) extends Attempt
 
   /** An epoch that the claim is held to is not the one in force, and nothing was inserted. */
-  final private case class OutOfTurn(epoch: WriterEpoch, inForce: Option[Long]) extends Attempt
+  final private case class OutOfTurn(epoch: WriterEpoch, inForce: Option[EpochInForce])
+      extends Attempt
+
+  private def inForceOf(row: ResultSet): EpochInForce =
+    EpochInForce(row.getLong(1), Option(row.getObject(2, classOf[UUID])))
 
   /** A commit after the base of the claim may have changed the table: the INSERT is undone. */
   final private case class Changed(version: Long) extends Attempt
@@ -503,6 +632,24 @@ object PostgresCoordinationStore {
       |VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       |ON CONFLICT DO NOTHING""".stripMargin
 
+  // The claim that is one statement, which says the version of the schema that it found and
+  // inserts only on the one that it is given, as `Announce` does. The version is the first
+  // table that the statement names, and so the first that it asks for: a statement that waits
+  // for a migration, which holds the version to itself, waits with nothing that the migration
+  // goes on to ask for. It answers one row, or none on a schema that says no version.
+  private val TakeAtItsVersion =
+    """WITH found AS (SELECT version FROM delta_coordination.schema_version),
+      |taken AS (
+      |  INSERT INTO delta_coordination.commit_entry
+      |    (table_uri, version, temp_path, writer_instance, run_id, generation, epoch_key, epoch,
+      |     changes_metadata, based_on)
+      |  SELECT ?::text, ?::bigint, ?::text, ?::text, ?::uuid, ?::bigint, ?::text, ?::bigint,
+      |         ?::boolean, ?::bigint
+      |  FROM found WHERE found.version = ?
+      |  ON CONFLICT DO NOTHING
+      |  RETURNING 1)
+      |SELECT found.version, (SELECT count(*) FROM taken)::int FROM found""".stripMargin
+
   // Each version between the base and the claim, looked for by the primary key. A version
   // whose entry is not there has nothing in `e`, and is one that may have changed the table, as
   // is one whose entry says nothing (made before V6).
@@ -513,25 +660,53 @@ object PostgresCoordinationStore {
 
   // `SET LOCAL`, with the value as a parameter: it lasts until the transaction ends, however it
   // ends. In milliseconds.
+  //
+  // And the version of the schema, in the same statement: no round trip is added. It is the
+  // first statement of the transaction of a claim, which so holds the table of the version,
+  // shared, from here to its end: a migration that starts by asking for that table to itself
+  // (`CoordinationMigrationFilesSpec`) waits for the claim, and a claim that comes after the
+  // migration waits here, with nothing locked, and reads the version that it left. Null, on a
+  // schema that says no version.
   private val BoundIdleClaim =
-    "SELECT set_config('idle_in_transaction_session_timeout', ?, true)"
+    "SELECT set_config('idle_in_transaction_session_timeout', ?, true), " +
+      "(SELECT version FROM delta_coordination.schema_version)"
 
   // Shared: claims of one key do not wait for each other, and an announcement, which updates
   // the row, waits for every one of them and is waited for by the ones that come after it.
   private val LockEpoch =
-    "SELECT epoch FROM delta_coordination.writer_epoch WHERE epoch_key = ? FOR SHARE"
+    "SELECT epoch, announced_by FROM delta_coordination.writer_epoch " +
+      "WHERE epoch_key = ? FOR SHARE"
 
-  private val ReadEpoch = "SELECT epoch FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+  private val ReadEpoch =
+    "SELECT epoch, announced_by FROM delta_coordination.writer_epoch WHERE epoch_key = ?"
+
+  // Every one: a row for each key that had a writer, which is a lease of the application.
+  private val ReadEpochs =
+    "SELECT epoch, announced_by, epoch_key FROM delta_coordination.writer_epoch"
 
   // The row is locked whether or not it is updated, so an announcement that changes nothing
-  // has also waited for the claims that were in flight. The time is the database's.
+  // has also waited for the claims that were in flight. The time is the database's. The writer
+  // of the row changes only with a later epoch: the same number is of whoever announced it.
+  //
+  // One statement, which says the version of the schema that it found and announces only on
+  // the one that it is given: the two are of one snapshot, and no round trip is added. At
+  // READ COMMITTED the snapshot is taken once the statement has its tables, so one that waited for a migration,
+  // for the version that it holds to itself or for the table of the epochs that it altered,
+  // reads the version that the migration left (`CoordinationSchemaCheckSpec`). The version is
+  // the first table that it names, as in `TakeAtItsVersion`. It answers one row, or none on a
+  // schema that says no version.
   private val Announce =
-    """INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch)
-      |VALUES (?, ?)
-      |ON CONFLICT (epoch_key) DO UPDATE
-      |   SET epoch = EXCLUDED.epoch, announced_at = now()
-      | WHERE held.epoch < EXCLUDED.epoch
-      |RETURNING epoch""".stripMargin
+    """WITH found AS (SELECT version FROM delta_coordination.schema_version),
+      |announced AS (
+      |  INSERT INTO delta_coordination.writer_epoch AS held (epoch_key, epoch, announced_by)
+      |  SELECT ?::text, ?::bigint, ?::uuid FROM found WHERE found.version = ?
+      |  ON CONFLICT (epoch_key) DO UPDATE
+      |     SET epoch = EXCLUDED.epoch, announced_at = now(),
+      |         announced_by = EXCLUDED.announced_by
+      |   WHERE held.epoch < EXCLUDED.epoch
+      |  RETURNING epoch, announced_by)
+      |SELECT found.version, announced.epoch, announced.announced_by
+      |FROM found LEFT JOIN announced ON true""".stripMargin
 
   // The completion time is the database's, and the first one stays.
   private val Complete =
@@ -568,6 +743,11 @@ object PostgresCoordinationStore {
     // The pool exists even while PostgreSQL is down, and works again when it is back.
     config.setInitializationFailTimeout(-1)
     config.setAutoCommit(true)
+    // The level that every statement of this store is written for, whatever the database or
+    // the role gives a session that does not ask: a statement reads what was committed before
+    // it had its tables, and so what a migration or an announcement that it waited for left.
+    // At the levels above it, it would read what was there before its transaction began.
+    config.setTransactionIsolation("TRANSACTION_READ_COMMITTED")
 
     val connect = settings.connectTimeout
     val statement = settings.statementTimeout.toMillis

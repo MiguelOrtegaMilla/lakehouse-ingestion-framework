@@ -4,6 +4,8 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import lakehouse.ingestion.core.config.{Secret, Source}
 import lakehouse.ingestion.core.control._
@@ -164,6 +166,22 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     refused.failure shouldBe FailureClass.Permanent
     refused.message should (include("masked with another key") and include("reset-state"))
     rowsIn(bronze(ours)).map(_._1) shouldBe Seq(Bob)
+
+    // Its dry run is refused as it is: with another key it would find no row of the key in
+    // Silver, and say that the person has none there.
+    val keys = Erasures.Keys.of(ours, Seq(Seq(Bob))).value
+    val wouldNot = the[RunFailedException] thrownBy
+      erasuresOn().wouldErase(ours, versionOf(ours), keys, Some(another))
+    wouldNot.failure shouldBe FailureClass.Permanent
+    wouldNot.getMessage should (include("masked with another key") and
+      include("reset-state") and include("Nothing was deleted"))
+    // And with none, where Silver was written with one.
+    (the[RunFailedException] thrownBy
+      erasuresOn().wouldErase(ours, versionOf(ours), keys, None)).getMessage should
+      include("masked with another key")
+    // With the key that masked them, it says the rows that there are.
+    erasuresOn().wouldErase(ours, versionOf(ours), keys, Some(key)).tables.map(_._3) shouldBe
+      Seq(1L, 1L)
   }
 
   test("an erasure of a source with no table of Silver deletes from Bronze alone") {
@@ -220,6 +238,11 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     refused.message should (include("is planned and not committed") and
       include(s"(run --source ${ours.id} --layer silver)") and
       include regex s"\\(abandon-batch --source ${ours.id} --batch \\d+ --reason <text> --layer silver\\)" and
+      // A run does nothing for a source that is disabled, and an erasure goes on for one.
+      include(
+        s"Where ${ours.id} is disabled (enabled: false), it is enabled first: a run of it " +
+          "does nothing while it is"
+      ) and
       not include Anna)
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
     (runOf(refused.run).status, deletionsOf(refused.run)) shouldBe ((RunStatus.Failed, Nil))
@@ -241,7 +264,12 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
 
     refused.failure shouldBe FailureClass.Transient
     refused.message should (include("is behind Bronze") and include("1 row of the source") and
-      include(s"(run --source ${ours.id} --layer silver)"))
+      include(s"(run --source ${ours.id} --layer silver)") and
+      // An erasure goes on for a source that is disabled, and the run that it asks for does not.
+      include(
+        s"with the same keys. Where ${ours.id} is disabled (enabled: false), it is enabled " +
+          "first: a run of it does nothing while it is"
+      ))
     Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
 
     ingested(toSilver(ours))
@@ -327,6 +355,91 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     rowsIn(bronze(ours)).map(_._1) shouldBe Seq("730020")
   }
 
+  test(
+    "a key that is not written exactly as a value of its column is refused by its place, and " +
+      "the row of no other key is deleted"
+  ) {
+    // The key is a decimal in Bronze, as its files wrote it: a text with more digits than the
+    // column keeps is read as the value that it rounds to, which is the key of another row.
+    val ours = orders(format = "parquet")
+    dropParquet(
+      ours,
+      "a1.parquet",
+      spark.sql(
+        "SELECT * FROM VALUES (CAST(12.35 AS decimal(12,2)), '10'), " +
+          "(CAST(12.50 AS decimal(12,2)), '20'), (CAST(7.00 AS decimal(12,2)), '30') AS t(id, amount)"
+      )
+    )
+    ingested(launch(ours, service(at = later)))
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    val refused = notErased(erase(ours, Seq("12.50", "12.345", "12.3549")))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should (include(
+      "the key 2 is not written exactly as a value of the column id (decimal(12,2))"
+    ) and include("neither is 1 more") and include("This run deleted nothing") and
+      not include "12.345")
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("12.35", "12.50", "7.00")
+
+    // The same number written another way is the value of its row, and no other.
+    erased(erase(ours, Seq("12.5", "7", "12.350"))).erased.map(_.rows) shouldBe Seq(3L, 3L)
+    rowsIn(bronze(ours)) shouldBe empty
+  }
+
+  test("a date that is a year alone, or a day with more after it, is the key of no row") {
+    val ours = orders(format = "parquet")
+    dropParquet(
+      ours,
+      "a1.parquet",
+      spark.sql(
+        "SELECT * FROM VALUES (DATE'2026-01-01', '10'), (DATE'2026-03-05', '20') AS t(id, amount)"
+      )
+    )
+    ingested(launch(ours, service(at = later)))
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    Seq("2026", "2026-03", "2026-3-5", "2026-03-05 and more", "2026-03-05T10:00:00").foreach {
+      written =>
+        val refused = notErased(erase(ours, Seq(written)))
+        withClue(s"$written: ") {
+          refused.failure shouldBe FailureClass.Permanent
+          refused.message should include(
+            "the key 1 is not written exactly as a value of the column id (date)"
+          )
+        }
+    }
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+
+    erased(erase(ours, Seq("2026-03-05"))).erased.map(_.rows) shouldBe Seq(1L, 1L)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("2026-01-01")
+  }
+
+  test(
+    "a key that Silver would round to the key of another row is refused, where Bronze has " +
+      "it as text"
+  ) {
+    val ours = orders(columns = """id: { silver: { type: "decimal(12,2)" } }""")
+    toBronze(ours, "a1.csv", "id,amount\n12.35,10\n12.50,20\n")
+    ingested(toSilver(ours))
+    val versions = Seq(silver(ours), bronze(ours)).map(versionAt)
+
+    val refused = notErased(erase(ours, Seq("12.345")))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should (include(
+      "the key 1 is not written exactly as a value of the column id (decimal(12,2))"
+    ) and include("as Silver types it") and not include "12.345")
+    Seq(silver(ours), bronze(ours)).map(versionAt) shouldBe versions
+
+    // The same number written another way is the key of the row that Silver reads as it.
+    erased(erase(ours, Seq("12.5"))).erased.map(_.rows) shouldBe Seq(1L, 1L)
+    rowsIn(bronze(ours)).map(_._1) shouldBe Seq("12.35")
+  }
+
   test("an erasure says how many of its keys Silver cannot type, which are of no row there") {
     val ours = orders(columns = "id: { silver: { type: long } }", rejected = "0.9")
     toBronze(ours, "a1.csv", s"id,amount\n730019,10\n$Anna,20\n")
@@ -374,6 +487,64 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     done.erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
     logged.map(_.message).filter(_.contains("does not clean its log")).loneElement should
       (include(ours.targets.bronze.table.toString) and include("delta.enableExpiredLogCleanup"))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The vacuum that comes after it
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "a table that still keeps what an erasure took away is vacuumed: its vacuum deletes " +
+      "nothing, leaves the change data of the erasure in its directory, and looks at the log"
+  ) {
+    val ours = threePeople()
+    erased(erase(ours, Seq(Anna))).erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+    val table = bronze(ours)
+    // The rows that the erasure took out of Bronze, as change data: in a directory that no
+    // file of the table is in, and that a VACUUM counts and cannot delete while the table
+    // keeps them, which is a week (`DeltaVacuumContractSpec`).
+    val changeData = directoryOf(table).resolve("_change_data")
+    def inIt: Seq[String] = Using.resource(Files.list(changeData)) {
+      _.iterator.asScala.map(_.getFileName.toString).filter(_.endsWith(".parquet")).toSeq.sorted
+    }
+    val written = inIt
+    written should not be empty
+    wouldDelete(table) shouldBe 1
+    val files = dataFilesIn(table)
+
+    val done = vacuumed(vacuum(ours, Layer.Bronze))
+
+    // It ends well, with what Delta says of it: one that it was to delete, and none deleted.
+    val did = done.vacuum.value
+    (did.start.value.filesToDelete, did.end.value.filesDeleted, did.end.value.completed) shouldBe
+      ((1L, 0L, true))
+    runOf(done.run).status shouldBe RunStatus.Succeeded
+    runOf(done.run).vacuum.value shouldBe did
+    done.message should include("found nothing to delete")
+    done.message should include(
+      "1 directory that Delta counted among what it was to delete is still there: it holds"
+    )
+    done.message should not include "_change_data"
+    inIt shouldBe written
+    dataFilesIn(table) shouldBe files
+    // And it does what a vacuum does to the log: a checkpoint of the version of its last
+    // commit, and the temporary files of the commits of the table collected.
+    val left = did.log.value
+    left.checkpoint shouldBe versionAt(table)
+    left.tempsRemoved should be > 0L
+    Files.exists(
+      directoryOf(table)
+        .resolve("_delta_log")
+        .resolve(f"${left.checkpoint}%020d.checkpoint.parquet")
+    ) shouldBe true
+
+    // So does every vacuum of it for as long as the table keeps those files, and those of the
+    // two other tables that the erasure deleted from, which have no change data.
+    vacuumed(vacuum(ours, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 0
+    vacuumed(vacuum(ours, Layer.Silver)).vacuum.value.filesLeft shouldBe None
+    vacuumed(vacuum(ours, Layer.Silver, quarantine = true)).vacuum.value.filesLeft shouldBe None
+    rowsIn(bronze(ours)) shouldBe Seq(Bob -> "20", Carl -> "30", Carl -> "none")
+    rowsIn(silver(ours)) shouldBe Seq(Bob -> "20", Carl -> "30")
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -706,6 +877,64 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
 
     // Once that run has ended, the erasure deletes.
     erased(erase(ours, Seq(Anna))).erased.map(_.rows) shouldBe Seq(1L, 3L, 1L)
+  }
+
+  test(
+    "a backfill that starts between the asking of an erasure and its marks is found once the " +
+      "erasure holds every lease that it asked for: it deletes nothing, and says to ask again"
+  ) {
+    // Two sources into one table of Bronze: a backfill of the other writes the table that the
+    // erasure deletes from.
+    val shared = Some(s"bronze/shared/${newSourceId().value.replace('.', '_')}")
+    val ours = orders(bronzeTable = shared)
+    val theirs = orders(bronzeTable = shared)
+    toBronze(ours, "a1.csv", s"id,amount\n$Anna,10\n$Bob,20\n")
+    toBronze(theirs, "b1.csv", s"id,amount\n$Anna,77\n")
+    ingested(toSilver(ours))
+    ingested(toSilver(theirs))
+    val versions = (tablesOf(ours) :+ silver(theirs)).map(versionAt)
+    val start = ofABackfill(theirs, "history-2021")
+    var first = Option.empty[LeasedRun]
+    var asked = Seq.empty[Option[RunId]]
+    val theirLeases = Seq(LeaseKey.of(theirs.id, Layer.Bronze), silverKey(ours))
+    def marks =
+      theirLeases.map(key => database.run(Leases.find(_, key)).flatMap(_.holder).map(_.run))
+
+    // The erasure has asked which sequences there are, and has the lease of none of them, nor
+    // its mark on any: nothing keeps the backfill from starting, and its first run creates it
+    // and goes on, as one that writes a chunk.
+    val hooks = erasingAt(ErasurePoint.BeforeItsMarks) { _ =>
+      asked = marks
+      val run = LeasedRun.open(database, start, versionOf(theirs), timing, TakenAtItsWord).value
+      val from = java.time.Instant.parse("2021-01-01T00:00:00Z")
+      run.backfill(from, from.plusSeconds(86400L * 30), 7.days) shouldBe
+        a[LeasedRun.Backfill.Created]
+      first = Some(run)
+    }
+
+    val refused =
+      try notErased(erase(ours, Seq(Anna), hooks = hooks, sharing = Seq(theirs, ours)))
+      finally first.foreach(_.finish(RunEnd.Succeeded()))
+
+    asked shouldBe Seq(None, None)
+    refused.failure shouldBe FailureClass.Transient
+    refused.message shouldBe
+      s"the run ${refused.run} holds the leases that it asked for, and a backfill that it did " +
+      s"not ask for started meanwhile, which may write a table of ${ours.id} beside it " +
+      s"(${start.leaseKey.value}). This run deleted nothing: ask for the erasure again, with " +
+      "the same keys, and it waits for it"
+    // It had every lease that it asked for by then, and gave them up: no table was looked at.
+    (runOf(refused.run).status, deletionsOf(refused.run)) shouldBe ((RunStatus.Failed, Nil))
+    (tablesOf(ours) :+ silver(theirs)).map(versionAt) shouldBe versions
+    marks shouldBe Seq(None, None)
+    theirLeases.map(epochOf) shouldBe Seq(2L, 2L)
+
+    // Asked for again, it asks for the lease of the backfill with the others, and deletes.
+    val done = erased(erase(ours, Seq(Anna), sharing = Seq(theirs, ours)))
+    done.erased.map(_.rows) shouldBe Seq(1L, 1L)
+    epochOf(start.leaseKey) shouldBe 2L
+    rowsIn(silver(ours)) shouldBe Seq(Bob -> "20")
+    rowsIn(silver(theirs)) shouldBe Seq(Anna -> "77")
   }
 
   test(

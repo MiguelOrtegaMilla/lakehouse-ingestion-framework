@@ -10,6 +10,7 @@ import lakehouse.ingestion.core.config.{
   Load,
   PathTableLocator,
   Profile,
+  RelativePath,
   RootUri,
   Source,
   SourceId,
@@ -107,6 +108,10 @@ final class SilverSequence private (
   override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
     bronze.letGo(batch.plan, by.run, by.spark, by.commits, by.verify)
 
+  /** The staging of the source, which a batch is staged in under its number (ADR-0029). */
+  override def keepsItsRowsIn: Option[RelativePath] =
+    Some(Staging.table(source.id, Layer.Silver))
+
   /** And what a batch that is no longer planned left in the staging, before the next is planned. */
   override def beforeItsPlan(by: LayerSequence.Run): Unit =
     bronze.emptied(by.run, by.spark, by.commits, by.verify).foreach { done =>
@@ -148,7 +153,8 @@ final class SilverSequence private (
       rows.afterShape,
       held,
       rows.warnings,
-      StatisticsColumns.ofSilver(source)
+      StatisticsColumns.ofSilver(source),
+      StatisticsColumns.notOfSilver(source)
     )
 
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
@@ -158,7 +164,8 @@ final class SilverSequence private (
       rows.commits,
       rows.afterShape,
       warnings = rows.warnings,
-      statistics = StatisticsColumns.ofSilver(source)
+      statistics = StatisticsColumns.ofSilver(source),
+      noStatistics = StatisticsColumns.notOfSilver(source)
     )
     val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
     val session = rows.read.rows.sparkSession

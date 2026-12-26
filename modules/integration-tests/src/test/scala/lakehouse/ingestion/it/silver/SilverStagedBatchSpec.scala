@@ -16,9 +16,9 @@ import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence}
+import lakehouse.ingestion.engine.silver.{BronzeAsSource, SilverPlan, SilverSequence, SilverStaging}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CapturedLogs, Pace, TakenAtItsWord}
+import lakehouse.ingestion.it.support.{CapturedLogs, Pace, StandardOutput, TakenAtItsWord}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo}
@@ -314,6 +314,21 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     silverRows(source).map(_._1) shouldBe Seq("1", "2", "3")
     emptyAndDeleted(source)
     operations(source) should have size 8
+  }
+
+  test("a run that stages its rows and empties its staging prints nothing of its own") {
+    // What a command writes to its standard output is its own lines alone (D-119), and a run
+    // of the engine prints none: Delta prints what a VACUUM deleted, and the staging is
+    // emptied by one. A test of a command gives it the stream that it writes to, and so does
+    // not see what is printed to that of the process: this one looks at that.
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+
+    // By `Console.out` or by `System.out`: a library may print by either.
+    val (_, printed) = StandardOutput.printedBy(ingested(toSilver(source)))
+
+    operations(source) shouldBe Seq("WRITE", "WRITE", "VACUUM START", "VACUUM END")
+    printed shouldBe ""
   }
 
   test("a batch stopped for the rows that it sets apart stays staged, and is finished with them") {
@@ -749,5 +764,36 @@ final class SilverStagedBatchSpec extends AnyFunSuite with Matchers with SilverR
     done(actions.resetSilver(strict, versionOf(strict), asked)).message should not include
       "was deleted"
     cursorOf(strict) shouldBe None
+  }
+
+  test("no batch is planned while the staging of its source has batches of another control plane") {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n")
+    // The staging as the control plane of before left it, emptied: its log has the batches of
+    // the sequence that were staged there, and the control plane of this run has none of them.
+    SilverStaging.Properties
+      .foldLeft(spark.range(0).toDF("id").write.format("delta")) { case (writer, (name, value)) =>
+        writer.option(name, value)
+      }
+      .option("txnAppId", app(source).value)
+      .option("txnVersion", 3L)
+      .save(staging(source).uri)
+
+    val refused = failed(toSilver(source))
+
+    // Planned as #1, the batch would be staged by nothing: Delta writes nothing under a number
+    // that the table has, and the batch would stay planned, for a staging that cannot be used.
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(
+      s"the staging at ${staging(source).uri} has the batches of ${app(source)} up to #3, and " +
+        "the control plane of this run has none of them"
+    )
+    refused.message should include("Nothing was planned, read or written")
+    refused.message should include(
+      "delete its directory, which holds nothing that is kept, and reset its registry " +
+        s"(lakehouse-ingestion maintain-table reset --table ${staging(source).uri} " +
+        "--profile <file> --password <reference> --reason <text>)"
+    )
+    statuses(source) shouldBe empty
   }
 }

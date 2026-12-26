@@ -8,19 +8,17 @@ import scala.concurrent.duration._
 
 import lakehouse.ingestion.core.config.{Durations, QuarantinePolicy, Source, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.{ExpiryPoint, FaultHooks, FaultPoint, RunEnded}
+import lakehouse.ingestion.engine.{ExpiryPoint, RunEnded}
 import lakehouse.ingestion.engine.IngestionService
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.{Deletions, LeasedRun}
+import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.engine.expiry.Expirations
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, Died, TakenAtItsWord}
-import lakehouse.ingestion.it.vacuum.VacuumSuite
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
 import org.apache.logging.log4j.Level
-import org.apache.spark.sql.SparkSession
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -35,36 +33,10 @@ import org.scalatest.matchers.should.Matchers
  * is given: `Now` is a moment of November 2026, long before any run of these tests, and the
  * moment that the machine says it is, for a record that was rejected just now.
  */
-final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement with VacuumSuite {
+final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement with ExpirySuite {
 
   private val Week = 7.days.toMillis
   private val Month = 30.days.toMillis
-
-  private def expirationsOn(
-      session: SparkSession = spark,
-      hooks: FaultHooks = FaultHooks.Off
-  ): Expirations = new Expirations(database, session, lakeRoot, timing, retries, hooks)
-
-  /** Hooks that do `action` when an expiry reaches `where`, and nothing anywhere else. */
-  private def expiringAt(where: ExpiryPoint)(action: RunStart => Unit): FaultHooks =
-    new FaultHooks {
-      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
-      override def expiring(point: ExpiryPoint, run: RunStart): Unit =
-        if (point == where) action(run)
-    }
-
-  private def expiry(
-      of: Source,
-      layer: Layer = Layer.Bronze,
-      hooks: FaultHooks = FaultHooks.Off
-  ): Expirations.Outcome = expirationsOn(hooks = hooks).expire(of, versionOf(of), layer)
-
-  private def expired(outcome: Expirations.Outcome): Expirations.Outcome.Done = outcome match {
-    case done: Expirations.Outcome.Done => done
-    case other => fail(s"nothing expired: $other")
-  }
-
-  private def deletionsOf(run: RunId): Seq[Deletions.Record] = database.run(Deletions.of(_, run))
 
   /** What the commits of an expiry of a source say of themselves. */
   private def saidOfItsCommits(
@@ -83,25 +55,6 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
       .map(_.get(0).toString)
       .toSeq
       .sorted
-
-  /** A record that a source rejects, in a file with a row that it takes. */
-  private def withARejected(n: Int): String = s"id,name\n$n,a\n9$n,b,one value too many\n"
-
-  /** A moment ago, by the clock of the machine: when a batch that is written now reads. */
-  private def justNow: Instant = Instant.now().minusSeconds(3600)
-
-  /**
-   * A source whose quarantine has a record of each of three batches, each in a file of its
-   * own: two that were rejected in November 2026, and one that was rejected just now.
-   */
-  private def rejecting(): Source = {
-    val orders = fileSource(rejected = Some("0.9"))
-    toBronze(orders, "f1.csv", withARejected(1))
-    toBronze(orders, "f2.csv", withARejected(2), later)
-    toBronze(orders, "f3.csv", withARejected(3), justNow)
-    quarantinedOf(orders).map(_._2) shouldBe Seq("f1.csv", "f2.csv", "f3.csv")
-    orders
-  }
 
   // ---------------------------------------------------------------------------------------------
   // What it deletes, and what its run says
@@ -171,6 +124,31 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
     assertLedger(orders)
   }
 
+  test(
+    "a quarantine that still keeps what an expiry took away is vacuumed: Delta counts " +
+      "nothing in it that it cannot delete, whether the expiry took whole files or wrote one again"
+  ) {
+    // Each record in a file of its own: the expiry takes two files away, and writes none.
+    val whole = rejecting()
+    expired(expiry(whole)).expired.value.deleted.delete.value.rows shouldBe 2
+    wouldDelete(quarantine(whole)) shouldBe 0
+    val first = vacuumed(vacuum(whole, Layer.Bronze, quarantine = true)).vacuum.value
+    (first.start.value.filesToDelete, first.end.value.filesDeleted) shouldBe ((0L, 0L))
+    first.log.value.checkpoint shouldBe versionAt(quarantine(whole))
+
+    // The three in one file, which the expiry writes again with the record that stays: a
+    // quarantine has no change data, and the write leaves no file that no version has.
+    val again = rejecting()
+    compacted(compact(again, Layer.Bronze, quarantine = true))
+    dataFilesIn(quarantine(again)) should have size 4
+    expired(expiry(again)).expired.value.deleted.delete.value.rows shouldBe 2
+    quarantinedOf(again).map(_._2) shouldBe Seq("f3.csv")
+    wouldDelete(quarantine(again)) shouldBe 0
+    val second = vacuumed(vacuum(again, Layer.Bronze, quarantine = true)).vacuum.value
+    (second.start.value.filesToDelete, second.end.value.filesDeleted) shouldBe ((0L, 0L))
+    dataFilesIn(quarantine(again)) should have size 5
+  }
+
   test("an expiry goes by what its source says that its quarantine keeps a record for") {
     val orders = rejecting().copy(quarantine = QuarantinePolicy(Durations.Max))
     val table = quarantine(orders)
@@ -184,6 +162,41 @@ final class ExpirationSpec extends AnyFunSuite with Matchers with LoneElement wi
     versionAt(table) shouldBe before
     val looked = deletionsOf(done.run).loneElement.deletion.rejectedBefore.value
     looked should be < Instant.now().minus(3649, ChronoUnit.DAYS)
+  }
+
+  test("a record that was rejected at the very moment that an expiry deletes before is kept") {
+    val orders = rejecting()
+    val table = quarantine(orders)
+    var moment = Option.empty[Instant]
+    // The moment is written before anything is deleted, and every attempt deletes by it: a
+    // batch of the source that reads at that moment sets a record apart then, before the
+    // DELETE of the expiry takes its version.
+    val hooks = expiringAt(ExpiryPoint.BeforeItsDelete) { run =>
+      val before = deletionsOf(run.id).loneElement.deletion.rejectedBefore.value
+      moment = Some(before)
+      bronzeElsewhere(orders, "f4.csv", withARejected(4), before.minusSeconds(3600)) match {
+        case _: IngestionService.Outcome.Ingested => ()
+        case other => fail(s"the batch of the source was not written: $other")
+      }
+    }
+
+    val done = expired(expiry(orders, hooks = hooks))
+
+    val before = moment.value
+    done.expired.value.before shouldBe before
+    // The record is of that moment, to its last digit.
+    spark.read
+      .format("delta")
+      .load(table.uri)
+      .where("source_file LIKE '%f4.csv'")
+      .select("quarantined_at")
+      .collect()
+      .map(_.getTimestamp(0).toInstant)
+      .toSeq shouldBe Seq(before)
+    // Before it, and not at it: the two of November go, and the one of the moment stays.
+    done.expired.value.deleted.delete.value.rows shouldBe 2L
+    quarantinedOf(orders).map(_._2) shouldBe Seq("f3.csv", "f4.csv")
+    assertLedger(orders)
   }
 
   test("a quarantine that is not there yet has nothing to expire: the run ends well") {

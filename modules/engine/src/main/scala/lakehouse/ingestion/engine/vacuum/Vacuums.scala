@@ -1,6 +1,6 @@
 package lakehouse.ingestion.engine.vacuum
 
-import java.io.{IOException, OutputStream}
+import java.io.{FileNotFoundException, IOException, OutputStream}
 import java.time.Instant
 
 import scala.concurrent.duration._
@@ -207,6 +207,8 @@ final class Vacuums(
         log.info(s"there is no table at ${table.uri}: a vacuum of $name would find nothing")
         DryRun(name, table, None)
       case Some(kept) =>
+        // The store before the control plane, as a vacuum asks them.
+        val inTurn = EpochAnnouncement.inTurn(hadoop)
         val looked = database.run(
           VacuumGuard.look(
             _,
@@ -214,24 +216,18 @@ final class Vacuums(
             layer,
             plannedFor(table, quarantine),
             kept.retention,
-            settings.guardMargin
+            settings.guardMargin,
+            inTurn
           )
         )
-        val own = spark.newSession()
-        own.conf.set(ListedIn, spark.sparkContext.defaultParallelism.toString)
-        own.conf.set(Profile.EngineSpark.VacuumLite, "false")
-        own.conf.set(Profile.EngineSpark.RetentionCheck, "true")
-        // A dry run is of SQL alone. The location is the engine's own, of the profile and of a
-        // name that the configuration validated; a backtick in it is written twice.
-        val paths =
-          own.sql(s"VACUUM delta.`${table.uri.replace("`", "``")}` DRY RUN").collect()
-        paths.foreach(row => each(row.getString(0)))
+        val paths = wouldDeleteNow(table)
+        paths.foreach(each)
         log.info(
           s"a vacuum of $name, at ${table.uri}, would delete ${files(paths.length.toLong)} " +
             s"now, which the table has not had for ${Durations.render(kept.retention)}" +
             looked.inFlight.fold("")(writer =>
-              s"; it would delete none while the run ${writer.run} of ${writer.source} is in " +
-                "flight"
+              s"; it would delete none while the run ${writer.run} of ${writer.source} " +
+                writer.state
             ) + ". Nothing was deleted, and nothing is recorded"
         )
         DryRun(
@@ -248,6 +244,23 @@ final class Vacuums(
           )
         )
     }
+  }
+
+  /**
+   * Each path that a `VACUUM` of the table would delete now, as Delta says it with one that
+   * deletes nothing and commits nothing: every one, however many (`DeltaVacuumContractSpec`).
+   */
+  private def wouldDeleteNow(table: TableLocation): Seq[String] = {
+    val own = spark.newSession()
+    own.conf.set(ListedIn, spark.sparkContext.defaultParallelism.toString)
+    own.conf.set(Profile.EngineSpark.VacuumLite, "false")
+    own.conf.set(Profile.EngineSpark.RetentionCheck, "true")
+    // A dry run is of SQL alone. The location is the engine's own, of the profile and of a
+    // name that the configuration validated; a backtick in it is written twice.
+    val told = Console.withOut(NotPrinted) {
+      own.sql(s"VACUUM delta.`${table.uri.replace("`", "``")}` DRY RUN").collect()
+    }
+    told.toSeq.map(_.getString(0))
   }
 
   /** The table that is vacuumed, by the name that the configuration of its source gives it. */
@@ -474,9 +487,14 @@ final class Vacuums(
             saidOfTheOthers = true
           }
           // What an attempt of this run did whole before the run failed is not done again.
+          // It is held to the time that the attempt looked for the runs in flight with, and
+          // not to what the table keeps its files for by now, which may be longer.
           before.flatMap(tables.vacuumBy(table, start.id, _)) match {
             case Some(did) if did.end.exists(_.completed) =>
-              settled(did.copy(horizon = went.flatMap(_.horizon)), kept.retention)
+              settled(
+                did.copy(horizon = went.flatMap(_.horizon)),
+                went.fold(kept.retention)(_.retentionMillis.millis)
+              )
             case _ if kept.retention < settings.guardMargin =>
               fail(leased, FailureClass.Permanent, keptForTooLittle(kept.retention), ending)
             case _ => guarded(turn, kept)
@@ -491,7 +509,12 @@ final class Vacuums(
     private def guarded(turn: WriterEpoch, kept: DeltaTableTransactions.Kept): Outcome = {
       // Before the control plane is asked: its clock reads after this.
       val askedAt = System.nanoTime()
-      val looked = leased.guarded(writers, batchesFor, kept.retention, settings.guardMargin)
+      // The store before the control plane: a run that announces after this wrote no file
+      // before it, and one that is in turn now and is ended by the time that the control
+      // plane is asked counts, as one that it has in flight does.
+      val inTurn = EpochAnnouncement.inTurn(hadoop)
+      val looked =
+        leased.guarded(writers, batchesFor, kept.retention, settings.guardMargin, inTurn)
       went = Some(Vacuum(kept.retention.toMillis, Some(looked.horizon), start = None, end = None))
       looked.inFlight match {
         case Some(writer) => keptBack(writer, looked.horizon, kept.retention)
@@ -543,19 +566,40 @@ final class Vacuums(
               "table meanwhile is to be looked at: a file of its write may be among them"
           )
         case Some(end) if end.completed =>
-          did.filesLeft match {
-            case Some(left) =>
+          def notAll =
+            s"the run ${start.id} did not delete all that it was to delete in $name, at " +
+              s"${table.uri}: $said, and at version ${end.version} it says " +
+              s"${files(end.filesDeleted)} deleted. "
+          // By how many, and by no path: one under a table has in it the values that the
+          // table is partitioned by, which are of the source (D-118). A dry run gives them.
+          def toLookAt =
+            s"A dry run gives the path of each, on its output alone (vacuum --source " +
+              s"${start.source} --layer ${start.layer.name}" +
+              s"${if (batchesFor.isEmpty) " --quarantine" else ""} --dry-run). Whether the " +
+              "process that vacuums may delete in every directory of the table is to be " +
+              "looked at. A vacuum that is asked for again deletes what is left"
+          did.filesLeft.map(stillThere) match {
+            case Some(there) if there.files.nonEmpty =>
+              val left = there.files.size.toLong
               failed(
                 FailureClass.Transient,
-                s"the run ${start.id} did not delete all that it was to delete in $name, at " +
-                  s"${table.uri}: $said, and at version ${end.version} it says " +
-                  s"${files(end.filesDeleted)} deleted. ${files(left)} that the storage did " +
-                  "not let it delete " + (if (left == 1) "is" else "are") + " still there. " +
-                  "Delta says of it nothing but those two counts: whether the process that " +
-                  "vacuums may delete in every directory of the table is to be looked at. A " +
-                  "vacuum that is asked for again deletes what is left"
+                notAll + s"${files(left)} that the storage did not let it delete " +
+                  (if (left == 1) "is" else "are") + " still there. " + toLookAt
               )
-            case None => done(did, end)
+            case Some(there) if there.unexplained > 0 =>
+              val empty = there.empty.size.toLong
+              failed(
+                FailureClass.Transient,
+                notAll + "No file that it was to delete is still there, and what Delta " +
+                  s"counted is ${there.unexplained} more than the directories that hold a " +
+                  "file which the table keeps still" +
+                  (if (empty == 0) ""
+                   else
+                     s": ${directories(empty)} with nothing in " +
+                       (if (empty == 1) "it is" else "them are") + " still there") +
+                  s". $toLookAt"
+              )
+            case there => done(did, end, there.fold(0)(_.kept.size))
           }
         case _ =>
           failed(
@@ -568,10 +612,98 @@ final class Vacuums(
     }
 
     /**
+     * Looks at what is under the table of what its `VACUUM` was to delete and says that it did
+     * not, which Delta says by two counts and nothing else. The counts are of directories too,
+     * and Delta counts one that it cannot delete (`DeltaVacuumContractSpec`): a directory that
+     * no file of the table is in, and that holds files which are not old enough to delete. The
+     * directory of the change data of a `DELETE` or a `MERGE` is one, for as long as the table
+     * keeps a file, and so is that of a partition which a write that has not committed, or
+     * that died, wrote the first file of. That is no file left behind.
+     *
+     * So the table is asked what a `VACUUM` would delete now, which deletes nothing:
+     *
+     *  - '''a file''' is one that the storage did not let the `VACUUM` delete: it is old
+     *    enough, and no version that the table keeps has it;
+     *  - '''a directory that holds something''' is one of those that Delta counts and cannot
+     *    delete;
+     *  - '''a directory that holds nothing''' is one that this `VACUUM` emptied, which the next
+     *    deletes, or one that the storage did not let it delete. They are told apart by the
+     *    count alone: what the `VACUUM` did not delete, less the directories that hold
+     *    something, is what nothing accounts for.
+     *
+     * It is asked a moment after the `VACUUM`, and so by a later time. A file that became old
+     * enough between the two is taken for one left behind, and the run fails for a reason that
+     * passes, which is so: it is there, and a vacuum deletes it. A directory that came to hold
+     * young files alone between the two accounts for one that it should not; a directory with
+     * nothing in it that the storage keeps is then found by the vacuum after this one.
+     *
+     * @param counted how many fewer the `VACUUM` says that it deleted than it was to delete
+     * @throws RunFailedException a failure that may pass, where the storage cannot be looked at
+     */
+    private def stillThere(counted: Long): StillThere = {
+      val root = new HadoopPath(table.uri)
+      def under(path: HadoopPath): String = {
+        val (whole, base) = (path.toUri.getPath, root.toUri.getPath.stripSuffix("/") + "/")
+        if (whole.startsWith(base)) whole.stripPrefix(base) else path.toString
+      }
+      val found =
+        try {
+          val fs = root.getFileSystem(hadoop)
+          wouldDeleteNow(table).map(new HadoopPath(_)).flatMap { path =>
+            // What is there no longer was deleted since: by nobody but a vacuum, which this
+            // run holds the lease of.
+            try {
+              val isDirectory = fs.getFileStatus(path).isDirectory
+              Some((under(path), isDirectory, isDirectory && fs.listStatus(path).nonEmpty))
+            } catch { case _: FileNotFoundException => None }
+          }
+        } catch {
+          case e: IOException =>
+            throw RunFailedException.transient(
+              s"what the VACUUM of the run ${start.id} left in $name, at ${table.uri}, could " +
+                s"not be looked at: ${e.getMessage}. What it deleted is deleted, and a vacuum " +
+                "that is asked for again looks again",
+              e
+            )
+        }
+      val there = StillThere(
+        counted,
+        files = found.collect { case (file, false, _) => file }.sorted,
+        kept = found.collect { case (directory, true, true) => directory }.sorted,
+        empty = found.collect { case (directory, true, false) => directory }.sorted
+      )
+      // The paths at DEBUG alone, each of them: the name of a directory of a table says the
+      // values that the table is partitioned by, and no log from INFO up has a value of the
+      // source (D-118).
+      if (log.isDebugEnabled)
+        Seq(
+          "files that it did not delete" -> there.files,
+          "directories that hold files which the table keeps still" -> there.kept,
+          "directories with nothing in them" -> there.empty
+        ).foreach { case (what, paths) =>
+          if (paths.nonEmpty)
+            log.debug(
+              s"the VACUUM of the run ${start.id} in $name left ${paths.size} $what, under " +
+                s"${table.uri}: ${paths.mkString(", ")}"
+            )
+        }
+      if (there.kept.nonEmpty)
+        log.info(
+          s"the VACUUM of the run ${start.id} in $name counted " +
+            s"${directories(there.kept.size.toLong)} that it could not delete, for the files " +
+            s"in ${if (there.kept.size == 1) "it" else "them"} that the table keeps still"
+        )
+      there
+    }
+
+    /**
      * Ends the run well, with what it did: as its two commits say it, and what it left of the
      * log of the table after them.
+     *
+     * @param stayed how many directories its `VACUUM` counted and could not delete, for the
+     *   files in them that are not old enough (`stillThere`)
      */
-    private def done(did: Vacuum, end: Vacuum.End): Outcome = {
+    private def done(did: Vacuum, end: Vacuum.End, stayed: Int): Outcome = {
       val left = logLeft(did)
       hooks.vacuuming(VacuumPoint.AfterItsLog, start)
       val whole = did.copy(log = Some(left))
@@ -586,7 +718,14 @@ final class Vacuums(
           s". Its log has a checkpoint of version ${left.checkpoint} and the commits from " +
             s"version ${left.firstCommit} on, and ${temps(left.tempsRemoved)} of its commits " +
             (if (left.tempsRemoved == 1) "was" else "were") + " collected" +
-            (if (left.tempsKept == 0) "" else s" (${left.tempsKept} left)")
+            (if (left.tempsKept == 0) "" else s" (${left.tempsKept} left)") +
+            (if (stayed == 0) ""
+             else
+               s". ${directories(stayed.toLong)} that Delta counted among what it was to " +
+                 s"delete ${if (stayed == 1) "is" else "are"} still there: " +
+                 s"${if (stayed == 1) "it holds" else "they hold"} files that the table " +
+                 "has had for less than that, and a vacuum deletes a directory once it finds " +
+                 "nothing in it")
         (if (end.filesDeleted == 0)
            s"the run ${start.id} found nothing to delete in $name, at ${table.uri}: it has no " +
              s"file that it has not had for $kept, which is what it keeps one for$commits"
@@ -676,7 +815,7 @@ final class Vacuums(
           s"than vacuum.guard_margin, ${Durations.render(settings.guardMargin)}. A file of " +
           "its write that no commit names yet may be older than the table keeps one for, " +
           s"and a VACUUM would delete it. ${writer.wayOn}. A vacuum that is asked for once " +
-          "that run has ended deletes what there is to delete"
+          s"${writer.gone} deletes what there is to delete"
       def end = RunEnd.Failed(
         FailureClass.Transient,
         message,
@@ -931,6 +1070,29 @@ object Vacuums {
     }
 
   private def files(count: Long): String = if (count == 1) "1 file" else s"$count files"
+
+  private def directories(count: Long): String =
+    if (count == 1) "1 directory" else s"$count directories"
+
+  /**
+   * What is under a table of what its `VACUUM` was to delete and says that it did not
+   * (`Attempt.stillThere`), by their paths under the table.
+   *
+   * @param counted how many fewer the `VACUUM` says that it deleted than it was to delete
+   * @param files the files that a `VACUUM` would delete now
+   * @param kept the directories that one would delete now, and that hold something
+   * @param empty the directories that one would delete now, with nothing in them
+   */
+  final private case class StillThere(
+      counted: Long,
+      files: Seq[String],
+      kept: Seq[String],
+      empty: Seq[String]
+  ) {
+
+    /** How many of those that were not deleted no directory that holds something accounts for. */
+    def unexplained: Long = math.max(0L, counted - kept.size)
+  }
 
   private def temps(count: Long): String =
     if (count == 1) "1 temporary file" else s"$count temporary files"

@@ -55,10 +55,12 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
   private def old(
       sources: Seq[Source],
       layer: Layer = Layer.Bronze,
-      table: Option[TableLocation] = None
+      table: Option[TableLocation] = None,
+      inTurn: Seq[VacuumGuard.InTurn] = Nil
   ): Option[VacuumGuard.InFlight] =
     database.run {
-      VacuumGuard.look(_, sources.map(_.id), layer, table.map(_.uri), 1.second, margin = 1.hour)
+      VacuumGuard
+        .look(_, sources.map(_.id), layer, table.map(_.uri), 1.second, margin = 1.hour, inTurn)
     }.inFlight
 
   private def runsOut(key: LeaseKey): Unit = asSuperuser { c =>
@@ -115,7 +117,7 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     val ours = newSource()
     val running = regular(ours)
     def looked(retention: FiniteDuration, margin: FiniteDuration) =
-      database.run(VacuumGuard.look(_, Seq(ours.id), Layer.Bronze, None, retention, margin))
+      database.run(VacuumGuard.look(_, Seq(ours.id), Layer.Bronze, None, retention, margin, Nil))
 
     // A table that keeps its files for an hour: the run started long after its horizon.
     val before = databaseNow()
@@ -153,6 +155,80 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     (now.run, now.leaseRanOut) shouldBe ((next.start.id, false))
     next.finish(RunEnd.Succeeded()) shouldBe true
     old(Seq(ours)) shouldBe None
+  }
+
+  test(
+    "a run that another ended counts while the store has it in turn: of its source or with a " +
+      "batch planned for the table, in its layer, and no run of a table"
+  ) {
+    val (ours, theirs) = (newSource(), newSource())
+    val key = LeaseKey.of(ours.id, Layer.Bronze)
+    def turnOf(run: LeasedRun, lease: LeaseKey = key, epoch: Long = 1L) =
+      VacuumGuard.InTurn(run.start.id.uuid, lease.value, epoch)
+    // It stalled, its lease ran out, and the run that took it over ended it and ended.
+    val stalled = regular(ours)
+    stalled.close()
+    runsOut(key)
+    val relief = regular(ours)
+    relief.finish(RunEnd.Failed(FailureClass.Permanent, "its configuration was refused")) shouldBe
+      true
+
+    // Nothing is in flight, and the control plane alone says nothing of who commits yet.
+    old(Seq(ours)) shouldBe None
+    // The store has it in turn: it announced the epoch in force, and nothing a later one.
+    val found = old(Seq(ours), inTurn = Seq(turnOf(stalled, epoch = 7L))).value
+    (found.run, found.source, found.kind, found.lease) shouldBe
+      ((stalled.start.id, ours.id, RunKind.Regular, key))
+    (found.abandonedInTurn, found.leaseRanOut, found.planned) shouldBe ((Some(7L), false, None))
+    found.state shouldBe "is in turn, though another run ended it"
+    found.wayOn shouldBe
+      s"Another run took its lease, of $key, and ended it, and announced no epoch of its own: " +
+      "the epoch that it announced, 7, is in force still, and a process of it that goes on " +
+      "commits what it wrote. It is put out of turn by a run of its sequence " +
+      s"(run --source ${ours.id}), which announces a later epoch. Where ${ours.id} is " +
+      "disabled (enabled: false), it is enabled first: a run of it does nothing while it is"
+    // A run that ended by itself writes no more, whatever epoch is in force: the one that took
+    // the lease over, which ended as failed, and any that ended well.
+    old(Seq(ours), inTurn = Seq(turnOf(relief))) shouldBe None
+    // Of another layer, of another source, or one that the store does not have in turn: none.
+    old(Seq(ours), layer = Layer.Silver, inTurn = Seq(turnOf(stalled))) shouldBe None
+    old(Seq(theirs), inTurn = Seq(turnOf(stalled))) shouldBe None
+    val unknown = VacuumGuard.InTurn(java.util.UUID.randomUUID(), key.value, 1L)
+    old(Seq(ours), inTurn = Seq(unknown)) shouldBe None
+
+    // With a batch planned for the table, which is said, with how it is given up; and for that
+    // batch alone where the table is not given to its source now.
+    val table = targetOf(ours.id)
+    val next = regular(ours)
+    val batch = next.plan(Json.obj("from" -> Json.fromInt(0)), table).id
+    next.close()
+    runsOut(key)
+    regular(ours).finish(RunEnd.Failed(FailureClass.Transient, "the store was down")) shouldBe true
+    val planned = old(Seq(ours), inTurn = Seq(turnOf(next, epoch = 9L))).value
+    (planned.run, planned.planned, planned.byItsBatchAlone) shouldBe
+      ((next.start.id, Some(batch.seq), false))
+    planned.wayOn should endWith(
+      s"It is put out of turn by a run of its sequence (run --source ${ours.id}), which " +
+        s"announces a later epoch and finishes its batch ${batch.seq}, or by giving that " +
+        s"batch up (abandon-batch --source ${ours.id} --batch ${batch.seq} " +
+        s"--reason <text>), which announces one as well. Where ${ours.id} is disabled " +
+        "(enabled: false), it is enabled first: a run of it does nothing while it is"
+    )
+    val byItsBatch =
+      old(Seq(theirs), table = Some(table), inTurn = Seq(turnOf(next, epoch = 9L))).value
+    (byItsBatch.run, byItsBatch.byItsBatchAlone) shouldBe ((next.start.id, true))
+    // The first that started is said, of the two that are in turn; and one in flight that
+    // started before either would be.
+    old(Seq(ours), inTurn = Seq(turnOf(next), turnOf(stalled))).value.run shouldBe
+      stalled.start.id
+
+    // A compaction that announced the epoch of a writer, and was ended: the lease of its table
+    // is the vacuum's by now, and it commits nothing.
+    val compaction = ofATable(ours, RunKind.Compact)
+    compaction.close()
+    runsOut(compaction.start.leaseKey)
+    ofATable(ours, RunKind.Vacuum).finish(RunEnd.Succeeded()) shouldBe true
+    old(Seq(ours), inTurn = Seq(turnOf(compaction))) shouldBe None
   }
 
   test(
@@ -220,11 +296,13 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
       s"It holds the lease of ${ours.id}/bronze. If it has died, its lease runs out, and it " +
       s"is ended then by a run of its sequence (run --source ${ours.id}), which takes the " +
       s"lease over, ends it and finishes its batch $batch, or by giving that batch up " +
-      s"(abandon-batch --source ${ours.id} --batch $batch --reason <text>)"
+      s"(abandon-batch --source ${ours.id} --batch $batch --reason <text>). Where ${ours.id} " +
+      "is disabled (enabled: false), it is enabled first: a run of it does nothing while it is"
     ofBronze.copy(leaseRanOut = true, planned = None).wayOn shouldBe
       s"Its lease, of ${ours.id}/bronze, ran out, and no run has taken it over: it may have " +
       s"died. It is ended by a run of its sequence (run --source ${ours.id}), which takes " +
-      "the lease over and ends it"
+      s"the lease over and ends it. Where ${ours.id} is disabled (enabled: false), it is " +
+      "enabled first: a run of it does nothing while it is"
     ofBronze.copy(byItsBatchAlone = true).writes shouldBe
       s"writes the table, which its batch $batch was planned for, though the configuration " +
       s"does not give the table to ${ours.id} now"
@@ -235,7 +313,13 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
     ofSilver.copy(planned = Some(BatchSeq.First)).wayOn should include(
       s"(abandon-batch --source ${ours.id} --batch 1 --reason <text> --layer silver)"
     )
+    ofSilver.wayOn should endWith(
+      s"Where ${ours.id} is disabled (enabled: false), it is enabled first: a run of it does " +
+        "nothing while it is"
+    )
+    // A backfill is asked for by an operator, and goes on for a source that is disabled.
     val ofTheBackfill = old(Seq(theirs)).value
+    ofTheBackfill.wayOn should not include "disabled"
     ofTheBackfill.wayOn should include(
       s"(backfill --source ${theirs.id} --backfill $History, with the range that it was " +
         "created with), which"
@@ -278,7 +362,7 @@ final class VacuumGuardSpec extends AnyFunSuite with Matchers with ControlPlaneS
 
   test("a table is written by one source at the least") {
     intercept[IllegalArgumentException] {
-      database.run(VacuumGuard.look(_, Nil, Layer.Bronze, None, 1.hour, 1.second))
+      database.run(VacuumGuard.look(_, Nil, Layer.Bronze, None, 1.hour, 1.second, Nil))
     }
   }
 }

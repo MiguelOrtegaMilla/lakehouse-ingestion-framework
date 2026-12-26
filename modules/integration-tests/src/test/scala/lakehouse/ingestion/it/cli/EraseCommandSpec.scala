@@ -33,7 +33,7 @@ final class EraseCommandSpec extends AnyFunSuite with Matchers with ControlPlane
     finally super.afterAll()
 
   /** A source of files with a table of Silver, whose key is `keys`. */
-  private def merged(keys: String = "id"): Source = {
+  private def merged(keys: String = "id", columns: String = ""): Source = {
     val id = newSourceId()
     Files.createDirectories(files.directoryOf(id))
     val text =
@@ -41,6 +41,7 @@ final class EraseCommandSpec extends AnyFunSuite with Matchers with ControlPlane
          |connector: { type: file, path: ${files.directoryOf(id).getFileName}, format: csv }
          |load: { mode: new_files }
          |keys: [$keys]
+         |${if (columns.isEmpty) "" else s"columns: { $columns }"}
          |targets:
          |  bronze: { table: bronze/${id.value.replace('.', '/')} }
          |  silver: { table: silver/${id.value.replace('.', '/')} }
@@ -169,6 +170,34 @@ final class EraseCommandSpec extends AnyFunSuite with Matchers with ControlPlane
     ok(ran("run", of, "--layer", "silver"))
     ok(ran("erase", of, "--keys-file", keys, "--reason", "the request 2026-119")).out should
       include(s"1 row from ${nameOf(of, "bronze")}")
+  }
+
+  test("erase refuses a key that is not written exactly as its column has it, by its line: 4") {
+    // Silver reads the key as a decimal of two digits: a text with three is rounded to the key
+    // of another row.
+    val of = merged(columns = """id: { silver: { type: "decimal(12,2)" } }""")
+    drop(of, "f1.csv", "id,amount\n12.35,10\n12.50,20\n")
+    ok(ran("run", of))
+    ok(ran("run", of, "--layer", "silver"))
+    val keys = keysFile("id\n12.50\n12.345\n").toString
+
+    Seq(Seq("--dry-run"), Seq("--reason", "the request 2026-121")).foreach { how =>
+      val refused = ran("erase", of, Seq("--keys-file", keys) ++ how: _*)
+      withClue(s"${how.head}: ${refused.err}") {
+        refused.exit shouldBe Main.Exit.Permanent
+        refused.out shouldBe empty
+        refused.err should (include(
+          "the key of line 3 is not written exactly as a value of the column id " +
+            "(decimal(12,2)), as Silver types it"
+        ) and (include("Nothing was deleted") or include("deleted nothing")) and
+          not include "12.345")
+      }
+    }
+
+    // The row that the text would have been read as is where it was.
+    val exact = keysFile("id\n12.35\n").toString
+    ok(ran("erase", of, "--keys-file", exact, "--dry-run")).out should
+      include(s"1 row from ${nameOf(of, "silver")}, 1 row from ${nameOf(of, "bronze")}")
   }
 
   test("erase of a file that is not one of keys is refused before anything is opened: 4") {

@@ -19,7 +19,8 @@ import lakehouse.ingestion.engine.control.LeasedRun
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.{CapturedLogs, TakenAtItsWord}
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
+import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, WriterEpochs}
+import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.LoneElement
@@ -361,6 +362,67 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
   }
 
   test(
+    "a vacuum deletes nothing while a run that another ended is in turn still: the epoch " +
+      "that it announced is in force, and it would commit what it wrote"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val conf = spark.sessionState.newHadoopConf()
+    // A run of the source into Bronze that announced its epoch, and stalled in the middle of
+    // its batch, for longer than the table keeps a file less the margin.
+    val stalled = openedBy(starting(orders, Layer.Bronze), orders)
+    val turn = WriterEpoch(key.value, stalled.epoch.value)
+    val by = stalled.start.id.uuid
+    WriterEpochs.announce(conf, turn, by).isOf(turn, by) shouldBe true
+    inFlightFor(stalled.start.id, Keeps - Margin + 500.millis)
+    // Its lease runs out, and the run that takes it over ends before it announces an epoch of
+    // its own: its configuration was refused, the store did not answer, or it was killed.
+    runsOut(key)
+    val relief = openedBy(starting(orders, Layer.Bronze), orders)
+    runOf(stalled.start.id).status shouldBe RunStatus.Abandoned
+    relief.finish(RunEnd.Failed(FailureClass.Permanent, "its configuration was refused")) shouldBe
+      true
+    // No run is in flight, and the store holds the one that stalled in turn: it commits yet.
+    WriterEpochs.announce(conf, turn, by).isOf(turn, by) shouldBe true
+
+    val kept = keptBack(vacuum(orders, Layer.Bronze))
+    kept.writer.run shouldBe stalled.start.id
+    (kept.writer.source, kept.writer.kind, kept.writer.abandonedInTurn) shouldBe
+      ((orders.id, RunKind.Regular, Some(turn.epoch)))
+    kept.message should include(s"deleted nothing in ${orders.targets.bronze.table}")
+    kept.message should include(s"the run ${stalled.start.id} of ${orders.id} (regular)")
+    // Why it counts, and what puts it out of turn: the command, whole.
+    kept.message should include(
+      s"Another run took its lease, of $key, and ended it, and announced no epoch of its own: " +
+        s"the epoch that it announced, ${turn.epoch}, is in force still, and a process of it " +
+        "that goes on commits what it wrote. It is put out of turn by a run of its sequence " +
+        s"(run --source ${orders.id}), which announces a later epoch. Where ${orders.id} is " +
+        "disabled (enabled: false), it is enabled first: a run of it does nothing while it " +
+        "is. A vacuum that is asked for once a later epoch of that lease is in force deletes " +
+        "what there is to delete"
+    )
+    vacuumsIn(table) shouldBe empty
+    dataFilesIn(table) should have size 4
+    val record = runOf(kept.run)
+    (record.status, record.failure.map(_.failure), record.keptFor) shouldBe
+      ((RunStatus.Failed, Some(FailureClass.Transient), Some(stalled.start.id)))
+    // And a dry run says the same of it.
+    val dry = vacuumsOn().wouldVacuum(orders, Layer.Bronze)(_ => ()).found.value
+    dry.keptFor.map(_.run) shouldBe Some(stalled.start.id)
+
+    // A run of the source that announces its epoch puts it out of turn: the vacuum deletes.
+    val next = openedBy(starting(orders, Layer.Bronze), orders)
+    val later = WriterEpoch(key.value, next.epoch.value)
+    WriterEpochs.announce(conf, later, next.start.id.uuid).isOf(later, next.start.id.uuid) shouldBe
+      true
+    next.finish(RunEnd.Succeeded()) shouldBe true
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
+    dataFilesIn(table) should have size 1
+  }
+
+  test(
     "a run in flight that does not write the table, or that started after the table keeps its " +
       "files from, keeps no vacuum from deleting"
   ) {
@@ -545,13 +607,19 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     oldEnough(table, files = 3)
     // The directory of the table lets nothing in it be deleted; that of its log is another.
     val directory = directoryOf(table)
+    val takenAway = {
+      val has = spark.read.format("delta").load(table.uri).inputFiles.map(_.split('/').last)
+      dataFilesIn(table).map(_.getFileName.toString).filterNot(has.contains)
+    }
+    takenAway should have size 3
     val asItWas = Files.getPosixFilePermissions(directory)
     Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r-xr-xr-x"))
     assume(!Files.isWritable(directory), "whoever runs this may write whatever a directory says")
 
-    val failed =
+    val (failed, logged) = CapturedLogs.under(classOf[Vacuums].getName, Level.DEBUG) {
       try notVacuumed(vacuum(orders, Layer.Bronze))
       finally Files.setPosixFilePermissions(directory, asItWas): Unit
+    }
 
     // Delta says that it completed, and of the files that it left nothing but a count: the
     // run says so, and fails for a reason that may pass.
@@ -570,6 +638,82 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     vacuumFoundOf(failed.run) shouldBe None
     next.vacuum.value.end.value.filesDeleted shouldBe 3
     dataFilesIn(table) should have size 1
+    rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
+    // It names none of them where a message is kept: a path under a table has in it the
+    // values that the table is partitioned by, which are of the source (D-118). Not in what
+    // the run says, nor in its row, nor in its log from INFO up; and it says where they are.
+    failed.message should include(
+      "A dry run gives the path of each, on its output alone (vacuum --source " +
+        s"${orders.id} --layer bronze --dry-run)"
+    )
+    takenAway.foreach { file =>
+      failed.message should not include file
+      record.failure.value.message should not include file
+      logged
+        .filter(_.level.isMoreSpecificThan(Level.INFO))
+        .foreach(_.message should not include file)
+      // At DEBUG it does, for who looks at the storage.
+      logged.filter(_.level == Level.DEBUG).map(_.message).mkString should include(file)
+    }
+  }
+
+  test(
+    "a directory that holds a file which is not old enough fails no vacuum, though Delta " +
+      "counts it and cannot delete it; one with nothing in it that the storage keeps fails it"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 3
+    // What a write that died before its commit leaves, where it wrote the first file of a
+    // directory: no file of the table is in it, and its file is younger than the table keeps
+    // one for, whenever the vacuum comes.
+    val directory = directoryOf(table)
+    val young = Files.createDirectory(directory.resolve("young"))
+    val stray = Files.write(young.resolve("part-00000-stray.snappy.parquet"), Array[Byte](1))
+    Files.setLastModifiedTime(stray, FileTime.from(Instant.now().plus(1, ChronoUnit.HOURS)))
+
+    val (done, logged) =
+      CapturedLogs.under(classOf[Vacuums].getName, Level.DEBUG)(
+        vacuumed(vacuum(orders, Layer.Bronze))
+      )
+
+    val did = done.vacuum.value
+    (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((1L, 0L))
+    // By how many, and never by its name, which a directory of a partition has a value in.
+    done.message should include(
+      "1 directory that Delta counted among what it was to delete is still there: it holds"
+    )
+    done.message should not include "young"
+    logged
+      .filter(_.level.isMoreSpecificThan(Level.INFO))
+      .foreach(_.message should not include "young")
+    logged.filter(_.level == Level.DEBUG).map(_.message).mkString should include("young")
+    did.log.value.checkpoint shouldBe versionAt(table)
+    Files.exists(stray) shouldBe true
+
+    // A directory with nothing in it is one that a VACUUM deletes. Where the storage does not
+    // let it, the count that Delta gives is one more than the directories that hold a file.
+    val empty = Files.createDirectory(directory.resolve("empty"))
+    val asItWas = Files.getPosixFilePermissions(directory)
+    Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r-xr-xr-x"))
+    assume(!Files.isWritable(directory), "whoever runs this may write whatever a directory says")
+
+    val failed =
+      try notVacuumed(vacuum(orders, Layer.Bronze))
+      finally Files.setPosixFilePermissions(directory, asItWas): Unit
+
+    failed.failure shouldBe FailureClass.Transient
+    failed.message should include("did not delete all that it was to delete")
+    failed.message should include("1 directory with nothing in it is still there. ")
+    failed.message should not include "empty"
+    val left = runOf(failed.run).vacuum.value
+    (left.start.value.filesToDelete, left.end.value.filesDeleted) shouldBe ((2L, 0L))
+    Files.exists(empty) shouldBe true
+    // Once it may, the next deletes it, and leaves the other.
+    vacuumed(vacuum(orders, Layer.Bronze)).vacuum.value.end.value.filesDeleted shouldBe 1
+    Files.exists(empty) shouldBe false
+    Files.exists(stray) shouldBe true
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
   }
 
@@ -597,6 +741,33 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     val record = runOf(done.run)
     (record.status, record.vacuum, record.counts.retries) shouldBe
       ((RunStatus.Succeeded, Some(did), Some(1)))
+    dataFilesIn(table) should have size 1
+  }
+
+  test(
+    "a vacuum that is tried again once its VACUUM has ended is held to the time that it " +
+      "looked with, and not to what its table keeps its files for by then"
+  ) {
+    val orders = compactedInBronze()
+    val table = bronze(orders)
+    oldEnough(table, files = 3)
+    val reached = new AtomicInteger
+    // The table comes to keep its files for longer once the VACUUM has ended, and the run
+    // fails there, for a reason that passes.
+    val hooks = vacuumingAt(VacuumPoint.AfterItsVacuum) { _ =>
+      if (reached.getAndIncrement() == 0) {
+        keeps(table, Keeps * 2)
+        throw RunFailedException.transient("the storage gave no answer")
+      }
+    }
+
+    val done = vacuumed(vacuumsOn(hooks = hooks).vacuum(orders, versionOf(orders), Layer.Bronze))
+
+    // Its VACUUM went by the time that it looked for the runs in flight with: it did all, well.
+    reached.get shouldBe 1
+    val did = done.vacuum.value
+    (did.retentionMillis, did.end.value.filesDeleted) shouldBe ((Keeps.toMillis, 3L))
+    runOf(done.run).status shouldBe RunStatus.Succeeded
     dataFilesIn(table) should have size 1
   }
 

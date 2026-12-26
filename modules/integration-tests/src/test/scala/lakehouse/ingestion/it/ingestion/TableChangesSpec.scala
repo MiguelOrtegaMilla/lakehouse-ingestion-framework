@@ -14,7 +14,7 @@ import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.support.Died
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo}
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -162,6 +162,59 @@ final class TableChangesSpec
     third.outputs.map(_.version) shouldBe Seq(Some(3L))
     batchOf(third.batch).tableChanges shouldBe None
     assertLedger(keyed, alone)
+  }
+
+  test("a column that its source comes to say is of a person loses its statistics, in a commit") {
+    def orders(columns: String, id: String = newSourceId().value): Source = Source
+      .load(
+        s"$id.yaml",
+        s"""id: $id
+           |connector: { type: file, path: ${id.replace('.', '_')}, format: csv }
+           |load: { mode: new_files }
+           |keys: [id]
+           |columns:
+           |$columns
+           |targets:
+           |  bronze: { table: bronze/${id.replace('.', '/')} }
+           |""".stripMargin
+      )
+      .value
+      .value
+    val plain = orders("  amount: { statistics: true }\n  city: { statistics: true }")
+    Files.createDirectories(directoryOf(plain))
+    drop(plain, "a.csv", "id,amount,city\n1,10,Soria\n")
+    ingested(launch(plain))
+    val said = statisticsOf(plain).value
+    said should contain allOf ("id", "amount", "city")
+
+    // Its key is of a person, the source says now, and so is one of the columns that it had
+    // statistics of: the table says neither from here on, in a commit of its own before the
+    // rows, which the batch records. What it says of the other stays.
+    val personal = orders(
+      "  id: { pii: customer_number }\n  amount: { pii: salary }\n  city: { statistics: true }",
+      plain.id.value
+    )
+    drop(personal, "b.csv", "id,amount,city\n2,20,Teruel\n")
+    val second = ingested(launch(personal))
+    statisticsOf(personal).value shouldBe said.filterNot(Set("id", "amount"))
+    second.outputs.map(_.version) shouldBe Seq(Some(2L))
+    batchOf(second.batch).tableChanges shouldBe
+      Some(Vector(changed(personal, 1L, TableChange.Statistics)))
+    saidAt(personal, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
+    // The file that the batch wrote has no least or greatest value of either in the log.
+    val added = DeltaLog
+      .forTable(spark, bronze(personal).uri)
+      .getChanges(2L)
+      .next()
+      ._2
+      .collect { case add: AddFile => add.stats }
+    added should have size 1
+    added.head should (include("city") and not include "\"id\"" and not include "amount")
+
+    // The batch after it finds the table saying what it is to say, and records nothing.
+    drop(personal, "c.csv", "id,amount,city\n3,30,Cuenca\n")
+    batchOf(ingested(launch(personal)).batch).tableChanges shouldBe None
+    assertLedger(personal)
   }
 
   test("a run that died after it told its table the columns leaves it to the next to record") {

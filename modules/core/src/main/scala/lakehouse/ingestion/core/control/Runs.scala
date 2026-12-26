@@ -346,9 +346,12 @@ final case class Vacuum(
   )
 
   /**
-   * The files that it was to delete and did not: of a vacuum that says both its commits, where
+   * How many of what it was to delete it did not: of a vacuum that says both its commits, where
    * the second says fewer deleted than the first was to delete. A vacuum that is denied the
-   * delete of a file completes all the same, and says it nowhere else.
+   * delete of a file completes all the same, and says it nowhere else. Delta counts
+   * directories with the files, and among them one that it cannot delete, for the files in it
+   * that are not old enough: the count alone does not say that a file was left behind, and
+   * whoever vacuums looks at what is there (`Vacuums`).
    */
   def filesLeft: Option[Long] =
     for {

@@ -834,6 +834,37 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
     Source.load(File, amount("type: decimal(12,2)")).isLeft shouldBe true
   }
 
+  test("the watermark column is none that the source says is of a person, or hides") {
+    // Its value is the order of a row, which the engine keeps as it is in a column of its own,
+    // with its statistics, in Bronze and in Silver (ADR-0035): with Silver and without.
+    Seq(Incremental, Merged).foreach { source =>
+      errorsOf(source + "columns:\n  updated_at: { pii: last_seen }\n") shouldBe Seq(
+        s"$File: columns.updated_at.pii is last_seen, and updated_at is the watermark column " +
+          "(load.watermark.column): the engine keeps its value as it is in a column of its " +
+          "own, the order of a row (_source_order), with its least and its greatest in the " +
+          "log of the table for each file, in Bronze and in Silver. The mark would hide " +
+          "nothing of it: take it from the column, or give the source another watermark column"
+      )
+    }
+    // Case aside, as columns are told apart.
+    errorsOf(Incremental + "columns:\n  UPDATED_AT: { pii: last_seen }\n").head should
+      startWith(s"$File: columns.UPDATED_AT.pii is last_seen, and updated_at is the watermark")
+    // A mask of it is refused already: where there is a Silver by what Silver needs of the
+    // column (the test after this one), and where there is none for there being none.
+    errorsOf(Incremental + "columns:\n  updated_at: { silver: { mask: hmac } }\n") shouldBe Seq(
+      s"$File: columns.updated_at.silver.mask is set, and there is no targets.silver to mask it in"
+    )
+    // Under a rename, by the name that the column has in Bronze, which `columns` goes by.
+    errorsOf(
+      Incremental + "schema: { renames: { updated_at: changed_at } }\n" +
+        "columns:\n  changed_at: { pii: last_seen }\n"
+    ).head should startWith(
+      s"$File: columns.changed_at.pii is last_seen, and updated_at is the watermark column"
+    )
+    // Another column of the source may be of a person.
+    Source.load(File, Incremental + "columns:\n  email: { pii: email }\n").isRight shouldBe true
+  }
+
   test("a key is not redacted, and the watermark column has no mask") {
     errorsOf(Merged + "columns:\n  order_id: { silver: { mask: redact } }\n") shouldBe Seq(
       s"$File: columns.order_id.silver.mask is redact, and order_id is a key (keys[0]): a key " +
@@ -1071,6 +1102,42 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
     refused should have size 1
     refused.head should startWith(
       s"$File: connector.on_unreadable_file is not a field that is known here"
+    )
+  }
+
+  test("a source of files admits a codec that its format is not read in, and no other") {
+    fileConnector("min_file_age: 5m").value.admitCodecs shouldBe empty
+    fileConnector("admit_codecs: []").value.admitCodecs shouldBe empty
+    fileConnector("admit_codecs: [lz4]").value.admitCodecs shouldBe
+      Set(FileConnectorConfig.Codec.Lz4)
+    fileConnector("admit_codecs: [zstd, lz4, snappy, lz4]").value.admitCodecs shouldBe
+      FileConnectorConfig.Codec.All.toSet
+
+    fileErrors("admit_codecs: [brotli]") shouldBe
+      Seq(s"$File: connector.admit_codecs[0] must be one of lz4, snappy, zstd")
+    fileErrors("admit_codecs: lz4") shouldBe
+      Seq(s"$File: connector.admit_codecs must be a list, and is text")
+    // A file of Parquet is read in snappy and in zstd already, by Parquet's own code.
+    def ofParquet(fields: String): String =
+      Files_.replace("format: csv }", s"format: parquet, $fields }")
+    Source
+      .load(File, ofParquet("admit_codecs: [lz4]"))
+      .value
+      .value
+      .connector
+      .asInstanceOf[FileConnectorConfig]
+      .admitCodecs shouldBe Set(FileConnectorConfig.Codec.Lz4)
+    errorsOf(ofParquet("admit_codecs: [lz4, snappy]")) shouldBe Seq(
+      s"$File: connector.admit_codecs has snappy, which a file of parquet is read in already: " +
+        "a source of parquet admits lz4, and nothing else"
+    )
+    // It is of the files of a source, and a table of a database has none.
+    val refused = errorsOf(
+      Jdbc.replace("  table: public.orders\n", "  table: public.orders\n  admit_codecs: [lz4]\n")
+    )
+    refused should have size 1
+    refused.head should startWith(
+      s"$File: connector.admit_codecs is not a field that is known here"
     )
   }
 

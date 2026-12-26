@@ -51,6 +51,12 @@ jobs:
       - name: Migrations of the base
         if: github.event_name == 'pull_request'
         run: python3 -I scripts/check_migrations.py HEAD^1 HEAD
+      # Every link between the documents names a file that git tracks, and a heading that the
+      # file has (scripts/check_links.py): no test reads a document, and a file that is moved or
+      # a heading that is written again leaves them pointing at nothing. No link is followed
+      # over the network.
+      - name: Links of the documents
+        run: python3 -I scripts/check_links.py
       # In this job, which the gate requires: a script of CI that is broken fails the pull request.
       - name: Test the scripts
         run: python3 -I -B -m unittest discover -s scripts
@@ -258,6 +264,12 @@ jobs:
       # its source (250), the cells of every build of the erasure and of the expiry that are
       # killed (145 and 60), and the search of every file of the lake for a person (100). The
       # expiry that dies at each of its points is four tests more in its suite, in the sixth.
+      #
+      # The tests owed at the close (P12.8 d) go to the two shortest steps of the build of
+      # ac9084ac, the twelfth (515 seconds of job) and the thirteenth (434): the erasure that
+      # is told again what its opening did, some 50 seconds on the machine that wrote it, and
+      # the expiry cut off from its control plane or past its lease, some 110. Left out of
+      # every list they would be the eighth's, at 1,022.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -363,11 +375,13 @@ jobs:
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
+        lakehouse.ingestion.it.erasure.ErasureToldAgainSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
         lakehouse.ingestion.it.expiry.KilledExpirySpec
         lakehouse.ingestion.it.erasure.ErasedBytesSpec
+        lakehouse.ingestion.it.expiry.ExpirationControlPlaneFaultSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

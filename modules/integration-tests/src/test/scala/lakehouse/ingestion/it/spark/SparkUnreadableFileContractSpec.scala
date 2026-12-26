@@ -14,6 +14,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Using
 
 import com.univocity.parsers.common.TextParsingException
+import lakehouse.ingestion.core.config.Profile
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.hadoop.fs.{
   FSDataInputStream,
@@ -21,6 +22,7 @@ import org.apache.hadoop.fs.{
   Path => HadoopPath,
   RawLocalFileSystem
 }
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.{DataFrame, DataFrameReader}
@@ -222,6 +224,31 @@ final class SparkUnreadableFileContractSpec
   // ---------------------------------------------------------------------------------------------
   // What a batch with a file that cannot be read raises, at each moment
   // ---------------------------------------------------------------------------------------------
+
+  test(
+    "the settings with which a read passes over what it cannot read are settings of this Spark " +
+      "and this Delta, and each is as the engine sets it unless a session is told otherwise"
+  ) {
+    // Delta registers its settings when its class of them is loaded.
+    DeltaSQLConf.DELTA_ASYNC_UPDATE_STALENESS_TIME_LIMIT.key shouldBe
+      "spark.databricks.delta.stalenessLimit"
+    val (ofCore, ofSql) =
+      Profile.EngineSpark.NothingPassedOver.partition(_.key.startsWith("spark.files."))
+    // A session says what a setting of Spark SQL or of Delta is by default, and fails for a key
+    // that is none: one that a later version calls otherwise, or takes away, fails here.
+    val fresh = spark.newSession()
+    ofSql.foreach { kept =>
+      withClue(kept.key) {
+        val byDefault = fresh.conf.get(kept.key)
+        // A time is said with its unit.
+        byDefault.stripSuffix("ms") shouldBe kept.value
+      }
+    }
+    // The two of Spark's core are not asked of a session: this one was not told them.
+    ofCore.map(_.key) shouldBe
+      Seq("spark.files.ignoreMissingFiles", "spark.files.ignoreCorruptFiles")
+    ofCore.foreach(kept => spark.sparkContext.getConf.getOption(kept.key) shouldBe None)
+  }
 
   test("a file of CSV in gzip is read as the text that it holds, by its name") {
     val dir = directory("gzip-whole")

@@ -2,7 +2,7 @@ package lakehouse.ingestion.it.silver
 
 import lakehouse.ingestion.core.config.{ConnectorKind, Source}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{CommitMetadata, TableShape}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -110,5 +110,50 @@ final class SilverTableChangesSpec extends AnyFunSuite with Matchers with Silver
     batch(byKey, 2).tableChanges shouldBe
       Some(Vector(told(byKey, 1L), repartitioned(byKey, 2L), told(byKey, 3L)))
     saidAt(byKey, 3L).flatMap(CommitMetadata.runOf) shouldBe Some(rebuilt.run)
+  }
+
+  test("a column that its source comes to say is of a person loses its statistics in Silver") {
+    def statisticsOf(of: Source): Seq[String] =
+      TableShape
+        .statisticsIn(DeltaLog.forTable(spark, silver(of).uri).update().metadata.configuration)
+        .value
+        .map(TableShape.statisticsPath(_).mkString("."))
+    val source = orders(columns = "amount: { statistics: true }, city: { statistics: true }")
+    toBronze(source, "a.csv", "id,amount,city\n1,10,Lugo\n")
+    ingested(toSilver(source))
+    statisticsOf(source) should contain allOf ("id", "amount", "city")
+    val told = versionAt(silver(source)) + 1
+
+    // The key turns out to be a number of a person, and the amount a salary.
+    val personal = orders(
+      id = source.id.value,
+      columns = "id: { pii: customer_number }, amount: { pii: salary }, city: { statistics: true }"
+    )
+    toBronze(personal, "b.csv", "id,amount,city\n2,20,Vigo\n", anHourAgo.plusSeconds(60))
+    val next = ingested(toSilver(personal))
+
+    // The table says so no longer, in a commit of its own before the rows, which the batch
+    // records; and it goes on saying the column that is of no person.
+    statisticsOf(personal) should contain noneOf ("id", "amount")
+    statisticsOf(personal) should contain("city")
+    batch(personal, next.batch.seq.value).tableChanges shouldBe
+      Some(
+        Vector(BatchTableChange(personal.targets.silver.value.table, told, TableChange.Statistics))
+      )
+    silverRows(personal).map(_._1) shouldBe Seq("1", "2")
+
+    // The file of the row that the batch did not change keeps the least and greatest values
+    // that it was written with. Silver made again (`reset-state --layer silver`, and a run)
+    // writes every file of the source again, with what the table says by then.
+    def kept: Seq[String] =
+      DeltaLog.forTable(spark, silver(personal).uri).update().allFiles.collect().toSeq.map(_.stats)
+    kept.exists(_.contains("\"amount\"")) shouldBe true
+    actions.resetSilver(personal, versionOf(personal), asked) shouldBe
+      a[OperatorActions.Outcome.Done]
+    ingested(toSilver(personal))
+    kept should not be empty
+    kept.exists(stats => stats.contains("\"amount\"") || stats.contains("\"id\"")) shouldBe false
+    kept.exists(_.contains("\"city\"")) shouldBe true
+    silverRows(personal).map(_._1) shouldBe Seq("1", "2")
   }
 }

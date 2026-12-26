@@ -8,6 +8,7 @@ import lakehouse.ingestion.logstore.coordination.RegisterResult.{AlreadyRegister
 import lakehouse.ingestion.logstore.coordination.TakeResult.{
   ChangedSinceBase,
   EpochNotInForce,
+  EpochOfAnotherWriter,
   NotRegistered,
   OtherEpochNotInForce,
   RegistrationChanged,
@@ -225,15 +226,32 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
   test("the epoch in force under a key is the latest that was announced, and only grows") {
     val key = newKey()
 
-    store.announce(WriterEpoch(key, 3L)) shouldBe 3L
+    store.announce(WriterEpoch(key, 3L), Writer).epoch shouldBe 3L
     // Again, as a writer whose reply was lost asks: the same answer, and nothing changed.
-    store.announce(WriterEpoch(key, 3L)) shouldBe 3L
-    store.announce(WriterEpoch(key, 5L)) shouldBe 5L
+    store.announce(WriterEpoch(key, 3L), Writer).epoch shouldBe 3L
+    store.announce(WriterEpoch(key, 5L), Writer).epoch shouldBe 5L
     // An earlier one changes nothing, and whoever announced it is told which is in force.
-    store.announce(WriterEpoch(key, 4L)) shouldBe 5L
-    store.announce(WriterEpoch(key, 1L)) shouldBe 5L
+    store.announce(WriterEpoch(key, 4L), Writer).epoch shouldBe 5L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 5L
     // Another key has its own.
-    store.announce(WriterEpoch(newKey(), 1L)) shouldBe 1L
+    store.announce(WriterEpoch(newKey(), 1L), Writer).epoch shouldBe 1L
+  }
+
+  test("the epochs in force are read, each under its key and with the run that it is of") {
+    val (one, other) = (newKey(), newKey())
+    val later = UUID.randomUUID()
+    store.announce(WriterEpoch(one, 2L), Writer)
+    store.announce(WriterEpoch(other, 1L), Writer)
+
+    val read = store.epochsInForce()
+    read.get(one) shouldBe Some(EpochInForce(2L, Some(Writer)))
+    read.get(other) shouldBe Some(EpochInForce(1L, Some(Writer)))
+    read.get(newKey()) shouldBe None
+
+    // The one that took the work over is in turn from its announcement, and the other no more.
+    store.announce(WriterEpoch(one, 3L), later)
+    store.epochsInForce().get(one) shouldBe Some(EpochInForce(3L, Some(later)))
+    store.epochsInForce().get(other) shouldBe Some(EpochInForce(1L, Some(Writer)))
   }
 
   test("an epoch is 1 or more, and is of a key") {
@@ -244,7 +262,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
   test("a claim under the epoch in force takes its version") {
     val table = registered()
     val turn = WriterEpoch(newKey(), 2L)
-    store.announce(turn) shouldBe 2L
+    store.announce(turn, Writer).epoch shouldBe 2L
 
     store.take(claim(table, 0L).copy(epoch = Some(turn))) shouldBe Taken
     store.take(claim(table, 1L).copy(epoch = Some(turn))) shouldBe Taken
@@ -256,10 +274,10 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val table = registered()
     val key = newKey()
     val lost = WriterEpoch(key, 2L)
-    store.announce(lost) shouldBe 2L
+    store.announce(lost, Writer).epoch shouldBe 2L
     store.take(claim(table, 0L).copy(epoch = Some(lost))) shouldBe Taken
 
-    store.announce(WriterEpoch(key, 3L)) shouldBe 3L
+    store.announce(WriterEpoch(key, 3L), Writer).epoch shouldBe 3L
 
     val late = claim(table, 1L).copy(epoch = Some(lost))
     store.take(late) shouldBe EpochNotInForce(Some(3L))
@@ -271,6 +289,137 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     store.take(claim(table, 1L).copy(epoch = Some(WriterEpoch(key, 3L)))) shouldBe Taken
   }
 
+  test("an epoch is of the run that announced it: the same number of another run is not in force") {
+    val table = registered()
+    val key = newKey()
+    val turn = WriterEpoch(key, 3L)
+    val another = UUID.randomUUID()
+    store.announce(turn, Writer) shouldBe EpochInForce(3L, Some(Writer))
+    store.announce(turn, Writer).isOf(turn, Writer) shouldBe true
+
+    // The same number, from a writer that the application numbered like the first: it is told
+    // whose the epoch is, and is not in turn, however often it asks.
+    val answered = store.announce(turn, another)
+    answered shouldBe EpochInForce(3L, Some(Writer))
+    answered.isOf(turn, another) shouldBe false
+    store.announce(turn, another) shouldBe EpochInForce(3L, Some(Writer))
+    // Nor does a claim of it under that epoch take a version, then or afterwards, as its own
+    // epoch or as one that it holds its commit to.
+    val refused = claim(table, 0L).copy(epoch = Some(turn), runId = Some(another))
+    store.take(refused) shouldBe EpochOfAnotherWriter(turn, Some(Writer))
+    store.take(refused) shouldBe EpochOfAnotherWriter(turn, Some(Writer))
+    val own = WriterEpoch(newKey(), 1L)
+    store.announce(own, another).isOf(own, another) shouldBe true
+    store.take(
+      claim(table, 0L).copy(epoch = Some(own), alsoHeldTo = Seq(turn), runId = Some(another))
+    ) shouldBe EpochOfAnotherWriter(turn, Some(Writer))
+    store.entry(table, 0L) shouldBe None
+    // The writer whose epoch it is goes on, before and after the other asked.
+    store.take(claim(table, 0L).copy(epoch = Some(turn))) shouldBe Taken
+    store.announce(turn, Writer) shouldBe EpochInForce(3L, Some(Writer))
+    store.take(claim(table, 1L).copy(epoch = Some(turn))) shouldBe Taken
+
+    // A later epoch is of whoever announces it, and the writer of before has lost its turn.
+    val next = WriterEpoch(key, 4L)
+    store.announce(next, another) shouldBe EpochInForce(4L, Some(another))
+    store.take(claim(table, 2L).copy(epoch = Some(turn))) shouldBe EpochNotInForce(Some(4L))
+    store.announce(turn, Writer) shouldBe EpochInForce(4L, Some(another))
+    store.take(claim(table, 2L).copy(epoch = Some(next), runId = Some(another))) shouldBe Taken
+  }
+
+  private def inOrderOfKeys(one: String, other: String): (String, String) =
+    if (one < other) (one, other) else (other, one)
+
+  test("of several epochs that a claim may not commit under, it is told the first by its key") {
+    val table = registered()
+    val another = UUID.randomUUID()
+    val (low, high) = inOrderOfKeys(newKey(), newKey())
+    // Its own is of another run, and the one that it is held to was never announced.
+    store.announce(WriterEpoch(low, 1L), Writer).isOf(WriterEpoch(low, 1L), Writer) shouldBe true
+    store.take(
+      claim(table, 0L).copy(
+        epoch = Some(WriterEpoch(low, 1L)),
+        alsoHeldTo = Seq(WriterEpoch(high, 1L)),
+        runId = Some(another)
+      )
+    ) shouldBe EpochOfAnotherWriter(WriterEpoch(low, 1L), Some(Writer))
+    // Its own was never announced, and the one that it is held to is of another run.
+    val (first, second) = inOrderOfKeys(newKey(), newKey())
+    store.announce(WriterEpoch(second, 1L), Writer).epoch shouldBe 1L
+    store.take(
+      claim(table, 0L).copy(
+        epoch = Some(WriterEpoch(first, 1L)),
+        alsoHeldTo = Seq(WriterEpoch(second, 1L)),
+        runId = Some(another)
+      )
+    ) shouldBe EpochNotInForce(None)
+    // And with its own in force: the one that it is held to, and whose it is.
+    store.announce(WriterEpoch(first, 1L), another).epoch shouldBe 1L
+    store.take(
+      claim(table, 0L).copy(
+        epoch = Some(WriterEpoch(first, 1L)),
+        alsoHeldTo = Seq(WriterEpoch(second, 1L)),
+        runId = Some(another)
+      )
+    ) shouldBe EpochOfAnotherWriter(WriterEpoch(second, 1L), Some(Writer))
+    store.entry(table, 0L) shouldBe None
+  }
+
+  test("an epoch is announced by a run") {
+    a[NullPointerException] should be thrownBy store.announce(WriterEpoch(newKey(), 1L), null)
+  }
+
+  test("a claim that names an epoch names the run that commits under it") {
+    val table = registered()
+    val unnamed = CoordinationStoreContract.claim(store, table, 0L).copy(runId = None)
+    an[IllegalArgumentException] should be thrownBy
+      unnamed.copy(epoch = Some(WriterEpoch(newKey(), 1L)))
+    // And one that names none needs no run: it is held to no epoch.
+    store.take(unnamed) shouldBe Taken
+  }
+
+  test("writers that announce one epoch of a key at once: one of them is in turn, and no other") {
+    (1 to Rounds).foreach { round =>
+      val table = registered()
+      val key = newKey()
+      // Into a key with no epoch, and into one with an earlier epoch of a writer of before,
+      // whose claim is in flight with them: the row is made in the one, and changed in the other.
+      val before = Option.when(round % 2 == 0)(WriterEpoch(key, 1L))
+      before.foreach(store.announce(_, Writer).epoch shouldBe 1L)
+      val turn = WriterEpoch(key, before.fold(1L)(_.epoch + 1))
+      val writers = (0 until Writers).map(_ => UUID.randomUUID())
+
+      // Each announces and then claims a version of its own, as a writer does.
+      val calls = writers.zipWithIndex.map(Right(_)) ++ before.map(Left(_))
+      val results = Concurrently.atOnce(calls) {
+        case Right((writer, version)) =>
+          val answered = store.announce(turn, writer)
+          val took = store.take(
+            claim(table, version.toLong).copy(epoch = Some(turn), runId = Some(writer))
+          )
+          Right((writer, answered, took))
+        case Left(earlier) =>
+          Left(store.take(claim(table, Writers.toLong).copy(epoch = Some(earlier))))
+      }
+
+      val ofTheTurn = results.collect { case Right(result) => result }
+      val inTurn = ofTheTurn.collect {
+        case (writer, answered, _) if answered.isOf(turn, writer) => writer
+      }
+      inTurn should have size 1
+      // Every one was told the same writer, and that one alone took a version.
+      ofTheTurn.map(_._2).distinct shouldBe Seq(EpochInForce(turn.epoch, Some(inTurn.head)))
+      ofTheTurn.collect { case (writer, _, Taken) => writer } shouldBe inTurn
+      ofTheTurn.collect {
+        case (writer, _, refused) if writer != inTurn.head => refused
+      }.distinct shouldBe Seq(EpochOfAnotherWriter(turn, Some(inTurn.head)))
+      // The writer of before took its version in its turn, or was told that it is over.
+      results.collect { case Left(result) => result }.foreach { result =>
+        Set[TakeResult](Taken, EpochNotInForce(Some(turn.epoch))) should contain(result)
+      }
+    }
+  }
+
   test("a claim under an epoch that nobody announced takes nothing") {
     val table = registered()
     val key = newKey()
@@ -279,7 +428,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     // announces its epoch before it commits under it.
     store.take(claim(table, 0L).copy(epoch = Some(WriterEpoch(key, 1L)))) shouldBe
       EpochNotInForce(None)
-    store.announce(WriterEpoch(key, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(key, 1L), Writer).epoch shouldBe 1L
     store.take(claim(table, 0L).copy(epoch = Some(WriterEpoch(key, 2L)))) shouldBe
       EpochNotInForce(Some(1L))
 
@@ -289,7 +438,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
   test("a claim that names no epoch is held to none, whatever was announced") {
     val table = registered()
     val key = newKey()
-    store.announce(WriterEpoch(key, 7L)) shouldBe 7L
+    store.announce(WriterEpoch(key, 7L), Writer).epoch shouldBe 7L
 
     // A writer that no lease numbers: an operator's OPTIMIZE, a table that nobody leases.
     store.take(claim(table, 0L)) shouldBe Taken
@@ -301,11 +450,11 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val table = registered()
     val key = newKey()
     val turn = WriterEpoch(key, 1L)
-    store.announce(turn) shouldBe 1L
+    store.announce(turn, Writer).epoch shouldBe 1L
     val mine = claim(table, 0L).copy(epoch = Some(turn))
     store.take(mine) shouldBe Taken
 
-    store.announce(WriterEpoch(key, 2L)) shouldBe 2L
+    store.announce(WriterEpoch(key, 2L), Writer).epoch shouldBe 2L
 
     // The writer whose reply was lost asks again: the commit exists, and it is told so. Were
     // it told that it had no version, it would throw away the bytes of a commit that is made.
@@ -316,7 +465,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
   test("a claim out of its turn is told so, whoever has the version") {
     val table = registered()
     val key = newKey()
-    store.announce(WriterEpoch(key, 2L)) shouldBe 2L
+    store.announce(WriterEpoch(key, 2L), Writer).epoch shouldBe 2L
     store.take(claim(table, 0L).copy(epoch = Some(WriterEpoch(key, 2L)))) shouldBe Taken
 
     // Told that the version is taken, the writer would try the next one, to be refused there.
@@ -327,10 +476,10 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
   test("keys do not see each other's epochs") {
     val table = registered()
     val (one, other) = (newKey(), newKey())
-    store.announce(WriterEpoch(one, 1L)) shouldBe 1L
-    store.announce(WriterEpoch(other, 1L)) shouldBe 1L
+    store.announce(WriterEpoch(one, 1L), Writer).epoch shouldBe 1L
+    store.announce(WriterEpoch(other, 1L), Writer).epoch shouldBe 1L
 
-    store.announce(WriterEpoch(one, 9L)) shouldBe 9L
+    store.announce(WriterEpoch(one, 9L), Writer).epoch shouldBe 9L
 
     // Two sources that write one table, each under its own lease.
     store.take(claim(table, 0L).copy(epoch = Some(WriterEpoch(other, 1L)))) shouldBe Taken
@@ -343,7 +492,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
       val table = registered()
       val key = newKey()
       val earlier = WriterEpoch(key, 1L)
-      store.announce(earlier) shouldBe 1L
+      store.announce(earlier, Writer).epoch shouldBe 1L
       val claims = (0 until Writers).map(v => claim(table, v.toLong).copy(epoch = Some(earlier)))
 
       // The claims and the announcement of the next epoch, all at once. What the registry has
@@ -353,7 +502,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
       val results = Concurrently.atOnce(calls) {
         case Left(one) => Left(store.take(one))
         case Right(next) =>
-          store.announce(next) shouldBe 2L
+          store.announce(next, Writer).epoch shouldBe 2L
           Right(claims.filter(one => store.entry(table, one.version).nonEmpty).map(_.version))
       }
 
@@ -382,7 +531,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val own = WriterEpoch(newKey(), 5L)
     val (one, other) = (newKey(), newKey())
     Seq(own, WriterEpoch(one, 1L), WriterEpoch(other, 1L)).foreach { epoch =>
-      store.announce(epoch) shouldBe epoch.epoch
+      store.announce(epoch, Writer).epoch shouldBe epoch.epoch
     }
 
     // A compaction under the lease of its table, with the leases of the two sources that write
@@ -391,7 +540,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     store.take(heldTo(table, 1L, own, other, one)) shouldBe Taken
 
     // A run of one of the sources takes its lease, and says so: the compaction lost it.
-    store.announce(WriterEpoch(other, 2L)) shouldBe 2L
+    store.announce(WriterEpoch(other, 2L), Writer).epoch shouldBe 2L
     val late = heldTo(table, 2L, own, one, other)
     store.take(late) shouldBe OtherEpochNotInForce(WriterEpoch(other, 1L), Some(2L))
     // However often it asks, and at whatever version: an epoch only grows.
@@ -409,7 +558,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val table = registered()
     val own = WriterEpoch(newKey(), 1L)
     val unannounced = newKey()
-    store.announce(own) shouldBe 1L
+    store.announce(own, Writer).epoch shouldBe 1L
 
     store.take(heldTo(table, 0L, own, unannounced)) shouldBe
       OtherEpochNotInForce(WriterEpoch(unannounced, 1L), None)
@@ -422,7 +571,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val table = registered()
     val keys = Seq(newKey(), newKey(), newKey()).sorted
     val (first, second, third) = (keys(0), keys(1), keys(2))
-    keys.foreach(key => store.announce(WriterEpoch(key, 2L)) shouldBe 2L)
+    keys.foreach(key => store.announce(WriterEpoch(key, 2L), Writer).epoch shouldBe 2L)
     def lost(key: String) = WriterEpoch(key, 1L)
 
     // Its own among them, which is told as its own, wherever the claim names it.
@@ -438,12 +587,12 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     val table = registered()
     val own = WriterEpoch(newKey(), 1L)
     val other = newKey()
-    store.announce(own) shouldBe 1L
-    store.announce(WriterEpoch(other, 1L)) shouldBe 1L
+    store.announce(own, Writer).epoch shouldBe 1L
+    store.announce(WriterEpoch(other, 1L), Writer).epoch shouldBe 1L
     val mine = heldTo(table, 0L, own, other)
     store.take(mine) shouldBe Taken
 
-    store.announce(WriterEpoch(other, 2L)) shouldBe 2L
+    store.announce(WriterEpoch(other, 2L), Writer).epoch shouldBe 2L
 
     // The writer whose reply was lost asks again: the commit exists, and it is told so.
     store.take(mine) shouldBe Taken
@@ -474,8 +623,8 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
     (1 to Rounds).foreach { _ =>
       val table = registered()
       val (own, other) = (newKey(), newKey())
-      store.announce(WriterEpoch(own, 1L)) shouldBe 1L
-      store.announce(WriterEpoch(other, 1L)) shouldBe 1L
+      store.announce(WriterEpoch(own, 1L), Writer).epoch shouldBe 1L
+      store.announce(WriterEpoch(other, 1L), Writer).epoch shouldBe 1L
       val claims = (0 until Writers).map(v => heldTo(table, v.toLong, WriterEpoch(own, 1L), other))
 
       // The claims and the announcement of the next epoch of the other key, all at once: the
@@ -485,7 +634,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
       val results = Concurrently.atOnce(calls) {
         case Left(one) => Left(store.take(one))
         case Right(next) =>
-          store.announce(next) shouldBe 2L
+          store.announce(next, Writer).epoch shouldBe 2L
           Right(claims.filter(one => store.entry(table, one.version).nonEmpty).map(_.version))
       }
 
@@ -607,7 +756,7 @@ abstract class CoordinationStoreContract extends AnyFunSuite with Matchers {
 
     store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(0L))) shouldBe
       EpochNotInForce(None)
-    store.announce(turn) shouldBe 1L
+    store.announce(turn, Writer).epoch shouldBe 1L
     store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(0L))) shouldBe
       ChangedSinceBase(1L)
     store.take(claim(table, 2L).copy(epoch = Some(turn), base = Some(1L))) shouldBe Taken
@@ -657,6 +806,12 @@ object CoordinationStoreContract {
   /** How many times the race of claims and an announcement is run. */
   private val Rounds = 20
 
+  /**
+   * The run of every claim of these tests that does not say another, and the one that announces
+   * the epochs that they name: an epoch is of the run that announced it.
+   */
+  val Writer: UUID = UUID.randomUUID()
+
   /** A key of epochs that no other test uses. */
   def newKey(): String = s"contract.${UUID.randomUUID()}/bronze"
 
@@ -679,7 +834,7 @@ object CoordinationStoreContract {
       version,
       tempPath = f".tmp/$version%020d.json.${UUID.randomUUID()}",
       writerInstance = "host:1:app",
-      runId = None,
+      runId = Some(Writer),
       generation = store.registration(table).map(_.generation).getOrElse(NoGeneration)
     )
 }

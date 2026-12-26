@@ -71,6 +71,19 @@ final class Lake(root: RootUri, conf: Configuration) {
     resolved(table.uri)
   }
 
+  /**
+   * The directory of the lake that a table of it is under, right below the root: one of the
+   * engine's own (`RelativePath.Quarantine`, `RelativePath.Staging`), or one that a
+   * configuration names, which is never one of those. By where the table is on the storage,
+   * with its links resolved, as `confine` looks at it.
+   *
+   * @throws RunFailedException as `confine`
+   */
+  def directoryOf(table: TableLocation): String = {
+    confine(table)
+    resolved(table.uri).stripPrefix(under(resolved(root.value))).takeWhile(_ != '/')
+  }
+
   private def under(directory: String): String =
     if (directory.endsWith("/")) directory else s"$directory/"
 

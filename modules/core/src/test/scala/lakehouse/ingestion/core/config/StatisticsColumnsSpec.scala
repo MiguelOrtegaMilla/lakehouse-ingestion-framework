@@ -46,6 +46,22 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
       Seq(EngineColumns.RescuedData)
   }
 
+  test("the watermark column is named as its table has it, under the rename that takes it") {
+    // The source names the column as it has it, which is what a batch is read by; Bronze has
+    // it under the name of its rename, and Silver under what it makes of that one.
+    val renamed = source(Orders + "schema:\n  renames: { UpdatedAt: ChangedAt }\n")
+    StatisticsColumns.ofBronze(renamed) shouldBe OfTheEngine ++ Seq("OrderId", "line", "ChangedAt")
+    StatisticsColumns.ofSilver(renamed) shouldBe
+      OfTheEngine ++ Seq("order_id", "line", "changed_at")
+    // In another case, as a rename takes a column (P9.11).
+    val inAnotherCase = source(Orders + "schema:\n  renames: { updatedat: ChangedAt }\n")
+    StatisticsColumns.ofBronze(inAnotherCase) shouldBe
+      OfTheEngine ++ Seq("OrderId", "line", "ChangedAt")
+    // A rename of another column changes nothing of it.
+    val another = source(Orders + "schema:\n  renames: { Note: remark }\n")
+    StatisticsColumns.ofBronze(another) shouldBe OfTheEngine ++ Seq("OrderId", "line", "UpdatedAt")
+  }
+
   test("a source keeps statistics of its keys and its watermark column, and of what it says") {
     val orders = source(Orders)
     StatisticsColumns.ofBronze(orders) shouldBe OfTheEngine ++ Seq("OrderId", "line", "UpdatedAt")
@@ -84,8 +100,15 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
     )
     StatisticsColumns.ofBronze(personal) shouldBe OfTheEngine ++ Seq("UpdatedAt", "amount")
     StatisticsColumns.ofSilver(personal) shouldBe OfTheEngine ++ Seq("updated_at", "amount")
-    // A watermark column that is said to be of a person keeps none either.
-    val moment = source(Orders + "columns:\n  updatedat: { pii: last_seen }\n")
-    StatisticsColumns.ofBronze(moment) shouldBe OfTheEngine ++ Seq("OrderId", "line")
+    // And they are the ones that a table which says that it keeps them is told to keep no
+    // longer, by the names that they have in each table.
+    StatisticsColumns.notOfBronze(personal) shouldBe Seq("LINE", "orderid")
+    StatisticsColumns.notOfSilver(personal) shouldBe Seq("line", "orderid")
+    StatisticsColumns.notOfBronze(source(Orders)) shouldBe empty
+    // A watermark column is none that a source says is of a person: its value is kept in a
+    // column of the engine, with its statistics, and the configuration refuses it (`SourceSpec`).
+    Source
+      .load("source.yaml", Orders + "columns:\n  updatedat: { pii: last_seen }\n")
+      .isLeft shouldBe true
   }
 }

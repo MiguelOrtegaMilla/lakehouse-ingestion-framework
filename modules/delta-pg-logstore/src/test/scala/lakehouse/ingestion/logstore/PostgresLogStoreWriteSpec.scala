@@ -161,8 +161,8 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
   test("a commit under the epoch in force is written, and one under none is written as before") {
     val lake = new Lake().withCommits(last = 0)
     val turn = WriterEpoch("sales.orders/bronze", 4L)
-    lake.memory.announce(turn) shouldBe 4L
     val run = CommitContext.forRun(UUID.randomUUID(), turn)
+    lake.memory.announce(turn, run.runId).epoch shouldBe 4L
 
     run.attribute(lake.commit(1)(append(1)))
     // Outside any context, and inside one that names no epoch: an operator's OPTIMIZE, a
@@ -178,11 +178,12 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
   test("a commit under an epoch that a later one replaced is refused, once, and leaves nothing") {
     val lake = new Lake().withCommits(last = 0)
     val lost = WriterEpoch("sales.orders/bronze", 4L)
-    lake.memory.announce(lost) shouldBe 4L
     val zombie = CommitContext.forRun(UUID.randomUUID(), lost)
+    lake.memory.announce(lost, zombie.runId).epoch shouldBe 4L
     zombie.attribute(lake.commit(1)(append(1)))
     // Another run takes the work over, and says so before it asks the table anything.
-    lake.memory.announce(WriterEpoch("sales.orders/bronze", 5L)) shouldBe 5L
+    val holder = CommitContext.forRun(UUID.randomUUID(), WriterEpoch("sales.orders/bronze", 5L))
+    lake.memory.announce(WriterEpoch("sales.orders/bronze", 5L), holder.runId).epoch shouldBe 5L
     val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
 
     val refused = the[EpochNotInForceException] thrownBy zombie.attribute(lake.commit(2)(append(2)))
@@ -205,9 +206,67 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     zombie.contention shouldBe 0L
 
     // The run that has the turn writes the version, and the table goes on.
-    val holder = CommitContext.forRun(UUID.randomUUID(), WriterEpoch("sales.orders/bronze", 5L))
     holder.attribute(lake.commit(2)(append(2)))
     lake.entry(2).value.runId shouldBe Some(holder.runId)
+  }
+
+  test("a commit under the epoch in force of another run is refused: an epoch is of one writer") {
+    val lake = new Lake().withCommits(last = 0)
+    val turn = WriterEpoch("sales.orders/bronze", 3L)
+    // The writer of a control plane of before, and one that another control plane numbered
+    // alike: its announcement was answered that the epoch is another's, and it went on.
+    val first = CommitContext.forRun(UUID.randomUUID(), turn)
+    val alike = CommitContext.forRun(UUID.randomUUID(), turn)
+    lake.memory.announce(turn, first.runId).isOf(turn, first.runId) shouldBe true
+    lake.memory.announce(turn, alike.runId).isOf(turn, alike.runId) shouldBe false
+    val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
+
+    val refused = the[EpochNotInForceException] thrownBy alike.attribute(lake.commit(1)(append(1)))
+
+    (refused.version, refused.epoch, refused.inForce) shouldBe ((1L, turn, Some(3L)))
+    refused.ofAnotherKey shouldBe false
+    refused.ofAnotherWriter shouldBe Some(Some(first.runId))
+    refused.getMessage should include("commits under epoch 3 of sales.orders/bronze")
+    refused.getMessage should include(
+      s"that epoch is in force as the epoch of another writer, the run ${first.runId}, " +
+        "which announced it"
+    )
+    refused.getMessage should not include "the epoch in force is 3"
+    refused.getMessage should include("this writer never had the turn under it")
+    refused.getMessage should not include "has lost"
+    // An answer, asked once, that leaves nothing; and no version lost to another writer.
+    lake.store.calls.count(_ == Take) - takesBefore shouldBe 1
+    lake.entry(1) shouldBe None
+    lake.temps shouldBe tempsBefore
+    alike.contention shouldBe 0L
+    // The writer whose epoch it is commits.
+    first.attribute(lake.commit(1)(append(1)))
+    lake.entry(1).value.runId shouldBe Some(first.runId)
+
+    // The same for an epoch of another key that a writer holds its commits to: a compaction
+    // that took for its own the number of the lease of a source that another run announced.
+    val own = WriterEpoch("compaction:file:/lake/bronze/orders", 1L)
+    val compaction = CommitContext.forRun(UUID.randomUUID(), own, Seq(turn))
+    lake.memory.announce(own, compaction.runId).isOf(own, compaction.runId) shouldBe true
+    val held =
+      the[EpochNotInForceException] thrownBy compaction.attribute(lake.commit(2)(append(2)))
+    (held.epoch, held.ofAnotherKey, held.ofAnotherWriter) shouldBe
+      ((turn, true, Some(Some(first.runId))))
+    held.getMessage should include("held it to epoch 3 of sales.orders/bronze as well")
+    lake.entry(2) shouldBe None
+    // And for an epoch that was announced before the store kept who announces one.
+    new EpochNotInForceException(
+      lake.table,
+      2L,
+      turn,
+      Some(3L),
+      false,
+      Some(None)
+    ).getMessage should
+      include(
+        "that epoch is in force as the epoch of another writer, which announced it before " +
+          "the store kept who announces one. An epoch is of the run that announced it"
+      )
   }
 
   test(
@@ -229,15 +288,17 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     val lake = new Lake().withCommits(last = 0)
     val turn = WriterEpoch("compaction:file:/lake/silver/orders", 2L)
     val source = WriterEpoch("sales.orders/silver", 6L)
-    lake.memory.announce(turn) shouldBe 2L
-    lake.memory.announce(source) shouldBe 6L
     // A compaction that holds the lease of the source that writes what it compacts.
     val compaction = CommitContext.forRun(UUID.randomUUID(), turn, Seq(source))
+    lake.memory.announce(turn, compaction.runId).epoch shouldBe 2L
+    lake.memory.announce(source, compaction.runId).epoch shouldBe 6L
     compaction.attribute(lake.commit(1)(append(1)))
     lake.entry(1).value.runId shouldBe Some(compaction.runId)
 
     // A run of the source takes its lease, and says so before it asks the table anything.
-    lake.memory.announce(WriterEpoch("sales.orders/silver", 7L)) shouldBe 7L
+    lake.memory
+      .announce(WriterEpoch("sales.orders/silver", 7L), UUID.randomUUID())
+      .epoch shouldBe 7L
     val (tempsBefore, takesBefore) = (lake.temps, lake.store.calls.count(_ == Take))
 
     val refused =
@@ -255,13 +316,15 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(2) shouldBe None
     lake.temps shouldBe tempsBefore
     compaction.contention shouldBe 0L
-    // A compaction under the same lease of its table, with no lease of the source, commits.
-    CommitContext.forRun(UUID.randomUUID(), turn).attribute(lake.commit(2)(append(2)))
+    // The compaction, under the same lease of its table and no lease of the source, commits.
+    CommitContext.forRun(compaction.runId, turn).attribute(lake.commit(2)(append(2)))
   }
 
   test("a table is not made by a writer out of its turn") {
     val lake = new Lake
-    lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L)) shouldBe 2L
+    lake.memory
+      .announce(WriterEpoch("sales.orders/bronze", 2L), UUID.randomUUID())
+      .epoch shouldBe 2L
     val zombie = CommitContext.forRun(UUID.randomUUID(), WriterEpoch("sales.orders/bronze", 1L))
 
     an[EpochNotInForceException] should be thrownBy zombie.attribute(lake.commit(0)(Creation))
@@ -274,14 +337,16 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
   test("F15: a version taken in its turn while the reply was lost is committed, turn over or not") {
     val lake = new Lake().withCommits(last = 0)
     val turn = WriterEpoch("sales.orders/bronze", 1L)
-    lake.memory.announce(turn) shouldBe 1L
     val run = CommitContext.forRun(UUID.randomUUID(), turn)
+    lake.memory.announce(turn, run.runId).epoch shouldBe 1L
     // The INSERT lands and its reply does not; before the writer asks again, another run has
     // taken the work over. The commit exists: it is published, and its bytes are not thrown
     // away, which would leave a version that nothing could publish.
     lake.store.failNext(
       Take,
-      ReplyLostAnd(() => lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L)): Unit)
+      ReplyLostAnd { () =>
+        lake.memory.announce(WriterEpoch("sales.orders/bronze", 2L), UUID.randomUUID()): Unit
+      }
     )
 
     run.attribute(lake.commit(1)(append(1)))

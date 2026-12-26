@@ -17,9 +17,10 @@ import org.apache.spark.util.SerializableConfiguration
  *
  * '''One job, a task for each file''', as `FileBytes` looks at the bytes of each: a batch may
  * have many files, and a job for each would cost a job for each. A file whose footer cannot be
- * read fails the job, and the batch is then read a file at a time (ADR-0023 §3), each file by
- * Spark alone, which says it with its own condition (`FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER`):
- * one file is no group, and is not looked at here.
+ * read fails the job, and the batch is then read a file at a time (ADR-0023 §3): one file is no
+ * group, and is not looked at here. Its footer is looked at before its read all the same, for the
+ * codecs that it is in (`FileCodecs.ofParquetAlone`), and a file whose footer cannot be read at
+ * that look is given to no reader.
  *
  * The schema alone: whether a file has a row is what the read of its group counts, on what it
  * kept of the files (`Part.Whole.rows`), and not what its footer says.

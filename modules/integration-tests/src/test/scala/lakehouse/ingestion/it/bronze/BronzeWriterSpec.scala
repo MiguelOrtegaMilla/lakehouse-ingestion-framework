@@ -1044,8 +1044,8 @@ final class BronzeWriterSpec
     val conf = spark.sessionState.newHadoopConf()
     val key = s"widened-out-of-turn.${UUID.randomUUID()}/bronze"
     val lost = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, lost) shouldBe 1L
     val first = batch(orders, 1)
+    WriterEpochs.announce(conf, lost, first.run.uuid).epoch shouldBe 1L
     val zombie = new BronzeWriter(lake, delta, CommitContext.forRun(first.run.uuid, lost))
     zombie.write(
       target,
@@ -1059,7 +1059,7 @@ final class BronzeWriterSpec
 
     // Another run takes the work over. The run that lost its turn does not know it yet, and its
     // next batch would widen: the commit that would turn the feature on is refused.
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), UUID.randomUUID()).epoch shouldBe 2L
     val failure = intercept[Throwable](
       zombie.write(
         target,

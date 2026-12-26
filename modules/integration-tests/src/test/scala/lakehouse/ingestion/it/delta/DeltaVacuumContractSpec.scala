@@ -12,6 +12,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.{Try, Using}
 
 import io.delta.tables.DeltaTable
+import lakehouse.ingestion.core.config.Profile
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.SparkThrowable
@@ -418,6 +419,18 @@ final class DeltaVacuumContractSpec
       Seq("defaultRetentionMillis", "retentionCheckEnabled", "status")
   }
 
+  test("a VACUUM that cannot place a file of its table fails, unless a session has it go on") {
+    // What a VACUUM keeps is what the log names, each by its path from the table. A file that
+    // the log names by a whole path that cannot be made one from the table, as that of another
+    // file system, fails the VACUUM (`DeltaFileOperations.tryRelativizePath`), and with this
+    // setting on it is kept by that path, which is none of what the VACUUM lists under the
+    // table. Delta says of it "we do not recommend enabling this configuration in production".
+    // It is a setting of this Delta, and off: a session fails for a key that is none. The
+    // engine sets it so (`Profile.EngineSpark.VacuumPathsPlaced`).
+    spark.newSession().conf.get(PathsNotPlacedIgnored) shouldBe "false"
+    PathsNotPlacedIgnored shouldBe Profile.EngineSpark.VacuumPathsPlaced
+  }
+
   test("the two commits of a VACUUM say how many files it deleted, and of how many bytes") {
     val path = partitioned("counted", KeepsFilesFor -> "interval 0 hours")
     strayIn(path, "stray", Duration.ofHours(1)): Unit
@@ -668,6 +681,114 @@ final class DeltaVacuumContractSpec
     vacuums(path)(3).metric("numDeletedFiles") shouldBe Some(2L)
   }
 
+  test(
+    "a VACUUM counts a directory that holds nothing but files that the table keeps still, as " +
+      "that of the change data of a DELETE, among what it is to delete, and does not delete it"
+  ) {
+    val path = compacted("change-data", KeepsFilesFor -> "interval 1 hours")
+    spark.sql(s"DELETE FROM delta.`$path` WHERE id = 2").collect()
+    // The rows that the DELETE took away, in a file of their own under a directory of its
+    // own. The commit names it, and no version of the table has it: all that keeps it from a
+    // VACUUM is how old it is, as the file of a write that died.
+    val directory = directoryOf(path).resolve("_change_data")
+    def changeData: Seq[Path] = Using.resource(Files.list(directory)) {
+      _.iterator.asScala.filter(_.getFileName.toString.endsWith(".parquet")).toSeq
+    }
+    val written = changeData.loneElement
+    def wouldDelete: Seq[Path] =
+      spark
+        .sql(s"VACUUM delta.`$path` DRY RUN")
+        .collect()
+        .toSeq
+        .map(row => Paths.get(URI.create(row.getString(0))))
+    def last: (Commit, Commit) = (vacuums(path).takeRight(2).head, vacuums(path).last)
+
+    // Within the hour, the directory is all that a VACUUM would delete: it is of no file that
+    // the table has, and of none that is old enough to delete. The VACUUM counts it, with no
+    // bytes, and cannot delete a directory that has a file: it completes, with one deleted
+    // fewer than it was to delete, as one that the storage denied a delete.
+    wouldDelete shouldBe Seq(directory)
+    val (_, printed) = printedBy(vacuum(spark, path))
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> "0")
+    last._2.parameters shouldBe Map("status" -> "\"COMPLETED\"")
+    last._2.metric("numDeletedFiles") shouldBe Some(0L)
+    printed shouldBe Seq("Deleted 0 files and directories in a total of 2 directories.")
+    changeData shouldBe Seq(written)
+    // And every VACUUM after it, for as long as the file is that young.
+    wouldDelete shouldBe Seq(directory)
+
+    // Once the file is old enough, a VACUUM deletes it, and not its directory, which it does
+    // not count while it has a file to delete in it.
+    val bytes = Files.size(written)
+    datedBack(written, Duration.ofHours(2))
+    wouldDelete shouldBe Seq(written)
+    vacuum(spark, path)
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> bytes.toString)
+    last._2.metric("numDeletedFiles") shouldBe Some(1L)
+    changeData shouldBe empty
+    Files.isDirectory(directory) shouldBe true
+
+    // The directory goes with the VACUUM after that one, which finds it with nothing in it.
+    wouldDelete shouldBe Seq(directory)
+    vacuum(spark, path)
+    last._1.metrics shouldBe Map("numFilesToDelete" -> "1", "sizeOfDataToDelete" -> "0")
+    last._2.metric("numDeletedFiles") shouldBe Some(1L)
+    Files.exists(directory) shouldBe false
+    idsIn(spark.read.format("delta").load(path)) shouldBe Seq(1, 3, 4)
+  }
+
+  test(
+    "the directories of a table that was partitioned by two columns go with the VACUUMs after " +
+      "the one that deletes their files: those of the last column, and then those above them"
+  ) {
+    count += 1
+    val path = tablePath(s"nested-$count")
+    val session = spark
+    import session.implicits._
+    def rows =
+      (1 to 40).map(n => (n, s"p$n", s"q${n % 3}")).toDF("id", "first", "second").coalesce(1)
+    rows.write
+      .format("delta")
+      .option(KeepsFilesFor, "interval 0 hours")
+      .partitionBy("first", "second")
+      .save(path)
+    // Written again with no partition: every file of before is taken away, in its directory.
+    rows.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(path)
+    def directories: Seq[String] = Using.resource(Files.walk(directoryOf(path))) {
+      _.iterator.asScala
+        .filter(Files.isDirectory(_))
+        .map(directory => directoryOf(path).relativize(directory).toString)
+        .filterNot(name => name.isEmpty || name.startsWith("_delta_log"))
+        .toSeq
+        .sorted
+    }
+    def ofTheLast(names: Seq[String]): Seq[String] = names.filter(_.contains("/"))
+    def last: (Commit, Commit) = (vacuums(path).takeRight(2).head, vacuums(path).last)
+    directories should have size 80
+
+    // The first deletes the files, and no directory: each had a file when it was listed.
+    vacuum(spark, path)
+    last._2.metric("numDeletedFiles") shouldBe Some(40L)
+    dataFiles(path) should have size 1
+    directories should have size 80
+
+    // The one after it counts every directory, of both columns, since none has a file. It
+    // deletes each by itself, in no order, and one that has a directory in it still is not
+    // deleted: those of the last column go, all of them, and of those above them the ones
+    // that it came to after theirs.
+    vacuum(spark, path)
+    last._1.metrics("numFilesToDelete") shouldBe "80"
+    val deleted = last._2.metric("numDeletedFiles").value
+    deleted should (be >= 40L and be <= 80L)
+    ofTheLast(directories) shouldBe empty
+    directories should have size (80 - deleted)
+
+    // What was left goes with the next, which finds it with nothing in it.
+    vacuum(spark, path)
+    directories shouldBe empty
+    idsIn(spark.read.format("delta").load(path)) shouldBe (1 to 40)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
@@ -850,6 +971,9 @@ object DeltaVacuumContractSpec {
 
   /** The setting of a session under which a VACUUM that says nothing of it is LITE. */
   private val Lite = "spark.databricks.delta.vacuum.lite.enabled"
+
+  /** The one under which a VACUUM goes on past a file of its table that it cannot place. */
+  private val PathsNotPlacedIgnored = "spark.databricks.delta.vacuum.relativize.ignoreError"
 
   /** What Delta refuses a read of a version with, where the table keeps its files no longer. */
   private val BeyondRetention =

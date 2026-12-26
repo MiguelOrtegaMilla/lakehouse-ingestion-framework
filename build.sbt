@@ -7,7 +7,7 @@ Global / onChangedBuildSource := ReloadOnSourceChanges
 // The publisher identity: the only place the GitHub handle appears (ADR-0012).
 ThisBuild / organization := "io.github.miguelortegamilla"
 ThisBuild / licenses := Seq(License.Apache2)
-ThisBuild / version := "0.1.0-SNAPSHOT"
+ThisBuild / version := "1.0.0"
 ThisBuild / scalaVersion := Versions.scala
 
 // `-Xlint` plus selective fatal warnings (ADR-0002): every warning fails the build except
@@ -30,8 +30,9 @@ ThisBuild / scalacOptions ++= Seq(
 )
 
 // One log4j version in every classpath, Spark's, and one Scala library, the build's and Spark's
-// (see Dependencies.log4jAlignment and Dependencies.scalaAlignment).
-ThisBuild / dependencyOverrides ++= log4jAlignment ++ scalaAlignment
+// (see Dependencies.log4jAlignment and Dependencies.scalaAlignment). And one snappy-java, which
+// is not Spark's: the build raises it (Dependencies.snappyRaised).
+ThisBuild / dependencyOverrides ++= log4jAlignment ++ scalaAlignment :+ snappyRaised
 
 lazy val root = (project in file("."))
   .aggregate(core, deltaPgLogstore, engine, cli, integrationTests)
@@ -114,7 +115,14 @@ lazy val engine = module("engine", artifact = "engine")
       val content = s"version=$built\n"
       if (!file.exists || IO.read(file) != content) IO.write(file, content)
       Seq(file)
-    }.taskValue
+    }.taskValue,
+    // The unit suites run one after another, in a JVM of their own, and not as threads of sbt's.
+    // slf4j and log4j are of a whole JVM, and both are made ready by whichever thread asks first:
+    // a thread that puts a field in the context of its lines while another is starting slf4j
+    // leaves slf4j keeping every context in a stand-in that log4j never reads, for as long as
+    // the JVM lives; and the first line that a class of Spark logs configures log4j again, which
+    // drops what a suite had added to it. Suites that ran at once met both (`RunEndedSpec`).
+    Test / fork := true
   )
 
 /** Entry point, argument parsing, wiring, exit codes. */
@@ -166,6 +174,48 @@ lazy val excludeDemo = Tests.Argument(TestFrameworks.ScalaTest, "-l", demoTag)
 addCommandAlias("demoEngine", "integration-tests/Demo/test")
 
 /** Testcontainers, end-to-end, fault injection, stress harness and verifier. Never published. */
+/**
+ * `sbt demoLaunchers` writes two scripts under `target/demo/bin`, for `scripts/demo.sh`: `ingest`,
+ * the command line as `cli/run` starts it, and `sales-orders`, the table of the example source
+ * (`it.demo.SalesOrders`, with the classpath of the tests). Each is a process of its own with
+ * the options that sbt gives a JVM that embeds Spark, so that a script has the exit code of a
+ * command, which sbt does not end in, and does not start sbt for each one.
+ */
+lazy val demoLaunchers = taskKey[Seq[File]]("Writes target/demo/bin/ingest and sales-orders")
+
+demoLaunchers := {
+  val bin = (LocalRootProject / target).value / "demo" / "bin"
+  val jvm = file(sys.props("java.home")) / "bin" / "java"
+  def launcher(name: String, classpath: Seq[File], main: String, options: Seq[String]): File = {
+    val quoted = options.map(option => "'" + option.replace("'", "'\\''") + "'").mkString(" ")
+    val script = bin / name
+    IO.write(
+      script,
+      s"""#!/usr/bin/env bash
+         |# Written by `sbt demoLaunchers`: $main, as sbt starts it.
+         |export CLASSPATH='${classpath.mkString(java.io.File.pathSeparator)}'
+         |exec env SPARK_LOCAL_IP=127.0.0.1 '$jvm' $quoted $main "$$@"
+         |""".stripMargin
+    )
+    script.setExecutable(true)
+    script
+  }
+  Seq(
+    launcher(
+      "ingest",
+      (cli / Compile / fullClasspath).value.files,
+      "lakehouse.ingestion.cli.Main",
+      (cli / run / javaOptions).value
+    ),
+    launcher(
+      "sales-orders",
+      (integrationTests / Test / fullClasspath).value.files,
+      "lakehouse.ingestion.it.demo.SalesOrders",
+      (integrationTests / Test / javaOptions).value
+    )
+  )
+}
+
 lazy val integrationTests = module("integration-tests", artifact = "integration-tests")
   // `test->test`: the LogStore module's contract suites and test doubles are reused here against
   // real services.

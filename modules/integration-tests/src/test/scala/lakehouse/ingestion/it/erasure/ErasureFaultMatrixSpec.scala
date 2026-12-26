@@ -79,7 +79,7 @@ object ErasureFaultMatrixSpec {
   /** What an erasure that dies at a point of its own leaves. */
   def leftAt(point: ErasurePoint): Left = point match {
     // With the lease of Silver taken and not announced, as with every lease: no table looked at.
-    case ErasurePoint.WithItsLeases | ErasurePoint.WithAWritersLease |
+    case ErasurePoint.WithItsLeases | ErasurePoint.BeforeItsMarks | ErasurePoint.WithAWritersLease |
         ErasurePoint.BeforeItsDeletes =>
       Left(0, 0)
     case ErasurePoint.AfterSilver => Left(1, 1)

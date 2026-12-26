@@ -303,6 +303,34 @@ final class FileSourceConnector(
     if (before.refused.nonEmpty)
       throw unreadable(config, before.refused.map { case (file, why) => file -> why.toString })
     val each = files.files.zip(before.paths)
+    // Nor is a file in a codec that the source does not read given to what decompresses it.
+    val codecs = inACodecNotRead(context.spark, config, as, each)
+    val inAnother = codecs.refused
+    if (inAnother.nonEmpty) {
+      confirmed(config, "while the codecs of its files were looked at")(
+        landing.confirmAgain(config, files, before)
+      )
+      throw unreadable(
+        config,
+        inAnother.map { case (file, _, why) => file -> why },
+        toDo = Some(FileCodecs.toDo(as.format, inAnother.flatMap(_._2).toSet))
+      )
+    }
+    // Nor is a file whose codecs are not known: a file of Parquet whose footer could not be
+    // read. No file of the batch is given to Spark, which would decompress it by whatever its
+    // footer says once it can be read: each is looked at and read alone (ADR-0023 §3).
+    if (codecs.notKnown.nonEmpty)
+      throw alone(
+        config,
+        as,
+        files,
+        before,
+        each,
+        new FootersNotRead(codecs.notKnown.size),
+        context,
+        source.schema.renames,
+        copies
+      )
     val read =
       try readOf(context.spark, config, as, files.directory, each, source.schema.renames, copies)
       catch {
@@ -497,6 +525,68 @@ final class FileSourceConnector(
       jsonOf(spark, locations, sourceFileOf, inOrder, renames, copies)
     } else readable(spark, config, as, paths, sourceFileOf, renames, copies)
   }
+
+  /**
+   * The files of a read that are in a codec that their source does not read (`FileCodecs`),
+   * looked at before anything decompresses them: a file of text by its name, as Spark's readers
+   * find its codec, and a file of Parquet by its footer. A file of Parquet whose footer could
+   * not be read is in codecs that are not known, and is said apart.
+   *
+   * @return each such file, with the codecs that it is in and are not read, and why; and the
+   *   files whose codecs could not be looked at
+   */
+  private def inACodecNotRead(
+      spark: SparkSession,
+      config: FileConnectorConfig,
+      as: ReadAs,
+      each: Vector[(LandedFile, Path)]
+  ): InCodecs = {
+    // By the format that the batch is read as, which is that of its plan.
+    val read = FileCodecs.read(as.format, config.admitCodecs)
+    val locations = each.map { case (_, path) => s"file:$path" }
+    val in: Vector[Option[Set[String]]] =
+      if (as.format == FileConnectorConfig.Format.Parquet)
+        FileCodecs.ofParquet(spark, locations)
+      else {
+        val hadoop = spark.sessionState.newHadoopConf()
+        locations.map(location => Some(Set(FileCodecs.ofText(hadoop, location))))
+      }
+    val looked = each.map(_._1).zip(in)
+    InCodecs(
+      refused = looked.flatMap { case (file, codecs) =>
+        codecs.flatMap(known =>
+          FileCodecs.refused(known, read).map(why => (file, known -- read, why))
+        )
+      },
+      notKnown = looked.collect { case (file, None) => file }
+    )
+  }
+
+  /**
+   * Why a file is not read alone, if it is in a codec that its source does not read: a file of
+   * Parquet, by its footer, looked at here before each read of it alone, whatever the look at
+   * its batch found. A file is given to Spark once its footer has said the codecs that it is
+   * in, and never before: one whose footer could not be read then, and can now, is decompressed
+   * by what the footer says. A file of text is in the codec of its name, which the look at its
+   * batch had.
+   *
+   * @return the codecs that it is in and are not read, and why
+   * @throws FooterNotRead where the footer cannot be read
+   */
+  private def inACodecAlone(
+      spark: SparkSession,
+      config: FileConnectorConfig,
+      as: ReadAs,
+      path: Path
+  ): Option[(Set[String], String)] =
+    if (as.format != FileConnectorConfig.Format.Parquet) None
+    else {
+      val in =
+        try FileCodecs.ofParquetAlone(spark.sessionState.newHadoopConf(), s"file:$path")
+        catch { case NonFatal(failed) => throw new FooterNotRead(failed) }
+      val read = FileCodecs.read(as.format, config.admitCodecs)
+      FileCodecs.refused(in, read).map(why => (in -- read, why))
+    }
 
   /**
    * The lines of the files of JSON of a read, each no longer than the bound, looked at before
@@ -808,8 +898,13 @@ final class FileSourceConnector(
     // Spark says that a file which it may not open does not exist: what is gone is known by a
     // look at the files, and not by what Spark raised.
     confirmed(config, "while it was read")(landing.confirmAgain(config, files, before))
+    // What a look of the engine's own met is said as it is: it has nothing of a file in it.
+    val met = failed match {
+      case footers: FootersNotRead => footers.getMessage
+      case other => said(other)
+    }
     log.warn(
-      s"the batch of ${config.path} could not be read (${said(failed)}): each of its " +
+      s"the batch of ${config.path} could not be read ($met): each of its " +
         s"${Landing.files(each.size)} is read alone, to find those that cannot be read"
     )
     val found = readAlone(config, as, files.directory, each, context, renames, copies)
@@ -817,14 +912,21 @@ final class FileSourceConnector(
       landing.confirmAgain(config, files, before)
     )
 
-    val cannot = found.collect { case (file, Alone.Unreadable(why)) => file -> why }
+    val cannot = found.collect { case (file, Alone.Unreadable(why, _)) => file -> why }
+    val notRead = found.collect { case (_, Alone.Unreadable(_, codecs)) => codecs }.flatten.toSet
     val passed = found.collect { case (file, Alone.Passed(failures)) =>
       s"'${file.name}' failed ${times(failures)} and then read"
     }
-    if (cannot.nonEmpty) unreadable(config, cannot, failed)
+    if (cannot.nonEmpty)
+      unreadable(
+        config,
+        cannot,
+        failed,
+        toDo = Option.when(notRead.nonEmpty)(FileCodecs.toDo(as.format, notRead))
+      )
     else if (passed.nonEmpty)
       RunFailedException.transient(
-        s"the batch of ${config.path} could not be read (${said(failed)}), and read alone, " +
+        s"the batch of ${config.path} could not be read ($met), and read alone, " +
           s"${Landing.some(passed)}: a failure that passed. Nothing was written",
         failed
       )
@@ -833,7 +935,17 @@ final class FileSourceConnector(
         s"the batch of ${config.path} could not be read, and each of its files reads alone: " +
           "the failure is not a file's"
       )
-      failed
+      failed match {
+        // A footer that could not be read, and can: what the look met has passed.
+        case footers: FootersNotRead =>
+          RunFailedException.transient(
+            s"the batch of ${config.path} was not read: ${footers.getMessage}, and the " +
+              "footer of each can be read when the file is looked at alone: a failure that " +
+              "passed. Nothing was written",
+            footers
+          )
+        case _ => failed
+      }
     }
   }
 
@@ -859,16 +971,29 @@ final class FileSourceConnector(
       // No job is started by a run that has lost its lease.
       context.verify()
       beforeAlone(file.name.value, n)
-      try {
-        readOf(context.spark, config, as, directory, Vector(file -> path), renames, copies)
-        Some(if (n == 1) Alone.Read else Alone.Passed(n - 1))
-      } catch {
+      try
+        inACodecAlone(context.spark, config, as, path) match {
+          case Some((codecs, why)) => Some(Alone.Unreadable(why, codecs))
+          case None =>
+            readOf(context.spark, config, as, directory, Vector(file -> path), renames, copies)
+            Some(if (n == 1) Alone.Read else Alone.Passed(n - 1))
+        }
+      catch {
         // A value, or a line, too long is so at every read: the file cannot be read, from its
         // first.
         case long: LinesTooLong => Some(Alone.Unreadable(long.files.head._2))
         case _: RunFailedException => Some(Alone.Known)
         case NonFatal(failed) if tooLong(failed) =>
           Some(Alone.Unreadable(s"$Unreadable: $TooLong"))
+        // A file whose footer cannot be read is read by nothing: Spark is not asked.
+        case footer: FooterNotRead if n == AloneReads =>
+          Some(
+            Alone.Unreadable(
+              s"$Unreadable: its footer could not be read at any of $AloneReads looks at it " +
+                s"alone (${said(footer)}), and a file of Parquet is given to nothing that " +
+                "decompresses it before its footer says the codecs that it is in"
+            )
+          )
         case NonFatal(failed) if n == AloneReads =>
           Some(
             Alone.Unreadable(
@@ -1500,6 +1625,28 @@ object FileSourceConnector {
   final private class LinesTooLong(val files: Vector[(LandedFile, String)])
       extends Exception(s"${files.size} files with a line too long")
 
+  /**
+   * What a look at the codecs of the files of a batch found.
+   *
+   * @param refused each file in a codec that its source does not read, with those codecs and why
+   * @param notKnown the files whose codecs could not be looked at
+   */
+  final private case class InCodecs(
+      refused: Vector[(LandedFile, Set[String], String)],
+      notKnown: Vector[LandedFile]
+  )
+
+  /** The footers of files of Parquet of a batch could not be read, when it was looked at. */
+  final private class FootersNotRead(count: Int)
+      extends Exception(
+        s"the footer of ${Landing.files(count)} of Parquet could not be read when the codecs " +
+          "of the batch were looked at"
+      )
+
+  /** The footer of a file of Parquet could not be read, when the file was looked at alone. */
+  final private class FooterNotRead(cause: Throwable)
+      extends Exception("the footer of a file of Parquet could not be read", cause)
+
   /** What one file came to, read alone. */
   sealed private trait Alone
   private object Alone {
@@ -1515,9 +1662,10 @@ object FileSourceConnector {
 
     /**
      * It cannot be read, for `why`, as its record says it: it failed at every read with what the
-     * read does not know, or once with a value or a line too long.
+     * read does not know, or once with a value or a line too long; or it is in codecs that its
+     * source does not read, `notRead`.
      */
-    final case class Unreadable(why: String) extends Alone
+    final case class Unreadable(why: String, notRead: Set[String] = Set.empty) extends Alone
   }
 
   private def times(count: Int): String = if (count == 1) "once" else s"$count times"

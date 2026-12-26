@@ -236,6 +236,14 @@ object ErasurePoint {
   case object WithItsLeases extends ErasurePoint("WithItsLeases")
 
   /**
+   * The run has asked which other sequences write its tables, and has asked for the lease of
+   * none of them: no lease has its mark. A sequence that starts here, as a backfill does, is
+   * one that the run has not asked for, and that nothing keeps from starting. A run gets here
+   * once, and with a source that no other sequence writes the tables of, never.
+   */
+  case object BeforeItsMarks extends ErasurePoint("BeforeItsMarks")
+
+  /**
    * The run has taken the lease of another sequence that writes its tables, and has not
    * announced its epoch: the coordination store has the epoch of the run that held it before
    * in force. A run gets here once for each lease that it takes, and once more for one that it
@@ -273,6 +281,7 @@ object ErasurePoint {
   val All: Seq[ErasurePoint] =
     Seq(
       WithItsLeases,
+      BeforeItsMarks,
       WithAWritersLease,
       BeforeItsDeletes,
       AfterSilver,

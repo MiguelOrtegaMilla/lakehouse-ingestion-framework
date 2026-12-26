@@ -955,7 +955,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         message should include(
           s"the epoch of the lease of ${LeaseKey.of(orders.id, Layer.Bronze)} could not be announced"
         )
-        message should include("nothing was read or written")
+        message should include("this attempt read and wrote nothing")
       case other => fail(s"the run did not fail: $other")
     }
     // Nothing was planned, and the lease is given up: the next run starts from nothing.
@@ -966,16 +966,149 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     assertLedger(orders)
   }
 
+  test("a run of a process that opened its store before the store was migrated fails for good") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val built = PostgresCoordinationStore.SchemaVersion
+    def at(version: Int): Unit =
+      Using.resource(pg.connect(CoordinationSchema.Migrator, CoordinationSchema.Database)) { c =>
+        update(c, s"UPDATE delta_coordination.schema_version SET version = $version") shouldBe 1
+        ()
+      }
+    // The store of this process is open, and found its version, with the run of another
+    // source. Then a migration of the coordination schema alone, which the lease does not
+    // see: the control plane is at the version that it was.
+    val before = fileSource()
+    drop(before, "a.csv", "id\n1\n")
+    ingested(launch(before)).batch shouldBe batchId(before, 1)
+    def refusedAt(version: Int): Outcome = {
+      at(version)
+      try launch(orders)
+      finally at(built)
+    }
+    val announced = s"the epoch of the lease of $key was not announced to the coordination " +
+      "store, and the run did nothing after that: "
+
+    val outcome = refusedAt(built + 1)
+    outcome match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          announced + "the schema of the store was migrated while this process went on: the " +
+            s"coordination schema is at version ${built + 1}, and this LogStore was built for " +
+            s"version $built: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // A schema that is behind the process is said as the store says it, with what mends it.
+    refusedAt(built - 1) match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          announced + s"the coordination schema is at version ${built - 1}, and this LogStore " +
+            s"needs version $built. Apply the migrations of delta-pg-logstore. The schema is " +
+            "brought to its version by the command migrate"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // Nothing was announced or planned, and the lease is given up.
+    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+      query(
+        c,
+        "SELECT count(*)::text FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
+        key.value
+      ).head.head shouldBe "0"
+    }
+    batchesOf(orders) shouldBe empty
+    runOf(outcome.run).status shouldBe RunStatus.Failed
+    holderOf(orders) shouldBe None
+    // With the schema at the version of the process again, the source goes on.
+    ingested(launch(orders)).batch shouldBe batchId(orders, 1)
+    assertLedger(orders)
+  }
+
+  test("a run whose epoch was announced before the store was migrated writes nothing after it") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val key = LeaseKey.of(orders.id, Layer.Bronze)
+    val built = PostgresCoordinationStore.SchemaVersion
+    def at(version: Int): Unit =
+      Using.resource(pg.connect(CoordinationSchema.Migrator, CoordinationSchema.Database)) { c =>
+        update(c, s"UPDATE delta_coordination.schema_version SET version = $version") shouldBe 1
+        ()
+      }
+    def epochs(): Seq[String] =
+      Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+        query(
+          c,
+          "SELECT epoch::text FROM delta_coordination.writer_epoch WHERE epoch_key = ?",
+          key.value
+        ).map(_.head)
+      }
+    // The run has its lease, its epoch announced and its rows read when the coordination
+    // schema is migrated: the turn is its own, and the announcement that reads the version is behind it.
+    val late = service(hookAt(FaultPoint.AfterRead) { _ =>
+      epochs() shouldBe Seq("1")
+      at(built + 1)
+    })
+
+    val outcome =
+      try launch(orders, late)
+      finally at(built)
+
+    // The claim of its commit read the version, and took nothing.
+    outcome match {
+      case Outcome.Failed(_, failure, message) =>
+        failure shouldBe FailureClass.Permanent
+        message should include(
+          s"the coordination schema is at version ${built + 1}, and this LogStore was built " +
+            s"for version $built: it is older than the database. Run the version of the " +
+            "application that the schema was migrated for"
+        )
+      case other => fail(s"the run did not fail: $other")
+    }
+    // The files that it wrote before its claim are there, and are no commit: no version of the
+    // table was taken, and its log has none.
+    def versionsTaken(): Int =
+      Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
+        query(
+          c,
+          "SELECT count(*)::text FROM delta_coordination.commit_entry WHERE table_uri LIKE ?",
+          s"%${orders.targets.bronze.table.value}"
+        ).head.head.toInt
+      }
+    def versionsInTheLog(): Seq[String] = {
+      val log =
+        Paths.get(URI.create(bronze(orders).uri)).resolve("_delta_log")
+      Option(log.toFile.list()).toSeq.flatten.filter(_.endsWith(".json")).sorted
+    }
+    versionsTaken() shouldBe 0
+    versionsInTheLog() shouldBe empty
+    batchOf(batchId(orders, 1)).status shouldBe BatchStatus.Planned
+    runOf(outcome.run).status shouldBe RunStatus.Failed
+    holderOf(orders) shouldBe None
+    // With the schema at the version of the process again, the next run ends the batch.
+    ingested(launch(orders)).batch shouldBe batchId(orders, 1)
+    versionsTaken() should be > 0
+    versionsInTheLog() should not be empty
+    assertLedger(orders)
+  }
+
   test("a run told of an epoch that no run of its control plane announced fails for good") {
     val orders = fileSource()
     drop(orders, "a.csv", "id\n1\n")
     val key = LeaseKey.of(orders.id, Layer.Bronze)
-    // Epochs of this key that another control plane announced, and that nobody forgot when
-    // this one was made anew: the lease of the run is at 1, and 7 is in force.
-    WriterEpochs.announce(
-      spark.sessionState.newHadoopConf(),
-      WriterEpoch(key.value, 7L)
-    ) shouldBe 7L
+    // Epochs of this key that another control plane announced, and that this one was not
+    // raised to when it was made anew: the lease of the run is at 1, and 7 is in force.
+    WriterEpochs
+      .announce(
+        spark.sessionState.newHadoopConf(),
+        WriterEpoch(key.value, 7L),
+        java.util.UUID.randomUUID()
+      )
+      .epoch shouldBe 7L
 
     val outcome = launch(orders)
 
@@ -985,8 +1118,10 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         failure shouldBe FailureClass.Permanent
         message should include(s"has the epoch 7 in force for $key")
         message should include(
-          s"DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = '$key'"
+          s"lakehouse-ingestion maintain-table align-epochs --key $key --profile <file> " +
+            "--password <reference> --reason <text>, or with --all in place of --key"
         )
+        message should not include "DELETE"
       case other => fail(s"the run did not fail: $other")
     }
     // It is recorded as failed, and its lease is given up: the next run is not kept waiting for
@@ -1000,10 +1135,9 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     launch(orders) shouldBe a[Outcome.Failed]
     assertLedger(orders)
 
-    // Once the epochs are forgotten, the source goes on.
-    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
-      update(c, "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = ?", key.value)
-    } shouldBe 1
+    // Once the epoch of its lease is raised to the one in force, as the operator is told, the
+    // source goes on (`EpochAlignmentSpec`: and no writer of before with it).
+    epochsAligned(key) shouldBe Seq(EpochAlignment.Fate.Raised(from = 2))
     ingested(launch(orders)).batch shouldBe batchId(orders, 1)
     assertLedger(orders)
   }

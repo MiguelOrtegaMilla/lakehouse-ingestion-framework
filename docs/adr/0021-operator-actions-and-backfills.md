@@ -95,7 +95,7 @@ What is common to the four is that they change what the protocol of ADR-0005 res
 ## Consequences
 
 - **Every way out of a stuck source is audited.** A batch given up says by whom and why, a reset has the state before and after and both configurations, and a reprocess and a backfill are runs with their batches. The trail of a source can be asked what an operator did to it.
-- **Who asked is not authenticated.** The user of the process is recorded as the process says it. What holds an operator to account is who can reach the secret of `ingest_control` and run the command, which is the threat model's to say (P12). An identity that is verified, as a role of the database for each operator, is an enterprise feature.
+- **Who asked is not authenticated.** The user of the process is recorded as the process says it. What holds an operator to account is who can reach the secret of `ingest_control` and run the command, which is the threat model's to say (P12). *Said in P12.5 (2026-12-23):* accepted, in [the threat model](../security/threat-model.md#the-control-plane-and-the-coordination). An identity that is verified, as a role of the database for each operator, is an enterprise feature.
 - **An operator action is fenced as a run is.** A run that lost its lease commits nothing after the action announced its epoch, so a reset, an abandonment or a reprocess cannot be overtaken by work that was in flight.
 - **An operator action waits for no run.** A source with a run in flight answers 2; the action is run again once the lease is free, as an orchestrator does with a run.
 - **Numbers of a sequence are passed over** by abandonments, as ADR-0018 has it already, and are never used again after a reset.

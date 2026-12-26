@@ -438,11 +438,26 @@ final class MainSpec
     val reason = Seq("--reason", "its log was looked at")
     val wrong = Seq(
       run("maintain-table") ->
-        "error: maintain-table needs its operation first: adopt, readopt, reset, collect-temps",
+        ("error: maintain-table needs its operation first: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
       maintain()(table ++ reason: _*) ->
-        "error: maintain-table needs its operation first: adopt, readopt, reset, collect-temps",
+        ("error: maintain-table needs its operation first: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
       maintain("drop")(table ++ reason: _*) ->
-        "error: 'drop' is not an operation on a table: adopt, readopt, reset, collect-temps",
+        ("error: 'drop' is not an operation of maintain-table: adopt, readopt, reset, " +
+          "collect-temps, align-epochs"),
+      // align-epochs is of the leases of the control plane: of a key, or of all, and of no table.
+      maintain("align-epochs")(reason: _*) -> "error: --key or --all must be given",
+      maintain("align-epochs")(Seq("--all", "--key", "sales.orders/bronze") ++ reason: _*) ->
+        "error: --key and --all are not given together",
+      maintain("align-epochs")("--all") -> "error: --reason must be given",
+      maintain("align-epochs")(Seq("--all") ++ table ++ reason: _*) ->
+        "error: '--table' is not an option of this command",
+      maintain("align-epochs")(Seq("--key", "sales.orders") ++ reason: _*) ->
+        ("error: --key 'sales.orders' is not the key of a lease, as the error of a run names " +
+          "it: " + LeaseKey.parse("sales.orders").swap.toOption.get),
+      maintain("align-epochs")(Seq("--all", "--reason", " "): _*) ->
+        "error: --reason says nothing: an operator's action says why it was asked for",
       maintain("readopt")(table: _*) -> "error: --reason must be given",
       maintain("readopt")(reason: _*) -> "error: --table must be given",
       maintain("readopt")(table ++ reason ++ Seq("--source", "sales.orders"): _*) ->
@@ -471,6 +486,11 @@ final class MainSpec
     unset.errors.last shouldBe
       "error: --password cannot read the secret env:MAINTENANCE_PASSWORD: the variable is not set"
     unset.out shouldBe empty
+
+    val ofEpochs = maintain("align-epochs")("--all", "--reason", "the control plane was made anew")
+    ofEpochs.exit shouldBe Main.Exit.Permanent
+    ofEpochs.errors.last shouldBe unset.errors.last
+    ofEpochs.out shouldBe empty
   }
 
   test("maintain-table: a failure ends in the code of its class, as a run does") {
@@ -479,6 +499,8 @@ final class MainSpec
     MaintainTableCommand.exitOf(FailureClass.Permanent) shouldBe Main.Exit.Permanent
     MaintainTableCommand.exitOf(FailureClass.Internal) shouldBe Main.Exit.Internal
     usage should include("maintain-table (adopt | readopt | reset | collect-temps)")
+    usage should include("maintain-table align-epochs --profile <file>")
+    usage should include("--password <reference> (--key <lease key> | --all)")
   }
 
   // What `run` does is tested against a database and a lake (RunCommandSpec, in the integration
@@ -1228,7 +1250,8 @@ final class MainSpec
       "is not after the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by " +
       "more than vacuum.guard_margin. It holds the lease of sales.orders/bronze. If it has " +
       "died, its lease runs out, and it is ended then by a run of its sequence (run --source " +
-      "sales.orders), which takes the lease over and ends it."
+      "sales.orders), which takes the lease over and ends it. Where sales.orders is disabled " +
+      "(enabled: false), it is enabled first: a run of it does nothing while it is."
     // One that may have died, with how it is ended: by a run of its sequence, or by giving
     // its batch up; and one of a source that the configuration gives the table to no longer.
     val dead = writer.copy(leaseRanOut = true, planned = Some(BatchSeq.of(7).value))
@@ -1236,7 +1259,8 @@ final class MainSpec
       "Its lease, of sales.orders/bronze, ran out, and no run has taken it over: it may have " +
         "died. It is ended by a run of its sequence (run --source sales.orders), which takes " +
         "the lease over, ends it and finishes its batch 7, or by giving that batch up " +
-        "(abandon-batch --source sales.orders --batch 7 --reason <text>)."
+        "(abandon-batch --source sales.orders --batch 7 --reason <text>). Where sales.orders " +
+        "is disabled (enabled: false), it is enabled first: a run of it does nothing while it is."
     )
     VacuumCommand
       .would(orders, found(3, keptFor = Some(dead.copy(byItsBatchAlone = true))))(1) should
@@ -1244,6 +1268,19 @@ final class MainSpec
         "(backfill) writes the table, which its batch 7 was planned for, though the " +
           "configuration does not give the table to sales.orders now, and has been in flight"
       )
+    // One that another run ended, and is in turn still, is not said to be in flight: it
+    // started then, and is put out of turn by the run that announces a later epoch.
+    val inTurn = writer.copy(abandonedInTurn = Some(4L))
+    VacuumCommand.would(orders, found(3, keptFor = Some(inTurn)))(1) shouldBe
+      s"warning: a vacuum would delete nothing now: the run ${writer.run} of sales.orders " +
+      "(backfill) writes the table, and started at 2026-12-01T08:00:00Z, which is not after " +
+      "the moment from which the table keeps its files, 2026-12-11T10:00:00Z, by more than " +
+      "vacuum.guard_margin. Another run took its lease, of sales.orders/bronze, and ended " +
+      "it, and announced no epoch of its own: the epoch that it announced, 4, is in force " +
+      "still, and a process of it that goes on commits what it wrote. It is put out of turn " +
+      "by a run of its sequence (run --source sales.orders), which announces a later epoch. " +
+      "Where sales.orders is disabled (enabled: false), it is enabled first: a run of it " +
+      "does nothing while it is."
     VacuumCommand.would(orders, found(3, 1.minute, below = Some(5.minutes)))(1) shouldBe
       "warning: no vacuum deletes anything in this table as it is: it keeps a file for 1m " +
       "(delta.deletedFileRetentionDuration), which is less than vacuum.guard_margin, 5m."
@@ -1927,6 +1964,7 @@ final class MainSpec
     engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     // A VACUUM is whole: it deletes the files that no commit names too (ADR-0034).
     engine("spark.databricks.delta.vacuum.lite.enabled") shouldBe "false"
+    engine("spark.databricks.delta.vacuum.relativize.ignoreError") shouldBe "false"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     // No compaction by Delta after a write, whatever a table says, and no VACUUM that keeps the
@@ -1940,6 +1978,14 @@ final class MainSpec
     engine(s"spark.hadoop.${CoordinationSettings.User}") shouldBe "ingest_coordination"
     engine(s"spark.hadoop.${CoordinationSettings.PasswordRef}") shouldBe
       "env:INGEST_COORDINATION_PASSWORD"
+    // No read passes over what it cannot read, whatever the JVM is told: each as by default.
+    Profile.EngineSpark.NothingPassedOver.foreach { setting =>
+      withClue(setting.key)(engine(setting.key) shouldBe setting.value)
+    }
+    engine("spark.sql.files.ignoreMissingFiles") shouldBe "false"
+    engine("spark.sql.files.ignoreCorruptFiles") shouldBe "false"
+    engine("spark.databricks.delta.stalenessLimit") shouldBe "0"
+    Profile.EngineSpark.NothingPassedOver should have size 10
     // Every key that the engine sets is one that a profile is refused for.
     (engine.keySet - "spark.master").foreach { key =>
       withClue(key)(Profile.refusedSparkSetting(key) should not be empty)
@@ -1948,9 +1994,105 @@ final class MainSpec
     Profile.refusedSparkSetting(
       s"spark.hadoop.${FaultHooks.delayKey(FaultPoint.AfterInsert)}"
     ) should not be empty
-    // The profile's own are kept, under the engine's.
-    RunSession.settings(profile, id) shouldBe (profile.spark.settings ++ engine)
+    // The profile's own are kept, under the engine's, and over what the engine gives a session
+    // whose profile says nothing of it.
+    RunSession.settings(profile, id) shouldBe
+      (RunSession.defaults(profile.spark.master) ++ profile.spark.settings ++ engine)
     profile.spark.settings should contain("spark.sql.shuffle.partitions" -> "4")
+  }
+
+  test(
+    "run: what Spark writes to the local disks of the process is encrypted, unless the profile " +
+      "says not"
+  ) {
+    val id = SourceId.parse("sales.returns").value
+    val profile = ConfigLoader.loadProfile(runProfile("encrypted")).value.value
+    profile.spark.settings.keySet should not contain RunSession.IoEncryption
+    RunSession.settings(profile, id)(RunSession.IoEncryption) shouldBe "true"
+
+    // It is a profile's to say: no setting that the engine stands on, and refused to nobody.
+    RunSession.Defaults(RunSession.IoEncryption) shouldBe "true"
+    RunSession.defaults(profile.spark.master).keySet.foreach { key =>
+      withClue(key) {
+        Profile.refusedSparkSetting(key) shouldBe empty
+        RunSession.engine(profile, id).keySet should not contain key
+      }
+    }
+    val said = "spark.sql.shuffle.partitions: 4"
+    val text = Files.readString(work.resolve("encrypted/profile.yaml"))
+    text should include(said)
+    val off = ConfigLoader
+      .loadProfile(
+        write(
+          work.resolve("encrypted/off.yaml"),
+          text.replace(said, s"$said\n    ${RunSession.IoEncryption}: false")
+        )
+      )
+      .value
+      .value
+    off.spark.settings should contain(RunSession.IoEncryption -> "false")
+    RunSession.settings(off, id)(RunSession.IoEncryption) shouldBe "false"
+    // And nothing else of the session is another for it.
+    (RunSession.settings(off, id) - RunSession.IoEncryption) shouldBe
+      (RunSession.settings(profile, id) - RunSession.IoEncryption)
+  }
+
+  test(
+    "run: a local session listens on the loopback and serves no UI, unless the profile says " +
+      "otherwise, and a session of a cluster is given no host"
+  ) {
+    val id = SourceId.parse("sales.returns").value
+    val said = "spark.sql.shuffle.partitions: 4"
+    // The example turns the UI off itself: a profile that says nothing of it is one without.
+    val text = Files
+      .readString(runProfile("listening"))
+      .replace("    spark.ui.enabled: false\n", "")
+    text should include(said)
+    def profileWith(name: String, more: String*): Profile = ConfigLoader
+      .loadProfile(
+        write(
+          work.resolve(s"listening/$name.yaml"),
+          text.replace(said, (said +: more).mkString("\n    "))
+        )
+      )
+      .value
+      .value
+
+    val silent = profileWith("silent")
+    silent.spark.master shouldBe a[Profile.Master.Local]
+    silent.spark.settings.keySet should contain noneOf
+      (RunSession.DriverHost, RunSession.UiEnabled, "spark.driver.bindAddress")
+    val given = RunSession.settings(silent, id)
+    given(RunSession.DriverHost) shouldBe "127.0.0.1"
+    given(RunSession.UiEnabled) shouldBe "false"
+    // Where Spark binds is left to the host: said alone, it fails the jobs of a session.
+    given.keySet should not contain "spark.driver.bindAddress"
+
+    // Each is a profile's to say, and what it says is what the session has.
+    val open = profileWith(
+      "open",
+      "spark.driver.host: ingest.example.net",
+      "spark.driver.bindAddress: 0.0.0.0",
+      "spark.ui.enabled: true"
+    )
+    val opened = RunSession.settings(open, id)
+    opened(RunSession.DriverHost) shouldBe "ingest.example.net"
+    opened("spark.driver.bindAddress") shouldBe "0.0.0.0"
+    opened(RunSession.UiEnabled) shouldBe "true"
+    (opened -- Seq(
+      RunSession.DriverHost,
+      RunSession.UiEnabled,
+      "spark.driver.bindAddress"
+    )) shouldBe
+      (given -- Seq(RunSession.DriverHost, RunSession.UiEnabled))
+
+    // The executors of a cluster are to reach its driver: no host is given, and no UI is served.
+    val cluster = RunSession.defaults(Profile.Master.parse("spark://node:7077").value)
+    cluster.keySet should not contain RunSession.DriverHost
+    cluster(RunSession.UiEnabled) shouldBe "false"
+    cluster shouldBe RunSession.Defaults
+    RunSession.defaults(silent.spark.master) shouldBe
+      (RunSession.Defaults + (RunSession.DriverHost -> "127.0.0.1"))
   }
 
   test(

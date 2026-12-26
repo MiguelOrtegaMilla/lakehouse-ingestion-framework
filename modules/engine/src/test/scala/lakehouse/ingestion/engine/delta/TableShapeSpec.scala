@@ -101,6 +101,16 @@ final class TableShapeSpec extends AnyFunSuite with Matchers {
     }
   }
 
+  test("an entry is of a column where it names it, or a field within it, case aside") {
+    TableShape.statisticsWithin("id", "ID") shouldBe true
+    TableShape.statisticsWithin("`Id`", "id") shouldBe true
+    TableShape.statisticsWithin("customer.`e.mail`", "Customer") shouldBe true
+    // Of a field within another column, and of a column whose name only starts so, it is not.
+    TableShape.statisticsWithin("order.customer", "customer") shouldBe false
+    TableShape.statisticsWithin("customer_id", "customer") shouldBe false
+    TableShape.statisticsWithin("`customer.id`", "customer") shouldBe false
+  }
+
   test("a table can say an entry where it has it, of a type that keeps statistics, unpartitioned") {
     val schema = StructType(
       Seq(

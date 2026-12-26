@@ -130,6 +130,19 @@ final class JsonLinesSpec extends AnyFunSuite with Matchers with OptionValues {
     ).foreach(line => withClue(line)(JsonLines.of(line) shouldBe Line.NotARecord))
   }
 
+  test("a line that the bounds of the parser refuse is no record, and is set apart as one") {
+    // Nested deeper than 1000 levels, or with a number of more than 1000 characters: the parser
+    // fails at that token (`SparkJsonLinesContractSpec`), and the line is one that cannot be
+    // parsed, as a broken object is.
+    def nested(levels: Int): String = "{\"a\":" + "[" * (levels - 1) + "]" * (levels - 1) + "}"
+    def number(digits: Int): String = "{\"a\":" + "1" * digits + "}"
+    JsonLines.of(nested(1001)) shouldBe Line.NotARecord
+    JsonLines.of(number(1001)) shouldBe Line.NotARecord
+    // Within them it is a record, whose value is the text that it was written as.
+    fields(nested(1000)) shouldBe Vector("a" -> ("[" * 999 + "]" * 999))
+    fields(number(1000)) shouldBe Vector("a" -> "1" * 1000)
+  }
+
   test("the parser is Spark's own: what Spark reads as a record is one here") {
     // Quotes of either kind, and numbers that are no number, as Spark's reader takes them.
     fields("""{'id':'1'}""") shouldBe Vector("id" -> "1")

@@ -1,19 +1,18 @@
 package lakehouse.ingestion.it.compaction
 
 import scala.concurrent.duration._
-import scala.util.{Try, Using}
+import scala.util.Try
 
 import lakehouse.ingestion.core.config.{Profile, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.compaction.Compactions
-import lakehouse.ingestion.engine.control.{ControlDatabase, Leases, Runs}
+import lakehouse.ingestion.engine.control.{ControlDatabase, EpochAlignment, Leases, Runs}
 import lakehouse.ingestion.engine.{CompactionPoint, FaultHooks, RunEnded, RunJobs}
 import lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec.{leftAt, leftInside, Kind, Left}
 import lakehouse.ingestion.it.ingestion.ProxiedIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs.Logged
-import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CapturedLogs, CoordinationSchema, Died, HeldTasks}
+import lakehouse.ingestion.it.support.{CapturedLogs, Died, HeldTasks}
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{
   FaultPoint => LogPoint,
@@ -431,24 +430,27 @@ final class CompactionControlPlaneFaultSpec
 
   test(
     "a compaction whose announcement of the epoch of a writer is refused fails for good, gives " +
-      "up the leases of its writers, and compacts once the epochs are forgotten"
+      "up the leases of its writers, and compacts once the lease is raised to that epoch"
   ) {
     val cell = new Cell(Kind.UnderLeases)
     val ours = cell.source
     val key = silverKey(ours)
-    // Epochs of the lease of the source that another control plane announced, and that nobody
-    // forgot when this one was made anew.
-    WriterEpochs.announce(
-      spark.sessionState.newHadoopConf(),
-      WriterEpoch(key.value, 1000L)
-    ) shouldBe 1000L
+    // Epochs of the lease of the source that another control plane announced, and that this
+    // one was not raised to when it was made anew.
+    WriterEpochs
+      .announce(
+        spark.sessionState.newHadoopConf(),
+        WriterEpoch(key.value, 1000L),
+        java.util.UUID.randomUUID()
+      )
+      .epoch shouldBe 1000L
 
     val failed = notCompacted(cell.compact())
 
     failed.failure shouldBe FailureClass.Permanent
     failed.message should include(s"has the epoch 1000 in force for $key")
     failed.message should include(
-      s"DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = '$key'"
+      s"lakehouse-ingestion maintain-table align-epochs --key $key --profile <file> "
     )
     // It is recorded as failed, having asked for the leases of its writers and compacted nothing
     // under them; what it held of them is given up, and so is the lease of its table.
@@ -463,10 +465,9 @@ final class CompactionControlPlaneFaultSpec
     holderOf(cell.table) shouldBe None
     compactionsIn(cell.table) shouldBe empty
 
-    // Once the epochs are forgotten, as the operator is told, the table is compacted.
-    Using.resource(pg.connectAsSuperuser(CoordinationSchema.Database)) { c =>
-      update(c, "DELETE FROM delta_coordination.writer_epoch WHERE epoch_key = ?", key.value)
-    } shouldBe 1
+    // Once the lease is raised to the epoch in force, as the operator is told, the table is
+    // compacted: the compaction takes the lease of its writer at the epoch after it.
+    epochsAligned(key) should matchPattern { case Seq(_: EpochAlignment.Fate.Raised) => }
     val next = compacted(cell.compact())
     next.compaction.value.commit.value.filesRemoved shouldBe cell.files.toLong
     settled(cell, Seq("1", "2", "3"))

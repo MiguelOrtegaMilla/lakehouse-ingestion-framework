@@ -78,7 +78,7 @@ jobs:
   kill-every-point-silver:
     name: commands of Silver killed with -9 at every point
     runs-on: ubuntu-24.04
-    # Thirty-three cells of two processes each, a minute at most each on a runner, beside the
+    # Forty-five cells of two processes each, a minute at most each on a runner, beside the
     # runs of the suite that make each ready.
     timeout-minutes: 60
     env:
@@ -166,7 +166,7 @@ jobs:
   kill-every-point-vacuum:
     name: vacuum killed with -9 at every point
     runs-on: ubuntu-24.04
-    # Nine cells of two processes each, a minute at most each on a runner, beside the runs of
+    # Ten cells of two processes each, a minute at most each on a runner, beside the runs of
     # the suite that make each ready and the seconds that its table keeps its files for.
     timeout-minutes: 30
     env:
@@ -195,7 +195,7 @@ jobs:
   kill-every-point-erasure:
     name: erase and expire-quarantine killed with -9 at every point
     runs-on: ubuntu-24.04
-    # Fifteen cells of an erasure, each two processes beside the runs of this JVM that make
+    # Sixteen cells of an erasure, each two processes beside the runs of this JVM that make
     # its three tables ready and the erasure after it, and six of an expiry, of two processes.
     timeout-minutes: 75
     env:

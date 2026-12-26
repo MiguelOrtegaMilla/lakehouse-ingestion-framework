@@ -769,6 +769,7 @@ object Source {
         silver.toSeq.flatMap(s => repeated("targets.silver.partition_by", s.partitionBy)) ++
         engineColumns(source) ++
         statisticsOf(source) ++
+        watermarkOf(source) ++
         silver.toSeq.flatMap(inSilver(source, _)) ++
         renamesOf(source) ++
         source.connector.rules(source.load)
@@ -792,6 +793,37 @@ object Source {
             "keeps statistics in its log, for each of its files, as they are"
         )
     }
+
+  /**
+   * The watermark column is none that the source says is of a person (ADR-0035). Its value is
+   * the order of a row, which the engine keeps as it is in a column of its own, in Bronze and
+   * in Silver, whatever is said of the column that it came in: with the statistics of a column
+   * of the engine, and under no mask. A column said to be of a person would be there all the
+   * same, and an erasure of a row would leave it in the log of its tables.
+   *
+   * A mask of the column is refused apart: by what Silver needs of it (`inSilver`), and where
+   * there is no Silver by there being none.
+   */
+  private def watermarkOf(source: Source): Seq[Problem] = source.load match {
+    case Load.Incremental(watermark, _) =>
+      val column = watermark.column
+      // As the source names it, and as Bronze does under a rename, which `columns` goes by.
+      val names = Set(column.value, SchemaPolicy.nameInBronze(source.schema.renames, column.value))
+        .map(SchemaPolicy.caseAside)
+      for {
+        (name, spec) <- source.columns.toSeq.sortBy(_._1)
+        if names(SchemaPolicy.caseAside(name))
+        kind <- spec.pii
+      } yield Problem(
+        s"columns.$name.pii",
+        s"is $kind, and $column is the watermark column (load.watermark.column): the engine " +
+          "keeps its value as it is in a column of its own, the order of a row " +
+          s"(${EngineColumns.SourceOrder}), with its least and its greatest in the log of the " +
+          "table for each file, in Bronze and in Silver. The mark would hide nothing of it: " +
+          "take it from the column, or give the source another watermark column"
+      )
+    case _ => Nil
+  }
 
   /**
    * The columns of the engine where a column of the source goes (`EngineColumns`): a key that
@@ -977,9 +1009,11 @@ object Source {
               "targets.silver.partition_by its new columns, reset the source in Silver and " +
               s"run it there (reset-state --source ${source.id} --layer silver, run --source " +
               s"${source.id} --layer silver), and erase the rows of a person from then on; " +
-              "the directories of before are gone with the second vacuum of the table after " +
-              s"the time that it keeps its files for (vacuum --source ${source.id} --layer " +
-              "silver)"
+              "the directories of before are gone with the vacuums of the table after the " +
+              "time that it keeps its files for, the first of which deletes their files, and " +
+              "each one after it the directories that it finds with nothing in them: two, " +
+              "and one more for each column more that the table was partitioned by (vacuum " +
+              s"--source ${source.id} --layer silver)"
           )
       }
     }

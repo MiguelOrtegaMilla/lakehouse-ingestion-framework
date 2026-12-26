@@ -1,0 +1,74 @@
+# The demo of the two example sources, whole (docs/demo.md, scripts/demo.sh): a table of a
+# database loaded incrementally into Bronze and into Silver, changed and loaded again, its
+# deletes reconciled, a stretch of its history read again, its tables compacted and vacuumed, a
+# file with records that cannot be parsed, and the rows of some keys erased. Each step is the
+# command line of the application in a process of its own, held to the code that it is to end in
+# and to what it is to say, and at the end the lake is compared with the table of the source.
+#
+# On demand and once a week. Not on pull requests: the tests of ci.yml are the gate, and this is
+# what keeps the demo that the README sends a reader to from rotting, as the commands, their
+# messages and the views change. A step that does not hold fails the job.
+#
+# Its report is the summary of the job, and it is kept with what each command wrote as an
+# artifact. The source goes back the same number of days whichever day it runs.
+#
+# Every third-party action is pinned by commit SHA, as in ci.yml (scripts/check-pins.sh).
+name: Demo of the example sources
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Wednesdays at 03:23 UTC: off the hour, when scheduled workflows queue, and on a day of its
+    # own among the weekly runs (the stress on Monday, the kills on Tuesday, the demo of several
+    # processes on Thursday).
+    - cron: "23 3 * * 3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  demo:
+    name: The demo of the example sources, whole
+    runs-on: ubuntu-24.04
+    # About ten minutes on a development machine, and the build before it.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The JDK, sbt, and the cache that the tests of ci.yml save.
+      - uses: ./.github/actions/setup-build
+      - name: Resolve the build
+        run: scripts/retry-on-429.sh sbt -batch update
+      # PostgreSQL is started by the script, with the compose file of the repository.
+      - name: The demo
+        run: scripts/demo.sh
+      - name: Its report
+        if: always()
+        run: |
+          report=target/demo/sales/report.txt
+          if [[ ! -f "$report" ]]; then
+            echo "No report: the demo did not get as far as one." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '```text'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-sales
+          # Its report and the outputs of each command. Not its configuration nor its file of
+          # keys, and not the lake.
+          path: |
+            target/demo/sales/report.txt
+            target/demo/sales/out/
+          retention-days: 30
+          if-no-files-found: ignore

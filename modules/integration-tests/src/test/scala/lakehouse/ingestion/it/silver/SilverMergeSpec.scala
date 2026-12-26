@@ -374,8 +374,8 @@ final class SilverMergeSpec
     val conf = spark.sessionState.newHadoopConf()
     val key = s"session.${UUID.randomUUID()}/silver"
     val epoch = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, epoch) shouldBe 1L
     val run = RunId.generate()
+    WriterEpochs.announce(conf, epoch, run.uuid).epoch shouldBe 1L
     val writer = new SilverWriter(lake, delta, CommitContext.forRun(run.uuid, epoch))
     setInTheSession shouldBe empty
 
@@ -395,7 +395,7 @@ final class SilverMergeSpec
 
     // And after one that fails: the epoch of its run is no longer the one in force, and the
     // LogStore refuses its commit.
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), UUID.randomUUID()).epoch shouldBe 2L
     val failure = intercept[Throwable](
       writer.merge(target, batch(orders, 3, run), changes(orders, Change(1, "12", None, 3)), Keys)
     )

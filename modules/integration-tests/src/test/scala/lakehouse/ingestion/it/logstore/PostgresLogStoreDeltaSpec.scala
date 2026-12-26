@@ -9,7 +9,7 @@ import scala.util.Using
 import io.delta.storage.HDFSLogStore
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.logstore._
-import lakehouse.ingestion.logstore.coordination.{Registration, WriterEpoch}
+import lakehouse.ingestion.logstore.coordination.{EpochInForce, Registration, WriterEpoch}
 import org.apache.hadoop.fs.Path
 import lakehouse.ingestion.logstore.CommitContext.Expected
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
@@ -153,8 +153,9 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     val key = s"out-of-turn.${UUID.randomUUID()}/bronze"
     // A run takes the work, says so, and writes; then another takes it over.
     val lost = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, lost) shouldBe 1L
     val zombie = CommitContext.forRun(UUID.randomUUID(), lost)
+    WriterEpochs.announce(conf, lost, zombie.runId).epoch shouldBe 1L
+    val next = UUID.randomUUID()
     def batch(of: CommitContext, number: Long): Unit = of.attribute {
       rows(number * 10, number * 10 + 10).write
         .format("delta")
@@ -164,9 +165,9 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
         .save(path)
     }
     batch(zombie, 1L)
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), next).epoch shouldBe 2L
     // The run that lost its turn is told so when it asks, too.
-    WriterEpochs.announce(conf, lost) shouldBe 2L
+    WriterEpochs.announce(conf, lost, zombie.runId) shouldBe EpochInForce(2L, Some(next))
 
     val failure = intercept[Exception](batch(zombie, 2L))
 
@@ -182,7 +183,7 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     zombie.contention shouldBe 0L
 
     // The run that has the turn writes the batch that the other could not.
-    batch(CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L)), 2L)
+    batch(CommitContext.forRun(next, WriterEpoch(key, 2L)), 2L)
     versionOf(path) shouldBe 2L
     countOf(path) shouldBe 30L
   }
@@ -195,9 +196,10 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     val conf = spark.sessionState.newHadoopConf()
     val key = s"compaction-out-of-turn.${UUID.randomUUID()}"
     val lost = WriterEpoch(key, 1L)
-    WriterEpochs.announce(conf, lost) shouldBe 1L
     val zombie = CommitContext.forRun(UUID.randomUUID(), lost)
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    WriterEpochs.announce(conf, lost, zombie.runId).epoch shouldBe 1L
+    val inTurn = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L))
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), inTurn.runId).epoch shouldBe 2L
     def files(): Seq[String] =
       DeltaLog.forTable(spark, path).update().allFiles.collect().toSeq.map(_.path).sorted
     val before = files()
@@ -220,7 +222,6 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     zombie.contention shouldBe 0L
 
     // The one that has the turn compacts the table, in a commit that is its run's.
-    val inTurn = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 2L))
     compact(inTurn)
     versionOf(path) shouldBe 3L
     files() should have size 1
@@ -289,9 +290,10 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     val path = create("unnumbered")
     val conf = spark.sessionState.newHadoopConf()
     val key = s"unnumbered.${UUID.randomUUID()}/bronze"
-    WriterEpochs.announce(conf, WriterEpoch(key, 1L)) shouldBe 1L
-    CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 1L)).attribute(append(path, 10L, 20L))
-    WriterEpochs.announce(conf, WriterEpoch(key, 2L)) shouldBe 2L
+    val numbered = CommitContext.forRun(UUID.randomUUID(), WriterEpoch(key, 1L))
+    WriterEpochs.announce(conf, WriterEpoch(key, 1L), numbered.runId).epoch shouldBe 1L
+    numbered.attribute(append(path, 10L, 20L))
+    WriterEpochs.announce(conf, WriterEpoch(key, 2L), UUID.randomUUID()).epoch shouldBe 2L
 
     // An operator's OPTIMIZE and DELETE, outside any context; a MERGE of a run that names no
     // epoch, as a writer that no lease numbers. None is held to the epochs of the table's

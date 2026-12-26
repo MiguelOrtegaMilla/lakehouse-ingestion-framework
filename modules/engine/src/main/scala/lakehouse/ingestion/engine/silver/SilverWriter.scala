@@ -88,7 +88,8 @@ final class SilverWriter(
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
     warnings: TableWarnings = TableWarnings.InTheLogAlone,
-    statistics: Seq[String] = Nil
+    statistics: Seq[String] = Nil,
+    noStatistics: Seq[String] = Nil
 ) {
   import SilverWriter._
 
@@ -134,7 +135,8 @@ final class SilverWriter(
     val written = BatchWrite.Batch(batch.run, batch.source, batch.id)
     val shape: Option[TableShape] => BatchWrite.Shaped = {
       // A table that is not there has no row that anything marked.
-      case None => BatchWrite.Shaped(rows, statistics = statistics)
+      case None =>
+        BatchWrite.Shaped(rows, statistics = statistics, noStatistics = noStatistics)
       case Some(there) =>
         val kept = marks.fold(rows)(keeping(table, batch, rows, _))
         if (others.isEmpty) heldTo(there.schema, table, batch, kept, retypes = true)
@@ -528,7 +530,12 @@ final class SilverWriter(
     SilverTableChange.decide(schema, rows.schema, retypes) match {
       case Left(reasons) => throw refused(table, batch, reasons, shared)
       case Right(shape) =>
-        BatchWrite.Shaped(shape.of(rows), shape.change, statistics = statistics)
+        BatchWrite.Shaped(
+          shape.of(rows),
+          shape.change,
+          statistics = statistics,
+          noStatistics = noStatistics
+        )
     }
 }
 

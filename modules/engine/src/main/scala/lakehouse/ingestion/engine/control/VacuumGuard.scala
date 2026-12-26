@@ -1,6 +1,6 @@
 package lakehouse.ingestion.engine.control
 
-import java.sql.{Connection, SQLException}
+import java.sql.{Connection, PreparedStatement, SQLException}
 import java.time.{Instant, OffsetDateTime}
 import java.time.temporal.ChronoUnit.MILLIS
 import java.util.UUID
@@ -44,6 +44,17 @@ import lakehouse.ingestion.core.control.{BatchSeq, Layer, LeaseKey, RunId, RunKi
  * be taken over, and not that it is gone. The run of its source that takes the lease over ends
  * it, and so does an action of an operator on its sequence.
  *
+ * '''And so does a run that another ended, for as long as it is in turn.''' The run that takes a
+ * lease over ends the one that held it, as `ABANDONED`, in the transaction that takes the lease,
+ * and announces its own epoch after: until it has, the coordination store takes a commit of the
+ * one that it ended, whose epoch is the one in force. A run that takes the lease over and ends
+ * before it announces, because its configuration was refused, the store did not answer or it
+ * was killed, leaves it so for as long as nothing else announces a later epoch. So whoever asks
+ * says which runs the store has in turn (`InTurn`, read before this is asked), and one of them
+ * that the control plane has as `ABANDONED` counts as one in flight does: where the two
+ * disagree, nothing is deleted. It counts no longer once a run of its sequence has announced
+ * its epoch.
+ *
  * '''Neither a compaction nor a vacuum is looked for''': the two hold the lease of the table,
  * which the vacuum that asks holds. '''Nor is the expiry of a quarantine''' (ADR-0035): it
  * writes its quarantine and no other table, under the lease of the compaction of the
@@ -59,14 +70,25 @@ import lakehouse.ingestion.core.control.{BatchSeq, Layer, LeaseKey, RunId, RunKi
 object VacuumGuard {
 
   /**
-   * A run in flight that keeps a vacuum from deleting.
+   * A run that the coordination store has in turn: the one that announced the epoch in force
+   * of a lease, of which the store takes a commit (`CoordinationStore.epochsInForce`).
    *
-   * @param lease the lease that it holds: that of its sequence
+   * @param lease the key of the lease, as the store has it
+   */
+  final case class InTurn(run: UUID, lease: String, epoch: Long)
+
+  /**
+   * A run that keeps a vacuum from deleting: one in flight, or one that another ended and
+   * that is in turn still.
+   *
+   * @param lease the lease that it holds, or held: that of its sequence
    * @param leaseRanOut whether its lease ran out, with no run taking it over: it may have died
    * @param planned the batch of its sequence that is planned, whichever run planned it: the one
    *   that it is writing, or that it would be
    * @param byItsBatchAlone whether it counts for that batch alone, which was planned for the
    *   table: its source is none of those that the vacuum was told write it
+   * @param abandonedInTurn the epoch that it announced, for one that is not in flight: another
+   *   run ended it, and that epoch is the one in force of its lease still
    */
   final case class InFlight(
       run: RunId,
@@ -76,8 +98,18 @@ object VacuumGuard {
       lease: LeaseKey,
       leaseRanOut: Boolean,
       planned: Option[BatchSeq] = None,
-      byItsBatchAlone: Boolean = false
+      byItsBatchAlone: Boolean = false,
+      abandonedInTurn: Option[Long] = None
   ) {
+
+    /** How it stands, as a message says it of the run. */
+    def state: String =
+      if (abandonedInTurn.isEmpty) "is in flight" else "is in turn, though another run ended it"
+
+    /** What a vacuum waits for, to delete. */
+    def gone: String =
+      if (abandonedInTurn.isEmpty) "that run has ended"
+      else "a later epoch of that lease is in force"
 
     /** What it has to do with the table. */
     def writes: String = planned match {
@@ -104,19 +136,38 @@ object VacuumGuard {
           (s"run --source $source --layer silver", " --layer silver")
         case _ => (s"run --source $source", "")
       }
+      // A backfill is asked for by an operator, and goes on for a source that is disabled.
+      val enabled = lease.sequence match {
+        case Some((_, _, Some(_))) => ""
+        case _ => s". ${DisabledSource.enabledFirst(source)}"
+      }
+      def givenUp(batch: BatchSeq) =
+        s"abandon-batch --source $source --batch $batch --reason <text>$ofItsSequence"
       val ended = planned match {
         case Some(batch) =>
           s"a run of its sequence ($again), which takes the lease over, ends it and finishes " +
-            s"its batch $batch, or by giving that batch up (abandon-batch --source $source " +
-            s"--batch $batch --reason <text>$ofItsSequence)"
+            s"its batch $batch, or by giving that batch up (${givenUp(batch)})"
         case None => s"a run of its sequence ($again), which takes the lease over and ends it"
       }
-      if (leaseRanOut)
+      // Each of them announces its epoch before it asks a table anything.
+      val outOfTurn = planned match {
+        case Some(batch) =>
+          s"a run of its sequence ($again), which announces a later epoch and finishes its " +
+            s"batch $batch, or by giving that batch up (${givenUp(batch)}), which announces " +
+            "one as well"
+        case None => s"a run of its sequence ($again), which announces a later epoch"
+      }
+      if (abandonedInTurn.nonEmpty)
+        s"Another run took its lease, of $lease, and ended it, and announced no epoch of its " +
+          s"own: the epoch that it announced, ${abandonedInTurn.get}, is in force still, and " +
+          "a process of it that goes on commits what it wrote. It is put out of turn by " +
+          outOfTurn + enabled
+      else if (leaseRanOut)
         s"Its lease, of $lease, ran out, and no run has taken it over: it may have died. It " +
-          s"is ended by $ended"
+          s"is ended by $ended$enabled"
       else
         s"It holds the lease of $lease. If it has died, its lease runs out, and it is ended " +
-          s"then by $ended"
+          s"then by $ended$enabled"
     }
   }
 
@@ -140,6 +191,8 @@ object VacuumGuard {
    *   quarantine
    * @param retention for how long the table keeps a file that it has no longer
    * @param margin how far after the horizon a run may have started, and count
+   * @param inTurn the runs that the coordination store has in turn, as it said before this is
+   *   asked: one of them that another run ended counts as one in flight does
    */
   @throws[SQLException]
   def look(
@@ -148,10 +201,18 @@ object VacuumGuard {
       layer: Layer,
       table: Option[String],
       retention: FiniteDuration,
-      margin: FiniteDuration
+      margin: FiniteDuration,
+      inTurn: Seq[InTurn]
   ): Looked = {
     require(sources.nonEmpty, "a table is written by one source at the least")
     val among = s"run.source_id IN (${sources.map(_ => "?").mkString(", ")})"
+    // Which runs write the table, and since when: the same of one in flight and of one that
+    // another ended.
+    val writesIt =
+      s"""run.layer = ?
+         |          AND ($among OR planned.target_table = ?)
+         |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire', 'erase')
+         |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')""".stripMargin
     Using.resource(
       connection.prepareStatement(
         s"""WITH asked AS (SELECT now() - (? * interval '1 millisecond') AS horizon)
@@ -160,31 +221,48 @@ object VacuumGuard {
            |  LEFT JOIN LATERAL (
            |       SELECT run.run_id, run.source_id, run.run_kind, run.started_at,
            |              held.lease_key, held.expires_at < now() AS ran_out,
-           |              planned.batch_seq AS planned, NOT ($among) AS by_its_batch
+           |              planned.batch_seq AS planned, NOT ($among) AS by_its_batch,
+           |              NULL::bigint AS abandoned_in_turn
            |         FROM control.ingestion_run run
            |         JOIN control.source_lease held ON held.holder_run_id = run.run_id
            |         LEFT JOIN control.ingestion_batch planned
            |           ON planned.txn_app_id = held.lease_key AND planned.status = 'PLANNED'
            |        WHERE run.status = 'RUNNING'
-           |          AND run.layer = ?
-           |          AND ($among OR planned.target_table = ?)
-           |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire', 'erase')
-           |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')
-           |        ORDER BY run.started_at, run.run_id
+           |          AND $writesIt
+           |        UNION ALL
+           |       SELECT run.run_id, run.source_id, run.run_kind, run.started_at,
+           |              turn.lease_key, false, planned.batch_seq, NOT ($among), turn.epoch
+           |         FROM unnest(?::text[], ?::text[], ?::bigint[]) AS turn(run_id, lease_key, epoch)
+           |         JOIN control.ingestion_run run ON run.run_id = turn.run_id::uuid
+           |         LEFT JOIN control.ingestion_batch planned
+           |           ON planned.txn_app_id = turn.lease_key AND planned.status = 'PLANNED'
+           |        WHERE run.status = 'ABANDONED'
+           |          AND $writesIt
+           |        ORDER BY started_at, run_id
            |        LIMIT 1) writer ON true""".stripMargin
       )
     ) { statement =>
-      // The sources are given twice: to say whether a run is of one of them, and to find it.
-      val given = sources.map(_.value)
-      statement.setLong(1, retention.toMillis)
-      given.zipWithIndex.foreach { case (source, at) => statement.setString(2 + at, source) }
-      statement.setString(2 + given.size, layer.name)
-      given.zipWithIndex.foreach { case (source, at) =>
-        statement.setString(3 + given.size + at, source)
+      type Bind = (PreparedStatement, Int) => Unit
+      def text(value: String): Bind = _.setString(_, value)
+      def number(value: Long): Bind = _.setLong(_, value)
+      def texts(values: Seq[String]): Bind =
+        (to, at) => to.setArray(at, connection.createArrayOf("text", values.toArray[AnyRef]))
+      // The sources are given twice for each kind of run: to say whether a run is of one of
+      // them, and to find it. No batch is planned for no table: a comparison with NULL is of
+      // no row.
+      val given = sources.map(source => text(source.value))
+      def writing(from: Seq[Bind]): Seq[Bind] =
+        given ++ from ++ Seq(text(layer.name)) ++ given ++
+          Seq(text(table.orNull), number(margin.toMillis))
+      val turns = Seq(
+        texts(inTurn.map(_.run.toString)),
+        texts(inTurn.map(_.lease)),
+        // As text, which the statement reads as numbers.
+        texts(inTurn.map(_.epoch.toString))
+      )
+      (Seq(number(retention.toMillis)) ++ writing(Nil) ++ writing(turns)).zipWithIndex.foreach {
+        case (bind, at) => bind(statement, at + 1)
       }
-      // No batch is planned for no table: a comparison with NULL is of no row.
-      statement.setString(3 + 2 * given.size, table.orNull)
-      statement.setLong(4 + 2 * given.size, margin.toMillis)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next()) throw new IllegalStateException("the control plane said no horizon")
         def known[A](column: String, parsed: Either[String, A]): A = parsed.fold(
@@ -211,7 +289,8 @@ object VacuumGuard {
                   identity
                 )
             },
-            row.getBoolean("by_its_batch")
+            row.getBoolean("by_its_batch"),
+            Option(row.getObject("abandoned_in_turn", classOf[java.lang.Long])).map(_.longValue)
           )
         }
         Looked(horizon, inFlight)

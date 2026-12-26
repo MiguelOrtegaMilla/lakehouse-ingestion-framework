@@ -1,5 +1,5 @@
 # The profile of local development: every process on this machine, a lake on its disk, and the
-# PostgreSQL of docker/docker-compose.yml (README, "Local services").
+# PostgreSQL of docker/docker-compose.yml (docs/operations/running-a-source.md, "Local services").
 #
 # Copy this file to conf/app/local.yaml, which git ignores, and put the directories of your own
 # machine in it. A profile says where the application runs and on what. What it ingests is in
@@ -61,4 +61,7 @@ spark:
   master: "local[2]"
   settings:
     spark.sql.shuffle.partitions: 4
+    # Already what the engine gives a session whose profile says nothing of it: it is here as
+    # an example of a setting. Said `true`, Spark serves its UI on port 4040, on every address
+    # of the machine and to whoever connects (docs/configuration/reference.md).
     spark.ui.enabled: false

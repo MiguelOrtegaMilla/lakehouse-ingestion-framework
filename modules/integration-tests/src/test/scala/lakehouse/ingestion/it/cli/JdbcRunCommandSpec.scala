@@ -32,8 +32,9 @@ import org.scalatest.matchers.should.Matchers
  * that is not there, and a value that the type of its column cannot hold.
  *
  * The first test runs the example source of the repository (`conf/sources/sales.orders.yaml`)
- * as it is written, but for the address of its database, on the table that the demo of the
- * README makes (`SalesOrders`): what the README says to do on a machine is done here.
+ * as it is written, but for the address of its database, on the table that the demo makes for
+ * it (`SalesOrders`): what the guide says to do on a machine is done here. The script of the
+ * demo (`scripts/demo.sh`) runs the same source from another `start`, in a copy of its own.
  *
  * The sources that are cut are in a PostgreSQL of their own, behind a proxy; the control plane
  * is in the one of the suite, which no test breaks.
@@ -115,7 +116,7 @@ final class JdbcRunCommandSpec
     while (!databaseNow().isAfter(moment)) Thread.sleep(500)
 
   // ---------------------------------------------------------------------------------------------
-  // 0: the example of the repository, as the README runs it
+  // 0: the example of the repository, as the guide runs it
   // ---------------------------------------------------------------------------------------------
 
   test(

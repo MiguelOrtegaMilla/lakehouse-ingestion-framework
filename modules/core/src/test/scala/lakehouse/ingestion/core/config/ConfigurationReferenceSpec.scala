@@ -158,6 +158,7 @@ final class ConfigurationReferenceSpec extends AnyFunSuite with Matchers with Ei
       |  format: csv
       |  pattern: "returns-*.csv"
       |  on_unreadable_file: skip
+      |  admit_codecs: [lz4]
       |  csv: { delimiter: ";", quote: "'", escape: "\\", encoding: windows-1252 }
       |load: { mode: new_files }
       |targets:

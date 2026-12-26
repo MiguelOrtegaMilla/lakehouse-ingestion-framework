@@ -97,6 +97,25 @@ object Batches {
     }
 
   /**
+   * The last batch that the sequence has, whatever became of it: the one whose number the next
+   * plan comes after. None, for a sequence that no batch was planned of.
+   */
+  @throws[SQLException]
+  def last(connection: Connection, app: TxnAppId): Option[BatchSeq] =
+    Using.resource(
+      connection.prepareStatement(
+        "SELECT max(batch_seq) FROM control.ingestion_batch WHERE txn_app_id = ?"
+      )
+    ) { statement =>
+      statement.setString(1, app.value)
+      Using.resource(statement.executeQuery()) { row =>
+        row.next()
+        val seq = row.getLong(1)
+        if (row.wasNull()) None else Some(known("batch_seq", BatchSeq.of(seq)))
+      }
+    }
+
+  /**
    * Writes a plan down, as the next batch of the sequence of `start`: the number after the
    * last one the sequence has, whatever became of that one. A number belongs to one plan.
    *

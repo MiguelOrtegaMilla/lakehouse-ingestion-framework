@@ -29,6 +29,7 @@ final class PostgresRegistryMaintenance(
     settings: CoordinationSettings,
     environment: String => Option[String] = sys.env.get
 ) extends RegistryMaintenance
+    with EpochMaintenance
     with AutoCloseable {
 
   import PostgresCoordinationStore.{query, queryAll, toEntry, update}
@@ -167,6 +168,32 @@ final class PostgresRegistryMaintenance(
       throw new IOException(s"the maintenance log has no row for what was done to $table")
   }
 
+  override def epochs(): Seq[WriterEpoch] =
+    database.transaction("read the epochs in force") { connection =>
+      queryAll(connection, Epochs)(_ => ())(row => WriterEpoch(row.getString(1), row.getLong(2)))
+    }
+
+  override def takenUp(
+      epoch: WriterEpoch,
+      numberedFrom: Long,
+      request: MaintenanceRequest
+  ): Unit =
+    database.transaction(s"record that the writers of ${epoch.key} are numbered from $epoch") {
+      connection =>
+        val written = update(connection, LogAlignment) { statement =>
+          statement.setString(1, request.requestedBy)
+          statement.setString(2, request.reason)
+          statement.setString(3, epoch.key)
+          statement.setLong(4, epoch.epoch)
+          statement.setLong(5, numberedFrom)
+        }
+        if (written != 1)
+          throw new IOException(
+            s"the maintenance log has no row for the epochs of ${epoch.key}, which the " +
+              "store has in force no longer"
+          )
+    }
+
   private def readUnfinished(connection: Connection, table: TableUri): Seq[CommitEntry] =
     queryAll(connection, Unfinished)(_.setString(1, table.value))(toEntry(table, _))
 
@@ -292,6 +319,21 @@ object PostgresRegistryMaintenance {
   private val MayRecord =
     """SELECT bool_and(has_column_privilege('delta_coordination.maintenance_log', c, 'INSERT'))
       |FROM unnest(ARRAY['table_uri', 'operation', 'requested_by', 'reason', 'detail']) AS c""".stripMargin
+
+  private val Epochs =
+    "SELECT epoch_key, epoch FROM delta_coordination.writer_epoch ORDER BY epoch_key"
+
+  // Of a key whose epoch in force is the one that was read: a row of the log is of what the
+  // store has when it is written.
+  private val LogAlignment =
+    """INSERT INTO delta_coordination.maintenance_log
+      |  (epoch_key, operation, requested_by, reason, detail)
+      |SELECT w.epoch_key, 'align_epochs', a.requested_by, a.reason,
+      |  jsonb_build_object('epoch', w.epoch, 'numbered_from', a.numbered_from)
+      |FROM (VALUES (?::text, ?::text, ?::text, ?::bigint, ?::bigint))
+      |       AS a (requested_by, reason, epoch_key, epoch, numbered_from)
+      |JOIN delta_coordination.writer_epoch w
+      |  ON w.epoch_key = a.epoch_key AND w.epoch = a.epoch""".stripMargin
 
   // Each file by its name, with its fate.
   private val LogCollection =
