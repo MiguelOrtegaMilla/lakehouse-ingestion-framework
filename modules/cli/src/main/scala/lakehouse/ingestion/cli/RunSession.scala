@@ -34,6 +34,8 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - no compaction by Delta after a write, whatever the table says, and no `VACUUM` that keeps
  *    the files of a table for less than the table says (`Profile.EngineSpark.AutoCompact`,
  *    `RetentionCheck`; ADR-0031 §3, §4);
+ *  - no read that passes over a file that is gone or that cannot be read, nor that gives less
+ *    than its table has, without a word (`Profile.EngineSpark.NothingPassedOver`);
  *  - `PostgresLogStore` for the scheme of the lake, so that every commit to a table of the lake
  *    is coordinated (ADR-0004);
  *  - the settings of the LogStore, made from `databases.coordination`, under `spark.hadoop.`:
@@ -184,6 +186,8 @@ object RunSession {
       Profile.EngineSpark.AutoCompact -> "false",
       Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
+    ) ++ Profile.EngineSpark.NothingPassedOver.map(kept =>
+      kept.key -> kept.value
     ) ++ LogStoreSettings
       .hadoop(profile.databases.coordination, profile.logStore.claimIdle)
       .map { case (key, value) => s"spark.hadoop.$key" -> value } ++ waits.toSeq.flatMap { in =>

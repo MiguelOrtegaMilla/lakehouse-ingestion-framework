@@ -1977,6 +1977,14 @@ final class MainSpec
     engine(s"spark.hadoop.${CoordinationSettings.User}") shouldBe "ingest_coordination"
     engine(s"spark.hadoop.${CoordinationSettings.PasswordRef}") shouldBe
       "env:INGEST_COORDINATION_PASSWORD"
+    // No read passes over what it cannot read, whatever the JVM is told: each as by default.
+    Profile.EngineSpark.NothingPassedOver.foreach { setting =>
+      withClue(setting.key)(engine(setting.key) shouldBe setting.value)
+    }
+    engine("spark.sql.files.ignoreMissingFiles") shouldBe "false"
+    engine("spark.sql.files.ignoreCorruptFiles") shouldBe "false"
+    engine("spark.databricks.delta.stalenessLimit") shouldBe "0"
+    Profile.EngineSpark.NothingPassedOver should have size 10
     // Every key that the engine sets is one that a profile is refused for.
     (engine.keySet - "spark.master").foreach { key =>
       withClue(key)(Profile.refusedSparkSetting(key) should not be empty)
