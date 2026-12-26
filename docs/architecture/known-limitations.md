@@ -68,9 +68,39 @@ Everything is built and tested with several processes on one machine, Spark in l
 | Limit | What it costs | What would close it |
 |---|---|---|
 | **A row that `erase` deleted is in the files of its table until the vacuums after** | For as long as the table keeps a file, and its log an entry: the view `deletions` says until when, and what to run ([ADR-0035](../adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)) | Nothing: it is how Delta deletes |
-| **A column that is said to be of a person late has its least and greatest values in the log of its tables, for the files of before** | The batch after the change keeps no statistics of it, and the files of before keep theirs until they are written again: `compact --source <id> --layer bronze` for Bronze, `reset-state --source <id> --layer silver --reason "<why>"` and `run --source <id> --layer silver` for Silver, and then `vacuum` of each layer ([the guide](../operations/running-a-source.md#a-column-that-was-said-to-be-of-a-person-late)). A file of Bronze of a gigabyte or more, or alone in what is compacted, is written again by no command but an erasure of a row of it. **To tell whether a table has one**, on a lake of a local disk: `find <the directory of the table> -name '*.parquet' -not -path '*/_delta_log/*' -not -path '*/_change_data/*' ! -newermt '<when the batch after the change ran>'` lists the files that were written before the column left what the table says. With `-size +1073741823c` it lists at once those that no compaction takes for their size. After the `compact`, each file that it lists is of the table as it was written, or is of the table no more and waits for a vacuum: once a `vacuum` has run past the time that the table keeps a file for, what it lists is of the table, and keeps the two values | Accepted for 1.0.0 (*decided 2026-12-26*). A command that writes the statistics of the files of a table again, with no row moved, would close it. Delta has a method for it (`StatisticsCollection.recompute`), which was not tried here; not built (§20, E13) |
+| **A column that is said to be of a person late has its least and greatest values in the log of its tables, for the files of before** | The batch after the change keeps no statistics of it, and the files of before keep theirs until they are written again: `compact --source <id> --layer bronze` for Bronze, `reset-state --source <id> --layer silver --reason "<why>"` and `run --source <id> --layer silver` for Silver, and then `vacuum` of each layer ([the guide](../operations/running-a-source.md#a-column-that-was-said-to-be-of-a-person-late)). A file of Bronze of a gigabyte or more, or alone in what is compacted, is written again by no command but an erasure of a row of it. [Below](#whether-a-table-of-bronze-has-a-file-that-no-command-writes-again), how to tell whether a table has one | Accepted for 1.0.0 (*decided 2026-12-26*). A command that writes the statistics of the files of a table again, with no row moved, would close it. Delta has a method for it (`StatisticsCollection.recompute`), which was not tried here; not built (§20, E13) |
 | **`erase` reaches the lake, and not the source nor its landing zone** | Whoever owns them erases them first, or the next run brings the rows back ([the runbook](../runbooks/gdpr-erasure.md)) | — |
 | **A process that is killed leaves its directory on the local disk** | Disk, and not data: what Spark wrote there is encrypted under a key that the process had in memory alone | A procedure of the operator, in [the guide](../operations/running-a-source.md) |
+
+#### Whether a table of Bronze has a file that no command writes again
+
+It is read from the directory of the table, on a lake of a local disk, by the time and the size of its files, and from its log. Run by hand on 2026-12-26 on the table of a test (that of `CompactionSpec` "a compaction of Bronze writes again the files that keep the statistics of a column that came to be of a person": two batches, the batch after the column was said to be of a person, and then `compact`), from the directory of the table. No test holds these commands.
+
+The files that were written before the column left what the table says, by the moment at which the batch after the change ran:
+
+```text
+$ find . -name '*.parquet' -not -path '*/_delta_log/*' -not -path '*/_change_data/*' ! -newermt '2026-12-26T12:29:16Z'
+./part-00000-89ff024c-9b28-4688-8f95-496bdb521720-c000.snappy.parquet
+./part-00000-79d91d11-ae24-4d75-81e7-4d7963850825-c000.snappy.parquet
+```
+
+They are the files of the two batches of before. It gave the same two before the compaction and after it: a compaction deletes no file, and after it they are of the table no more, and wait for a vacuum. What tells one from the other at once is the log, which names each file that the table has no longer:
+
+```text
+$ grep -h -o '"remove":{"path":"[^"]*"' _delta_log/*.json
+"remove":{"path":"part-00000-89ff024c-9b28-4688-8f95-496bdb521720-c000.snappy.parquet"
+"remove":{"path":"part-00000-6c38c799-5f0b-4afb-bef5-9ad415372f5a-c000.snappy.parquet"
+"remove":{"path":"part-00000-79d91d11-ae24-4d75-81e7-4d7963850825-c000.snappy.parquet"
+```
+
+Both files of before are there, with that of the batch after: the compaction took the three, and this table has no file that keeps the two values. **A file that the first command lists and the second does not is of the table as it was written, and keeps them.** A path of the log is as the table has it, from its directory, the partition of a source in it where the table has one. The log names a file so for as long as it keeps the commit that took it away; once a `vacuum` has run past the time that the table keeps a file for, what the first command lists is of the table.
+
+With the size, the first command lists the files that no compaction takes, of which this table has none:
+
+```text
+$ find . -name '*.parquet' -not -path '*/_delta_log/*' -not -path '*/_change_data/*' ! -newermt '2026-12-26T12:29:16Z' -size +1073741823c
+$
+```
 
 ### Security and operation
 
