@@ -682,7 +682,7 @@ The batch after the change takes the column out of what its table says, and writ
 2. **Silver: `reset-state --source <id> --layer silver --reason "<why>"`, and then `run --source <id> --layer silver`.** The run makes the rows of the source in Silver again from Bronze, every file of them, with what the table says by then ([`reset-state`](#when-a-sources-configuration-changed-reset-state)). A compaction of Silver is not enough: it leaves the partitions that have one file. In a table of several sources, each of them.
 3. **`vacuum --source <id> --layer bronze`, and `--layer silver`, on their schedule.** The files of before are of no version of the table from then on, and their two values are in the commits of before: a vacuum deletes the files once the table has not had them for the time that it keeps a file, and the log lets those commits go after the time that the table keeps it for, as it does with what an erasure deleted ([`vacuum`](#deleting-what-a-table-has-no-longer-vacuum)).
 
-No view says which files still keep the values of such a column: until the three are done, take it that the log has them.
+No view says which files still keep the values of such a column: until the three are done, take it that the log has them. Which files of a table of Bronze no compaction wrote again is read from the directory of the table, by their time and their size: [the known limitations](../architecture/known-limitations.md#deletion) have the command.
 
 ### Compacting a table: `compact`
 
