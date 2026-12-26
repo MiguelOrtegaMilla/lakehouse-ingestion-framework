@@ -12,6 +12,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.{Try, Using}
 
 import io.delta.tables.DeltaTable
+import lakehouse.ingestion.core.config.Profile
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.SparkThrowable
@@ -416,6 +417,18 @@ final class DeltaVacuumContractSpec
     // Neither commit says which of the two a VACUUM was.
     vacuums(said).flatMap(_.parameters.keys).distinct.sorted shouldBe
       Seq("defaultRetentionMillis", "retentionCheckEnabled", "status")
+  }
+
+  test("a VACUUM that cannot place a file of its table fails, unless a session has it go on") {
+    // What a VACUUM keeps is what the log names, each by its path from the table. A file that
+    // the log names by a whole path that cannot be made one from the table, as that of another
+    // file system, fails the VACUUM (`DeltaFileOperations.tryRelativizePath`), and with this
+    // setting on it is kept by that path, which is none of what the VACUUM lists under the
+    // table. Delta says of it "we do not recommend enabling this configuration in production".
+    // It is a setting of this Delta, and off: a session fails for a key that is none. The
+    // engine sets it so (`Profile.EngineSpark.VacuumPathsPlaced`).
+    spark.newSession().conf.get(PathsNotPlacedIgnored) shouldBe "false"
+    PathsNotPlacedIgnored shouldBe Profile.EngineSpark.VacuumPathsPlaced
   }
 
   test("the two commits of a VACUUM say how many files it deleted, and of how many bytes") {
@@ -958,6 +971,9 @@ object DeltaVacuumContractSpec {
 
   /** The setting of a session under which a VACUUM that says nothing of it is LITE. */
   private val Lite = "spark.databricks.delta.vacuum.lite.enabled"
+
+  /** The one under which a VACUUM goes on past a file of its table that it cannot place. */
+  private val PathsNotPlacedIgnored = "spark.databricks.delta.vacuum.relativize.ignoreError"
 
   /** What Delta refuses a read of a version with, where the table keeps its files no longer. */
   private val BeyondRetention =

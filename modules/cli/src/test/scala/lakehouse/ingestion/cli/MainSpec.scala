@@ -1964,6 +1964,7 @@ final class MainSpec
     engine("spark.databricks.delta.vacuum.logging.enabled") shouldBe "true"
     // A VACUUM is whole: it deletes the files that no commit names too (ADR-0034).
     engine("spark.databricks.delta.vacuum.lite.enabled") shouldBe "false"
+    engine("spark.databricks.delta.vacuum.relativize.ignoreError") shouldBe "false"
     engine("spark.sql.caseSensitive") shouldBe "false"
     engine("spark.databricks.delta.postCommitHook.throwOnError") shouldBe "false"
     // No compaction by Delta after a write, whatever a table says, and no VACUUM that keeps the

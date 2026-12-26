@@ -30,7 +30,8 @@ import org.apache.spark.sql.delta.DeltaLog
  *  - what a `VACUUM` is about to delete said in the log of its table first, where the LogStore
  *    holds it to the epoch of its run (`Profile.EngineSpark.VacuumLogged`), and no `VACUUM`
  *    that reads what to delete from the log alone, and leaves the files that no commit names
- *    (`VacuumLite`; ADR-0034);
+ *    (`VacuumLite`; ADR-0034), nor that goes on past a file of its table that it cannot place
+ *    (`VacuumPathsPlaced`);
  *  - no compaction by Delta after a write, whatever the table says, and no `VACUUM` that keeps
  *    the files of a table for less than the table says (`Profile.EngineSpark.AutoCompact`,
  *    `RetentionCheck`; ADR-0031 §3, §4);
@@ -183,6 +184,7 @@ object RunSession {
       Profile.EngineSpark.RddCompress -> "true",
       Profile.EngineSpark.VacuumLogged -> "true",
       Profile.EngineSpark.VacuumLite -> "false",
+      Profile.EngineSpark.VacuumPathsPlaced -> "false",
       Profile.EngineSpark.AutoCompact -> "false",
       Profile.EngineSpark.RetentionCheck -> "true",
       StartupGuard.logStoreKey(scheme) -> classOf[PostgresLogStore].getName
