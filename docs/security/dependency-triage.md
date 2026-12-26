@@ -11,26 +11,25 @@ The register of known vulnerabilities in this project's dependencies that are **
 | Open Dependabot alerts, at the baseline | **91**: 3 critical, 41 high, 45 moderate, 2 low |
 | Advisories on the graph on 2026-12-23 | **92**: 3 critical, 42 high, 45 moderate, 2 low, by the public GitHub Advisory Database matched against the graph of `98c63cb2` by this review, and not read from the alerts of the repository ([the review](#review-of-2026-12-23-p125)) |
 | Advisories on the graph on 2026-12-26 | **94**: 3 critical, 44 high, 45 moderate, 2 low, by the same count against the graph of `5470b111` ([the count](#count-of-2026-12-26-p128)). The two more came into the database on the evening of 2026-12-23, after the count of that day |
-| Accepted | **92**, in 8 groups (T-01 to T-08). **Two not triaged yet**, counted on 2026-12-26, each with what was read of it and what is proposed |
-| Fixed | none by a version (see [Why no version overrides](#why-no-version-overrides)). **One closed by a control of the engine**: what a file of a landing zone reached of `lz4-java` (T-06) |
-| Reviewed | **2026-12-23**, whole, at `98c63cb2` (P12.5), beside [the threat model](threat-model.md). Before it: 2026-11-28, at `5bb8663` (end of P8). Counted again, and no more, on 2026-12-26 at `5470b111` (P12.8) |
+| Advisories on the graph from `4aea0043` (2026-12-26) | **90**: 3 critical, 41 high, 44 moderate, 2 low, by the same count: the four of `snappy-java` left the graph with the version that the build raises the library to (T-07) |
+| Accepted | **90**, in 8 groups (T-01 to T-06, T-08 and T-09) |
+| Fixed | **Four by a version**, those of `snappy-java` (T-07, decided 2026-12-26), the one library that the build raises above what Spark brings (see [Why no version overrides](#why-no-version-overrides)). **One closed by a control of the engine**: what a file of a landing zone reached of `lz4-java` (T-06) |
+| Reviewed | **2026-12-23**, whole, at `98c63cb2` (P12.5), beside [the threat model](threat-model.md). Before it: 2026-11-28, at `5bb8663` (end of P8). Counted again on 2026-12-26 at `5470b111` (P12.8), and the two advisories that the count found triaged that day |
 | Next review | **2027-03-23**, or earlier on a [trigger](#review-triggers) |
 
 ## Count of 2026-12-26 (P12.8)
 
-The count alone, made again at the close of P12 as that of 2026-12-23 was made: the graph that CI submits (`scripts/dependency-snapshot.sh`, 229 versions of packages at `5470b111`), matched by package and range of versions against the public GitHub Advisory Database. It is no review of the register: every entry stands as the review of 2026-12-23 left it.
+The count alone, made again at the close of P12 as that of 2026-12-23 was made: the graph that CI submits (`scripts/dependency-snapshot.sh`, 229 versions of packages at `5470b111`), matched by package and range of versions against the public GitHub Advisory Database. It is no review of the register: every entry stands as the review of 2026-12-23 left it, but T-07, and T-09 is new. The two advisories that it found were triaged that day.
 
 - **94**, the number that GitHub gives of the alerts of the repository on that day: 3 critical, 44 high, 45 moderate, 2 low. No package and no version of the graph changed since 2026-12-23. The two more are advisories that the database reviewed on the evening of that day (21:34 and 21:47 UTC), after the count.
 - **GHSA-pm27-vjq7-f5fv**, `snappy-java` up to 1.1.10.8 (high; fixed in 1.1.10.9): `Snappy.compress(ByteBuffer, ByteBuffer)` writes past the end of a destination that is smaller than what it compresses needs. It belongs to T-07.
   - *The call is reached, and its fault is not, as read.* It is the call by which Parquet 1.16.0 compresses every page of every table that the engine writes, snappy being the codec of Parquet unless said. Parquet's compressor makes its destination as large as `Snappy.maxCompressedLength` of what it is to compress before it calls (`NonBlockedCompressor.compress`: the length, the capacity of its buffer against it, a buffer allocated anew, and then the call), which is the size that the library itself gives for a destination that is large enough. What is compressed is a page that the engine wrote, and no bytes of a file of somebody else.
-  - *Read from the bytecode of `parquet-hadoop` 1.16.0, and held by no test*: `SparkFileCodecsContractSpec` holds what Parquet's decompressor asks of the library, and not its compressor.
-  - *Proposed:* accepted under T-07, with the same test extended to the compressor, so that a later Parquet that calls it otherwise is told.
+  - *Read from the bytecode of `parquet-hadoop` 1.16.0*, of that compressor and of the other that Parquet has (`DirectCodecFactory.BaseCompressor.compress`, which allocates its destination by the same length before it calls). On the day of the count `SparkFileCodecsContractSpec` held what Parquet's decompressor asks of the library, and not its compressors: it holds both since.
+  - *Decided (2026-12-26): fixed by a version.* The build raises `snappy-java` to 1.1.10.12, and the four advisories of the library leave the graph ([T-07](#t-07-snappy-java-fixed-in-the-build-by-111012-and-as-an-installation-of-spark-414-has-it)). The test holds what the two compressors of Parquet ask of the library, for where an installation of Spark has 1.1.10.8.
 - **GHSA-j78m-9g88-c867**, `jjwt-impl` up to 0.13.0 (high; no version fixes it yet): a compressed JWE given to `DefaultJwtParser` is decompressed with no bound, to the memory of the process. The package is new to this register.
   - *Not reachable as the engine runs.* Spark 4.1.4 brings `jjwt` 0.12.6 for one class, `org.apache.spark.ui.JWSFilter`, the only one of `spark-core` that names the library (read from the jar): a filter that a deployment puts before the UI of Spark by `spark.ui.filters`. The engine serves no UI (D-245) and names no filter, and nothing of the engine parses a token.
   - *What would expose it:* a profile that turns the UI on with that filter, to whoever reaches the port of the UI, which [the threat model](threat-model.md) has as closed unless a profile says otherwise.
-  - *Proposed:* accepted as a group of its own, T-09, with that as its trigger.
-
-Neither is accepted by this count: the two are for the next look at the register, which a new alert asks for before 2027-03-23 ([triggers](#review-triggers)).
+  - *Decided (2026-12-26): accepted, as [T-09](#t-09-jjwt-impl-0126-accept-while-the-ui-of-spark-is-off), for as long as the UI is off.*
 
 ## Review of 2026-12-23 (P12.5)
 
@@ -64,7 +63,7 @@ At commit `5bb8663` GitHub reports the same **91 alerts** on `main` (3 critical,
 ## How alerts are produced
 
 - CI submits the resolved sbt graph as one manifest (`scripts/dependency-snapshot.sh`), and Dependabot matches it against the GitHub Advisory Database.
-- There is one alert per advisory and package. When two versions of one package are in the graph (`snappy-java` 1.1.10.4 and 1.1.10.8), they share an alert.
+- There is one alert per advisory and package. When two versions of one package are in the graph (as `snappy-java` 1.1.10.4 and 1.1.10.8 were until 2026-12-26), they share an alert.
 - Withdrawn advisories raise no alert.
 - **Gate.** The pull-request gate (dependency review) fails only on vulnerabilities a pull request **introduces**. This register covers the ones already present.
 
@@ -76,7 +75,7 @@ The project's own runtime classpath is everything outside `provided` and test sc
 - [ADR-0016](../adr/0016-delta-storage-provided-to-the-logstore-module.md) made `delta-storage` `provided` in the LogStore module and excluded the Unity Catalog libraries there. `sbt checkBoundaries` keeps them out.
 - The alerts did not go away with them: the same packages are still in the graph through Spark and Delta.
 
-The counts of the table are those of 2026-12-23. Everything with alerts belongs to the **Spark and Delta runtime**, declared `provided`:
+The counts of the table are those of 2026-12-23, and those of T-07 and T-09 of 2026-12-26. Everything with alerts belongs to the **Spark and Delta runtime**, declared `provided`:
 
 - the Spark installation supplies those jars at run time;
 - the project only compiles and tests against them.
@@ -89,8 +88,9 @@ The counts of the table are those of 2026-12-23. Everything with alerts belongs 
 | T-04 | `guava` | 32.0.0-jre | 1 (0/1/0/0) | `curator-client` ← `spark-core` | No (`provided`) |
 | T-05 | `zookeeper` | 3.9.4 | 2 (0/2/0/0) | `spark-core` | No (`provided`) |
 | T-06 | `lz4-java` | 1.8.0 | 8 (0/3/4/1) | `spark-core` | No (`provided`) |
-| T-07 | `snappy-java` | 1.1.10.8 / 1.1.10.4 | 3 (0/2/1/0) | `spark-core`, Parquet; `hadoop-client-api` | No (`provided`) |
+| T-07 | `snappy-java` | 1.1.10.12, raised by the build from 1.1.10.8 / 1.1.10.4 | 0 (4 until 2026-12-26: 0/3/1/0) | `spark-core`, Parquet; `hadoop-client-api` | No (`provided`) |
 | T-08 | `log4j-api`, `log4j-core`, `log4j-layout-template-json` | 2.24.3 | 7 (0/0/7/0) | Spark; `delta-spark` → `delta-storage` → Unity Catalog client | No (`provided`) since P2a.2; yes at the baseline |
+| T-09 | `jjwt-impl` | 0.12.6 | 1 (0/1/0/0) | `spark-core` | No (`provided`) |
 
 ## Exposure model
 
@@ -112,6 +112,14 @@ These conditions hold for every entry. If one of them changes, it is a review tr
 - **It would not change what runs.** Under `spark-submit`, the jars of the Spark installation come first on the classpath. An override changes only the classpath the tests use, so the tests would pass against versions that never run in practice. `Dependencies.log4jAlignment` exists to prevent exactly that drift for log4j.
 - **Spark is tested only against the versions it ships.** Netty's modules must all share one version, and a library that Spark's network layer or its JSON and Parquet readers rely on would be swapped under them in tests only.
 - **The real fix is upstream:** a Spark or Delta release that ships patched versions. That is a stack decision (ADR-0014), not an alert fix.
+
+**One exception: `snappy-java` (decided 2026-12-26).** The build raises it to 1.1.10.12 in every classpath (`Dependencies.snappyRaised`), where Spark 4.1.4 brings 1.1.10.8. What makes it one:
+
+- **It is one jar, with no module to keep in step with it**, at a later patch of the same line. 1.1.10.9 is the fix of the four advisories and no more; 1.1.10.10 mends what that fix left in the streams; and 1.1.10.12 is the version that the master of Spark names (read on 2026-12-26; its branches of 4.1 and 4.2 name 1.1.10.8).
+- **It does change what runs here.** The application has no package of its own: every command runs on the classpath that sbt resolves, the demo and the tests too, and that is the classpath with the version raised.
+- **What it does not change** is an installation of Spark 4.1.4, whose own `snappy-java` 1.1.10.8 comes first under `spark-submit`. There T-07 stands as it was accepted, with what each advisory needs to be reached held by a test.
+- **What holds it.** `checkBoundaries` fails on a classpath with another version of the library. `SparkFileCodecsContractSpec` reads and writes Parquet in snappy on it, and a file of text in `.snappy` where a source admits it (`CodecsOfASourceSpec`).
+- **When it goes.** With the Spark that brings 1.1.10.9 or later: the version is then Spark's again, as every other is.
 
 ## Register
 
@@ -194,8 +202,9 @@ These conditions hold for every entry. If one of them changes, it is a review tr
 - **GitHub dismissal reason:** *Risk is tolerable to this project.*
 - **Advisories:** GHSA-cmp6-m4wj-q63q, GHSA-mcr4-qmvw-px4g, GHSA-vqf4-7m7x-wgfc, GHSA-4v53-57pg-c464, GHSA-6cx8-rjf8-pr8g, GHSA-gm45-99xc-r7wv, GHSA-xx22-p4ch-683r, GHSA-343h-94h5-c4wr (low).
 
-### T-07 `snappy-java` 1.1.10.8 and 1.1.10.4: accept; a file reaches the library, and one advisory in part
+### T-07 `snappy-java`: fixed in the build by 1.1.10.12, and as an installation of Spark 4.1.4 has it
 
+- **Fixed by a version (decided 2026-12-26).** The build raises the library to 1.1.10.12, past its four advisories, which left the graph: [the one exception](#why-no-version-overrides) to what this register does with what Spark brings. The rest of this entry is what stands where the library is still 1.1.10.8, in the `jars/` of an installation of Spark 4.1.4 under `spark-submit`: accepted there, as it was here until that day.
 - **Use.** Snappy is the default Parquet codec, so the project's Delta tables are snappy-compressed Parquet, and **a file of Parquet of a landing zone is a source since P5**: bytes that somebody else wrote reach the library. Up to 2026-12-23 this entry said that the file sources were CSV and JSON.
 - **What Parquet asks of it** (reviewed 2026-12-23): two calls, a buffer decompressed into a buffer and the length that the bytes declare (`Snappy.uncompress(ByteBuffer, ByteBuffer)`, `Snappy.uncompressedLength(ByteBuffer)`), read from the class of Parquet's own decompressor by `SparkFileCodecsContractSpec`, which fails if a later Parquet calls another.
   - GHSA-gwq9-9ffj-mvrv, a heap overflow in the methods that decompress into arrays of a type (`uncompress*Array`): not called.
@@ -203,10 +212,12 @@ These conditions hold for every entry. If one of them changes, it is a review tr
   - GHSA-q233-g92q-qxp6, memory reserved by the length that the bytes declare: **reached**. A page that declares more than it has makes Parquet reserve a buffer of that size, and the process ends in 52 for want of memory; the batch stays planned, and every run fails so until the file is taken away. Accepted on 2026-11-28 with every such failure of a read (ADR-0023, as built in P8.11m), and confirmed here: it is a run that stops, by whoever may write to the landing zone, and no more.
 - **A file of text whose name ends in `.snappy`** is Hadoop's codec, over the same library by other calls. It is not in the list of the codecs that a file is read in, and cannot be read unless its source admits it (D-243).
 - **Where 1.1.10.4 comes from.** `hadoop-client-api`, which `delta-pg-logstore` declares `provided`.
-- **Fixed in:** 1.1.10.9. Spark 4.3.0 still ships 1.1.10.8.
-- **What changes it.** A Parquet that asks more of the library, which the test above tells; a source that admits `snappy` for files of text.
-- **GitHub dismissal reason:** *Risk is tolerable to this project.*
-- **Advisories:** GHSA-gwq9-9ffj-mvrv, GHSA-q233-g92q-qxp6, GHSA-xqrx-qh46-34m7.
+- **What a write asks of it** (read 2026-12-26): two calls, the length that a destination is to have and a buffer compressed into a buffer (`Snappy.maxCompressedLength(int)`, `Snappy.compress(ByteBuffer, ByteBuffer)`), by each of the two compressors that Parquet has, read from their classes by `SparkFileCodecsContractSpec`.
+  - GHSA-pm27-vjq7-f5fv, a write past the end of a destination that is too small, in that `compress`: called, and **not reached, as read**. Each compressor gives its destination the length that the library says before it compresses (`NonBlockedCompressor.compress`, `DirectCodecFactory.BaseCompressor.compress`); the test holds which calls are made, and not that order. What is compressed is a page that the engine wrote.
+- **Fixed in:** 1.1.10.9. Spark 4.3.0 still ships 1.1.10.8; the master of Spark names 1.1.10.12.
+- **What changes it.** A Parquet that asks more of the library, which the tests above tell; a source that admits `snappy` for files of text; a Spark that brings 1.1.10.9 or later, with which the override goes.
+- **In GitHub.** The alerts close by themselves once the graph of `main` has the version raised.
+- **Advisories:** GHSA-gwq9-9ffj-mvrv, GHSA-q233-g92q-qxp6, GHSA-xqrx-qh46-34m7, GHSA-pm27-vjq7-f5fv.
 
 ### T-08 log4j 2.24.3: accept
 
@@ -221,6 +232,16 @@ These conditions hold for every entry. If one of them changes, it is a review tr
 - **GitHub dismissal reason:** *Vulnerable code is not actually used.*
 - **Advisories:** GHSA-qv9r-c865-cp47 (`log4j-api`), GHSA-3pxv-7cmr-fjr4, GHSA-445c-vh5m-36rj, GHSA-6hg6-v5c8-fphq, GHSA-h383-gmxw-35v2, GHSA-vc5p-v9hr-52mj (`log4j-core`), GHSA-w35j-pv5h-q9q9 (`log4j-layout-template-json`).
 
+### T-09 `jjwt-impl` 0.12.6: accept, while the UI of Spark is off
+
+- **How it enters.** Spark 4.1.4 brings `jjwt` 0.12.6 for one class of `spark-core`, `org.apache.spark.ui.JWSFilter`, the only one that names the library (read from the jar): a filter that a deployment puts before the UI of Spark by `spark.ui.filters`, and that reads a signed token of each request.
+- **The advisory.** GHSA-j78m-9g88-c867 (high): a compressed JWE given to `DefaultJwtParser` is decompressed with no bound, to the memory of the process. Up to 0.13.0, and no version fixes it yet.
+- **Exposure: none, as the engine runs.** No session of the engine serves the UI (D-245, `ListeningOfARunSpec`), the engine names no filter, and nothing of the engine reads a token.
+- **The condition (decided 2026-12-26): accepted for as long as the UI is off.** A profile that says `spark.ui.enabled: true` takes it out of what was accepted, and with that filter gives whoever reaches the port of the UI a token to send. A deployment that turns the UI on triages it again first. [The threat model](threat-model.md) and [the known limitations](../architecture/known-limitations.md#security-and-operation) say so where they say what turning the UI on does. Whether the call that the filter makes reaches the flaw was not read.
+- **Fixed in:** no version, on 2026-12-26.
+- **GitHub dismissal reason:** *Vulnerable code is not actually used.*
+- **Advisories:** GHSA-j78m-9g88-c867.
+
 ## Upgrade path
 
 The fix for most of this register is a newer Spark.
@@ -231,7 +252,7 @@ The fix for most of this register is a newer Spark.
   - T-08 drops from 7 to 1;
   - T-01 drops from 46 to 26;
   - T-06 becomes the fork `at.yawk.lz4:lz4-java` 1.11.0, with 6, none of them the one that a file of a landing zone reached.
-- **Not changed by it:** T-03 (19), T-04 (1) and T-07 (3).
+- **Not changed by it:** T-03 (19), T-04 (1) and T-07 (3; out of the graph since 2026-12-26, by the build).
 - **What the measurement is.** A resolution of the graph, and no more: nothing was compiled or tested against those versions.
 - *At the baseline (2026-11-14)* the candidate was Spark 4.2.1 with Delta 4.4.1 built for it, measured at the same 56.
 
@@ -251,6 +272,7 @@ Review the register on **2027-03-23** at the latest. Review it earlier when:
 - a contract test of what a file reaches fails: `SparkFileCodecsContractSpec`, `SparkJsonLinesContractSpec`;
 - the engine reads a format or a codec from a landing zone that it does not read today, or a deployment admits one (`connector.admit_codecs`) for files of somebody it does not trust (T-06, T-07);
 - the template of the log writes a value that is not a string (T-08);
+- a profile turns the UI of Spark on (T-09);
 - Spark's RPC TLS, Standalone high availability, a cluster, or any network exposure beyond the loopback of the machine is turned on (T-01, T-02, T-04, T-05);
 - [the threat model](threat-model.md#what-would-change-this-model) is read again for one of its own;
 - a new alert appears. The pull-request gate blocks new ones that a change introduces. A new advisory against an existing package appears as an alert and is triaged here.
@@ -261,6 +283,6 @@ Review the register on **2027-03-23** at the latest. Review it earlier when:
 
 ## Procedure
 
-1. **New alert.** If the package is on the project's own runtime classpath and a patched version exists that matches what runs under `spark-submit`, fix it. Otherwise add it to an existing group or a new one, with a reason.
+1. **New alert.** If the package is on the project's own runtime classpath and a patched version exists that matches what runs under `spark-submit`, fix it. Otherwise add it to an existing group or a new one, with a reason. A package that Spark brings is raised in the build only as `snappy-java` was, for what [Why no version overrides](#why-no-version-overrides) says of it.
 2. **In GitHub.** Dismiss the alert with the reason given for its group, and the comment `Triaged: docs/security/dependency-triage.md T-0x, review 2027-03-23`.
 3. **At review.** Update the baseline, the counts and the next review date. An entry whose package left the graph is removed, and its alerts close by themselves.
