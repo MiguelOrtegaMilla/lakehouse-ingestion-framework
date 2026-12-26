@@ -30,8 +30,9 @@ ThisBuild / scalacOptions ++= Seq(
 )
 
 // One log4j version in every classpath, Spark's, and one Scala library, the build's and Spark's
-// (see Dependencies.log4jAlignment and Dependencies.scalaAlignment).
-ThisBuild / dependencyOverrides ++= log4jAlignment ++ scalaAlignment
+// (see Dependencies.log4jAlignment and Dependencies.scalaAlignment). And one snappy-java, which
+// is not Spark's: the build raises it (Dependencies.snappyRaised).
+ThisBuild / dependencyOverrides ++= log4jAlignment ++ scalaAlignment :+ snappyRaised
 
 lazy val root = (project in file("."))
   .aggregate(core, deltaPgLogstore, engine, cli, integrationTests)
