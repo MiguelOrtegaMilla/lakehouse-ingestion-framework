@@ -533,6 +533,19 @@ object Profile {
     val VacuumLite = "spark.databricks.delta.vacuum.lite.enabled"
 
     /**
+     * Whether a `VACUUM` goes on past a file that the log of its table names by a whole path
+     * that it cannot make one from the table, as that of another file system
+     * (`DeltaSQLConf.DELTA_VACUUM_RELATIVIZE_IGNORE_ERROR`). It is off in every session of the
+     * engine, as it is by default, and the `VACUUM` fails: on, the file is kept by a path that
+     * is none of what the `VACUUM` lists under the table, so one that is under it by another
+     * name is deleted as a file that no commit names. No table that the engine writes names a
+     * file so; one that was written by something else and adopted might. Read in Delta's code,
+     * and held by no test of a table that has one (`DeltaVacuumContractSpec` holds that the
+     * setting is Delta's, and off).
+     */
+    val VacuumPathsPlaced = "spark.databricks.delta.vacuum.relativize.ignoreError"
+
+    /**
      * Whether a session tells the names of columns apart by their case. It is off in every
      * session of the engine, as it is by default, and as Delta tells the columns of a table
      * apart: the policy of a schema matches names case aside (ADR-0025 §5, §6), and the rows of
@@ -814,6 +827,13 @@ object Profile {
         "is set by the engine: a vacuum deletes the files that no commit of its table names " +
           "too, those of a write that died before its commit, and one that reads what to " +
           "delete from the log alone leaves them for good (ADR-0034)"
+      )
+    else if (is(EngineSpark.VacuumPathsPlaced))
+      Some(
+        "is set by the engine: a vacuum deletes no file that the log of its table names, " +
+          "and with this on a file that the log names by a path of another file system, " +
+          "which the VACUUM cannot place under its table, is taken for one that the table " +
+          "has not, where the VACUUM otherwise fails"
       )
     else if (is(EngineSpark.VacuumLogged))
       Some(

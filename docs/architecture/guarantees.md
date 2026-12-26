@@ -29,4 +29,4 @@ Each is shown against the real thing: the specs named here run against a real Po
 
 **What runs when.** Every spec named here runs on every pull request. Of the commands killed with `kill -9` (the `Killed…Spec`), a pull request runs 14 cells of the 113, and [a workflow of their own](../../.github/workflows/kill-every-point.yml) all of them every week and on demand; the matrices of faults, which have the same points in one JVM, run whole on every pull request.
 
-The [table of decisions](00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) has all 263 of them, each with the code that enforces it and its tests, and CI fails when a row names something that is no longer there.
+The [table of decisions](00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) has all 264 of them, each with the code that enforces it and its tests, and CI fails when a row names something that is no longer there.

@@ -415,6 +415,13 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
         "write that died before its commit, and one that reads what to delete from the log " +
         "alone leaves them for good (ADR-0034)"
     )
+    settings("spark.databricks.delta.vacuum.relativize.ignoreError") shouldBe Seq(
+      s"$File: spark.settings.spark.databricks.delta.vacuum.relativize.ignoreError " +
+        "is set by the engine: a vacuum deletes no file that the log of its table names, " +
+        "and with this on a file that the log names by a path of another file system, which " +
+        "the VACUUM cannot place under its table, is taken for one that the table has not, " +
+        "where the VACUUM otherwise fails"
+    )
     settings("spark.databricks.delta.vacuum.logging.enabled") shouldBe Seq(
       s"$File: spark.settings.spark.databricks.delta.vacuum.logging.enabled is set by the " +
         "engine: a VACUUM says in the log of its table what it is about to delete before it " +
