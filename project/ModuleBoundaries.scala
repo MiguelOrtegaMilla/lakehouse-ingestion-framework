@@ -81,7 +81,17 @@ object ModuleBoundaries {
         .map(m => s"${m.organization}:${m.name}:${m.revision} (the build's Scala is $scala)")
         .distinct
 
-      val violations = forbiddenModules ++ forbiddenProjects ++ otherScala
+      // snappy-java is the one library that the build raises above the version that Spark and
+      // Hadoop bring (Dependencies.snappyRaised): no classpath has the one that they ask for.
+      val snappy = Dependencies.Versions.snappy
+      val otherSnappy = resolved
+        .flatMap(_.get(moduleID.key))
+        .filter(m => m.organization == "org.xerial.snappy" && m.name == "snappy-java")
+        .filter(_.revision != snappy)
+        .map(m => s"${m.organization}:${m.name}:${m.revision} (the build raises it to $snappy)")
+        .distinct
+
+      val violations = forbiddenModules ++ forbiddenProjects ++ otherScala ++ otherSnappy
       if (violations.nonEmpty)
         sys.error(
           violations.mkString(s"[$id] violates ADR-0012 module boundaries:\n  - ", "\n  - ", "")
