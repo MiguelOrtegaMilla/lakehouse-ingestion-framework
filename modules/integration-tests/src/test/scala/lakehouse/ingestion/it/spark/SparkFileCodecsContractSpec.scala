@@ -181,9 +181,10 @@ final class SparkFileCodecsContractSpec extends AnyFunSuite with Matchers with L
   }
 
   test("Parquet's snappy asks two things of snappy-java: a buffer into a buffer, and its length") {
-    // What the known flaws of snappy-java 1.1.10.8 are in is none of the two: the methods over
-    // arrays of a type, `uncompress(byte[])` and its streams, and `arrayCopy` and the raw ones
-    // (GHSA-gwq9-9ffj-mvrv, GHSA-q233-g92q-qxp6, GHSA-xqrx-qh46-34m7).
+    // What the flaws of snappy-java up to 1.1.10.8 that a read may reach are in is none of the
+    // two: the methods over arrays of a type, `uncompress(byte[])` and its streams, and
+    // `arrayCopy` and the raw ones (GHSA-gwq9-9ffj-mvrv, GHSA-q233-g92q-qxp6,
+    // GHSA-xqrx-qh46-34m7).
     val decompressor = Class.forName("org.apache.parquet.hadoop.codec.SnappyDecompressor")
     val ofSnappy = (SparkFileCodecsContractSpec.calls(decompressor) ++
       SparkFileCodecsContractSpec.calls(decompressor.getSuperclass))
@@ -192,6 +193,33 @@ final class SparkFileCodecsContractSpec extends AnyFunSuite with Matchers with L
       ("org.xerial.snappy.Snappy", "uncompress", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I"),
       ("org.xerial.snappy.Snappy", "uncompressedLength", "(Ljava/nio/ByteBuffer;)I")
     )
+  }
+
+  test(
+    "Parquet's two compressors of snappy ask two things of snappy-java: how large a destination " +
+      "is to be, and a buffer into a buffer"
+  ) {
+    // What a write asks of the library: `compress(ByteBuffer, ByteBuffer)`, which up to 1.1.10.8
+    // writes past the end of a destination that is too small (GHSA-pm27-vjq7-f5fv), and the length
+    // that the library says a destination is to have. Each of the two gives its destination that
+    // length before it compresses (read from their code: `NonBlockedCompressor.compress`, by
+    // which Hadoop's codec compresses a page, and `DirectCodecFactory.BaseCompressor.compress`).
+    // The build has a later snappy-java (Dependencies.snappyRaised); an installation of Spark
+    // 4.1.4 has 1.1.10.8, and this is what is asked of it there.
+    val asked = Set(
+      ("org.xerial.snappy.Snappy", "maxCompressedLength", "(I)I"),
+      ("org.xerial.snappy.Snappy", "compress", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)I")
+    )
+    Seq(
+      "org.apache.parquet.hadoop.codec.SnappyCompressor",
+      "org.apache.parquet.hadoop.DirectCodecFactory$SnappyCompressor"
+    ).foreach { name =>
+      val compressor = Class.forName(name)
+      val ofSnappy = (SparkFileCodecsContractSpec.calls(compressor) ++
+        SparkFileCodecsContractSpec.calls(compressor.getSuperclass))
+        .filter(_._1.startsWith("org.xerial.snappy."))
+      withClue(s"$name: ")(ofSnappy shouldBe asked)
+    }
   }
 
   test("the decompressor of each ending of a file of text, and one that this classpath lacks") {
