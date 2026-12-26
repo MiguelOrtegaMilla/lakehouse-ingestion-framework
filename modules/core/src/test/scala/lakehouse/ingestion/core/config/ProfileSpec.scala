@@ -509,6 +509,45 @@ final class ProfileSpec extends AnyFunSuite with Matchers with EitherValues {
       Seq(s"$File: spark.settings.spark.Master is set by the field master of this profile")
   }
 
+  test("a profile sets none of the Spark settings that would have a read pass over what it reads") {
+    def settings(key: String): Seq[String] = errorsOf(Valid + s"  settings:\n    $key: x\n")
+
+    // Each is off in every session of the engine, as Spark and Delta have it by default.
+    val passedOver = Seq(
+      "spark.sql.files.ignoreMissingFiles" ->
+        "with this on, a file that is gone from its disk is passed over, and its rows with it",
+      "spark.sql.files.ignoreCorruptFiles" ->
+        "with this on, a file that cannot be read is passed over, or read up to where it breaks",
+      "spark.files.ignoreMissingFiles" ->
+        "with this on, a read of Spark's core passes over a file that is gone",
+      "spark.files.ignoreCorruptFiles" ->
+        "with this on, a read of Spark's core passes over a file that cannot be read",
+      "spark.sql.files.ignoreInvalidPartitionPaths" ->
+        "with this on, a directory that is not named as a partition is passed over, and its files with it",
+      "spark.databricks.delta.stalenessLimit" ->
+        "with this, a table is read as the session last saw it, without what was committed since",
+      "spark.databricks.delta.changeDataFeed.timestampOutOfRange.enabled" ->
+        "with this on, the changes of a table that are asked for past its last version are no rows, and no error",
+      "spark.databricks.delta.changeDataFeed.unsafeBatchReadOnIncompatibleSchemaChanges.enabled" ->
+        "with this on, the changes of a table are read across a change of its columns that Delta refuses, and rows may be lost",
+      "spark.sql.parquet.fieldId.read.ignoreMissing" ->
+        "with this on, a column that a file of Parquet has no field id for is read as nulls",
+      "spark.sql.legacy.parquet.returnNullStructIfAllFieldsMissing" ->
+        "with this on, a struct is read as null where a file has none of its fields that are read, though it has a value"
+    )
+    passedOver.foreach { case (key, how) =>
+      withClue(key)(
+        settings(key) shouldBe Seq(
+          s"$File: spark.settings.$key is set by the engine: no read of a run passes over " +
+            s"what it cannot read without a word, and $how"
+        )
+      )
+    }
+    // Under another case, as every key.
+    settings("spark.sql.files.IgnoreMissingFiles") should have size 1
+    Profile.EngineSpark.NothingPassedOver.map(_.key) shouldBe passedOver.map(_._1)
+  }
+
   test("a profile does not give new tables a retention of their transactions") {
     Seq(
       "spark.databricks.delta.properties.defaults.setTransactionRetentionDuration",

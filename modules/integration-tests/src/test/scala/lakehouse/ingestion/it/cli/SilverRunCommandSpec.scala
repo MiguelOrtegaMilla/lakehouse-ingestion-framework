@@ -1,7 +1,10 @@
 package lakehouse.ingestion.it.cli
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
+
+import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import lakehouse.ingestion.cli.{Main, RunSession}
 import lakehouse.ingestion.core.config.{Secret, Source, SourceId}
@@ -115,12 +118,17 @@ final class SilverRunCommandSpec
       verb: String,
       environment: Map[String, String],
       more: String*
-  ): Ran = {
+  ): Ran = launchUnder(validProfile)(of, verb, environment, more: _*)
+
+  /** A command of a source under a profile that is not the one of the deployment. */
+  private def launchUnder(
+      profile: Path
+  )(of: Source, verb: String, environment: Map[String, String], more: String*): Ran = {
     val ran = command(environment)(
       Seq(
         verb,
         "--profile",
-        validProfile.toString,
+        profile.toString,
         "--sources",
         files.sources.toString,
         "--source",
@@ -245,6 +253,65 @@ final class SilverRunCommandSpec
     // And `run` with no layer, or with that of Bronze, is the run into Bronze that it was.
     launch(source, "run", Map.empty, "--layer", "bronze").out should include("found nothing new")
     batchesOf(source, "bronze") shouldBe Seq("1" -> "COMMITTED")
+  }
+
+  /** The files of the rows of the table of Bronze of a source, as its disk has them. */
+  private def filesOfBronze(of: Source): Set[Path] = {
+    val table = files.lake.resolve(s"bronze/${of.id.value.replace('.', '/')}")
+    Using.resource(Files.walk(table)) { found =>
+      found
+        .iterator()
+        .asScala
+        .filter(file => file.toString.endsWith(".parquet") && !file.toString.contains("_delta_log"))
+        .toSet
+    }
+  }
+
+  test(
+    "a rebuild of Silver passes over no file that its Bronze lost, whatever the JVM would have " +
+      "Spark ignore, and a profile that would is refused"
+  ) {
+    val source = orders()
+    drop(source, "a.csv", "id,amount\n1,10\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    val first = filesOfBronze(source)
+    drop(source, "b.csv", "id,amount\n2,20\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    val lost = (filesOfBronze(source) -- first).loneElement
+    drop(source, "c.csv", "id,amount\n3,30\n")
+    toBronze(source).exit shouldBe Main.Exit.Ok
+    // A file that the table has, deleted from its disk by hand.
+    Files.delete(lost)
+
+    // From outside the profile, as a system property of the JVM, which Spark reads into the
+    // configuration of every session: with either, Spark reads the files that are left and says
+    // nothing, and Silver would be made of them, with no row of the key 2 and no word of it.
+    Seq("spark.sql.files.ignoreMissingFiles", "spark.sql.files.ignoreCorruptFiles").foreach { key =>
+      System.setProperty(key, "true")
+      val ran =
+        try toSilver(source, Map.empty)
+        finally System.clearProperty(key): Unit
+      withClue(s"$key: ${ran.out}${ran.err}") {
+        ran.exit shouldBe Main.Exit.Permanent
+        said(ran).mkString("\n") should include(
+          s"${lost.getFileName} is of the table as it is, and is not on disk"
+        )
+        batchesOf(source, "silver") shouldBe Seq("1" -> "PLANNED")
+      }
+    }
+
+    // And said by a profile, it is refused before anything is opened.
+    val passesOver =
+      files.profileFile(settings = Map("spark.sql.files.ignoreMissingFiles" -> "true"))
+    val refused = launchUnder(passesOver)(source, "run", Map.empty, "--layer", "silver")
+    withClue(refused.out + refused.err) {
+      refused.exit shouldBe Main.Exit.Permanent
+      said(refused).mkString("\n") should include(
+        "spark.settings.spark.sql.files.ignoreMissingFiles is set by the engine: no read of a " +
+          "run passes over what it cannot read"
+      )
+      batchesOf(source, "silver") shouldBe Seq("1" -> "PLANNED")
+    }
   }
 
   test("a source with no column under hmac is run into Silver with no key") {

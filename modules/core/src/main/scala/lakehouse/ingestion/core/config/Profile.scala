@@ -612,6 +612,96 @@ object Profile {
     val MergeTransactionApp = "spark.databricks.delta.write.txnAppId"
     val MergeTransactionVersion = "spark.databricks.delta.write.txnVersion"
     val CommitUserMetadata = "spark.databricks.delta.commitInfo.userMetadata"
+
+    /**
+     * A setting of a session with which a read gives less than what it was asked for, and does
+     * not fail: what it is called, what every session of the engine has it at, and what it does.
+     */
+    final case class Kept(key: String, value: String, how: String)
+
+    /**
+     * The settings with which Spark or Delta pass over what a read cannot read, or read less than
+     * a table has, and say nothing. Each is as Spark and Delta have it by default
+     * (`SparkUnreadableFileContractSpec`), in every session of the engine, which sets them, and a
+     * profile that says one is refused: a table of Bronze that lost a file fails the batch of
+     * Silver that reads it, which names the file and stays planned, and with
+     * `spark.sql.files.ignoreMissingFiles` a rebuild of Silver was made of the files that were
+     * left, with no word (found by the review of P12.8; `SilverRunCommandSpec`). The file
+     * connector says the first two of each of its reads as well (P5.14): the reads that Delta
+     * makes of a table, in a `MERGE` or an `OPTIMIZE`, take no option, and go by the session.
+     */
+    val NothingPassedOver: Seq[Kept] = Seq(
+      // A file that a table or a batch has, and that is gone from its disk.
+      Kept(
+        "spark.sql.files.ignoreMissingFiles",
+        "false",
+        "with this on, a file that is gone from its disk is passed over, and its rows " +
+          "with it"
+      ),
+      // A file that cannot be read, or what is left of it past where it breaks.
+      Kept(
+        "spark.sql.files.ignoreCorruptFiles",
+        "false",
+        "with this on, a file that cannot be read is passed over, or read up to where " +
+          "it breaks"
+      ),
+      // The same two, of the reads of Spark's core (`HadoopRDD`), which nothing of the engine
+      // makes: they are refused with the others, so that none is to be told from another.
+      Kept(
+        "spark.files.ignoreMissingFiles",
+        "false",
+        "with this on, a read of Spark's core passes over a file that is gone"
+      ),
+      Kept(
+        "spark.files.ignoreCorruptFiles",
+        "false",
+        "with this on, a read of Spark's core passes over a file that cannot be read"
+      ),
+      // A directory under what is read that is not named as a partition is, with its files.
+      Kept(
+        "spark.sql.files.ignoreInvalidPartitionPaths",
+        "false",
+        "with this on, a directory that is not named as a partition is passed over, " +
+          "and its files with it"
+      ),
+      // A table read as the session last loaded it, without what was committed since: a time,
+      // none by default.
+      Kept(
+        "spark.databricks.delta.stalenessLimit",
+        "0",
+        "with this, a table is read as the session last saw it, without what was " +
+          "committed since"
+      ),
+      // The changes of a table asked for past what it has: no rows, in place of an error.
+      Kept(
+        "spark.databricks.delta.changeDataFeed.timestampOutOfRange.enabled",
+        "false",
+        "with this on, the changes of a table that are asked for past its last " +
+          "version are no rows, and no error"
+      ),
+      // The changes of a table read across a change of its columns under column mapping, which
+      // Delta refuses "due to potential data loss".
+      Kept(
+        "spark.databricks.delta.changeDataFeed.unsafeBatchReadOnIncompatibleSchemaChanges.enabled",
+        "false",
+        "with this on, the changes of a table are read across a change of its columns " +
+          "that Delta refuses, and rows may be lost"
+      ),
+      // A column read by its field id from a file of Parquet that has none: nulls, "silently".
+      Kept(
+        "spark.sql.parquet.fieldId.read.ignoreMissing",
+        "false",
+        "with this on, a column that a file of Parquet has no field id for is read as " +
+          "nulls"
+      ),
+      // A struct read as null where a file has none of its fields that are read.
+      Kept(
+        "spark.sql.legacy.parquet.returnNullStructIfAllFieldsMissing",
+        "false",
+        "with this on, a struct is read as null where a file has none of its fields " +
+          "that are read, though it has a value"
+      )
+    )
   }
 
   /**
@@ -742,6 +832,11 @@ object Profile {
           "for what its commit says of itself, the run and the batch that made it: a session " +
           "that has it already has every MERGE refused"
       )
+    else if (EngineSpark.NothingPassedOver.exists(kept => is(kept.key)))
+      EngineSpark.NothingPassedOver.find(kept => is(kept.key)).map { kept =>
+        "is set by the engine: no read of a run passes over what it cannot read without a " +
+          s"word, and ${kept.how}"
+      }
     else if (is(TransactionRetentionDefault))
       Some(
         "would give every table that Delta makes the property delta.setTransactionRetentionDuration. " +
