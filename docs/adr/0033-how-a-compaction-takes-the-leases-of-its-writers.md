@@ -118,7 +118,7 @@ A compaction that ends well says what it did, as its commit has it. One that doe
 
 ## As built (P11.10, 2026-12-13): what the close of P11 mended
 
-Found by the review of P11 in a clean session, each with its test red before it (discovery §17, P11.10 c), and held by the faults of the control plane that the mutants of P11.10 d brought.
+Found by the review of the whole of P11, each with its test red before it (discovery §17, P11.10 c), and held by the faults of the control plane that the mutants of P11.10 d brought.
 
 - **§1, the marks and the leases.**
   - The transactions that mark and take the leases of the writers ask first whether the lease of the run, of its table, is still its own, with its row locked (ADR-0006). A compaction whose machine was suspended past its lease, which another compaction then took, marks and takes nothing, and is told that it lost it.

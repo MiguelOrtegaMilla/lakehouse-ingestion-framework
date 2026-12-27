@@ -18,7 +18,7 @@ import org.scalatest.matchers.should.Matchers
  * What Delta 4.4.1 gives a LogStore to write for the commit of a write: where the counts of the
  * operation are, and in what form, as the store sees them, one line for each action, with no
  * parser of JSON (ADR-0026 §2). The facts that a guard of the count of a batch at its commit is
- * built on (discovery §17, P11; the decision of the user of 2026-12-08: a commit whose count is
+ * built on (discovery §17, P11; decided 2026-12-08: a commit whose count is
  * not the one that its run expects is refused by the LogStore).
  *
  * These are characterisation tests: they test Delta, and no code of the engine is in them. The
