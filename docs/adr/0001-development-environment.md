@@ -27,7 +27,7 @@ The host is Windows 10 Home 22H2 (build 19045) with 7.4 GB RAM, 8 cores, firmwar
 |---|---|
 | WSL2 + Docker Desktop + IntelliJ on Windows | Better Scala IDE, but more RAM (IntelliJ ~2 GB plus Docker Desktop's VM overhead) and cross-filesystem friction. Rejected. |
 | Native Windows + `winutils` + Docker Desktop | Fragile Spark/Hadoop setup; bash scripts don't run. Rejected. |
-| Cloud dev environment (Codespaces) | Hides the local-execution requirement of the brief; free-tier limits. Rejected. |
+| Cloud dev environment (Codespaces) | Hides the requirement of local execution; free-tier limits. Rejected. |
 
 ## Consequences
 
