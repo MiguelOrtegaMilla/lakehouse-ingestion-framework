@@ -37,7 +37,7 @@ Levels follow the project convention: *Required*, *Recommended*, *Enterprise*, *
 - **Spark JDBC reads:**
   - The table goes to the `dbtable` option as the identifier quoted by the dialect (`JdbcDialects.get(url).quoteIdentifier`). The `query` option is never fed assembled text.
   - Watermark bounds and key filters are DataFrame predicates (`col(c) > lit(v)`). Spark pushes them down and renders the literals through the dialect.
-  - Spark writes the final SQL; our code concatenates nothing. Pushdown is also the performance requirement (§18 of the brief), so the safe path and the fast path are the same path.
+  - Spark writes the final SQL; our code concatenates nothing. Pushdown is also the performance requirement, so the safe path and the fast path are the same path.
 
 **Tests:**
 - **Unit (P3)**, malicious corpus, all rejected:

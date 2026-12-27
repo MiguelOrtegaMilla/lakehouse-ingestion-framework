@@ -87,7 +87,7 @@ A compaction leaves the files that it took away where they are, until a `VACUUM`
 
 - **The compaction that Delta makes after a write.** Nothing to build, and coordinated by being inside the write. It compacts after almost every run, since a run is a process (P11.1), in the time of the batch, and whoever owns the table, not the engine, decides it.
 - **An operation of `maintain-table`.** It runs as the role of maintenance of the LogStore, which writes no table and takes no lease: a compaction is a writer of the table, under the epoch of a run, and is to be seen with the runs of its source.
-- **A run that compacts the partition of its source after its batch**, under the lease of the source that it holds: no conflict of its own source by construction. It puts the cost of a compaction in the time of a batch, at a moment that ingestion and not the owner of the table chooses, and the brief asks for a compaction beside ingestion, as a second writer (the demo of P11).
+- **A run that compacts the partition of its source after its batch**, under the lease of the source that it holds: no conflict of its own source by construction. It puts the cost of a compaction in the time of a batch, at a moment that ingestion and not the owner of the table chooses, and the project asks for a compaction beside ingestion, as a second writer (the demo of P11).
 - **The options of §2 that were not taken**, with what was measured of them, are there.
 
 ## Consequences
