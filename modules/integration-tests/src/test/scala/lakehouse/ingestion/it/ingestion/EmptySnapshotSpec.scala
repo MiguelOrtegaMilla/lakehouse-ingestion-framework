@@ -129,7 +129,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     assertLedger(source)
   }
 
-  test("a window with no rows of a load by a watermark leaves the table as it is") {
+  test("a window with no rows of a load by a watermark is a commit of its transaction alone") {
     asOwner(
       execute(
         _,
@@ -148,13 +148,19 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     ingested(launch(source, reading())).outputs shouldBe
       Seq(inBronze(source, 1))
 
-    // The second day has no row: its batch is committed, and the table is not touched.
+    // The second day has no row: its batch is committed, and it is in the table by its
+    // transaction, in a commit of no file (ADR-0037 §3). Nothing of the table is changed.
     val window = ingested(launch(source, reading()))
 
     window.batch shouldBe batchId(source, 2)
-    window.outputs shouldBe empty
+    window.outputs shouldBe Seq(inBronze(source, 2))
     batchOf(window.batch).status shouldBe BatchStatus.Committed
-    tableVersion(source) shouldBe rowsAt(source, 1)
+    tableVersion(source) shouldBe rowsAt(source, 1) + 1
+    commitOf(source, rowsAt(source, 2)) shouldBe Commit(
+      Seq(bronzeApp(source) -> 2L),
+      files = 0,
+      changes = false
+    )
     assertLedger(source)
   }
 

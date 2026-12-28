@@ -46,8 +46,6 @@ final class SilverSequence private (
 ) extends LayerSequence(Layer.Silver, bronze) {
   import SilverSequence._
 
-  override def writesNoRows(plan: Json): Boolean = true
-
   override def writeNoRows(rows: LayerSequence.Rows): Option[BatchWrite.Result] = Some(write(rows))
 
   override val afterItsCommit: FaultPoint = FaultPoint.AfterSilverCommit

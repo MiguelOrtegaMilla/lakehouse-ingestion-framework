@@ -1,7 +1,8 @@
 package lakehouse.ingestion.it.cli
 
+import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, Path, Paths}
 import java.sql.Connection
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -16,6 +17,7 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.TableGenerator.{Change, Window}
 import lakehouse.ingestion.it.support.{
   CommandProcess,
+  CoordinationSchema,
   DeploymentFiles,
   LocalSparkSuite,
   ProxiedPostgres
@@ -342,6 +344,38 @@ final class JdbcRunCommandSpec
       toSales(),
       textColumns = Seq("valid_to")
     )
+    // The run that failed had made the table for its batch, with the column as the date that
+    // the source says, before it read the row that no date holds (ADR-0037 §4). No table that
+    // was made is made again: the policy of the source refuses a text for a date, and the
+    // failure says that the table is empty, and how it is taken away.
+    val empty = launch(asText)
+    withClue(empty.err)(empty.exit shouldBe Main.Exit.Permanent)
+    val refusal = said(empty).mkString("\n")
+    refusal should include("the column valid_to is DATE in the table and STRING in the table")
+    refusal should include("Or the table is taken away: it is empty")
+    batchesOf(contracts) shouldBe Seq("1" -> "PLANNED")
+    val uri =
+      "maintain-table reset --table (\\S+) --profile <file> --password <reference> --reason <text>".r
+        .findFirstMatchIn(refusal)
+        .map(_.group(1))
+        .getOrElse(fail(s"the failure names no command: $refusal"))
+    LocalSparkSuite.deleteRecursively(Paths.get(URI.create(uri)))
+    val reset = command(
+      Map("MAINTENANCE_PASSWORD" -> pg.password(CoordinationSchema.MaintenanceRole))
+    )(
+      "maintain-table",
+      "reset",
+      "--profile",
+      validProfile.toString,
+      "--password",
+      "env:MAINTENANCE_PASSWORD",
+      "--table",
+      uri,
+      "--reason",
+      "made for a batch that was never committed, with a column that is read as text now"
+    )
+    withClue(reset.err)(reset.exit shouldBe Main.Exit.Ok)
+
     val done = launch(asText)
     withClue(done.err)(done.exit shouldBe Main.Exit.Ok)
     // The batch that was planned is read, as a snapshot of the table as it is by now, and the

@@ -37,6 +37,7 @@ import lakehouse.ingestion.logstore.coordination.{
 }
 import lakehouse.ingestion.logstore.{CommitContext, WriterEpochs}
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.delta.actions.{FileAction, SetTransaction}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -611,6 +612,59 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     tableIsThere(orders) shouldBe false
     takenOf(orders) shouldBe Seq(("empty.csv", Files.size(blank), 1L))
     batchOf(first).status shouldBe BatchStatus.Committed
+    assertLedger(orders)
+  }
+
+  test("a batch with no rows that a run left in its table is rolled forward, and not read again") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    val blank = drop(orders, "empty.csv", "")
+    val second = batchId(orders, 2)
+    dies(orders, FaultPoint.BeforeStateCommit)
+    // Its table is there, and says that it is written (ADR-0037 §3).
+    delta.lastVersion(bronze(orders), second.app) shouldBe Some(2L)
+    val head = tableVersion(orders)
+    batchOf(second).status shouldBe BatchStatus.Planned
+
+    // The file of the plan is gone by now: nothing of it is read again.
+    Files.delete(blank)
+    val outcome = launch(orders)
+
+    outcome shouldBe Outcome.RolledForward(
+      outcome.run,
+      second,
+      Seq(inBronze(orders, 2)),
+      NothingCounted
+    )
+    tableVersion(orders) shouldBe head
+    takenOf(orders).map(_._1) shouldBe Seq("a.csv", "empty.csv")
+    batchOf(second).status shouldBe BatchStatus.Committed
+    rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"))
+    assertLedger(orders)
+  }
+
+  test("a batch with no rows that a run left before its commit is run again, and is there once") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    drop(orders, "empty.csv", "")
+    val second = batchId(orders, 2)
+    dies(orders, FaultPoint.AfterCounts)
+    // Its table does not have it: the last batch that it says is the first.
+    delta.lastVersion(bronze(orders), second.app) shouldBe Some(1L)
+    val head = tableVersion(orders)
+
+    val done = ingested(launch(orders))
+
+    done.batch shouldBe second
+    done.outputs shouldBe Seq(inBronze(orders, 2))
+    tableVersion(orders) shouldBe head + 1
+    delta.lastVersion(bronze(orders), second.app) shouldBe Some(2L)
+    // And a run after it finds nothing to do: the transaction is in the table once.
+    val idle = launch(orders)
+    idle shouldBe Outcome.NothingNew(idle.run)
+    tableVersion(orders) shouldBe head + 1
     assertLedger(orders)
   }
 
@@ -1517,7 +1571,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
   // A batch with no rows
   // ---------------------------------------------------------------------------------------------
 
-  test("a batch of empty files records its files, and neither makes its table nor changes it") {
+  test("a batch of empty files leaves its transaction in its table, and no file") {
     val orders = fileSource()
     drop(orders, "empty-1.csv", "")
     drop(orders, "empty-2.csv", "")
@@ -1557,16 +1611,37 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       Seq("id", "amount")
     rowsOf(orders) shouldBe Seq(("1", 2L, "a.csv"))
 
-    // An empty file after it, and one with a header and no record: the table is as it was.
+    // An empty file after it, and one with a header and no record: the batch is in the table
+    // that is there by its transaction alone (ADR-0037 §3), in a commit of no file, which is
+    // where the table says that it is committed. The rows of the table are as they were.
     drop(orders, "empty-3.csv", "")
     drop(orders, "header.csv", "id,amount\n")
-    val after = ingested(launch(orders))
+    points.clear()
+    val after = ingested(launch(orders, service(recording)))
     after.batch shouldBe batchId(orders, 3)
-    after.outputs shouldBe empty
-    after.counts shouldBe NothingCounted.copy(bytesRead = Some(10))
-    tableVersion(orders) shouldBe rowsAt(orders, 2)
+    after.outputs shouldBe Seq(inBronze(orders, 3))
+    after.counts shouldBe NothingCounted.copy(
+      bytesRead = Some(10),
+      writeConflicts = Some(0),
+      commitContention = Some(0)
+    )
+    batchOf(after.batch).outputs shouldBe Some(Vector(inBronze(orders, 3)))
+    tableVersion(orders) shouldBe rowsAt(orders, 2) + 1
+    rowsAt(orders, 3) shouldBe tableVersion(orders)
+    val alone = DeltaLog.forTable(spark, bronze(orders).uri).getChanges(rowsAt(orders, 3)).next()._2
+    alone.collect { case t: SetTransaction => t.appId -> t.version } shouldBe
+      Seq(after.batch.app.value -> 3L)
+    alone.collect { case f: FileAction => f.path } shouldBe empty
     rowsOf(orders) shouldBe Seq(("1", 2L, "a.csv"))
-    delta.lastVersion(bronze(orders), after.batch.app) shouldBe Some(2L)
+    delta.lastVersion(bronze(orders), after.batch.app) shouldBe Some(3L)
+    // It was after a commit to Bronze, as a batch with rows is.
+    points.toSeq shouldBe Seq(
+      FaultPoint.AfterPlan,
+      FaultPoint.AfterRead,
+      FaultPoint.AfterCounts,
+      FaultPoint.AfterBronzeCommit,
+      FaultPoint.BeforeStateCommit
+    )
     takenOf(orders).map(_._1) shouldBe
       Seq("a.csv", "empty-1.csv", "empty-2.csv", "empty-3.csv", "header.csv")
 
@@ -1769,6 +1844,27 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       FaultPoint.AfterQuarantineWrite,
       FaultPoint.BeforeStateCommit
     )
+    assertLedger(events)
+  }
+
+  test("a batch whose records were all rejected is in a table that is there by its transaction") {
+    val events = fileSource(format = "json", rejected = Some("1"))
+    drop(events, "a.json", "{\"id\": 1}\n")
+    ingested(launch(events)).outputs shouldBe Seq(inBronze(events, 1))
+    drop(events, "b.json", "not json\n")
+
+    val done = ingested(launch(events))
+
+    // Its quarantine first, and then its transaction alone, in a commit of no file (ADR-0037
+    // §3): the table says that the batch is committed, and has the rows that it had.
+    done.outputs shouldBe Seq(BatchOutput(quarantineTable(events), 0), inBronze(events, 2))
+    (done.counts.rowsRead, done.counts.rowsWritten, done.counts.rowsRejected) shouldBe
+      ((Some(1L), Some(0L), Some(1L)))
+    delta.lastVersion(bronze(events), done.batch.app) shouldBe Some(2L)
+    val alone = DeltaLog.forTable(spark, bronze(events).uri).getChanges(rowsAt(events, 2)).next()._2
+    alone.collect { case f: FileAction => f.path } shouldBe empty
+    spark.read.format("delta").load(bronze(events).uri).count() shouldBe 1L
+    batchOf(done.batch).status shouldBe BatchStatus.Committed
     assertLedger(events)
   }
 

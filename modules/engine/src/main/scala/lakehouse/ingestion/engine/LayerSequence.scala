@@ -65,20 +65,15 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def kind: RunKind = RunKind.Regular
 
   /**
-   * Whether a batch of a plan is written when it has no rows. In Silver every batch is a commit
-   * of its table, which the cursor of its sequence moves by (ADR-0028 §6). In Bronze, a plan
-   * that is its source whole when it is read (`BoundSource.wholeWhenRead`), a snapshot of a
-   * table: that the source had no row then is what Silver marks the rows of the source by
-   * (ADR-0028 §8). Any other batch of Bronze with no rows leaves its table as it is.
-   */
-  def writesNoRows(plan: Json): Boolean
-
-  /**
-   * Leaves a batch with no rows in the table, where `writesNoRows` says that it is written, once,
-   * as `write` does.
+   * Leaves a batch with no rows in the table, once, as `write` does: a batch that is committed
+   * is in the table of its sequence, which is where its state is kept (ADR-0037 §3). In Silver
+   * every batch is a commit of its table, which the cursor of its sequence moves by (ADR-0028
+   * §6). In Bronze it is a commit of its transaction alone, to a table that is there: for a
+   * snapshot of a source whole, that the source had no row then is what Silver marks the rows
+   * of the source by (ADR-0028 §8).
    *
    * @return how the batch came to be in the table, as its commit says; none, where it leaves
-   *   nothing there
+   *   nothing there: in Bronze, where the table is not there, since no table is made of no row
    * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
    *   fails with
    */
@@ -284,28 +279,14 @@ object LayerSequence {
 
   final private class Bronze(reads: BoundSource) extends LayerSequence(Layer.Bronze, reads) {
 
-    override def writesNoRows(plan: Json): Boolean = reads.wholeWhenRead(plan)
-
-    // A whole snapshot with no rows is a commit of its transaction alone, to a table that is
-    // there: no table is made of no row, and nothing of one is changed by none.
+    // A batch with no rows is a commit of its transaction alone, to a table that is there: no
+    // table is made of no row, and nothing of one is changed by none.
     override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
-      Option
-        .when(writesNoRows(rows.batch.plan)) {
-          new BronzeWriter(
-            rows.lake,
-            rows.tables,
-            rows.commits,
-            rows.afterShape,
-            held(rows),
-            rows.warnings
-          )
-            .transactionAlone(
-              rows.to,
-              BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
-              rows.read.rows.sparkSession
-            )
-        }
-        .flatten
+      writer(rows).transactionAlone(
+        rows.to,
+        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+        rows.read.rows.sparkSession
+      )
 
     override val afterItsCommit: FaultPoint = FaultPoint.AfterBronzeCommit
 
