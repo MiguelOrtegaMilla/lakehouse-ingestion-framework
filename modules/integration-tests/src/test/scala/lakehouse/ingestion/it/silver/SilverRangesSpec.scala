@@ -165,6 +165,37 @@ final class SilverRangesSpec
     silverRows(silent) shouldBe Seq(("1", "10", first, 1L))
   }
 
+  test("a batch of Bronze with no rows is a version of a range, and gives it no change") {
+    val source = orders()
+    val first = toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    // A file with a header and no record: its batch is in Bronze by its transaction alone, in
+    // a commit of no file (ADR-0037 §3), and the table of Bronze is a version further.
+    val alone = toBronze(source, "header.csv", "id,amount\n", later(60))
+    alone shouldBe first + 1
+
+    val done = ingested(toSilver(source))
+
+    // The range reads that version, which has no change of the source: a commit of the
+    // transaction of Silver alone, which its cursor moves by, as for any range with no row.
+    planOf(source, 2) shouldBe Range(first, alone, None)
+    (done.counts.rowsRead, done.counts.rowsWritten, done.counts.rowsRejected) shouldBe
+      ((Some(0L), Some(0L), Some(0L)))
+    val commit = lastCommit(silver(source))
+    (commit.version, commit.transactions) shouldBe ((1L, Seq(app(source).value -> 2L)))
+    (commit.added, commit.removed) shouldBe ((Nil, Nil))
+    cursorOf(source).value shouldBe SilverCursor(alone, None)
+    silverRows(source) shouldBe Seq(("1", "10", first, 1L))
+
+    // And a range of it with a batch of rows after it has the changes of that batch alone.
+    toBronze(source, "empty.csv", "", later(120))
+    val third = toBronze(source, "b.csv", "id,amount\n1,11\n2,20\n", later(180))
+    ingested(toSilver(source))
+    // One range of Silver, its third batch, over the two batches of Bronze.
+    silverRows(source) shouldBe Seq(("1", "11", third, 3L), ("2", "20", third, 3L))
+    cursorOf(source).value shouldBe SilverCursor(third, None)
+  }
+
   test("a row of a range that Silver cannot take is in its quarantine, and the rest is merged") {
     val source = orders(columns = "amount: { silver: { type: int } }", rejected = "0.5")
     toBronze(source, "a.csv", "id,amount\n1,10\n")

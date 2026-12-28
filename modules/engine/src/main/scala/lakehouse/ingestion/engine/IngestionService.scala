@@ -1740,24 +1740,26 @@ final class IngestionService(
     }
 
     /**
-     * What a batch with no rows leaves in the table of its sequence (`LayerSequence.writesNoRows`):
-     * a batch of Silver is a commit of its table whatever it has (ADR-0028 §6), and in Bronze a
-     * snapshot of its source whole, with no row, is a commit of its transaction alone, to a table
-     * that is there (ADR-0028 §8). Any other leaves the table as it is, and none is made of it.
+     * What a batch with no rows leaves in the table of its sequence (`LayerSequence.writeNoRows`):
+     * a batch of Silver is a commit of its table whatever it has (ADR-0028 §6), and one of
+     * Bronze is a commit of its transaction alone, to a table that is there (ADR-0037 §3), so
+     * that the table says each batch that is committed. No table is made of no row: a batch
+     * of Bronze whose table is not there leaves nothing.
      */
-    private def ofNoRows(batch: PlannedBatch, readAt: Instant, read: ReadResult): Option[Written] =
-      Option
-        .when(sequence.writesNoRows(batch.plan)) {
-          leased.verify()
-          overItsRows(
-            sequence.writeNoRows(rowsOf(batch, readAt, read, LayerSequence.Counted.Before(0L)))
-          ).map { result =>
-            val done = this.written(table, batch, counted = Some(0L))(result)
-            hooks.at(sequence.afterItsCommit, batch)
-            done
-          }
-        }
-        .flatten
+    private def ofNoRows(
+        batch: PlannedBatch,
+        readAt: Instant,
+        read: ReadResult
+    ): Option[Written] = {
+      leased.verify()
+      overItsRows(
+        sequence.writeNoRows(rowsOf(batch, readAt, read, LayerSequence.Counted.Before(0L)))
+      ).map { result =>
+        val done = this.written(table, batch, counted = Some(0L))(result)
+        hooks.at(sequence.afterItsCommit, batch)
+        done
+      }
+    }
 
     /**
      * The rows of a batch as the write of its sequence is given them, with what it writes by.

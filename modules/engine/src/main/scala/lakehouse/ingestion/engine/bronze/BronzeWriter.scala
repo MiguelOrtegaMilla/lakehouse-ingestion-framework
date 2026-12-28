@@ -211,11 +211,15 @@ final class BronzeWriter(
   }
 
   /**
-   * Leaves in a table of Bronze a batch that read its source whole and found no row: a commit
-   * of its transaction alone, with no file, which says that the source had no row when it was
-   * read (ADR-0028 §8). The snapshots before it stay as they were, and the last snapshot of the
-   * source in the table is this one, of no row: Silver marks as deleted the rows that it does
-   * not have.
+   * Leaves in a table of Bronze a batch that has no row for it: a commit of its transaction
+   * alone, with no file, which is where the table says that the batch is committed (ADR-0037
+   * §3): what recovers the state of the sequence from its table finds each batch there, and a
+   * run that finds the batch planned rolls it forward.
+   *
+   * For a batch that read its source whole, it says besides that the source had no row when it
+   * was read (ADR-0028 §8). The snapshots before it stay as they were, and the last snapshot of
+   * the source in the table is this one, of no row: Silver marks as deleted the rows that it
+   * does not have.
    *
    * It changes nothing of the table, whatever the source has: the rows of the write are none,
    * with the columns of the table as it is at each attempt, and a column that the source has
@@ -256,8 +260,8 @@ final class BronzeWriter(
       written match {
         case appended: BatchWrite.Written =>
           log.info(
-            s"${batch.id} read its source whole and found no row: its commit at version " +
-              s"${appended.version} of ${table.uri} has its transaction alone, which says so"
+            s"${batch.id} has no row for its table: its commit at version ${appended.version} " +
+              s"of ${table.uri} has its transaction alone, which says that it is committed"
           )
         case _ => ()
       }
