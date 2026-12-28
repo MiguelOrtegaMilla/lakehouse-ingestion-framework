@@ -270,6 +270,11 @@ jobs:
       # is told again what its opening did, some 50 seconds on the machine that wrote it, and
       # the expiry cut off from its control plane or past its lease, some 110. Left out of
       # every list they would be the eighth's, at 1,022.
+      #
+      # What Delta and Kernel do with a domain of metadata (E12), two suites of facts with no
+      # code of the engine, some 60 and 100 seconds on the machine that wrote them: both go to
+      # the twelfth, whose step took 497 seconds in the build of aa99ed2b, where the
+      # thirteenth took 465 and the eighth 1,270.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -376,6 +381,8 @@ jobs:
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
         lakehouse.ingestion.it.erasure.ErasureToldAgainSpec
+        lakehouse.ingestion.it.delta.DeltaKernelDomainContractSpec
+        lakehouse.ingestion.it.delta.DeltaDomainMetadataContractSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
