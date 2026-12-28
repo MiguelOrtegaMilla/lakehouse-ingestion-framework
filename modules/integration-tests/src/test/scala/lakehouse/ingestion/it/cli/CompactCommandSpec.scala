@@ -73,11 +73,17 @@ final class CompactCommandSpec
       _.iterator.asScala.filter(_.getFileName.toString.endsWith(".json")).toVector.sorted
     )
 
-  /** The operation of each commit of a table, in their order, as the files of its log say them. */
+  /**
+   * The operation of each commit of a table that adds a file or removes one, in their order, as
+   * the files of its log say them. A commit that makes the table, or that says something to
+   * it, has no file (ADR-0037), and is none of what is compacted.
+   */
   private def operationsOf(table: Path): Seq[String] =
-    commitsOf(table).map { commit =>
-      val info = Files.readAllLines(commit, UTF_8).asScala.head
-      Operation.findFirstMatchIn(info).map(_.group(1)).getOrElse(info)
+    commitsOf(table).flatMap { commit =>
+      val lines = Files.readAllLines(commit, UTF_8).asScala
+      Option.when(
+        lines.exists(line => line.startsWith("{\"add\":") || line.startsWith("{\"remove\":"))
+      )(Operation.findFirstMatchIn(lines.head).map(_.group(1)).getOrElse(lines.head))
     }
 
   /** A command of a source of the deployment, and what it said that is no warning of a profile. */
@@ -132,10 +138,19 @@ final class CompactCommandSpec
     compacted.lines should have size 1
     compacted.lines.head should fullyMatch regex
       s"The run \\S+ compacted the table bronze/${of.id.value.replace('.', '/')}, at file:\\S+: " +
-      "3 files \\(\\d+ bytes\\) written again as 1 file \\(\\d+ bytes\\), at version 3\\."
+      "3 files \\(\\d+ bytes\\) written again as 1 file \\(\\d+ bytes\\), at version \\d+\\."
     operationsOf(bronze) shouldBe Seq.fill(3)("WRITE") :+ "OPTIMIZE"
     compactionsOf(of) shouldBe Seq(
-      Seq("bronze", "SUCCEEDED", s"bronze/${of.id.value.replace('.', '/')}", "true", "3", "1", "3")
+      Seq(
+        "bronze",
+        "SUCCEEDED",
+        s"bronze/${of.id.value.replace('.', '/')}",
+        "true",
+        "3",
+        "1",
+        // The version of its commit: the last of the table.
+        (commitsOf(bronze).size - 1).toString
+      )
     )
 
     // The run of the source into Silver reads its range of Bronze, the last batch and the

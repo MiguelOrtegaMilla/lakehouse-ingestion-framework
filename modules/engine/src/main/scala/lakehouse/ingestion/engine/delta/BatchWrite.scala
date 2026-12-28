@@ -290,6 +290,152 @@ final class BatchWrite(
     }
 
   /**
+   * Makes a table that is not there, with no row, before the batch writes anything else to the
+   * lake (ADR-0037 §4): the state of the sequence of the batch is said to its table before its
+   * quarantine and its rows, and needs a table to be said to, with the feature of Delta that
+   * keeps it.
+   *
+   * It is a commit of what the table is, and of no file: the columns of the rows of the batch,
+   * shaped as against no table, and the properties that a write which makes the table gives
+   * it: `properties`, the feature among them, the columns that it keeps statistics of, and
+   * change data where the write asks for it. Delta's public interface makes it
+   * (`DeltaTable.create`): a write of no rows would have Spark leave a file of no row in the
+   * directory of the table, which its log would not name. A write of no rows makes it only
+   * where the builder makes none: in a directory that a first commit that never was left with
+   * a log. Its commit says the run and the batch
+   * that it was made for, and that it made the table (`TableChange.Made`); it holds no
+   * transaction, which the commit of the rows of the batch alone does, and it is held to adding
+   * no file (ADR-0032).
+   *
+   * '''Two writers that make one table at once.''' The commit names no table as its base
+   * (ADR-0026): the one that loses version 0 is told by Delta, or refused by the LogStore, and
+   * has made nothing. Its rows are shaped against the table that the other made, by the policy
+   * of their source, when they are written (ADR-0010).
+   *
+   * @param shape the rows of the batch, given no table: as for `appendShaped`. It may refuse,
+   *   with a `RunFailedException`
+   * @return whether this write made the table: not so where it was there, or another writer
+   *   made it first
+   * @throws RunFailedException a permanent failure: a table outside the lake, or rows that
+   *   their shape refuses
+   */
+  def made(
+      table: TableLocation,
+      batch: Batch,
+      properties: Map[String, String],
+      changeData: Boolean = false
+  )(shape: Option[StructType] => Shaped): Boolean = {
+    require(
+      context.runId == batch.run.uuid,
+      s"the table is made by run ${batch.run}, and the context is of ${context.runId}"
+    )
+    require(
+      properties.keys.forall(_.startsWith(TableProperty)),
+      s"a property of a table of Delta starts with $TableProperty"
+    )
+    lake.confine(table)
+    tables.shapeOf(table).isEmpty && {
+      val shaped = shape(None)
+      val session = shaped.rows.sparkSession
+      val made = madeWith(table, batch, shaped, properties, Nil, changeData)
+      val noRow = CommitContext.Expected
+        .exactly(DeltaTableTransactions.RowsWritten, 0L)
+        .inTheFilesAdded
+      val said =
+        CommitMetadata(batch.run, batch.source, batch.id, tableChange = Some(TableChange.Made)).text
+      // No option of a write, as for a statement of SQL: what the commit says is set on the
+      // session for it alone (`set`).
+      def byItsBuilder(): Unit =
+        inTheSession(session, Seq(SaidByCommits -> said), s"${batch.id} makes its table in") {
+          made
+            .foldLeft(
+              // By its path, written as Hadoop writes it: the builder names the table by the
+              // text that it is given, and Delta refuses one that its catalog writes otherwise.
+              DeltaTable
+                .create(session)
+                .location(new org.apache.hadoop.fs.Path(table.uri).toString)
+                .addColumns(shaped.rows.schema)
+            ) { case (builder, (property, value)) => builder.property(property, value) }
+            .execute(): Unit
+        }
+      // As the first write of a table always made it: an append, here of no rows.
+      def byAWrite(): Unit =
+        session
+          .createDataFrame(java.util.List.of[Row](), shaped.rows.schema)
+          .write
+          .format("delta")
+          .mode("append")
+          .option(CommitMetadata.WriteOption, said)
+          .options(made)
+          .save(table.uri)
+      def committed(make: () => Unit): Unit =
+        inContext(table, Some(TableShape.NoTable), Some(noRow))(make())
+      try {
+        try committed(() => byItsBuilder())
+        catch {
+          // Delta takes a directory that has a log for a table, whatever the log has, and its
+          // builder makes none there. A first commit that was refused, or whose writer died,
+          // leaves such a directory, with a log of no commit: the table is made by a write
+          // then, which leaves a file of no row beside what that writer left, in no table
+          // either until a vacuum takes them away.
+          case exists: AnalysisException
+              if exists.getCondition == TableAlreadyThere && tables.shapeOf(table).isEmpty =>
+            committed(() => byAWrite())
+        }
+        log.info(
+          s"the table at ${table.uri} was not there, and is made for ${batch.id} with the " +
+            "columns of its rows and none of them, before anything of the batch is written"
+        )
+        true
+      } catch {
+        // Another writer made the table after this one looked: Delta says so of the version
+        // that both asked for, or the LogStore refuses a commit that names no table as its
+        // base. Nothing was made here, and the table is there.
+        case _: ProtocolChangedException | _: MetadataChangedException |
+            _: ConcurrentTransactionException =>
+          false
+        case e: Exception if changedSinceBase(e) => false
+        // What Delta says of a table that is there, before any commit: the other made it.
+        case _: AnalysisException if tables.shapeOf(table).nonEmpty => false
+      }
+    }
+  }
+
+  /** What Spark says of a table that its catalog has, when it is asked to make it. */
+  private val TableAlreadyThere = "TABLE_OR_VIEW_ALREADY_EXISTS"
+
+  /**
+   * The properties that a table is made with by a write that makes it: those of the write, the
+   * columns that the table keeps statistics of, where the rows say any (ADR-0035), those of
+   * them that the rows have; and change data, where the write asks for it and the rows have no
+   * column under a name that change data takes.
+   */
+  private def madeWith(
+      table: TableLocation,
+      batch: Batch,
+      shaped: Shaped,
+      properties: Map[String, String],
+      partitionedBy: Seq[String],
+      changeData: Boolean
+  ): Map[String, String] = {
+    val keeping = TableShape.statisticsOf(shaped.statistics, shaped.rows.schema, partitionedBy)
+    val withStatistics =
+      if (keeping.isEmpty) properties
+      else properties + (TableShape.StatisticsProperty -> TableShape.statisticsWith(None, keeping))
+    val named = TableShape.changeDataColumnsIn(shaped.rows.schema)
+    if (!changeData) withStatistics
+    else if (named.isEmpty) withStatistics + (TableShape.ChangeDataProperty -> "true")
+    else {
+      log.info(
+        s"the table at ${table.uri} is made by ${batch.id} without change data, which its " +
+          s"source has a layer for: its rows have ${columns(named)}, under a name that " +
+          "change data takes, and the layer reads the table whole"
+      )
+      withStatistics
+    }
+  }
+
+  /**
    * @param shapedAgainstTheTable whether the rows are shaped against the table, and the commits
    *   of the write name the version that they were shaped against (ADR-0026)
    * @param way how the rows come to be in the table
@@ -403,24 +549,10 @@ final class BatchWrite(
       // makes, and for no other.
       val feed = now.filter(_ => changeData).map(changeDataFor(table, batch, shaped, _))
       // A table that the write makes is made with the columns that it keeps statistics of
-      // said, where the rows say any (ADR-0035): those of them that the rows have.
-      val keeping =
-        TableShape.statisticsOf(shaped.statistics, shaped.rows.schema, way.partitionedBy)
-      val withStatistics =
-        if (now.nonEmpty || keeping.isEmpty) properties
-        else
-          properties + (TableShape.StatisticsProperty -> TableShape.statisticsWith(None, keeping))
+      // said, and with change data, where the write asks for it (`madeWith`).
       val made =
-        if (!changeData || now.nonEmpty) withStatistics
-        else if (named.isEmpty) withStatistics + (TableShape.ChangeDataProperty -> "true")
-        else {
-          log.info(
-            s"the table at ${table.uri} is made by ${batch.id} without change data, which its " +
-              s"source has a layer for: its rows have ${columns(named)}, under a name that " +
-              "change data takes, and the layer reads the table whole"
-          )
-          withStatistics
-        }
+        if (now.nonEmpty) properties
+        else madeWith(table, batch, shaped, properties, way.partitionedBy, changeData)
       // Type widening is turned on only for rows that widen a column, which needs a table, and
       // that do not give the table their schema. Not where turning change data on lost to another
       // writer: the table is looked at again.

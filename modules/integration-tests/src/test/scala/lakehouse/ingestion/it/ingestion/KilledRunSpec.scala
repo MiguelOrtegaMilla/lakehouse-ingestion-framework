@@ -182,13 +182,13 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
     finally super.afterAll()
 
   /**
-   * What the first commit to a table has left, seen from outside the process: whether the
+   * What the commit of a version of a table has left, seen from outside the process: whether the
    * coordination database has its entry, and whether it is complete; and whether its file is in
    * the log of the table.
    */
-  private def leftOf(uri: String): (Option[Boolean], Boolean) = {
-    val entry = coordinationStore.entry(keyOf(uri), 0L)
-    val file = Paths.get(URI.create(uri)).resolve("_delta_log").resolve(f"${0L}%020d.json")
+  private def leftOf(uri: String, version: Long): (Option[Boolean], Boolean) = {
+    val entry = coordinationStore.entry(keyOf(uri), version)
+    val file = Paths.get(URI.create(uri)).resolve("_delta_log").resolve(f"$version%020d.json")
     (entry.map(_.complete), Files.exists(file))
   }
 
@@ -196,7 +196,7 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
   private def keyOf(uri: String): TableUri = TableIdentity.of(new HadoopPath(uri), localFs)
 
   /**
-   * A run of files held inside its first commit to `table`, at `point`, by a wait of the
+   * A run of files held inside a commit of its first batch (`table`), at `point`, by a wait of the
    * LogStore that the launcher of the tests gives it for the commits of that table alone, and
    * killed there once the process has said that it waits in a commit of the table and the
    * commit has left what a writer there leaves: no entry before the insert, an entry that is
@@ -205,21 +205,26 @@ final class KilledRunSpec extends AnyFunSuite with Matchers with JdbcIngestionSu
    */
   private def killedInside(table: LogTable, point: LogPoint): Unit = {
     val of = files.fileSource(newSourceId(), rejected = Some("0.5"))
-    val (text, target) = table match {
-      case LogTable.Quarantine => (RejectingCsv, quarantine(of))
-      case LogTable.Bronze => (CleanCsv, bronze(of))
+    // The first commit of the batch to Bronze makes the table (ADR-0037 §4), and the one after
+    // it is of its rows: the run waits in that one once it has made the other.
+    val (text, target, after) = table match {
+      case LogTable.Quarantine => (RejectingCsv, quarantine(of), 0L)
+      case LogTable.Made => (CleanCsv, bronze(of), 0L)
+      case LogTable.Bronze => (CleanCsv, bronze(of), 1L)
     }
     files.drop(of, "a.csv", text): Unit
 
     val process = CommandProcess.start(
-      Seq("--wait-in", point.key, "--of", target.uri, "--") ++ files.arguments(of),
+      Seq("--wait-in", point.key, "--of", target.uri) ++
+        (if (after > 0) Seq("--after", after.toString) else Nil) ++
+        Seq("--") ++ files.arguments(of),
       files.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
     )
     process.awaitPrinted(HeldMain.waitingIn(point, keyOf(target.uri)), HoldWithin)
-    withClue(s"the first commit to ${table.name} at ${point.key}: ")(
-      leftOf(target.uri) shouldBe
+    withClue(s"the commit to ${table.name} at ${point.key}: ")(
+      leftOf(target.uri, after) shouldBe
         leftAt(point)
     )
 

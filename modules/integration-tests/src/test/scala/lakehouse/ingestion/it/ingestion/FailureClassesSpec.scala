@@ -390,6 +390,10 @@ final class FailureClassesSpec
     spark.read.format("delta").load(bronze(of).uri).schema("v").dataType.sql
 
   /** The operations of the commits of the table of Bronze of a source, by version. */
+  /** The operations of the commits to the table of `of` after that of the rows of a batch. */
+  private def operationsAfter(of: Source, seq: Long): Seq[String] =
+    operationsOf(of).collect { case (version, operation) if version > rowsAt(of, seq) => operation }
+
   private def operationsOf(of: Source): Seq[(Long, String)] =
     DeltaTable
       .forPath(spark, bronze(of).uri)
@@ -410,7 +414,7 @@ final class FailureClassesSpec
     said should include("quality.max_rejected_ratio")
     batchesOf(source) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
     quarantinedOf(source).map(_._1) shouldBe Seq(2L, 2L, 2L)
-    tableVersion(source) shouldBe 0L
+    tableVersion(source) shouldBe rowsAt(source, 1)
     typeWideningOf(source) shouldBe None
     typeOf(source) shouldBe "SMALLINT"
 
@@ -419,7 +423,7 @@ final class FailureClassesSpec
     ingested(launch(letThrough, wideningService())).batch shouldBe batchId(source, 2)
     typeWideningOf(source) shouldBe Some("true")
     typeOf(source) shouldBe "INT"
-    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "SET TBLPROPERTIES", "WRITE")
+    operationsAfter(source, 1) shouldBe Seq("SET TBLPROPERTIES", "WRITE")
   }
 
   test("type widening that another writer turns on as a run turns it on is looked at again") {
@@ -431,13 +435,15 @@ final class FailureClassesSpec
     // feature and the property: a LogStore of its own, in a thread of its own.
     def turnedOnByAnother(version: Path): Unit = Await.result(
       Future {
-        // As Delta turns it on for a table of the legacy protocol (DeltaSchemaContractSpec).
-        before.protocol shouldBe Protocol(1, 2)
+        // As Delta turns it on for a table of Bronze, which is made with the feature of the
+        // state of its sequences (ADR-0037 §4) and so with its features by name.
+        before.protocol shouldBe
+          Protocol(1, 7, None, Some(Set("appendOnly", "invariants", "domainMetadata")))
         val protocol = Protocol(
           3,
           7,
           Some(Set("typeWidening")),
-          Some(Set("appendOnly", "invariants", "typeWidening"))
+          Some(Set("appendOnly", "invariants", "domainMetadata", "typeWidening"))
         )
         val metadata = before.metadata.copy(configuration =
           before.metadata.configuration.updated("delta.enableTypeWidening", "true")
@@ -461,7 +467,7 @@ final class FailureClassesSpec
     // commit after the other's is that of its rows.
     done.batch shouldBe batchId(source, 2)
     done.counts.writeConflicts shouldBe Some(1)
-    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "Manual Update", "WRITE")
+    operationsAfter(source, 1) shouldBe Seq("Manual Update", "WRITE")
     typeOf(source) shouldBe "INT"
   }
 
@@ -484,7 +490,7 @@ final class FailureClassesSpec
     // The feature on with nothing widened changes no value. The next run finds it on, and widens.
     val done = ingested(launch(source, wideningService()))
     done.batch shouldBe batchId(source, 2)
-    operationsOf(source).map(_._2) shouldBe Seq("WRITE", "SET TBLPROPERTIES", "WRITE")
+    operationsAfter(source, 1) shouldBe Seq("SET TBLPROPERTIES", "WRITE")
     typeOf(source) shouldBe "INT"
   }
 

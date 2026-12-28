@@ -95,7 +95,11 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     compactedBronze shouldBe
       Commit(compactedBronze.version, Some(inBronze), Some("OPTIMIZE"), changesData = false)
     bronze.entries.map(e => e.version -> e.run) shouldBe bronze.commits.map(c => c.version -> c.run)
-    bronze.commits.filter(_.version < compactedBronze.version).foreach(_.changesData shouldBe true)
+    // The commit that made the table has no data (ADR-0037 §4), and each one after it, up to
+    // the compaction, is of the rows of a batch.
+    val ofBatches = bronze.commits.filter(_.version < compactedBronze.version).sortBy(_.version)
+    ofBatches.head.changesData shouldBe false
+    ofBatches.tail.foreach(_.changesData shouldBe true)
 
     // The quarantine of ours, written by its sequence into Bronze alone.
     table(Quarantine.table(ours.id, Layer.Bronze).value).writers shouldBe
@@ -158,6 +162,7 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     toBronze(orders, "f2.csv", "id,name\n2,b\n", later)
     val uri = bronze(orders).uri
     val name = orders.targets.bronze.table.value
+    val ofTheEngine = tableVersion(orders)
 
     // A writer that is no run of the engine, through the LogStore of the deployment: an append
     // of a row that is there, and a compaction of the table.
@@ -166,10 +171,12 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
 
     val facts = factsOf(orders)
     broken(facts).map(_.toString) shouldBe Seq(
-      s"CommitOfNoRun: version 2 of $name says no run",
-      s"CommitOfNoRun: version 3 of $name says no run"
+      s"CommitOfNoRun: version ${ofTheEngine + 1} of $name says no run",
+      s"CommitOfNoRun: version ${ofTheEngine + 2} of $name says no run"
     )
-    facts.tables.find(_.name == name).map(_.commits.drop(2).map(_.operation)) shouldBe
+    facts.tables
+      .find(_.name == name)
+      .map(_.commits.filter(_.version > ofTheEngine).map(_.operation)) shouldBe
       Some(Seq(Some("WRITE"), Some("OPTIMIZE")))
   }
 

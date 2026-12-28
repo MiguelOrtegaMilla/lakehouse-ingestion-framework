@@ -67,7 +67,7 @@ final class SchemaPolicySpec
     refused should include("schema.renames")
     refused should include("landing zone")
     batchOf(batchId(failing, 2)).status shouldBe BatchStatus.Planned
-    tableVersion(failing) shouldBe 0L
+    tableVersion(failing) shouldBe rowsAt(failing, 1)
 
     // Changed by an operator, the policy is the run's, and the batch that was planned is taken.
     val adding = withSchema(failing, "on_new_column: add", "csv", rejected = None)
@@ -102,7 +102,7 @@ final class SchemaPolicySpec
     refused should include("schema.on_new_column: add")
     refused should not include "bea@example.com"
     batchOf(batchId(rescuing, 2)).status shouldBe BatchStatus.Planned
-    tableVersion(rescuing) shouldBe 0L
+    tableVersion(rescuing) shouldBe rowsAt(rescuing, 1)
 
     // Added, the column is one that a mask of Silver reaches by its name.
     val adding =
@@ -206,7 +206,7 @@ final class SchemaPolicySpec
     refused should include("c.csv, and the policy of the source takes no column missing")
     refused should not include "b.csv"
     batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
 
     // Under null, the batch is written, and the column of the file that lacks it has nothing.
     val padding = withSchema(orders, "on_missing_column: \"null\"", "csv", rejected = None)
@@ -351,7 +351,10 @@ final class SchemaPolicySpec
     done.batch shouldBe batchId(orders, 2)
     done.changed shouldBe Outcome.TableChanged.Nothing
     // The commit of the rows alone: no change of the table before it.
-    tableVersion(orders) shouldBe 1L
+    (tableVersion(orders), rowsAt(orders, 2)) shouldBe ((
+      rowsAt(orders, 1) + 1,
+      rowsAt(orders, 1) + 1
+    ))
     typeWideningOf(orders) shouldBe None
     spark.read.format("delta").load(bronze(orders).uri).schema("id").dataType shouldBe IntegerType
     idsOf(orders) shouldBe Seq(1, 2)
@@ -499,7 +502,7 @@ final class SchemaPolicySpec
     refused should include("c.parquet, and the policy of the source takes no column missing")
     refused should include("the field l.{element}.b of the file ")
     batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     assertLedger(orders)
   }
 

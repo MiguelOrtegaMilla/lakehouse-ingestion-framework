@@ -83,6 +83,12 @@ final class TableChangesSpec
   private def changed(of: Source, version: Long, change: TableChange) =
     BatchTableChange(of.targets.bronze.table, version, change)
 
+  /**
+   * What the first batch of a table records: the commit that made it, with the feature of the
+   * state of its sequences, before anything else of the batch (ADR-0037 §4).
+   */
+  private def made(of: Source) = Some(Vector(changed(of, 0L, TableChange.Made)))
+
   /** Hooks that make a run die once the rows of its write were shaped `times` times. */
   private def diesAtShape(times: Int): FaultHooks = new FaultHooks {
     private var shapes = 0
@@ -97,15 +103,17 @@ final class TableChangesSpec
     val orders = widening()
     dropIds(orders, "a.parquet", 1, "INT")
     val first = ingested(launch(orders))
-    batchOf(first.batch).tableChanges shouldBe None
+    batchOf(first.batch).tableChanges shouldBe made(orders)
 
     dropIds(orders, "b.parquet", 9000000000L, "BIGINT")
     val second = ingested(launch(orders))
-    // Version 1 turned it on, for the batch; version 2 is its rows.
-    second.outputs.map(_.version) shouldBe Seq(Some(2L))
+    // The commit before that of its rows turned it on, for the batch.
+    second.outputs shouldBe Seq(inBronze(orders, 2))
+    val turnedOn = rowsAt(orders, 2) - 1
+    turnedOn should be > rowsAt(orders, 1)
     batchOf(second.batch).tableChanges shouldBe
-      Some(Vector(changed(orders, 1L, TableChange.TypeWidening)))
-    saidAt(orders, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
+      Some(Vector(changed(orders, turnedOn, TableChange.TypeWidening)))
+    saidAt(orders, turnedOn).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
 
     // The batch after it changes nothing of the table, and records nothing: the commit is before
     // the rows of the batch before it.
@@ -126,7 +134,7 @@ final class TableChangesSpec
     val alone = fileSource()
     drop(alone, "a.csv", "id,amount\n1,10\n")
     val first = ingested(launch(alone))
-    batchOf(first.batch).tableChanges shouldBe None
+    batchOf(first.batch).tableChanges shouldBe made(alone)
     val ofTheEngine = statisticsOf(alone).value
     ofTheEngine should contain allOf ("_run_id", "_batch_seq", "_source_id", "_source_file")
     ofTheEngine should contain noneOf ("id", "amount", "_rescued_data")
@@ -150,16 +158,18 @@ final class TableChangesSpec
       .value
     drop(keyed, "b.csv", "id,amount\n2,20\n")
     val second = ingested(launch(keyed))
-    second.outputs.map(_.version) shouldBe Seq(Some(2L))
+    second.outputs shouldBe Seq(inBronze(keyed, 2))
+    val told = rowsAt(keyed, 2) - 1
+    told should be > rowsAt(keyed, 1)
     batchOf(second.batch).tableChanges shouldBe
-      Some(Vector(changed(keyed, 1L, TableChange.Statistics)))
-    saidAt(keyed, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
+      Some(Vector(changed(keyed, told, TableChange.Statistics)))
+    saidAt(keyed, told).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
     statisticsOf(keyed).value shouldBe ofTheEngine ++ Seq("id", "amount")
 
     // The batch after it finds the table saying them, and records nothing.
     drop(keyed, "c.csv", "id,amount\n3,30\n")
     val third = ingested(launch(keyed))
-    third.outputs.map(_.version) shouldBe Seq(Some(3L))
+    third.outputs shouldBe Seq(inBronze(keyed, 3))
     batchOf(third.batch).tableChanges shouldBe None
     assertLedger(keyed, alone)
   }
@@ -197,14 +207,16 @@ final class TableChangesSpec
     drop(personal, "b.csv", "id,amount,city\n2,20,Teruel\n")
     val second = ingested(launch(personal))
     statisticsOf(personal).value shouldBe said.filterNot(Set("id", "amount"))
-    second.outputs.map(_.version) shouldBe Seq(Some(2L))
+    second.outputs shouldBe Seq(inBronze(personal, 2))
+    val told = rowsAt(personal, 2) - 1
+    told should be > rowsAt(personal, 1)
     batchOf(second.batch).tableChanges shouldBe
-      Some(Vector(changed(personal, 1L, TableChange.Statistics)))
-    saidAt(personal, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
+      Some(Vector(changed(personal, told, TableChange.Statistics)))
+    saidAt(personal, told).flatMap(CommitMetadata.runOf) shouldBe Some(second.run)
     // The file that the batch wrote has no least or greatest value of either in the log.
     val added = DeltaLog
       .forTable(spark, bronze(personal).uri)
-      .getChanges(2L)
+      .getChanges(told + 1)
       .next()
       ._2
       .collect { case add: AddFile => add.stats }
@@ -235,8 +247,8 @@ final class TableChangesSpec
     intercept[Died](launch(orders, service(diesAtShape(times = 2))))
     val planned = batchOf(batchId(orders, 2))
     planned.status shouldBe BatchStatus.Planned
-    tableVersion(orders) shouldBe 2L
-    saidAt(orders, 2L).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
+    val told = tableVersion(orders)
+    saidAt(orders, told).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
     statisticsOf(orders).value should contain("_source_id")
 
     // The next finds the table saying its columns, writes the rows, and records the commit of
@@ -244,9 +256,9 @@ final class TableChangesSpec
     expire(orders)
     val finished = ingested(launch(orders))
     finished.batch shouldBe batchId(orders, 2)
-    finished.outputs.map(_.version) shouldBe Seq(Some(3L))
+    finished.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, told + 1))
     batchOf(finished.batch).tableChanges shouldBe
-      Some(Vector(changed(orders, 2L, TableChange.Statistics)))
+      Some(Vector(changed(orders, told, TableChange.Statistics)))
     assertLedger(orders)
   }
 
@@ -262,11 +274,13 @@ final class TableChangesSpec
     drop(followed, "b.csv", "id,amount\n2,20\n")
     val second = ingested(launch(followed))
 
-    second.outputs.map(_.version) shouldBe Seq(Some(3L))
+    second.outputs shouldBe Seq(inBronze(followed, 2))
+    val rows = rowsAt(followed, 2)
+    rows - 2 should be > rowsAt(alone, 1)
     batchOf(second.batch).tableChanges shouldBe Some(
       Vector(
-        changed(followed, 1L, TableChange.ChangeData),
-        changed(followed, 2L, TableChange.Statistics)
+        changed(followed, rows - 2, TableChange.ChangeData),
+        changed(followed, rows - 1, TableChange.Statistics)
       )
     )
     assertLedger(followed, alone)
@@ -282,8 +296,9 @@ final class TableChangesSpec
     intercept[Died](launch(orders, service(diesAtShape(times = 2))))
     val planned = batchOf(batchId(orders, 2))
     planned.status shouldBe BatchStatus.Planned
-    tableVersion(orders) shouldBe 1L
-    saidAt(orders, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
+    val turnedOn = tableVersion(orders)
+    turnedOn should be > rowsAt(orders, 1)
+    saidAt(orders, turnedOn).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
 
     // The next run finds type widening on, turns nothing on, writes the rows, and records the
     // commit of the run that died.
@@ -291,9 +306,9 @@ final class TableChangesSpec
     val finished = ingested(launch(orders))
     finished.batch shouldBe batchId(orders, 2)
     finished.run should not be planned.plannedBy
-    finished.outputs.map(_.version) shouldBe Seq(Some(2L))
+    finished.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, turnedOn + 1))
     batchOf(finished.batch).tableChanges shouldBe
-      Some(Vector(changed(orders, 1L, TableChange.TypeWidening)))
+      Some(Vector(changed(orders, turnedOn, TableChange.TypeWidening)))
     assertLedger(orders)
   }
 
@@ -306,8 +321,9 @@ final class TableChangesSpec
 
     intercept[Died](launch(followed, service(diesAtShape(times = 2))))
     val planned = batchOf(batchId(followed, 2))
-    tableVersion(followed) shouldBe 1L
-    saidAt(followed, 1L).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
+    val turnedOn = tableVersion(followed)
+    turnedOn should be > rowsAt(alone, 1)
+    saidAt(followed, turnedOn).flatMap(CommitMetadata.runOf) shouldBe Some(planned.plannedBy)
 
     // The next run finds change data on, tells the table the key that the source was given
     // (ADR-0035), writes the rows, and records both commits: that of the run that died, and
@@ -315,14 +331,14 @@ final class TableChangesSpec
     expire(followed)
     val finished = ingested(launch(followed))
     finished.batch shouldBe batchId(followed, 2)
-    finished.outputs.map(_.version) shouldBe Seq(Some(3L))
+    finished.outputs shouldBe Seq(BatchOutput(followed.targets.bronze.table, turnedOn + 2))
     batchOf(finished.batch).tableChanges shouldBe Some(
       Vector(
-        changed(followed, 1L, TableChange.ChangeData),
-        changed(followed, 2L, TableChange.Statistics)
+        changed(followed, turnedOn, TableChange.ChangeData),
+        changed(followed, turnedOn + 1, TableChange.Statistics)
       )
     )
-    saidAt(followed, 2L).flatMap(CommitMetadata.runOf) shouldBe Some(finished.run)
+    saidAt(followed, turnedOn + 1).flatMap(CommitMetadata.runOf) shouldBe Some(finished.run)
     assertLedger(followed, alone)
   }
 
@@ -337,13 +353,14 @@ final class TableChangesSpec
     // Forty days pass, and a checkpoint cleans the log up: it keeps the last commit alone.
     val log = Paths.get(URI.create(bronze(old).uri)).resolve("_delta_log")
     val fortyDaysAgo = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
-    (0L to 2L).foreach(version =>
+    val last = tableVersion(old)
+    (0L to last).foreach(version =>
       Files.setLastModifiedTime(log.resolve(f"$version%020d.json"), fortyDaysAgo)
     )
     val table = DeltaLog.forTable(spark, bronze(old).uri)
     table.checkpoint(table.update())
-    (0L to 2L).filter(version => Files.exists(log.resolve(f"$version%020d.json"))) shouldBe
-      Seq(2L)
+    (0L to last).filter(version => Files.exists(log.resolve(f"$version%020d.json"))) shouldBe
+      Seq(last)
     DeltaLog.clearCache()
 
     // A new source of the table, with a table of Silver: its first batch turns change data on,
@@ -352,12 +369,14 @@ final class TableChangesSpec
     val newcomer = withSilver(fileSource(table = Some(shared)))
     drop(newcomer, "a.csv", "id,amount\n9,90\n")
     val first = ingested(launch(newcomer))
-    first.outputs.map(_.version) shouldBe Seq(Some(5L))
-    batchOf(first.batch).plannedAtVersion shouldBe Some(2L)
+    first.outputs shouldBe Seq(inBronze(newcomer, 1))
+    val rows = rowsAt(newcomer, 1)
+    rows - 2 should be > last
+    batchOf(first.batch).plannedAtVersion shouldBe Some(last)
     batchOf(first.batch).tableChanges shouldBe Some(
       Vector(
-        changed(newcomer, 3L, TableChange.ChangeData),
-        changed(newcomer, 4L, TableChange.Statistics)
+        changed(newcomer, rows - 2, TableChange.ChangeData),
+        changed(newcomer, rows - 1, TableChange.Statistics)
       )
     )
   }
@@ -385,18 +404,19 @@ final class TableChangesSpec
         .sql(s"ALTER TABLE delta.`${bronze(orders).uri}` SET TBLPROPERTIES ('note' = 'by hand')")
         .collect(): Unit
     finally spark.conf.unset(SaidByCommits)
-    tableVersion(orders) shouldBe 1L
+    val forgedAt = tableVersion(orders)
+    forgedAt shouldBe rowsAt(orders, 1) + 1
 
     // The next batch is planned at that version, turns type widening on and writes its rows:
     // what it records is the commit that it made, and not the one before its plan.
     dropIds(orders, "b.parquet", 9000000000L, "BIGINT")
     val second = ingested(launch(orders))
     second.batch shouldBe batchId(orders, 2)
-    batchOf(second.batch).plannedAtVersion shouldBe Some(1L)
-    second.outputs.map(_.version) shouldBe Seq(Some(3L))
-    saidAt(orders, 1L) shouldBe Some(forged)
+    batchOf(second.batch).plannedAtVersion shouldBe Some(forgedAt)
+    second.outputs shouldBe Seq(inBronze(orders, 2))
+    saidAt(orders, forgedAt) shouldBe Some(forged)
     batchOf(second.batch).tableChanges shouldBe
-      Some(Vector(changed(orders, 2L, TableChange.TypeWidening)))
+      Some(Vector(changed(orders, rowsAt(orders, 2) - 1, TableChange.TypeWidening)))
     assertLedger(orders)
   }
 
@@ -410,7 +430,8 @@ final class TableChangesSpec
     intercept[Died](
       launch(orders, service(hookAt(FaultPoint.AfterBronzeCommit)(_ => throw new Died)))
     )
-    tableVersion(orders) shouldBe 2L
+    val rows = tableVersion(orders)
+    rowsAt(orders, 2) shouldBe rows
 
     expire(orders)
     launch(orders) match {
@@ -418,7 +439,7 @@ final class TableChangesSpec
       case other => fail(s"the batch was not rolled forward: $other")
     }
     batchOf(batchId(orders, 2)).tableChanges shouldBe
-      Some(Vector(changed(orders, 1L, TableChange.TypeWidening)))
+      Some(Vector(changed(orders, rows - 1, TableChange.TypeWidening)))
     assertLedger(orders)
   }
 }

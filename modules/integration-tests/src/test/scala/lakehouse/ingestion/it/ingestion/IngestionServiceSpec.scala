@@ -70,7 +70,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     val first = batchId(orders, 1)
     done.batch shouldBe first
-    done.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0))
+    done.outputs shouldBe Seq(inBronze(orders, 1))
     done.counts shouldBe RunCounts(
       rowsRead = Some(3),
       rowsWritten = Some(3),
@@ -102,7 +102,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       .toSeq shouldBe Seq((done.run.toString, Timestamp.from(Now), orders.id.value))
     // The table knows the batch by its number, at the version that the batch records.
     delta.lastVersion(bronze(orders), first.app) shouldBe Some(1L)
-    delta.committedAt(bronze(orders), first) shouldBe Some(0L)
+    delta.committedAt(bronze(orders), first) shouldBe Some(tableVersion(orders))
     DeltaTable
       .forPath(spark, bronze(orders).uri)
       .history(1)
@@ -115,7 +115,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     committed.status shouldBe BatchStatus.Committed
     committed.plannedBy shouldBe done.run
     committed.committedBy shouldBe Some(done.run)
-    committed.outputs shouldBe Some(Vector(BatchOutput(orders.targets.bronze.table, 0)))
+    committed.outputs shouldBe Some(Vector(inBronze(orders, 1)))
     FilePlan.fromJson(committed.plan).value.names.map(_.value) shouldBe Vector("a.csv", "b.csv")
     takenOf(orders) shouldBe Seq(("a.csv", Files.size(a), 1L), ("b.csv", Files.size(b), 1L))
     val state = stateOf(orders).value
@@ -146,7 +146,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     again.batch shouldBe None
     again.counts shouldBe NothingCounted
     batchesOf(orders) shouldBe Seq(1L -> "COMMITTED")
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"), ("2", 1L, "b.csv"))
     holderOf(orders) shouldBe None
 
@@ -154,7 +154,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     drop(orders, "c.csv", "id\n3\n")
     val next = ingested(launch(orders))
     next.batch shouldBe batchId(orders, 2)
-    next.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 1))
+    next.outputs shouldBe Seq(inBronze(orders, 2))
     next.counts.rowsWritten shouldBe Some(1)
     rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"), ("2", 1L, "b.csv"), ("3", 2L, "c.csv"))
     takenOf(orders).map(file => file._1 -> file._3) shouldBe
@@ -313,6 +313,8 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     drop(orders, "a.csv", "id\n1\n")
     val first = batchId(orders, 1)
     val seen = mutable.Buffer.empty[(FaultPoint, String, Option[Long], Int)]
+    // Whether the table is there at each point, and how many rows it has.
+    val tables = mutable.Buffer.empty[(FaultPoint, Option[Long])]
     val recording: FaultHooks = (point, batch) => {
       batch.id shouldBe first
       // How the batch stands, what its table has of it, and how many of its files are taken.
@@ -322,18 +324,37 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         delta.lastVersion(bronze(orders), batch.id.app),
         takenOf(orders).size
       ))
+      tables += point -> Option.when(tableIsThere(orders))(
+        spark.read.format("delta").load(bronze(orders).uri).count()
+      )
       ()
     }
 
-    ingested(launch(orders, service(recording)))
+    val done = ingested(launch(orders, service(recording)))
 
     seen.toSeq shouldBe Seq(
       (FaultPoint.AfterPlan, "PLANNED", None, 0),
       (FaultPoint.AfterRead, "PLANNED", None, 0),
       (FaultPoint.AfterCounts, "PLANNED", None, 0),
+      (FaultPoint.AfterTableMade, "PLANNED", None, 0),
       (FaultPoint.AfterBronzeCommit, "PLANNED", Some(1L), 0),
       (FaultPoint.BeforeStateCommit, "PLANNED", Some(1L), 0)
     )
+    // The table is made before anything of the batch is written, with no row (ADR-0037 §4), in a
+    // commit that the batch records as what it changed of its table before its rows.
+    tables.toSeq shouldBe Seq(
+      FaultPoint.AfterPlan -> None,
+      FaultPoint.AfterRead -> None,
+      FaultPoint.AfterCounts -> None,
+      FaultPoint.AfterTableMade -> Some(0L),
+      FaultPoint.AfterBronzeCommit -> Some(1L),
+      FaultPoint.BeforeStateCommit -> Some(1L)
+    )
+    val made = delta.committedAt(bronze(orders), first).value - 1
+    batchOf(first).tableChanges shouldBe Some(
+      Vector(BatchTableChange(orders.targets.bronze.table, made, TableChange.Made))
+    )
+    done.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, made + 1))
     // Every point but the one after the quarantine, which a batch with nothing rejected has not.
     seen.map(_._1).toSeq shouldBe FaultPoint.All.filterNot(_ == FaultPoint.AfterQuarantineWrite)
     isThere(quarantine(orders)) shouldBe false
@@ -406,7 +427,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     outcome shouldBe Outcome.RolledForward(
       outcome.run,
       first,
-      Seq(BatchOutput(orders.targets.bronze.table, 0)),
+      Seq(inBronze(orders, 1)),
       // It read nothing, which it knows; what the batch wrote was the dead run's to count.
       RunCounts(
         rowsRead = Some(2),
@@ -416,7 +437,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       )
     )
     // The table is as the dead run left it: the same rows, written by that run, at one version.
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     spark.read
       .format("delta")
       .load(bronze(orders).uri)
@@ -431,7 +452,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     committed.status shouldBe BatchStatus.Committed
     committed.plannedBy shouldBe dead
     committed.committedBy shouldBe Some(outcome.run)
-    committed.outputs shouldBe Some(Vector(BatchOutput(orders.targets.bronze.table, 0)))
+    committed.outputs shouldBe Some(Vector(inBronze(orders, 1)))
     takenOf(orders) shouldBe Seq(("a.csv", size, 1L))
     val state = stateOf(orders).value
     state.lastCommitted shouldBe first.seq
@@ -470,7 +491,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         val done = ingested(launch(orders))
 
         done.batch shouldBe first
-        done.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0))
+        done.outputs shouldBe Seq(inBronze(orders, 1))
         done.counts shouldBe RunCounts(
           rowsRead = Some(2),
           rowsWritten = Some(2),
@@ -510,7 +531,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val first = batchId(orders, 1)
     val dead = dies(orders, FaultPoint.AfterQuarantineWrite)
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    tableIsThere(orders) shouldBe false
+    nothingWrittenTo(orders) shouldBe true
 
     val done = ingested(launch(orders))
 
@@ -519,7 +540,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     done.batch shouldBe first
     done.outputs shouldBe Seq(
       BatchOutput(quarantineTable(orders), 0),
-      BatchOutput(orders.targets.bronze.table, 0)
+      inBronze(orders, 1)
     )
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
     DeltaLog.forTable(spark, quarantine(orders).uri).update().version shouldBe 0L
@@ -556,7 +577,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     val outputs = Seq(
       BatchOutput(quarantineTable(orders), 1),
-      BatchOutput(orders.targets.bronze.table, 1)
+      inBronze(orders, 2)
     )
     outcome shouldBe Outcome.RolledForward(
       outcome.run,
@@ -739,15 +760,21 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // operator, here. Delta keeps a commit for thirty, and cleans its log up when it writes a
     // checkpoint.
     val deltaLog = DeltaLog.forTable(spark, bronze(orders).uri)
-    deltaLog.startTransaction(None).commit(Nil, DeltaOperations.ManualUpdate) shouldBe 1L
-    val commitOfTheBatch =
-      Paths.get(URI.create(bronze(orders).uri)).resolve("_delta_log").resolve(f"${0L}%020d.json")
-    Files.setLastModifiedTime(
-      commitOfTheBatch,
-      FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
+    val ofTheBatch = tableVersion(orders)
+    deltaLog.startTransaction(None).commit(Nil, DeltaOperations.ManualUpdate) shouldBe
+      ofTheBatch + 1
+    // The commits of the batch: the one that made its table, and the one of its rows.
+    val commitsOfTheBatch = (0L to ofTheBatch).map { version =>
+      Paths
+        .get(URI.create(bronze(orders).uri))
+        .resolve("_delta_log")
+        .resolve(f"$version%020d.json")
+    }
+    commitsOfTheBatch.foreach(
+      Files.setLastModifiedTime(_, FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS)))
     )
     deltaLog.checkpoint(deltaLog.update())
-    Files.exists(commitOfTheBatch) shouldBe false
+    commitsOfTheBatch.map(Files.exists(_)) shouldBe commitsOfTheBatch.map(_ => false)
     // A run that starts remembers nothing of the table: its state comes from the checkpoint.
     DeltaLog.clearCache()
 
@@ -843,7 +870,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val next = ingested(launch(orders))
     next.batch shouldBe batchId(orders, 2)
     rowsOf(orders) shouldBe Seq(("10", 2L, "a.csv"), ("11", 2L, "a.csv"), ("2", 2L, "b.csv"))
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 2)
     assertLedger(orders)
   }
 
@@ -898,7 +925,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       .collect()
       .map(row => (row.getString(0), row.getString(1)))
       .toSeq shouldBe Seq(("1", winner.run.toString))
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     batchOf(first).committedBy shouldBe Some(winner.run)
     runOf(outcome.run).status shouldBe RunStatus.Abandoned
     assertLedger(orders)
@@ -921,7 +948,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     successor.value shouldBe a[Outcome.RolledForward]
     lostItsLease(outcome, orders)
     rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"))
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     val committed = batchOf(first)
     committed.plannedBy shouldBe outcome.run
     committed.committedBy shouldBe Some(successor.value.run)
@@ -1279,7 +1306,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     val second = batchId(orders, 2)
     next.batch shouldBe second
-    next.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0))
+    next.outputs shouldBe Seq(inBronze(orders, 2))
     next.counts.rowsWritten shouldBe Some(3)
     // The file as it was written again, whole, and the one that never changed: each once.
     rowsOf(orders) shouldBe Seq(("10", 2L, "a.csv"), ("11", 2L, "a.csv"), ("2", 2L, "b.csv"))
@@ -1525,7 +1552,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     drop(orders, "a.csv", "id,amount\n1,10.50\n")
     val first = ingested(launch(orders))
     first.batch shouldBe batchId(orders, 2)
-    first.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0))
+    first.outputs shouldBe Seq(inBronze(orders, 2))
     spark.read.format("delta").load(bronze(orders).uri).columns.take(2).toSeq shouldBe
       Seq("id", "amount")
     rowsOf(orders) shouldBe Seq(("1", 2L, "a.csv"))
@@ -1537,7 +1564,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     after.batch shouldBe batchId(orders, 3)
     after.outputs shouldBe empty
     after.counts shouldBe NothingCounted.copy(bytesRead = Some(10))
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 2)
     rowsOf(orders) shouldBe Seq(("1", 2L, "a.csv"))
     delta.lastVersion(bronze(orders), after.batch.app) shouldBe Some(2L)
     takenOf(orders).map(_._1) shouldBe
@@ -1545,7 +1572,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     // And the batch after those is appended, under its own number.
     drop(orders, "b.csv", "id,amount\n2,7\n")
-    ingested(launch(orders)).outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 1))
+    ingested(launch(orders)).outputs shouldBe Seq(inBronze(orders, 4))
     rowsOf(orders) shouldBe Seq(("1", 2L, "a.csv"), ("2", 4L, "b.csv"))
     batchesOf(orders).map(_._2).distinct shouldBe Seq("COMMITTED")
     assertLedger(orders)
@@ -1606,6 +1633,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       (FaultPoint.AfterPlan, None, None),
       (FaultPoint.AfterRead, None, None),
       (FaultPoint.AfterCounts, None, None),
+      (FaultPoint.AfterTableMade, None, None),
       (FaultPoint.AfterQuarantineWrite, Some(1L), None),
       (FaultPoint.AfterBronzeCommit, Some(1L), Some(1L)),
       (FaultPoint.BeforeStateCommit, Some(1L), Some(1L))
@@ -1615,7 +1643,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // What the batch wrote, in the order it wrote it, and what it counted.
     done.outputs shouldBe Seq(
       BatchOutput(quarantineTable(orders), 0),
-      BatchOutput(orders.targets.bronze.table, 0)
+      inBronze(orders, 1)
     )
     batchOf(first).outputs shouldBe Some(done.outputs.toVector)
     done.counts shouldBe RunCounts(
@@ -1682,7 +1710,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // The rejected record is where whoever owns the source finds it, and nothing else is
     // anywhere: no row in Bronze, no file taken, no state moved, and the batch still planned.
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    tableIsThere(orders) shouldBe false
+    nothingWrittenTo(orders) shouldBe true
     delta.lastVersion(bronze(orders), first.app) shouldBe None
     takenOf(orders) shouldBe empty
     stateOf(orders) shouldBe None
@@ -1706,7 +1734,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         message should include("0.49 (quality.max_rejected_ratio)")
       case other => fail(s"the run did not fail: $other")
     }
-    tableIsThere(less) shouldBe false
+    nothingWrittenTo(less) shouldBe true
     quarantinedOf(less) shouldBe Seq((1L, "a.csv", "3"))
     assertLedger(half)
   }
@@ -1747,11 +1775,11 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
   test("a quarantine grows with the batches that reject, and the others leave it as it was") {
     val orders = fileSource(rejected = Some("0.5"))
     drop(orders, "a.csv", "id,amount\n1,2\n3\n")
-    ingested(launch(orders)).outputs.map(_.version) shouldBe Seq(Some(0L), Some(0L))
+    ingested(launch(orders)).outputs.map(_.version) shouldBe Seq(Some(0L), Some(rowsAt(orders, 1)))
 
     // A batch with nothing rejected writes its data alone.
     drop(orders, "b.csv", "id,amount\n4,5\n")
-    ingested(launch(orders)).outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 1))
+    ingested(launch(orders)).outputs shouldBe Seq(inBronze(orders, 2))
     DeltaLog.forTable(spark, quarantine(orders).uri).update().version shouldBe 0L
     delta.lastVersion(quarantine(orders), batchId(orders, 2).app) shouldBe Some(1L)
 
@@ -1759,7 +1787,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     drop(orders, "c.csv", "id,amount\n6,7\n8,9,10\n")
     ingested(launch(orders)).outputs shouldBe Seq(
       BatchOutput(quarantineTable(orders), 1),
-      BatchOutput(orders.targets.bronze.table, 2)
+      inBronze(orders, 3)
     )
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"), (3L, "c.csv", "8,9,10"))
     rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"), ("4", 2L, "b.csv"), ("6", 3L, "c.csv"))
@@ -1827,7 +1855,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     // The batch is written in part: its quarantine has it, and its data does not.
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    tableIsThere(orders) shouldBe false
+    nothingWrittenTo(orders) shouldBe true
     val left = batchOf(first)
     left.status shouldBe BatchStatus.Planned
     takenOf(orders) shouldBe empty
