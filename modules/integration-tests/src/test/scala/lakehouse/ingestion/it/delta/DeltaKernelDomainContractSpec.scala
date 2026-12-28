@@ -54,6 +54,21 @@ final class DeltaKernelDomainContractSpec
       .withDomainMetadataSupported()
       .build(kernel)
 
+  /** A transaction that asks for its version once, and is told what its one asking met. */
+  private def startedOnce(path: String): Transaction =
+    Table
+      .forPath(kernel, path)
+      .createTransactionBuilder(kernel, EngineInfo, Operation.MANUAL_UPDATE)
+      .withDomainMetadataSupported()
+      .withMaxRetries(0)
+      .build(kernel)
+
+  private def transactionsBySpark(path: String): Map[String, Long] =
+    DeltaLog.forTable(spark, path).update().transactions
+
+  private def actionsOf(path: String, version: Long): Seq[String] =
+    linesOf(path, version).map(line => line.substring(2, line.indexOf('"', 2)))
+
   /** Commits `value` as the domain `domain` and nothing else, and says the version. */
   private def say(path: String, domain: String, value: String): Long = {
     val transaction = started(path)
@@ -156,6 +171,126 @@ final class DeltaKernelDomainContractSpec
       .attribute(say(path, key, """{"batch":2}""")) shouldBe 2L
   }
 
+  test(
+    "a transaction of Kernel with no retries that another writer beat to its version is told " +
+      "so, and not as one whose epoch is not in force"
+  ) {
+    val path = create("beaten")
+    val conf = spark.sessionState.newHadoopConf()
+    val key = s"beaten.${UUID.randomUUID()}/bronze"
+    val epoch = WriterEpoch(key, 1L)
+    val run = CommitContext.forRun(UUID.randomUUID(), epoch)
+    WriterEpochs.announce(conf, epoch, run.runId).epoch shouldBe 1L
+    val transaction = startedOnce(path) // it read version 0
+    transaction.addDomainMetadata(key, """{"batch":1}""")
+    batch(path, Returns, 1L) // and another writer takes version 1
+
+    val failure = intercept[Exception](
+      run.attribute(transaction.commit(kernel, CloseableIterable.emptyIterable()))
+    )
+
+    info(s"MEASURE a version lost with no retries: ${causesOf(failure).map(_.getClass.getName)}")
+    // What tells the two apart is in the causes: the version was there, and no epoch was
+    // refused. The one is tried again from the table as it is; the other is the end of a run.
+    causesOf(failure).exists(_.isInstanceOf[java.nio.file.FileAlreadyExistsException]) shouldBe true
+    causesOf(failure).exists(_.isInstanceOf[EpochNotInForceException]) shouldBe false
+    versionOf(path) shouldBe 1L
+    domainsBySpark(path) shouldBe Map.empty
+    val again = startedOnce(path)
+    again.addDomainMetadata(key, """{"batch":1}""")
+    run.attribute(again.commit(kernel, CloseableIterable.emptyIterable())).getVersion shouldBe 2L
+    domainsBySpark(path) shouldBe Map(key -> """{"batch":1}""")
+    transactionsBySpark(path) shouldBe Map(Returns -> 1L)
+  }
+
+  test("a batch of no rows is one commit of Kernel, with its transaction and its domain") {
+    val path = create("no-rows")
+    batch(path, Orders, 1L) // version 1, by delta-spark
+    val run = CommitContext.forRun(UUID.randomUUID())
+
+    val version = run.attribute {
+      val transaction = Table
+        .forPath(kernel, path)
+        .createTransactionBuilder(kernel, EngineInfo, Operation.MANUAL_UPDATE)
+        .withDomainMetadataSupported()
+        .withTransactionId(kernel, Orders, 2L)
+        .withMaxRetries(0)
+        .build(kernel)
+      transaction.addDomainMetadata(Orders, """{"batch":2,"rows":0}""")
+      transaction.commit(kernel, CloseableIterable.emptyIterable()).getVersion
+    }
+
+    version shouldBe 2L
+    info(s"MEASURE the lines of a batch of no rows by Kernel: ${actionsOf(path, 2)}")
+    actionsOf(path, 2).toSet should contain allOf ("commitInfo", "txn", "domainMetadata")
+    actionsOf(path, 2) should not contain "add"
+    entry(path, 2).runId shouldBe Some(run.runId)
+    // delta-spark reads both, and a write of the batch under its number is one that the table
+    // has: it is skipped.
+    transactionsBySpark(path) shouldBe Map(Orders -> 2L)
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":2,"rows":0}""")
+    batch(path, Orders, 2L)
+    versionOf(path) shouldBe 2L
+    countOf(path) shouldBe 20L
+    // And Kernel does not take the number twice.
+    val twice = intercept[Exception] {
+      Table
+        .forPath(kernel, path)
+        .createTransactionBuilder(kernel, EngineInfo, Operation.MANUAL_UPDATE)
+        .withTransactionId(kernel, Orders, 2L)
+        .build(kernel)
+        .commit(kernel, CloseableIterable.emptyIterable())
+    }
+    info(s"MEASURE the number of a batch asked for twice: ${twice.getClass.getName}")
+    versionOf(path) shouldBe 2L
+  }
+
+  test("a table made with the feature takes a domain with no change of what it is") {
+    val path = tablePath("made-with-it")
+    // An append of no rows makes the table, with the property as delta-spark takes it.
+    rows(0L, 0L).write.format("delta").option(Feature, "supported").save(path)
+
+    versionOf(path) shouldBe 0L
+    protocolOf(path) shouldBe ((1, 7, Set.empty, Set("appendOnly", "invariants", "domainMetadata")))
+    actionsOf(path, 0) should not contain "add"
+    DeltaLog.forTable(spark, path).update().metadata.configuration.keySet should not contain Feature
+
+    say(path, Orders, """{"batch":1}""") shouldBe 1L
+
+    // The commit of the domain says nothing of the metadata or the protocol of the table: for
+    // the LogStore of the engine it changes nothing that a writer shaped its rows against.
+    actionsOf(path, 1).toSet shouldBe Set("commitInfo", "domainMetadata")
+    entry(path, 1).complete shouldBe true
+    batch(path, Orders, 1L)
+    countOf(path) shouldBe 10L
+    protocolOf(path) shouldBe ((1, 7, Set.empty, Set("appendOnly", "invariants", "domainMetadata")))
+  }
+
+  test(
+    "a RESTORE through the LogStore of the engine is a commit as any other, which says what it is"
+  ) {
+    val path = create("restored-here")
+    batch(path, Orders, 1L) // 1
+    say(path, Orders, """{"batch":2}""") // 2
+    batch(path, Orders, 2L) // 3
+    countOf(path) shouldBe 30L
+
+    DeltaTable.forPath(spark, path).restoreToVersion(1L): Unit
+
+    // Nothing of the engine refuses it today, with no run to its name: the rows of the second
+    // batch are gone, and the table says the batch committed.
+    versionOf(path) shouldBe 4L
+    entry(path, 4).complete shouldBe true
+    entry(path, 4).runId shouldBe None
+    countOf(path) shouldBe 20L
+    transactionsBySpark(path) shouldBe Map(Orders -> 2L)
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":2}""")
+    // Its first line is what the LogStore is given first, and says the operation by its name.
+    linesOf(path, 4).head should startWith("""{"commitInfo":{""")
+    linesOf(path, 4).head should include(""""operation":"RESTORE"""")
+    info(s"MEASURE the first line of a RESTORE: ${linesOf(path, 4).head.take(260)}")
+  }
+
   test("a table that both write: batches, a MERGE, a checkpoint and a domain between them") {
     val path = create("shared")
     say(path, Orders, """{"batch":1}""") shouldBe 1L
@@ -244,6 +379,9 @@ final class DeltaKernelDomainContractSpec
 }
 
 object DeltaKernelDomainContractSpec {
+
+  /** The property that gives a table the feature as it is made, as delta-spark takes it. */
+  private val Feature = "delta.feature.domainMetadata"
 
   private val EngineInfo = "lakehouse-ingestion/contract"
 

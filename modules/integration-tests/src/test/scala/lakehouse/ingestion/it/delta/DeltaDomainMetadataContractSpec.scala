@@ -336,6 +336,34 @@ final class DeltaDomainMetadataContractSpec
     versionOf(path) shouldBe 6L
     countOf(path) shouldBe 20L
   }
+
+  test("a clone of a version of before has the rows of it and nothing of its state") {
+    val path = created("copied")
+    bySpark(path, Orders, """{"batch":1}""") // 2
+    batch(path, Orders, 1L) // 3
+    bySpark(path, Orders, """{"batch":2}""") // 4
+    batch(path, Orders, 2L) // 5
+
+    // A clone is another table, made of the files of a version of this one.
+    val clone = tablePath("cloned")
+    spark.sql(s"CREATE TABLE delta.`$clone` SHALLOW CLONE delta.`$path` VERSION AS OF 3"): Unit
+
+    countOf(clone) shouldBe 20L
+    domains(clone) shouldBe Map.empty
+    transactions(clone) shouldBe Map.empty
+    DeltaTable.forPath(spark, clone).history(1).select("operation").head().getString(0) shouldBe
+      "CLONE"
+    // And a write that takes the place of every row of a table, and of its schema, leaves the
+    // table both: it brings no row back, and is a write as any other.
+    rows(0L, 5L).write
+      .format("delta")
+      .mode("overwrite")
+      .option("overwriteSchema", "true")
+      .save(path)
+    countOf(path) shouldBe 5L
+    domains(path) shouldBe Map(Orders -> """{"batch":2}""")
+    transactions(path) shouldBe Map(Orders -> 2L)
+  }
 }
 
 object DeltaDomainMetadataContractSpec {
