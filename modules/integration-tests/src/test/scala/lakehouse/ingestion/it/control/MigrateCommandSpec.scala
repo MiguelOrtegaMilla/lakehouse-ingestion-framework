@@ -134,6 +134,7 @@ final class MigrateCommandSpec
       "backfill",
       "compaction_found",
       "config_snapshot",
+      "control_plane",
       "deletion",
       "deletion_result",
       "flyway_schema_history",
