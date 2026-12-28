@@ -311,6 +311,35 @@ final class DeltaDomainMetadataContractSpec
       countOf(path) shouldBe 35L
     }
 
+  for ((who, say) <- writers)
+    test(s"a domain said by $who under an OPTIMIZE, or under a DELETE, fails neither") {
+      val path = created(s"beside-${who.take(6).trim}")
+      batch(path, Returns, 1L) // 2
+      batch(path, Returns, 2L) // 3
+
+      // A compaction of the table is at its commit when the domain is said.
+      val compacted = HeldCommit.under(versionOf(path) + 1) {
+        DeltaTable.forPath(spark, path).optimize().executeCompaction(): Unit
+      } {
+        say(path, Orders, """{"batch":1}""") shouldBe 4L: Unit
+      }
+      compacted.isSuccess shouldBe true
+      versionOf(path) shouldBe 5L
+      countOf(path) shouldBe 30L
+
+      // And so is a DELETE, as an erasure or the expiry of a quarantine makes one.
+      val deleted = HeldCommit.under(versionOf(path) + 1) {
+        DeltaTable.forPath(spark, path).delete("id < 3")
+      } {
+        say(path, Orders, """{"batch":2}""") shouldBe 6L: Unit
+      }
+      deleted.isSuccess shouldBe true
+      versionOf(path) shouldBe 7L
+      domains(path) shouldBe Map(Orders -> """{"batch":2}""")
+      transactions(path) shouldBe Map(Returns -> 2L)
+      countOf(path) shouldBe 27L
+    }
+
   test("a table restored to a version of before has the rows of then, and not its state of then") {
     val path = created("restored")
     bySpark(path, Orders, """{"batch":1}""") // 2

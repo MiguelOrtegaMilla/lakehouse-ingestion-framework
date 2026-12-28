@@ -97,6 +97,8 @@ lazy val engine = module("engine", artifact = "engine")
       Seq(
         sparkSql,
         deltaSpark,
+        deltaKernelApi,
+        deltaKernelDefaults,
         jacksonCore,
         univocityParsers,
         parquetHadoop,
