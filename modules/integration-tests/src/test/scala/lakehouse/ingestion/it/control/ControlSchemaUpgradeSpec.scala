@@ -558,4 +558,36 @@ final class ControlSchemaUpgradeSpec
       now.plan shouldBe stillPlanned.plan
     }
   }
+
+  test("a control plane migrated from V19 has an identity, and migrate again leaves it") {
+    // A database of its own: the test above leaves the one of the suite at the last version.
+    val upgraded = BootstrappedPostgres.start()
+    try {
+      ControlPlaneSchema.migrateUpTo(upgraded, "19") shouldBe 19
+      def identity(): Seq[Seq[String]] = {
+        val c = upgraded.connect(Engine, Database)
+        try query(c, "SELECT id::text, (made_at <= now())::text FROM control.control_plane")
+        finally c.close()
+      }
+
+      val ran = ControlPlaneSchema.migrate(upgraded)
+      withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+      val after = ControlSchema.Version - 19
+      ran.lines.head shouldBe
+        s"control: version ${ControlSchema.Version}, $after migration${if (after == 1) "" else "s"} " +
+        s"applied (${upgraded.jdbcUrl(Database)})"
+      // One, made by the migration: a deployment of before is the control plane that it was,
+      // and has a name from here on (ADR-0037 §8).
+      val made = identity()
+      made should have size 1
+      UUID.fromString(made.head.head).version() shouldBe 4
+      made.head(1) shouldBe "true"
+
+      val again = ControlPlaneSchema.migrate(upgraded)
+      withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
+      again.lines.head shouldBe
+        s"control: version ${ControlSchema.Version}, nothing to apply (${upgraded.jdbcUrl(Database)})"
+      identity() shouldBe made
+    } finally upgraded.stop()
+  }
 }

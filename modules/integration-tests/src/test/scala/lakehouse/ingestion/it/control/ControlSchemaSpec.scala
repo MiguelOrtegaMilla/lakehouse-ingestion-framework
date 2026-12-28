@@ -3465,6 +3465,11 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       // The schema version is the migrator's to set.
       "INSERT INTO control.schema_version (singleton, version) VALUES (false, 1)",
       "UPDATE control.schema_version SET version = 9",
+      // Nor is the identity of the control plane the engine's to give, to change or to drop: a
+      // defect in it cannot make this control plane another to its tables (V20, ADR-0037 §8).
+      "INSERT INTO control.control_plane (singleton) VALUES (false)",
+      "UPDATE control.control_plane SET id = gen_random_uuid()",
+      "DELETE FROM control.control_plane",
       // No DDL from the engine, and no way round the rule of what ended.
       "CREATE TABLE control.scratch (id int)",
       "ALTER TABLE control.ingestion_run ADD COLUMN extra text",
@@ -3488,6 +3493,26 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  test("a control plane has one identity, which the engine reads") {
+    // Made with the schema (V20, ADR-0037 §8): the state that a batch says to its table names
+    // the control plane that said it, and a run of another is refused.
+    val identity = as(Engine) { c =>
+      query(c, "SELECT id::text, (made_at <= now())::text FROM control.control_plane")
+    }
+    identity should have size 1
+    java.util.UUID.fromString(identity.head.head).version() shouldBe 4
+    identity.head(1) shouldBe "true"
+
+    // And one alone, whoever asks: a second row is refused to the role that made the first.
+    as(Migrator) { c =>
+      sqlState(update(c, "INSERT INTO control.control_plane DEFAULT VALUES")) shouldBe
+        UniqueViolation
+      sqlState(update(c, "INSERT INTO control.control_plane (singleton) VALUES (false)")) shouldBe
+        CheckViolation
+      sqlState(update(c, "UPDATE control.control_plane SET id = NULL")) shouldBe NotNullViolation
+    }
+  }
+
   test("no other role has anything in the control plane") {
     val denied = Seq(
       "SELECT * FROM control.ingestion_run",
@@ -3496,6 +3521,7 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       "SELECT * FROM control.state_change_log",
       "SELECT * FROM control.backfill",
       "SELECT version FROM control.schema_version",
+      "SELECT id FROM control.control_plane",
       "INSERT INTO control.source_lease (lease_key) VALUES ('test.source/bronze')",
       "UPDATE control.source_lease SET epoch = epoch + 1",
       "DELETE FROM control.ingestion_batch"
