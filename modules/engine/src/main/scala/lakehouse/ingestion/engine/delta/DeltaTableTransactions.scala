@@ -56,6 +56,8 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils
  *  - `Snapshot.transactions`, the last transaction of each application, which Delta keeps in
  *    the state of a table to skip a write that it has, as it is now or at a version
  *    (`DeltaLog.getSnapshotAt`);
+ *  - `Snapshot.domainMetadata`, the domains of the metadata of a table, for their names alone
+ *    (`domainsOf`, ADR-0037 §7): read, and nowhere written;
  *  - `DeltaLog.getChanges`, the commits of a log from a version on, each with its actions, read
  *    one at a time as they are asked for;
  *  - `SetTransaction`, the action itself;
@@ -166,6 +168,21 @@ final class DeltaTableTransactions(
         TableShape.asksToBeCompacted(snapshot.metadata.configuration),
         TableShape.statisticsIn(snapshot.metadata.configuration)
       )
+    }
+
+  /**
+   * The names under which a table has a domain of its metadata, as it is now (ADR-0037 §7): those
+   * of the sequences that keep their state in it among them. Delta has no public way to them:
+   * Kernel reads a domain by its name, and lists none. They are in the state of the table
+   * (`Snapshot.domainMetadata`), which is not of the public interface of delta-spark, and is read
+   * here and nowhere written.
+   *
+   * @return none, if there is no table there
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def domainsOf(table: TableLocation): Option[Set[String]] =
+    current(table).map { case (_, snapshot) =>
+      snapshot.domainMetadata.filterNot(_.removed).map(_.domain).toSet
     }
 
   /**

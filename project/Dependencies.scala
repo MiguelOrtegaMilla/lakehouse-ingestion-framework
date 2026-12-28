@@ -51,6 +51,12 @@ object Dependencies {
   val sparkSql = "org.apache.spark" %% "spark-sql" % Versions.spark % Provided
   val deltaSpark = "io.delta" % "delta-spark_4.1_2.13" % Versions.delta % Provided
 
+  // Delta Kernel, by which the engine says the state of a sequence to its table (ADR-0037 §5).
+  // delta-spark depends on both at its own version, so they add nothing to the graph: they are
+  // named for the build to say what the engine is compiled against. `provided`, as Delta is.
+  val deltaKernelApi = "io.delta" % "delta-kernel-api" % Versions.delta % Provided
+  val deltaKernelDefaults = "io.delta" % "delta-kernel-defaults" % Versions.delta % Provided
+
   // The parser of JSON that Spark's reader is built on, which the engine looks at the lines of a
   // file of JSON with before Spark reads them (P8.8b). `provided`, at Spark's own version: the
   // Spark runtime supplies it, and it adds nothing to what runs.

@@ -383,6 +383,8 @@ jobs:
         lakehouse.ingestion.it.erasure.ErasureToldAgainSpec
         lakehouse.ingestion.it.delta.DeltaKernelDomainContractSpec
         lakehouse.ingestion.it.delta.DeltaDomainMetadataContractSpec
+        lakehouse.ingestion.it.delta.KernelSequenceStatesSpec
+        lakehouse.ingestion.it.silver.KernelCommitsInBronzeSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
