@@ -24,6 +24,11 @@ started (SUITES_STARTED_AT, in seconds since the epoch, which the workflow sets 
 starts), the budget is of the whole step, measured from then to now, and the notice and the
 summary say that time beside that of the suites. Without it the budget is of the suites alone.
 
+It says besides which tests failed, as errors on the job, one for each suite that has one, with
+the name of each test and the start of what it failed with: what the log of the job says, for
+whoever reads the checks with no token. GitHub keeps ten errors of a step, so the tenth is of
+the suites that are left, by their names.
+
 It reads every TEST-*.xml under the directories that it is given. A suite with no report did not
 run, and a directory with none is not an error: the job that called it may have failed before
 its tests.
@@ -40,6 +45,11 @@ import xml.etree.ElementTree as ET
 
 TITLE = "Time of each suite"
 OVER_BUDGET_TITLE = "Suites over their budget"
+FAILED_TITLE = "Tests that failed"
+
+# The errors that GitHub keeps of a step, and what is said of what a test failed with.
+ERRORS_KEPT = 10
+WHY_LIMIT = 300
 
 # What GitHub keeps of the message of a notice, and room for what says how many were left out.
 NOTICE_LIMIT = 4096
@@ -49,21 +59,55 @@ LEFT_OUT_ROOM = 64
 STARTED_AT = "SUITES_STARTED_AT"
 
 
-def suites(directories):
-    """(seconds, suite, tests) of each suite reported under the directories, the longest first."""
-    found = []
+def reports(directories):
+    """(name, element) of each suite reported under the directories, in the order of its file."""
     for directory in directories:
         for path in sorted(glob.glob(os.path.join(directory, "TEST-*.xml"))):
             root = ET.parse(path).getroot()
             for suite in [root] if root.tag == "testsuite" else root.iter("testsuite"):
-                found.append(
-                    (
-                        float(suite.get("time", "0")),
-                        suite.get("name") or os.path.basename(path),
-                        int(suite.get("tests", "0")),
-                    )
-                )
+                yield suite.get("name") or os.path.basename(path), suite
+
+
+def suites(directories):
+    """(seconds, suite, tests) of each suite reported under the directories, the longest first."""
+    found = [
+        (float(suite.get("time", "0")), name, int(suite.get("tests", "0")))
+        for name, suite in reports(directories)
+    ]
     return sorted(found, key=lambda suite: (-suite[0], suite[1]))
+
+
+def failed(directories):
+    """(suite, [(test, why)]) of each suite with a test that failed or was aborted, by its name."""
+    found = {}
+    for name, suite in reports(directories):
+        for case in suite.iter("testcase"):
+            for why in list(case.iter("failure")) + list(case.iter("error")):
+                said = " ".join((why.get("message") or why.text or "").split())
+                found.setdefault(name, []).append((case.get("name") or "", said))
+    return sorted(found.items())
+
+
+def failures(found, kept=ERRORS_KEPT, limit=NOTICE_LIMIT):
+    """The message of each error: one for a suite, and the last for the suites that are left."""
+
+    def of(name, tests):
+        said = [f"{name.rsplit('.', 1)[-1]}: {len(tests)} failed"]
+        for index, (test, why) in enumerate(tests):
+            line = f"- {test}: {why[:WHY_LIMIT]}"
+            if len("\n".join(said + [line])) > limit - LEFT_OUT_ROOM:
+                said.append(f"and {len(tests) - index} more")
+                break
+            said.append(line)
+        return "\n".join(said)
+
+    if len(found) <= kept:
+        return [of(name, tests) for name, tests in found]
+    rest = found[kept - 1 :]
+    names = ", ".join(f"{name.rsplit('.', 1)[-1]} ({len(tests)})" for name, tests in rest)
+    return [of(name, tests) for name, tests in found[: kept - 1]] + [
+        (f"and {len(rest)} more suites: " + names)[:limit]
+    ]
 
 
 def lines(found):
@@ -153,6 +197,8 @@ def main(directories, budget=None):
     over = over_budget(found, budget, elapsed)
     if over:
         print(f"::warning title={OVER_BUDGET_TITLE}::" + escaped(over))
+    for message in failures(failed(directories)):
+        print(f"::error title={FAILED_TITLE}::" + escaped(message))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:

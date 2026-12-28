@@ -18,6 +18,17 @@ def report(directory, name, seconds, tests=1, root="testsuite"):
         out.write("<?xml version='1.0' encoding='UTF-8'?>\n" + text)
 
 
+def failing(directory, name, tests):
+    """A report of a suite whose tests failed or were aborted: (test, kind, why) of each."""
+    cases = "".join(
+        f'<testcase name="{test}"><{kind} message="{why}">a stack</{kind}></testcase>'
+        for test, kind, why in tests
+    )
+    suite = f'<testsuite name="{name}" tests="{len(tests) + 1}" time="1"><testcase name="fine"/>{cases}</testsuite>'
+    with open(os.path.join(directory, f"TEST-{name}.xml"), "w", encoding="utf-8") as out:
+        out.write("<?xml version='1.0' encoding='UTF-8'?>\n" + suite)
+
+
 class SuiteTimesTest(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
@@ -174,6 +185,40 @@ class SuiteTimesTest(unittest.TestCase):
             printed = out.splitlines()
             self.assertTrue(printed[3].startswith("::notice title=Time of each suite::2 suites, 121.8 s%0A"), started_at)
             self.assertTrue(printed[4].startswith("::warning title=Suites over their budget::2 suites took 121.8 s"), started_at)
+
+    def test_no_error_where_no_test_failed(self):
+        report(self.one, "a.FastSpec", 1.5)
+        _, out = self.run_main(self.one)
+        self.assertNotIn("::error", out)
+
+    def test_an_error_for_each_suite_with_a_test_that_failed_or_was_aborted(self):
+        report(self.one, "a.FastSpec", 1.5)
+        failing(self.one, "b.RedSpec", [("one thing", "failure", "1 was not\n   equal to 2"), ("another", "error", "x" * 400)])
+        failing(self.two, "c.OtherSpec", [("a third", "failure", "50% of it")])
+        _, out = self.run_main(self.one, self.two)
+        errors = [line for line in out.splitlines() if line.startswith("::error")]
+        self.assertEqual(
+            errors,
+            [
+                "::error title=Tests that failed::RedSpec: 2 failed%0A- one thing: 1 was not equal to 2%0A- another: " + "x" * 300,
+                "::error title=Tests that failed::OtherSpec: 1 failed%0A- a third: 50%25 of it",
+            ],
+        )
+
+    def test_the_tests_of_a_suite_that_do_not_fit_in_its_error_are_counted(self):
+        failing(self.one, "b.RedSpec", [(f"test {n}", "failure", "y" * 300) for n in range(20)])
+        (message,) = suite_times.failures(suite_times.failed([self.one]))
+        self.assertLessEqual(len(message), suite_times.NOTICE_LIMIT)
+        self.assertTrue(message.startswith("RedSpec: 20 failed\n- test 0: yyy"))
+        self.assertTrue(message.endswith("\nand 8 more"), message[-40:])
+
+    def test_the_tenth_error_is_of_the_suites_that_are_left(self):
+        for n in range(12):
+            failing(self.one, f"p.Red{n:02d}Spec", [("it", "failure", "no")] * (n + 1))
+        messages = suite_times.failures(suite_times.failed([self.one]))
+        self.assertEqual(len(messages), 10)
+        self.assertEqual(messages[8], "Red08Spec: 9 failed" + "\n- it: no" * 9)
+        self.assertEqual(messages[9], "and 3 more suites: Red09Spec (10), Red10Spec (11), Red11Spec (12)")
 
     def test_a_budget_and_no_report_is_no_warning(self):
         code, out = self.run_main(self.one, budget=1.0)
