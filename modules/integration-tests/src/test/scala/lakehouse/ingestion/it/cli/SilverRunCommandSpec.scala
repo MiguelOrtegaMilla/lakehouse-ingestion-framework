@@ -672,7 +672,8 @@ final class SilverRunCommandSpec
     line should include(""""error_type":"failed_cast"""")
     line should include(""""error_detail":"amount as int"""")
     line should include("""\"amount\":\"ten\"""")
-    line should include(""""bronze_version":0""")
+    // The first batch of Bronze is the commit after the one that made its table.
+    line should include(""""bronze_version":1""")
 
     // Why a record is set apart is of its layer.
     val ofBronze =

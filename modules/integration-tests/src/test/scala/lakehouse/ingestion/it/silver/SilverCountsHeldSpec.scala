@@ -285,7 +285,7 @@ final class SilverCountsHeldSpec
 
   test("a read of Bronze with other rows than its log said is stopped before anything is written") {
     val source = orders()
-    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    val at = toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
     dies(source, FaultPoint.AfterPlan)
     // The plan says the rows of Bronze that its batch reads, as the log of the table said them;
     // a read that has others than it is a mistake of the application, as this one is made.
@@ -303,7 +303,7 @@ final class SilverCountsHeldSpec
 
     failed.failure shouldBe FailureClass.Internal
     failed.message should include(s"read 2 rows of ${source.id} of its table of Bronze")
-    failed.message should include("says that the table at its version 0, at the most, have 1")
+    failed.message should include(s"says that the table at its version $at, at the most, have 1")
     statuses(source) shouldBe Seq((1L, "PLANNED"))
     isThere(silver(source)) shouldBe false
     isThere(silverQuarantine(source)) shouldBe false

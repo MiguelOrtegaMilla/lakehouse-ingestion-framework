@@ -567,33 +567,38 @@ object FaultMatrixSpec {
    * The kinds of batch of the matrix, each with the fault points that its run reaches. A batch
    * of a table sets no record apart, and has no quarantine to write; and a batch that is not
    * the first of its table finds the table made (ADR-0037 §4).
+   *
+   * A kind is made of nothing of the object that lists the kinds, which would be made while
+   * the kind is, and have it in its list as null (`FaultMatrixKindsSpec`).
+   *
+   * @param unreached the fault points that a run of the kind does not reach
    */
-  sealed abstract class Kind(val name: String, val points: Seq[FaultPoint])
+  sealed abstract class Kind(val name: String, unreached: FaultPoint*) {
+
+    /** The fault points that a run of the kind reaches. */
+    val points: Seq[FaultPoint] = FaultPoint.All.filterNot(unreached.contains)
+  }
 
   object Kind {
 
-    private def allBut(points: FaultPoint*): Seq[FaultPoint] =
-      FaultPoint.All.filterNot(points.contains)
+    case object Files extends Kind("files")
 
-    case object Files extends Kind("files", FaultPoint.All)
+    case object Full extends Kind("full load", FaultPoint.AfterQuarantineWrite)
 
-    case object Full extends Kind("full load", allBut(FaultPoint.AfterQuarantineWrite))
-
-    case object Incremental
-        extends Kind("incremental load", allBut(FaultPoint.AfterQuarantineWrite))
+    case object Incremental extends Kind("incremental load", FaultPoint.AfterQuarantineWrite)
 
     /** The batch of files again, under the next number: its table has the first. */
-    case object Reprocess extends Kind("reprocess", allBut(FaultPoint.AfterTableMade))
+    case object Reprocess extends Kind("reprocess", FaultPoint.AfterTableMade)
 
     /** The chunk that the run that creates the backfill plans: the first batch of its table. */
-    case object FirstChunk
-        extends Kind("backfill, first chunk", allBut(FaultPoint.AfterQuarantineWrite))
+    case object FirstChunk extends Kind("backfill, first chunk", FaultPoint.AfterQuarantineWrite)
 
     /** A chunk of a backfill that runs before resumed, from the progress that they saved. */
     case object ChunkUnderWay
         extends Kind(
           "backfill, chunk under way",
-          allBut(FaultPoint.AfterTableMade, FaultPoint.AfterQuarantineWrite)
+          FaultPoint.AfterTableMade,
+          FaultPoint.AfterQuarantineWrite
         )
 
     val All: Seq[Kind] = Seq(Files, Full, Incremental, Reprocess, FirstChunk, ChunkUnderWay)
