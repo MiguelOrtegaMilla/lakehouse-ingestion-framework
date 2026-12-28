@@ -39,6 +39,13 @@ object FaultPoint {
   case object AfterCounts extends FaultPoint("AfterCounts")
 
   /**
+   * The table of the batch was not there, and this run made it, with no row (ADR-0037 §4):
+   * nothing else of the batch is in the lake. A batch whose table was there does not get here,
+   * nor does one with no row, which makes no table.
+   */
+  case object AfterTableMade extends FaultPoint("AfterTableMade")
+
+  /**
    * The records of the batch that were rejected are in the quarantine of its source, and its
    * rows are not in Bronze: the batch is written in part. A batch with no such record does not
    * get here: it has no commit to its quarantine.
@@ -67,6 +74,7 @@ object FaultPoint {
       AfterPlan,
       AfterRead,
       AfterCounts,
+      AfterTableMade,
       AfterQuarantineWrite,
       AfterBronzeCommit,
       BeforeStateCommit

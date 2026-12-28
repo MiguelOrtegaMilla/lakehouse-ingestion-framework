@@ -67,7 +67,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     table("emptied_whole")
     val source = jdbcSource("public.emptied_whole")
     ingested(launch(source, reading())).outputs shouldBe
-      Seq(BatchOutput(source.targets.bronze.table, 0))
+      Seq(inBronze(source, 1))
     asOwner(execute(_, "DELETE FROM emptied_whole"))
 
     val emptied = ingested(launch(source, reading()))
@@ -75,22 +75,30 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     // The batch read the source whole, found no row, and is in the table by its transaction.
     (emptied.counts.rowsRead, emptied.counts.rowsWritten, emptied.counts.rowsRejected) shouldBe
       ((Some(0L), Some(0L), Some(0L)))
-    emptied.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 1))
-    commitOf(source, 1) shouldBe Commit(Seq(bronzeApp(source) -> 2L), files = 0, changes = false)
+    emptied.outputs shouldBe Seq(inBronze(source, 2))
+    commitOf(source, rowsAt(source, 2)) shouldBe Commit(
+      Seq(bronzeApp(source) -> 2L),
+      files = 0,
+      changes = false
+    )
     batchOf(emptied.batch).status shouldBe BatchStatus.Committed
     batchOf(emptied.batch).outputs shouldBe Some(
-      Vector(BatchOutput(source.targets.bronze.table, 1))
+      Vector(inBronze(source, 2))
     )
     // The snapshot before it is as it was: Bronze is appended to.
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L))
 
     // Each snapshot of no rows is one, and the source with rows again is a snapshot of rows.
     ingested(launch(source, reading())).outputs shouldBe
-      Seq(BatchOutput(source.targets.bronze.table, 2))
-    commitOf(source, 2) shouldBe Commit(Seq(bronzeApp(source) -> 3L), files = 0, changes = false)
+      Seq(inBronze(source, 3))
+    commitOf(source, rowsAt(source, 3)) shouldBe Commit(
+      Seq(bronzeApp(source) -> 3L),
+      files = 0,
+      changes = false
+    )
     asOwner(execute(_, "INSERT INTO emptied_whole VALUES (3, 'c')"))
     ingested(launch(source, reading())).outputs shouldBe
-      Seq(BatchOutput(source.targets.bronze.table, 3))
+      Seq(inBronze(source, 4))
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L), (3, "c", 4L))
     assertLedger(source)
   }
@@ -107,7 +115,11 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     val emptied = ingested(launch(source, reading()))
 
     emptied.changed.schema.isEmpty shouldBe true
-    commitOf(source, 1) shouldBe Commit(Seq(bronzeApp(source) -> 2L), files = 0, changes = false)
+    commitOf(source, rowsAt(source, 2)) shouldBe Commit(
+      Seq(bronzeApp(source) -> 2L),
+      files = 0,
+      changes = false
+    )
     spark.read.format("delta").load(bronze(source).uri).columns should not contain "note"
 
     // The next batch with rows adds it, as the policy of the source says (`add`).
@@ -134,7 +146,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
                 |  max_batch_range: 1d""".stripMargin
     )
     ingested(launch(source, reading())).outputs shouldBe
-      Seq(BatchOutput(source.targets.bronze.table, 0))
+      Seq(inBronze(source, 1))
 
     // The second day has no row: its batch is committed, and the table is not touched.
     val window = ingested(launch(source, reading()))
@@ -142,7 +154,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     window.batch shouldBe batchId(source, 2)
     window.outputs shouldBe empty
     batchOf(window.batch).status shouldBe BatchStatus.Committed
-    DeltaLog.forTable(spark, bronze(source).uri).update().version shouldBe 0L
+    tableVersion(source) shouldBe rowsAt(source, 1)
     assertLedger(source)
   }
 
@@ -153,7 +165,11 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     asOwner(execute(_, "DELETE FROM emptied_once"))
     dies(source, FaultPoint.AfterBronzeCommit)
     // The table has the batch, and the control plane has it planned.
-    commitOf(source, 1) shouldBe Commit(Seq(bronzeApp(source) -> 2L), files = 0, changes = false)
+    commitOf(source, rowsAt(source, 2)) shouldBe Commit(
+      Seq(bronzeApp(source) -> 2L),
+      files = 0,
+      changes = false
+    )
     batchOf(batchId(source, 2)).status shouldBe BatchStatus.Planned
     // The source has rows again by then: the batch is the snapshot that was written.
     asOwner(execute(_, "INSERT INTO emptied_once VALUES (3, 'c')"))
@@ -163,7 +179,7 @@ final class EmptySnapshotSpec extends AnyFunSuite with Matchers with JdbcIngesti
     outcome shouldBe Outcome.RolledForward(
       outcome.run,
       batchId(source, 2),
-      Seq(BatchOutput(source.targets.bronze.table, 1)),
+      Seq(inBronze(source, 2)),
       RunCounts(rowsRead = Some(0), rowsWritten = Some(0), rowsRejected = Some(0))
     )
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L))

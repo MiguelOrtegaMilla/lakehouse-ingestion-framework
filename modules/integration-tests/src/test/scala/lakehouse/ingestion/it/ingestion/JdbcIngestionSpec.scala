@@ -17,7 +17,6 @@ import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
-import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -239,7 +238,7 @@ final class JdbcIngestionSpec
     val first = ingested(launch(items, reading()))
 
     first.batch shouldBe batchId(items, 1)
-    first.outputs shouldBe Seq(BatchOutput(items.targets.bronze.table, 0))
+    first.outputs shouldBe Seq(inBronze(items, 1))
     // Read and written in one pass, and counted by the commit of the table.
     first.counts shouldBe RunCounts(
       rowsRead = Some(3),
@@ -268,7 +267,7 @@ final class JdbcIngestionSpec
     val second = ingested(launch(items, reading()))
 
     second.batch shouldBe batchId(items, 2)
-    second.outputs shouldBe Seq(BatchOutput(items.targets.bronze.table, 1))
+    second.outputs shouldBe Seq(inBronze(items, 2))
     second.counts.rowsWritten shouldBe Some(3)
     snapshots(items) shouldBe Seq(
       (1, "a", 1L),
@@ -296,8 +295,8 @@ final class JdbcIngestionSpec
     }
     failed.failure shouldBe FailureClass.Internal
     failed.message should include("expected the count numOutputRows 3, and it says 2")
-    // No commit: what the write wrote of its files is no table.
-    DeltaLog.forTable(spark, bronze(parts).uri).update().version shouldBe -1L
+    // No commit of its rows: what the write wrote of its files is in no table.
+    nothingWrittenTo(parts) shouldBe true
     batchesOf(parts) shouldBe Seq((1L, "PLANNED"))
 
     // Mended, the batch is read again and written whole.
@@ -342,7 +341,7 @@ final class JdbcIngestionSpec
     outcome shouldBe Outcome.RolledForward(
       outcome.run,
       batchId(source, 1),
-      Seq(BatchOutput(source.targets.bronze.table, 0)),
+      Seq(inBronze(source, 1)),
       RunCounts(rowsRead = Some(2), rowsWritten = Some(2), rowsRejected = Some(0))
     )
     snapshots(source) shouldBe Seq((1, "a", 1L), (2, "b", 1L))
@@ -391,7 +390,7 @@ final class JdbcIngestionSpec
     val first = ingested(launch(orders, reading()))
 
     first.batch shouldBe batchId(orders, 1)
-    first.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0))
+    first.outputs shouldBe Seq(inBronze(orders, 1))
     first.counts.rowsRead shouldBe Some(2)
     first.counts.rowsWritten shouldBe Some(2)
     snapshots(orders) shouldBe Seq((1, "a", 1L), (2, "b", 1L))
@@ -807,7 +806,7 @@ final class JdbcIngestionSpec
       outcome shouldBe Outcome.RolledForward(
         outcome.run,
         batchId(source, 1),
-        Seq(BatchOutput(source.targets.bronze.table, 0)),
+        Seq(inBronze(source, 1)),
         RunCounts(rowsRead = Some(2), rowsWritten = Some(2), rowsRejected = Some(0))
       )
       // The watermark is the upper bound of the plan, which is said from the plan alone: no
@@ -1015,7 +1014,7 @@ final class JdbcIngestionSpec
     refused.message should include("the column note (STRING)")
     refused.message should include("schema.on_new_column: fail")
     batchesOf(strict) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
-    tableVersion(strict) shouldBe 0L
+    tableVersion(strict) shouldBe rowsAt(strict, 1)
 
     // A policy that takes it unblocks the batch, with the window as it was planned (ADR-0025 §9).
     val taking = watermarkSource(
@@ -1083,7 +1082,7 @@ final class JdbcIngestionSpec
 
     // Type widening turned on in a commit of its own, and the rows after it.
     second.batch shouldBe batchId(widened, 2)
-    second.outputs shouldBe Seq(BatchOutput(widened.targets.bronze.table, 2))
+    second.outputs shouldBe Seq(inBronze(widened, 2))
     typeWideningOf(widened) shouldBe Some("true")
     typesOf(widened) shouldBe
       Seq("id" -> "INT", "small" -> "INT", "mid" -> "BIGINT", "price" -> "DECIMAL(12,2)")
@@ -1130,7 +1129,7 @@ final class JdbcIngestionSpec
     refused.message should include("schema.renames")
     batchesOf(retyped) shouldBe Seq((1L, "COMMITTED"), (2L, "PLANNED"))
     // Refused before anything is committed: type widening is not turned on for it either.
-    tableVersion(retyped) shouldBe 0L
+    tableVersion(retyped) shouldBe rowsAt(retyped, 1)
     typeWideningOf(retyped) shouldBe None
 
     // The column of the source goes to a new column of Bronze, and the old one has nothing.
@@ -1302,13 +1301,30 @@ final class JdbcIngestionSpec
     )
 
     // The same data gives the same result, until the configuration says what the failure
-    // said to: the batch that was planned is then read, with the column as text.
+    // said to.
     failed(launch(contracts, reading())).failure shouldBe FailureClass.Permanent
     val asText = tableSource(
       "public.contracts",
       id = contracts.id.value,
       textColumns = Seq("valid_to")
     )
+    // The table was made for the batch before its rows were read, with the column as a date, and
+    // it is empty: it is not made again by itself (ADR-0037 §4). The run that comes to it with
+    // the column as text says so, and how it is taken away.
+    nothingWrittenTo(contracts) shouldBe true
+    val empty = failed(launch(asText, reading()))
+    empty.failure shouldBe FailureClass.Permanent
+    empty.message should include(
+      "the column valid_to is DATE in the table and STRING in the table public.contracts"
+    )
+    empty.message should include(
+      "Or the table is taken away: it is empty, with no batch and no file of data of any sequence"
+    )
+    empty.message should include(s"maintain-table reset --table ${bronze(contracts).uri} ")
+    batchesOf(contracts) shouldBe Seq((1L, "PLANNED"))
+    takenAway(bronze(contracts))
+
+    // The batch that was planned is then read, with the column as text.
     ingested(launch(asText, reading())).batch shouldBe batchId(contracts, 1)
     spark.read
       .format("delta")

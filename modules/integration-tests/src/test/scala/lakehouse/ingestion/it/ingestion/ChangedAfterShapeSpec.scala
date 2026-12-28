@@ -71,7 +71,7 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     bronze(held) shouldBe bronze(other)
 
     drop(other, "a.csv", "id,amount\n1,10\n"): Unit
-    ingested(launch(other)).outputs.map(_.version) shouldBe Seq(Some(0L))
+    ingested(launch(other)).outputs shouldBe Seq(inBronze(other, 1))
     files.drop(held, "a.csv", "id,amount\n2,20\n"): Unit
     (held, other)
   }
@@ -80,13 +80,14 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
    * Starts a run of `held` in a process of its own, holds it once its write has shaped its rows,
    * has `other` ingest `text` to the table meanwhile, and lets the held run go.
    *
-   * @return how the process ended, and the run that it held
+   * @return how the process ended, the run that it held, and the version of the table that it
+   *   shaped its rows against
    */
   private def changedUnder(
       held: Source,
       other: Source,
       text: String
-  ): (CommandProcess.Ended, RunRecord) = {
+  ): (CommandProcess.Ended, RunRecord, Long) = {
     val process = CommandProcess.start(
       Seq("--hold-after-shape", "--") ++ files.arguments(held),
       files.newLog(),
@@ -95,18 +96,20 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     )
     process.awaitPrinted(s"${HeldMain.heldAfterShape} ${batchId(held, 1)}", HoldWithin)
 
-    // Held in the middle of its batch: running, its lease held, its batch planned, and nothing
-    // of it in the table.
+    // Held in the middle of its batch: running, its lease held, its batch planned, and none of
+    // its rows in the table.
     val run = holderOf(held).value
     runOf(run).status shouldBe RunStatus.Running
     batchOf(batchId(held, 1)).status shouldBe BatchStatus.Planned
-    tableVersion(held) shouldBe 0
+    delta.committedAt(bronze(held), batchId(held, 1)) shouldBe None
+    val shapedAt = tableVersion(held)
 
     drop(other, "b.csv", text): Unit
-    ingested(launch(other)).outputs.map(_.version) shouldBe Seq(Some(1L))
+    ingested(launch(other)).outputs shouldBe Seq(inBronze(other, 2))
+    rowsAt(other, 2) should be > shapedAt
 
     process.letGo()
-    (process.await(), runOf(run))
+    (process.await(), runOf(run), shapedAt)
   }
 
   /** The entry of a version of the table of `of` in the coordination database. */
@@ -139,7 +142,7 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
 
   test("under fail, a column that another source adds after the shape fails the run in 4") {
     val (held, other) = madeByTheOther(Some("on_missing_column: fail"))
-    val (ended, run) = changedUnder(held, other, AddsANote)
+    val (ended, run, _) = changedUnder(held, other, AddsANote)
 
     // Delta would have taken the rows without the column. The LogStore refused their commit for
     // its base, and the rows, shaped again against the table as the other left it, are refused
@@ -152,7 +155,7 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     run.status shouldBe RunStatus.Failed
     run.failure.value.failure shouldBe FailureClass.Permanent
     batchOf(batchId(held, 1)).status shouldBe BatchStatus.Planned
-    tableVersion(held) shouldBe 1
+    tableVersion(held) shouldBe rowsAt(other, 2)
     rowsIn(held, "note") shouldBe Seq(Row("1", null), Row("r1", "a note"))
 
     assertLedger(held)
@@ -161,7 +164,7 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
 
   test("under null, the commit of the held run says the column that another adds after its shape") {
     val (held, other) = madeByTheOther()
-    val (ended, run) = changedUnder(held, other, AddsANote)
+    val (ended, run, _) = changedUnder(held, other, AddsANote)
 
     // Shaped again against the table as the other left it, once: a conflict, and a commit that
     // says the column that its rows lack, which it names as its base.
@@ -171,15 +174,16 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     val batch = batchOf(batchId(held, 1))
     batch.status shouldBe BatchStatus.Committed
     batch.committedBy shouldBe Some(run.start.id)
-    versionIn(held, batch) shouldBe 2
-    says(held, 2) shouldBe CommitMetadata(
+    val theOthers = rowsAt(other, 2)
+    versionIn(held, batch) shouldBe theOthers + 1
+    says(held, theOthers + 1) shouldBe CommitMetadata(
       run.start.id,
       held.id,
       batch.id,
       SchemaChange.Unchanged.copy(missing = Vector("note"))
     ).text
-    entry(held, 1).changesMetadata shouldBe Some(true)
-    entry(held, 2).basedOn shouldBe Some(1L)
+    entry(held, theOthers).changesMetadata shouldBe Some(true)
+    entry(held, theOthers + 1).basedOn shouldBe Some(theOthers)
     rowsIn(held, "note") shouldBe Seq(Row("1", null), Row("2", null), Row("r1", "a note"))
 
     assertLedger(held)
@@ -188,7 +192,7 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
 
   test("an append of another source after the shape costs the held run nothing") {
     val (held, other) = madeByTheOther()
-    val (ended, run) = changedUnder(held, other, "id,amount\nr1,5\n")
+    val (ended, run, shapedAt) = changedUnder(held, other, "id,amount\nr1,5\n")
 
     // The other's commit has no line of a change: the commit of the held run, on the base that
     // it shaped its rows against, is taken at once.
@@ -197,10 +201,11 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     run.counts.writeConflicts shouldBe Some(0)
     val batch = batchOf(batchId(held, 1))
     batch.committedBy shouldBe Some(run.start.id)
-    versionIn(held, batch) shouldBe 2
-    says(held, 2) shouldBe CommitMetadata(run.start.id, held.id, batch.id).text
-    entry(held, 1).changesMetadata shouldBe Some(false)
-    entry(held, 2).basedOn shouldBe Some(0L)
+    val theOthers = rowsAt(other, 2)
+    versionIn(held, batch) shouldBe theOthers + 1
+    says(held, theOthers + 1) shouldBe CommitMetadata(run.start.id, held.id, batch.id).text
+    entry(held, theOthers).changesMetadata shouldBe Some(false)
+    entry(held, theOthers + 1).basedOn shouldBe Some(shapedAt)
     rowsIn(held, "amount") shouldBe Seq(Row("1", "10"), Row("2", "20"), Row("r1", "5"))
 
     assertLedger(held)

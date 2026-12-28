@@ -78,15 +78,25 @@ final class RunCommandSpec
     ran
   }
 
+  private def logOf(of: Source): Path =
+    files.lake.resolve(s"bronze/${of.id.value.replace('.', '/')}/_delta_log")
+
   /** The commits in the log of the table of Bronze of a source. */
-  private def commitsOf(of: Source): Seq[String] = {
-    val log = files.lake.resolve(s"bronze/${of.id.value.replace('.', '/')}/_delta_log")
-    if (!Files.isDirectory(log)) Nil
+  private def commitsOf(of: Source): Seq[String] =
+    if (!Files.isDirectory(logOf(of))) Nil
     else
-      Using.resource(Files.list(log))(
+      Using.resource(Files.list(logOf(of)))(
         _.iterator.asScala.map(_.getFileName.toString).filter(_.endsWith(".json")).toVector.sorted
       )
-  }
+
+  /**
+   * How many commits of the table of Bronze of a source add a file: those of the rows of its
+   * batches. A batch makes other commits to its table, which add none (ADR-0037).
+   */
+  private def rowsCommittedTo(of: Source): Int =
+    commitsOf(of).count { commit =>
+      Files.readAllLines(logOf(of).resolve(commit), UTF_8).asScala.exists(_.startsWith("{\"add\":"))
+    }
 
   private def closedPort(): Int = Using.resource(new ServerSocket(0))(_.getLocalPort)
 
@@ -103,14 +113,14 @@ final class RunCommandSpec
     first.out should include("2 rows read, 2 written, 0 rejected")
     said(first) shouldBe empty
     batchesOf(returns) shouldBe Seq("1" -> "COMMITTED")
-    commitsOf(returns) shouldBe Seq("00000000000000000000.json")
+    rowsCommittedTo(returns) shouldBe 1
 
     val second = launch(returns)
 
     withClue(second.err)(second.exit shouldBe Main.Exit.Ok)
     second.out should include("found nothing new, and ended well with no batch")
     batchesOf(returns) shouldBe Seq("1" -> "COMMITTED")
-    commitsOf(returns) shouldBe Seq("00000000000000000000.json")
+    rowsCommittedTo(returns) shouldBe 1
     runsOf(returns) shouldBe Seq("SUCCEEDED" -> None, "SUCCEEDED" -> None)
     rowsWritten(returns) shouldBe Seq("2", "0")
     assertLedger(returns)
@@ -204,7 +214,7 @@ final class RunCommandSpec
     said(ran).head should include("failed (data)")
     ran.out shouldBe empty
     batchesOf(returns) shouldBe Seq("1" -> "PLANNED")
-    commitsOf(returns) shouldBe empty
+    rowsCommittedTo(returns) shouldBe 0
     runsOf(returns) shouldBe Seq("FAILED" -> Some("data"))
   }
 
@@ -241,7 +251,7 @@ final class RunCommandSpec
     ran.out should not include "\u202E"
     said(ran) shouldBe empty
     batchesOf(returns) shouldBe Seq("1" -> "COMMITTED", "2" -> "COMMITTED")
-    commitsOf(returns) should have size 2
+    rowsCommittedTo(returns) shouldBe 2
 
     // A batch that changes nothing of its table says nothing of it.
     drop(returns, "c.csv", s"id,amount,año,$Marked\n3,30,1991,z\n")
@@ -272,7 +282,7 @@ final class RunCommandSpec
     ran.err should not include "\u202E"
     ran.out shouldBe empty
     batchesOf(returns) shouldBe Seq("1" -> "COMMITTED", "2" -> "PLANNED")
-    commitsOf(returns) shouldBe Seq("00000000000000000000.json")
+    rowsCommittedTo(returns) shouldBe 1
     runsOf(returns).last shouldBe ("FAILED" -> Some("permanent"))
 
     // The policy changed, the same command takes the batch that waits.

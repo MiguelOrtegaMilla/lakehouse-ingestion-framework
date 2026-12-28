@@ -9,6 +9,7 @@ import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor}
+import lakehouse.ingestion.it.support.Died
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -86,6 +87,39 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
     cursorOf(source) shouldBe None
   }
 
+  test("a table of Bronze made for a batch that is not in it has no row to make Silver of") {
+    // The table of Bronze is made before anything else of its first batch (ADR-0037 §4), and a
+    // run that dies there leaves it with no batch and no row.
+    val source = orders()
+    drop(source, "a.csv", "id,amount\n1,10\n")
+    intercept[Died](
+      launch(source, service(hookAt(FaultPoint.AfterTableMade)(_ => throw new Died)))
+    )
+    expire(source)
+    nothingWrittenTo(source) shouldBe true
+    val made = versionAt(bronze(source))
+
+    // To Silver it is a table of Bronze with no row of its source: a batch of no rows, which
+    // its cursor moves by.
+    val done = ingested(toSilver(source))
+    (done.counts.rowsRead, done.counts.rowsWritten) shouldBe ((Some(0L), Some(0L)))
+    silverRows(source) shouldBe empty
+    cursorOf(source).value shouldBe SilverCursor(made, None)
+
+    // The batch of Bronze is then written by the next run of its source, after the version
+    // that Silver read up to, and Silver reads it as what came since.
+    val rows =
+      ingested(launch(source)).outputs
+        .find(_.table == source.targets.bronze.table)
+        .value
+        .version
+        .value
+    rows should be > made
+    ingested(toSilver(source))
+    silverRows(source).map(row => (row._1, row._2, row._3)) shouldBe Seq(("1", "10", rows))
+    cursorOf(source).value shouldBe SilverCursor(rows, None)
+  }
+
   test("a batch with no changes is a commit of its table, which its cursor moves by") {
     // A table of Bronze that another source wrote, and that has no row of this one.
     val shared = s"bronze/shared/${newSourceId().value.replace('.', '_')}"
@@ -154,7 +188,9 @@ final class SilverRebuildSpec extends AnyFunSuite with Matchers with SilverRunsS
         typeWideningTurnedOn = false,
         changeDataTurnedOn = true
       )
-    turning.outputs shouldBe Vector(BatchOutput(after.targets.bronze.table, Some(3L)))
+    turning.outputs shouldBe Vector(inBronze(after, 2))
+    batchOf(turning.batch).tableChanges.value.map(_.change) shouldBe
+      Vector(TableChange.ChangeData, TableChange.Statistics)
     // Once: the batch after it is its rows alone.
     drop(after, "c.csv", "id,amount\n3,30\n", anHourAgo.plusSeconds(120))
     ingested(launch(after)).changed shouldBe Outcome.TableChanged.Nothing

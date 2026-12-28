@@ -159,7 +159,8 @@ final class VacuumCommandSpec
     nothing.lines.loneLine should fullyMatch regex
       s"The run \\S+ found nothing to delete in ${nameOf(of)}, at file:\\S+: it has no file " +
       "that it has not had for 7d, which is what it keeps one for; its commits are the " +
-      "versions 3 and 4\\. Its log has a checkpoint of version 4 and the commits from " +
+      s"versions ${before.size} and ${before.size + 1}\\. Its log has a checkpoint of version " +
+      s"${before.size + 1} and the commits from " +
       "version 0 on, and \\d+ temporary files of its commits were collected\\."
     operationsOf(table) shouldBe before ++ Seq("VACUUM START", "VACUUM END")
     dataFilesIn(table) should have size 3

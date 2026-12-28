@@ -19,7 +19,6 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.{col, udf}
 import org.scalatest.funsuite.AnyFunSuite
@@ -117,7 +116,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     val done = ingested(launch(source, numbers()))
 
     done.batch shouldBe batchId(source, 1)
-    done.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 0))
+    done.outputs shouldBe Seq(inBronze(source, 1))
     // What was read and what was written are one pass, and one count: the commit's.
     done.counts shouldBe RunCounts(
       rowsRead = Some(5),
@@ -141,7 +140,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
 
     // The next batch, the same way.
     val next = ingested(launch(source, numbers()))
-    next.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 1))
+    next.outputs shouldBe Seq(inBronze(source, 2))
     next.counts.rowsWritten shouldBe Some(5)
     written(source) shouldBe (0L until 5L).map(_ -> 1L) ++ (5L until 10L).map(_ -> 2L)
     givenAsRows(source) shouldBe 10L
@@ -179,7 +178,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
 
     val done = ingested(launch(source, emptied))
 
-    done.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 0))
+    done.outputs shouldBe Seq(inBronze(source, 1))
     done.counts shouldBe RunCounts(
       rowsRead = Some(0),
       rowsWritten = Some(0),
@@ -190,9 +189,9 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     // The table is made, with the columns of the source, and has the batch: it is not written
     // again, and the next batch is appended to it.
     written(source) shouldBe empty
-    delta.commit(bronze(source), done.batch) shouldBe Some(BatchCommit(0, Some(0)))
+    delta.commit(bronze(source), done.batch) shouldBe Some(BatchCommit(rowsAt(source, 1), Some(0)))
     ingested(launch(source, numbers())).outputs shouldBe
-      Seq(BatchOutput(source.targets.bronze.table, 1))
+      Seq(inBronze(source, 2))
     written(source) shouldBe (5L until 10L).map(_ -> 2L)
     assertLedger(source)
   }
@@ -224,7 +223,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     outcome shouldBe Outcome.RolledForward(
       outcome.run,
       batchId(source, 1),
-      Seq(BatchOutput(source.targets.bronze.table, 0)),
+      Seq(inBronze(source, 1)),
       RunCounts(rowsRead = Some(5), rowsWritten = Some(5), rowsRejected = Some(0))
     )
     written(source) shouldBe (0L until 5L).map(_ -> 1L)
@@ -264,7 +263,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
 
     val done = ingested(launch(source, overtaken))
 
-    done.outputs shouldBe Seq(BatchOutput(source.targets.bronze.table, 0))
+    done.outputs shouldBe Seq(inBronze(source, 1))
     // What the commit of the other writer says, which is the batch's. No row of such a source
     // is ever rejected.
     done.counts shouldBe RunCounts(
@@ -348,8 +347,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     failed.message should include("its commitInfo says no count numOutputRows")
     runOf(failed.run).status shouldBe RunStatus.Failed
     batchesOf(source) shouldBe Seq((1L, "PLANNED"))
-    // No commit: what the write wrote of its files is no table.
-    DeltaLog.forTable(spark, bronze(source).uri).update().version shouldBe -1L
+    // No commit of its rows: what the write wrote of its files is in no table.
+    nothingWrittenTo(source) shouldBe true
 
     // The session as a run has it, and the batch is written.
     ingested(launch(source, numbers()))
@@ -377,8 +376,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     failed.failure shouldBe FailureClass.Internal
     failed.message should include("expected the count numOutputRows 5, and it says 4")
     batchesOf(source) shouldBe Seq((1L, "PLANNED"))
-    // No commit: what the write wrote of its files is no table.
-    DeltaLog.forTable(spark, bronze(source).uri).update().version shouldBe -1L
+    // No commit of its rows: what the write wrote of its files is in no table.
+    nothingWrittenTo(source) shouldBe true
 
     // The next run reads the source as it is by then, and counts and writes the same rows.
     val done = ingested(launch(source, numbers(held = true)))

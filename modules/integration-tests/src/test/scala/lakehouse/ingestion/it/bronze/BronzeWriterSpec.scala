@@ -45,6 +45,7 @@ import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
   DeltaTableTransactions,
+  KernelSequenceStates,
   Lake,
   SchemaChange,
   TableShape
@@ -474,6 +475,236 @@ final class BronzeWriterSpec
       Written(0, conflicts = 0, rows = Some(1))
     read(target).columns.toSeq shouldBe
       Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table made before its first batch (ADR-0037 §4)
+  // ---------------------------------------------------------------------------------------------
+
+  private def making(batch: BronzeBatch, keeps: Seq[String] = Nil): BronzeWriter =
+    new BronzeWriter(lake, delta, CommitContext.forRun(batch.run.uuid), statistics = keeps)
+
+  private def propertyOf(target: TableLocation, name: String): Option[String] =
+    DeltaLog.forTable(spark, target.uri).update().metadata.configuration.get(name)
+
+  test(
+    "a table that is not there is made before its batch writes anything: the columns of the " +
+      "batch, its properties and the feature, and no row"
+  ) {
+    val target = table("bronze/shop/made-first")
+    val first = batch(returns, 1)
+    val writer = making(first, keeps = wanting("id"))
+    def make(): Boolean =
+      writer.make(
+        target,
+        first,
+        rows("1" -> "10"),
+        SchemaPolicy.Default,
+        Map.empty,
+        Vector.empty,
+        changeData = true
+      )
+
+    make() shouldBe true
+
+    // One commit, of the run, which says what it is and holds no transaction: the batch is not
+    // in the table, and no row of it.
+    versionOf(target.uri) shouldBe 0
+    says(target, 0) shouldBe
+      CommitMetadata(first.run, returns, first.id, tableChange = Some(TableChange.Made)).text
+    delta.changesWithin(target, first.id, 0, 0) shouldBe Vector(0L -> TableChange.Made)
+    transactionsIn(target, 0) shouldBe Nil
+    delta.lastVersion(target, first.id.app) shouldBe None
+    entry(target.uri, 0).runId shouldBe Some(first.run.uuid)
+    read(target).count() shouldBe 0
+    // No file: its log names none, and none is in its directory, where a write of no rows
+    // would have Spark leave one that the log does not name.
+    DeltaLog.forTable(spark, target.uri).update().numOfFiles shouldBe 0L
+    filesUnder(java.nio.file.Paths.get(java.net.URI.create(target.uri))) shouldBe Seq("_delta_log")
+    // The table that the write of the rows would have made: their columns, as the policy of the
+    // source has them against no table, with those of the engine.
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+    // Its properties, and the feature that keeps the state of its sequences.
+    saidBy(target) shouldBe Some(ofTheEngineIn(target) :+ "`id`")
+    propertyOf(target, TableShape.ChangeDataProperty) shouldBe Some("true")
+    featuresOf(target) should contain("domainMetadata")
+    // Nothing was written to it: it is empty, with no sequence that keeps its state there yet.
+    delta.emptyOf(target) shouldBe Some(Vector.empty)
+
+    // Asked again, there is nothing to make.
+    make() shouldBe false
+    versionOf(target.uri) shouldBe 0
+
+    // The rows are appended to the table that is there, and change nothing of it.
+    writer.write(
+      target,
+      first,
+      rows("1" -> "10"),
+      SchemaPolicy.Default,
+      Map.empty,
+      Vector.empty,
+      changeData = true
+    ) shouldBe Written(1, conflicts = 0, rows = Some(1))
+    changedTheMetadata(target, 1) shouldBe false
+    transactionsIn(target, 1).map(_.version) shouldBe Seq(1L)
+    delta.emptyOf(target) shouldBe None
+    idsOf(target) shouldBe Seq("1")
+  }
+
+  test("a directory that has a log of no commit is made a table too, as one that is not there") {
+    // What a first commit that was refused leaves, or one whose writer died: Delta takes the
+    // directory for a table, and its builder makes none there.
+    val target = table("bronze/shop/made-over-a-log")
+    val directory = java.nio.file.Paths.get(java.net.URI.create(target.uri))
+    Files.createDirectories(directory.resolve("_delta_log")): Unit
+    delta.shapeOf(target) shouldBe None
+    val first = batch(returns, 1)
+
+    making(first).make(
+      target,
+      first,
+      rows("1" -> "10"),
+      SchemaPolicy.Default,
+      Map.empty,
+      Vector.empty
+    ) shouldBe true
+
+    versionOf(target.uri) shouldBe 0
+    says(target, 0) shouldBe
+      CommitMetadata(first.run, returns, first.id, tableChange = Some(TableChange.Made)).text
+    transactionsIn(target, 0) shouldBe Nil
+    featuresOf(target) should contain("domainMetadata")
+    delta.emptyOf(target) shouldBe Some(Vector.empty)
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+  }
+
+  test("a table that the write of the rows makes has the feature too") {
+    val target = table("bronze/shop/made-by-its-rows")
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+    featuresOf(target) should contain("domainMetadata")
+    propertyOf(target, KernelSequenceStates.FeatureProperty) shouldBe None
+  }
+
+  test("rows that the policy refuses whatever their table make no table, and their write says so") {
+    val target = table("bronze/shop/not-made")
+    val first = batch(returns, 1)
+    val session = spark
+    import session.implicits._
+    val named = Seq(("1", "x")).toDF("id", "_run_id")
+
+    // Nothing is said where the table would be made: the batch goes on to its quarantine, as
+    // one whose table is there does, and the write of its rows refuses them.
+    making(first)
+      .make(target, first, named, SchemaPolicy.Default, Map.empty, Vector.empty) shouldBe false
+    filesUnder(java.nio.file.Paths.get(java.net.URI.create(target.uri))) shouldBe Nil
+
+    val refused = refusal(
+      making(first).write(target, first, named, SchemaPolicy.Default, Map.empty, Vector.empty)
+    )
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("nothing was written")
+    refused.getMessage should not include "it is empty"
+    filesUnder(java.nio.file.Paths.get(java.net.URI.create(target.uri))) shouldBe Nil
+  }
+
+  test("of two writers that make one table at once, one makes it and the other finds it made") {
+    val target = table("bronze/shop/made-at-once")
+    val (ofOrders, ofReturns) = (batch(orders, 1), batch(returns, 1))
+    val writes = new BatchWrite(lake, delta, CommitContext.forRun(ofOrders.run.uuid))
+
+    // The other makes the table once this one has looked and found none, and before its commit.
+    val made = writes.made(
+      target,
+      BatchWrite.Batch(ofOrders.run, orders, ofOrders.id),
+      Map(KernelSequenceStates.FeatureProperty -> "supported")
+    ) { against =>
+      against shouldBe None
+      making(ofReturns).make(
+        target,
+        ofReturns,
+        rows("r1" -> "1"),
+        SchemaPolicy.Default,
+        Map.empty,
+        Vector.empty
+      ) shouldBe true
+      BatchWrite.Shaped(rows("o1" -> "1").withColumn("more", lit("x")))
+    }
+
+    // It made nothing: the table is the one that the other made, and no more.
+    made shouldBe false
+    versionOf(target.uri) shouldBe 0
+    entry(target.uri, 0).runId shouldBe Some(ofReturns.run.uuid)
+    read(target).columns should not contain "more"
+    // Its rows are held to that table by the policy of their source, as those of any batch.
+    write(target, ofOrders, rows("o1" -> "1")) shouldBe Written(1, conflicts = 0, rows = Some(1))
+    write(target, ofReturns, rows("r1" -> "1")) shouldBe Written(2, conflicts = 0, rows = Some(1))
+    idsOf(target) shouldBe Seq("o1", "r1")
+  }
+
+  test("a table that nothing was written to and that the policy refuses is said to be empty") {
+    val target = table("bronze/shop/empty")
+    val given = batch(returns, 1)
+    making(given).make(
+      target,
+      given,
+      rows("1" -> "10"),
+      SchemaPolicy.Default,
+      Map.empty,
+      Vector.empty
+    ) shouldBe true
+    // The batch that it was made for was given up, and the next read has a column more, which
+    // the policy of the source does not take.
+    val strict = policy(onNewColumn = OnNewColumn.Fail)
+    val next = batch(returns, 2)
+    val wider = rows("1" -> "10").withColumn("note", lit("late"))
+
+    val refused = refusal(write(target, next, wider, strict))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("the column note (STRING)")
+    refused.getMessage should include("schema.renames")
+    // What a table that has something is not told: that it is empty, and how it is taken away.
+    refused.getMessage should include(
+      "Or the table is taken away: it is empty, with no batch and no file of data of any " +
+        "sequence, as a table that was made for a batch that was never committed is, and the " +
+        "next run makes it again with the columns of its batch. Delete its directory, and " +
+        s"reset its registry (lakehouse-ingestion maintain-table reset --table ${target.uri} " +
+        "--profile <file> --password <reference> --reason <text>). No sequence keeps its " +
+        "state in it"
+    )
+    versionOf(target.uri) shouldBe 0
+  }
+
+  test("a table that has a batch and that the policy refuses is not said to be empty") {
+    val target = table("bronze/shop/not-empty")
+    write(target, batch(returns, 1), rows("1" -> "10")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+    val strict = policy(onNewColumn = OnNewColumn.Fail)
+    val wider = rows("2" -> "20").withColumn("note", lit("late"))
+
+    val refused = refusal(write(target, batch(returns, 2), wider, strict))
+
+    refused.getMessage should include("the column note (STRING)")
+    refused.getMessage should not include "it is empty"
+    refused.getMessage should not include "maintain-table reset"
+    // Nor one whose one batch has no row: it has the transaction of that batch.
+    val noRows = table("bronze/shop/a-batch-of-no-rows")
+    val first = batch(returns, 1)
+    making(first).make(
+      noRows,
+      first,
+      rows("1" -> "10"),
+      SchemaPolicy.Default,
+      Map.empty,
+      Vector.empty
+    ) shouldBe true
+    write(noRows, first, rows()) shouldBe a[Written]
+    delta.emptyOf(noRows) shouldBe None
+    refusal(write(noRows, batch(returns, 2), wider, strict)).getMessage should
+      not include "it is empty"
   }
 
   test("under add, a new column goes at the end of the table, in the commit of the rows") {

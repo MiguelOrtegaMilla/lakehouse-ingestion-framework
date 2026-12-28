@@ -285,6 +285,12 @@ final class MaintainTableCommandSpec
     assertLedger(orders)
   }
 
+  /** The last version of a table, as the files of its log say it. */
+  private def lastVersionOf(table: Path): Long =
+    Using.resource(Files.list(table.resolve("_delta_log")))(
+      _.iterator.asScala.count(_.getFileName.toString.endsWith(".json")) - 1L
+    )
+
   test("a table that is gone under its registry is reset by the command its run names") {
     val reset = s"If the table is gone, and is to be made again, its registry is reset with: " +
       "lakehouse-ingestion maintain-table reset --table %s --profile <file> --password " +
@@ -315,10 +321,11 @@ final class MaintainTableCommandSpec
     val made = fileSource()
     drop(made, "a.csv", "id\n1\n")
     run(made).exit shouldBe Main.Exit.Ok
+    val last = lastVersionOf(bronzeOf(made))
     goneAndReset(
       made,
       uri =>
-        s"version 0 of $uri is committed and acknowledged, and its file is not in the log: it " +
+        s"version $last of $uri is committed and acknowledged, and its file is not in the log: it " +
           "was deleted, or this is not the storage its writers use. If the table was dropped, " +
           "reset its registry."
     )
@@ -333,11 +340,12 @@ final class MaintainTableCommandSpec
       update(c, "DELETE FROM delta_coordination.coordinated_table WHERE table_uri = ?", uri)
     }
     maintain("adopt", uri, reason = "the registry was made anew").exit shouldBe Main.Exit.Ok
+    val adoptedAt = lastVersionOf(bronzeOf(adopted))
     goneAndReset(
       adopted,
       uri =>
         s"$uri is being written from an earlier version than its registry knows: the table " +
-          "was adopted at version 0. If the table was deleted and created again, reset its " +
+          s"was adopted at version $adoptedAt. If the table was deleted and created again, reset its " +
           "registry first."
     )
   }

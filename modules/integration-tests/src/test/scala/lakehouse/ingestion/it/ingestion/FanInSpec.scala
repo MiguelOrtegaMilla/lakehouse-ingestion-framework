@@ -8,7 +8,13 @@ import scala.annotation.tailrec
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.{EngineColumns, RootUri, Source}
-import lakehouse.ingestion.core.control.{BatchRecord, BatchStatus, RunRecord, RunStatus}
+import lakehouse.ingestion.core.control.{
+  BatchRecord,
+  BatchStatus,
+  RunRecord,
+  RunStatus,
+  TableChange
+}
 import lakehouse.ingestion.engine.delta.{CommitMetadata, SchemaChange}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.FileGenerator._
@@ -202,8 +208,9 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
     spark.read.format("delta").load(bronze(shop).uri).count() shouldBe
       (ofShop ++ ofWeb).map(_.parsed).sum
 
-    // The log has one commit for each batch and no other, and each batch records the version
-    // that the log has under its name.
+    // The log has one commit for the rows of each batch, after the one that made the table for
+    // the first of them (ADR-0037 §4), and no other; and each batch records the version that
+    // the log has under its name.
     val batches =
       for (of <- Seq(shop, web); seq <- 1L to rounds.toLong) yield of -> batch(of, seq)
     batches.foreach(_._2.status shouldBe BatchStatus.Committed)
@@ -214,8 +221,10 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
       .collect()
       .map(row => row.getLong(0) -> row.getString(1))
       .toMap
-    history.keySet shouldBe (0L until 2L * rounds).toSet
-    batches.map { case (of, batch) => versionIn(of, batch) }.toSet shouldBe history.keySet
+    val ofRows = batches.map { case (of, batch) => versionIn(of, batch) }.toSet
+    ofRows should have size batches.size.toLong
+    history.keySet -- ofRows shouldBe Set(0L)
+    history(0L) should include(TableChange.Made.name)
     // Each commit says what it changed of the table as the commit before it left it.
     batches.foreach { case (of, batch) =>
       val version = versionIn(of, batch)

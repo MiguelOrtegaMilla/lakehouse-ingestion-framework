@@ -178,7 +178,7 @@ final class CompactionSpec extends AnyFunSuite with Matchers with LoneElement wi
     toBronze(orders, "f1.csv", "id,name\n1,a\n")
     val one = compacted(compact(orders, Layer.Bronze))
     one.compaction.value shouldBe Compaction(whole = true, underLeases = false, None)
-    tableVersion(orders) shouldBe 0L
+    tableVersion(orders) shouldBe rowsAt(orders, 1)
     assertLedger(orders)
   }
 
