@@ -106,18 +106,6 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   def write(rows: LayerSequence.Rows): BatchWrite.Result
 
   /**
-   * Makes the table of the sequence where it is not there, for a batch that has rows, before
-   * the batch writes anything else to the lake (ADR-0037 §4): the state of the sequence is said
-   * to its table first, and needs one. Nothing, for a sequence whose table is made by the write
-   * of its rows.
-   *
-   * @return whether the table was made here
-   * @throws lakehouse.ingestion.engine.failure.RunFailedException what the write of the layer
-   *   fails with before it writes a row
-   */
-  def makeItsTable(rows: LayerSequence.Rows): Boolean = false
-
-  /**
    * What a batch read, of what its commits say that it wrote and set apart, and of what its plan
    * said, where the guard of its counts held them to it (ADR-0032 §5): for a batch that a run
    * commits with nothing read, as one that it rolls forward. None, where they do not say it.
@@ -356,18 +344,6 @@ object LayerSequence {
         source.columns,
         rows.read.parts,
         // Silver reads Bronze by the versions of its commits (ADR-0028 §2).
-        changeData = source.targets.silver.nonEmpty
-      )
-
-    // The table as the write of the rows would make it, and none of the rows.
-    override def makeItsTable(rows: Rows): Boolean =
-      writer(rows).make(
-        rows.to,
-        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
-        rows.read.rows,
-        source.schema,
-        source.columns,
-        rows.read.parts,
         changeData = source.targets.silver.nonEmpty
       )
   }

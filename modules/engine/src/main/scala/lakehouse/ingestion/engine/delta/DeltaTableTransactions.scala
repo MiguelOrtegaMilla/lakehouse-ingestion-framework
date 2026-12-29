@@ -186,25 +186,6 @@ final class DeltaTableTransactions(
     }
 
   /**
-   * The sequences that keep their state in a table that nothing was ever written to (ADR-0037
-   * §4): one that has no batch and no file of data, of any sequence. A state does not make a
-   * table less empty: a batch that said its state and was given up leaves one, and so does one
-   * that is on its way to its rows.
-   *
-   * @return none, for a table that has a batch or a file, or is not there
-   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
-   */
-  def emptyOf(table: TableLocation): Option[Vector[TxnAppId]] =
-    current(table).collect {
-      case (_, snapshot) if snapshot.transactions.isEmpty && snapshot.numOfFiles == 0L =>
-        snapshot.domainMetadata
-          .filterNot(_.removed)
-          .flatMap(domain => SequenceStates.sequenceOf(domain.domain))
-          .sortBy(_.value)
-          .toVector
-    }
-
-  /**
    * The number of the last batch of a sequence that a table had at a version: what Delta kept of
    * the sequence in the state of the table then (`Snapshot.transactions`), which does not go with
    * the commits that the log lets go, and not what any commit says of itself. A batch with no

@@ -376,9 +376,7 @@ final class FaultMatrixSpec
   // A run whose lease is taken over where it holds what it read, by a run that finds the file of
   // the batch changed and gives the batch up: no table has the batch, and what keeps the other
   // from writing it is the epoch that the run that took the lease announced, alone.
-  for (
-    kind <- Seq(Kind.Files, Kind.Reprocess); point <- HoldingWhatItRead.filter(kind.points.contains)
-  ) {
+  for (kind <- Seq(Kind.Files, Kind.Reprocess); point <- HoldingWhatItRead) {
     test(
       s"${kind.name}: a run whose lease is taken over at $point by a run that gives the batch " +
         "up is refused its commit by the epoch"
@@ -522,9 +520,6 @@ final class FaultMatrixSpec
   private def inTheLogOf(uri: String)(file: Path): Boolean =
     file.toUri.getPath.startsWith(new Path(uri).toUri.getPath + "/_delta_log/")
 
-  /** Whether a file of a log is the first commit of its table: the one that makes it. */
-  private def makesItsTable(file: Path): Boolean = file.getName == f"${0L}%020d.json"
-
   // A run of files that dies at a point of the LogStore, inside its commit to its quarantine or
   // to Bronze: the next takes its lease over, and finishes its batch as the table of the data
   // says, once a reader has published what the LogStore has of it.
@@ -534,16 +529,10 @@ final class FaultMatrixSpec
       val cell = cellOf(Kind.Files)
       val target = table match {
         case LogTable.Quarantine => quarantine(cell.source)
-        case LogTable.Made | LogTable.Bronze => bronze(cell.source)
-      }
-      // The first commit of the batch to Bronze makes the table, and the one after it is of
-      // its rows.
-      val commit: Path => Boolean = table match {
-        case LogTable.Bronze => file => inTheLogOf(target.uri)(file) && !makesItsTable(file)
-        case _ => inTheLogOf(target.uri)
+        case LogTable.Bronze => bronze(cell.source)
       }
 
-      HookedLogStore.crashAt(point)(commit)
+      HookedLogStore.crashAt(point)(inTheLogOf(target.uri))
       try intercept[SimulatedCrash](cell.run(FaultHooks.Off)).point shouldBe point
       finally HookedLogStore.disarm()
 
@@ -565,8 +554,7 @@ object FaultMatrixSpec {
 
   /**
    * The kinds of batch of the matrix, each with the fault points that its run reaches. A batch
-   * of a table sets no record apart, and has no quarantine to write; and a batch that is not
-   * the first of its table finds the table made (ADR-0037 §4).
+   * of a table sets no record apart, and has no quarantine to write.
    *
    * A kind is made of nothing of the object that lists the kinds, which would be made while
    * the kind is, and have it in its list as null (`FaultMatrixKindsSpec`).
@@ -588,18 +576,14 @@ object FaultMatrixSpec {
     case object Incremental extends Kind("incremental load", FaultPoint.AfterQuarantineWrite)
 
     /** The batch of files again, under the next number: its table has the first. */
-    case object Reprocess extends Kind("reprocess", FaultPoint.AfterTableMade)
+    case object Reprocess extends Kind("reprocess")
 
     /** The chunk that the run that creates the backfill plans: the first batch of its table. */
     case object FirstChunk extends Kind("backfill, first chunk", FaultPoint.AfterQuarantineWrite)
 
     /** A chunk of a backfill that runs before resumed, from the progress that they saved. */
     case object ChunkUnderWay
-        extends Kind(
-          "backfill, chunk under way",
-          FaultPoint.AfterTableMade,
-          FaultPoint.AfterQuarantineWrite
-        )
+        extends Kind("backfill, chunk under way", FaultPoint.AfterQuarantineWrite)
 
     val All: Seq[Kind] = Seq(Files, Full, Incremental, Reprocess, FirstChunk, ChunkUnderWay)
   }
@@ -637,12 +621,7 @@ object FaultMatrixSpec {
 
   /** The points of a run of a table before its rows are asked for. */
   private val BeforeTheWrite =
-    Seq(
-      FaultPoint.AfterPlan,
-      FaultPoint.AfterRead,
-      FaultPoint.AfterCounts,
-      FaultPoint.AfterTableMade
-    )
+    Seq(FaultPoint.AfterPlan, FaultPoint.AfterRead, FaultPoint.AfterCounts)
 
   /** A file with a record of three that cannot be parsed, which its source lets be rejected. */
   private val RejectingCsv = "id,amount\n1,2\n3\n4,5\n"
@@ -655,12 +634,7 @@ object FaultMatrixSpec {
    * written nothing of it to the table of its data.
    */
   private val HoldingWhatItRead =
-    Seq(
-      FaultPoint.AfterRead,
-      FaultPoint.AfterCounts,
-      FaultPoint.AfterTableMade,
-      FaultPoint.AfterQuarantineWrite
-    )
+    Seq(FaultPoint.AfterRead, FaultPoint.AfterCounts, FaultPoint.AfterQuarantineWrite)
 
   /** The first day of 2026: the first window of a source that reads a day at a time from it. */
   private val Day = Instant.parse("2026-01-01T00:00:00Z")

@@ -91,7 +91,7 @@ final class RunCommandSpec
 
   /**
    * How many commits of the table of Bronze of a source add a file: those of the rows of its
-   * batches. A batch makes other commits to its table, which add none (ADR-0037).
+   * batches. A batch may make other commits to its table, which add none.
    */
   private def rowsCommittedTo(of: Source): Int =
     commitsOf(of).count { commit =>

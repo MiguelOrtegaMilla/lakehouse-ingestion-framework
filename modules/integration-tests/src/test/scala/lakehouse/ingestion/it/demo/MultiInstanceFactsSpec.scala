@@ -95,11 +95,7 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     compactedBronze shouldBe
       Commit(compactedBronze.version, Some(inBronze), Some("OPTIMIZE"), changesData = false)
     bronze.entries.map(e => e.version -> e.run) shouldBe bronze.commits.map(c => c.version -> c.run)
-    // The commit that made the table has no data (ADR-0037 §4), and each one after it, up to
-    // the compaction, is of the rows of a batch.
-    val ofBatches = bronze.commits.filter(_.version < compactedBronze.version).sortBy(_.version)
-    ofBatches.head.changesData shouldBe false
-    ofBatches.tail.foreach(_.changesData shouldBe true)
+    bronze.commits.filter(_.version < compactedBronze.version).foreach(_.changesData shouldBe true)
 
     // The quarantine of ours, written by its sequence into Bronze alone.
     table(Quarantine.table(ours.id, Layer.Bronze).value).writers shouldBe

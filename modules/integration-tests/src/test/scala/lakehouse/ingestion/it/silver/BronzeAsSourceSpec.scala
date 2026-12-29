@@ -304,10 +304,9 @@ final class BronzeAsSourceSpec
 
   test("a row of a run that nothing knows is before any other of its key, counted, and warned of") {
     val source = orders()
-    // The first batch of the table: its rows are of the version 1, after the commit that made
-    // the table, which has no row (ADR-0037 §4).
+    // The first commit of the table: its rows are of the version 0.
     val first = versionOfBatch(source, "a.csv", "id,amount\n1,10\n2,20\n", anHourAgo)
-    first shouldBe 1L
+    first shouldBe 0L
     // A writer that is not the engine: rows of the source that say a run of nobody's, in a
     // commit that says nothing of a batch.
     val ofTheEngine = spark.read.format("delta").load(bronze(source).uri).where("id = '1'")
@@ -329,7 +328,7 @@ final class BronzeAsSourceSpec
 
     // The image of the engine is the change of its key, of the first version as it is: the one
     // of no version is before it. A key with no other image has that one, as of the first.
-    changes shouldBe Seq(("1", "10", first), ("2", "20", first), ("7", "70", 0L))
+    changes shouldBe Seq(("1", "10", 0L), ("2", "20", 0L), ("7", "70", 0L))
     counted shouldBe ReadResult.Counted(read = 4, rows = 3, setApart = Map.empty)
     val warned = logged.filter(_.level == Level.WARN).map(_.message)
     warned should have size 1

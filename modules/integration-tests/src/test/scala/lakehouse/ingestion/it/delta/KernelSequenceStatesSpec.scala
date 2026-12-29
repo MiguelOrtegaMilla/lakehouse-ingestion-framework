@@ -41,7 +41,7 @@ final class KernelSequenceStatesSpec extends SequenceStatesContract with Coordin
     locator.locate(RelativePath.parse(name).value)
 
   // A table is made by an append of no rows, and takes the feature from that write, as the
-  // engine is to make one (ADR-0037 §4).
+  // engine is to make one (ADR-0037 §5).
   override protected def newTable(name: String, keeps: Boolean): TableLocation = {
     val table = noTable(name)
     val made = rows(0L, 0L).write.format("delta")

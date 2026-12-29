@@ -174,17 +174,17 @@ final class SilverLocalBatchSpec extends AnyFunSuite with Matchers with SilverRu
   }
 
   test("the two ways write the same rows, and set the same apart") {
-    // Each batch of Bronze is one commit after the one that made its table: versions 1 and 2.
+    // Each batch of Bronze is one commit of its table: versions 0 and 1.
     def made(by: Profile.Silver): ((Seq[String], Seq[String]), Seq[Keeps]) = staging(by) {
       val source = typed(rejected = "0.9")
-      toBronze(source, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n") shouldBe 1L
+      toBronze(source, "a.csv", "id,amount\n1,10\n2,ten\n3,30\n") shouldBe 0L
       ingested(toSilver(source))
       toBronze(
         source,
         "b.csv",
         "id,amount\n3,31\n4,forty\n5,50\n",
         anHourAgo.plusSeconds(60)
-      ) shouldBe 2L
+      ) shouldBe 1L
       ingested(toSilver(source))
       (written(source), Seq(keeps(source, 1), keeps(source, 2)))
     }
@@ -196,8 +196,8 @@ final class SilverLocalBatchSpec extends AnyFunSuite with Matchers with SilverRu
     staged shouldBe Seq(Keeps.Staged, Keeps.Staged)
     // The last image of each key that could be taken, and each row that could not.
     onDisk shouldBe ((
-      Seq("1|10|1|1", "3|31|2|2", "5|50|2|2"),
-      Seq("failed_cast|1|1", "failed_cast|2|2")
+      Seq("1|10|0|1", "3|31|1|2", "5|50|1|2"),
+      Seq("failed_cast|0|1", "failed_cast|1|2")
     ))
     inStaging shouldBe onDisk
   }

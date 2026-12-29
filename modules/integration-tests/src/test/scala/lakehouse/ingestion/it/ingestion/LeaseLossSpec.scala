@@ -324,7 +324,6 @@ final class LeaseLossSpec extends AnyFunSuite with Matchers with IngestionSuite 
     FaultPoint.AfterPlan,
     FaultPoint.AfterRead,
     FaultPoint.AfterCounts,
-    FaultPoint.AfterTableMade,
     FaultPoint.AfterQuarantineWrite
   ).foreach { point =>
     test(s"a run that lost its lease by $point takes no step after it") {
@@ -344,22 +343,15 @@ final class LeaseLossSpec extends AnyFunSuite with Matchers with IngestionSuite 
         case FaultPoint.AfterPlan =>
           taken.reads shouldBe 0
           isThere(quarantine(orders)) shouldBe false
-          tableIsThere(orders) shouldBe false
         // After its read, and after its counts, which are the last jobs before a table is
         // written: the record that was rejected is counted, and is not in quarantine.
         case FaultPoint.AfterRead | FaultPoint.AfterCounts =>
           taken.reads shouldBe 1
           isThere(quarantine(orders)) shouldBe false
-          tableIsThere(orders) shouldBe false
-        // The table of the batch was made, the first thing of it in the lake (ADR-0037 §4), and
-        // no table was written after it.
-        case FaultPoint.AfterTableMade =>
-          isThere(quarantine(orders)) shouldBe false
-          tableIsThere(orders) shouldBe true
         case _ =>
           delta.lastVersion(quarantine(orders), first.app) shouldBe Some(1L)
       }
-      nothingWrittenTo(orders) shouldBe true
+      tableIsThere(orders) shouldBe false
       runOf(outcome.run).status shouldBe RunStatus.Abandoned
       batchOf(first).status shouldBe BatchStatus.Planned
 

@@ -91,8 +91,8 @@ final class KeptReadFailuresSpec extends AnyFunSuite with Matchers with Ingestio
 
     failure shouldBe FailureClass.Permanent
     message should include(SaidByTheConnector)
-    // The table was made for the batch before its write, and no commit of it has a row.
-    nothingWrittenTo(source) shouldBe true
+    // The write made the directory of the table, and no commit of it.
+    delta.shapeOf(bronze(source)) shouldBe None
   }
 
   test("a failure that its connector does not know for its source's is let through as it is") {
