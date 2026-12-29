@@ -168,7 +168,13 @@ final class GeneratedFilesSpec extends AnyFunSuite with Matchers with GeneratedD
       .history(1)
       .select("userMetadata")
       .head()
-      .getString(0) shouldBe CommitMetadata(batch.committedBy.value, of.id, batch.id, change).text
+      .getString(0) shouldBe CommitMetadata(
+      batch.committedBy.value,
+      of.id,
+      batch.id,
+      change,
+      state = Some(saidAfter(of, batch.id))
+    ).text
   }
 
   private val ChannelAdded =

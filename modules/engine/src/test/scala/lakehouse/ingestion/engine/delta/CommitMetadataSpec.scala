@@ -1,5 +1,10 @@
 package lakehouse.ingestion.engine.delta
 
+import java.time.Instant
+import java.util.UUID
+
+import scala.concurrent.duration._
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{
@@ -434,4 +439,153 @@ final class CommitMetadataSpec
     CommitMetadata(run, source, batch, SchemaChange.Unchanged).text should not include "schema"
     SchemaChange.Unchanged.isEmpty shouldBe true
   }
+  // ---------------------------------------------------------------------------------------------
+  // The state of the sequence (ADR-0037 §1)
+  // ---------------------------------------------------------------------------------------------
+
+  private val plane = UUID.fromString("0bde0d73-51be-4a2a-a47a-c10d2258749e")
+  private val reached = Json.obj("value" -> Json.fromString("2026-11-19T11:00:00Z"))
+  private val range = CommitMetadata.State.Backfill(
+    Instant.parse("2026-01-01T00:00:00Z"),
+    Instant.parse("2026-03-01T00:00:00.000001Z"),
+    36.hours,
+    complete = false
+  )
+
+  test("a commit says the state of its sequence after its batch last, under a name of its own") {
+    val state = CommitMetadata.State(plane, Some(reached))
+    CommitMetadata(run, source, batch, state = Some(state)).text shouldBe
+      s"""{"run_id":"$run","source_id":"sales.returns","txn_app_id":"sales.returns/bronze",""" +
+      s""""batch_seq":42,"state":{"format":1,"control_plane":"$plane",""" +
+      """"after":{"watermark":{"value":"2026-11-19T11:00:00Z"}}}}"""
+    // A sequence with no watermark says so, and not nothing.
+    CommitMetadata(run, source, batch, state = Some(CommitMetadata.State(plane, None))).text should
+      endWith(s""","state":{"format":1,"control_plane":"$plane","after":{"watermark":null}}}""")
+    // What a commit said before is said as it was, by one that says no state.
+    CommitMetadata(run, source, batch).text should not include "state"
+  }
+
+  test("the commit of a chunk says its backfill, and whether the chunk ends its range") {
+    val state = CommitMetadata.State(plane, Some(reached), Some(range))
+    CommitMetadata(run, source, batch, state = Some(state)).text should endWith(
+      s""","state":{"format":1,"control_plane":"$plane",""" +
+        """"after":{"watermark":{"value":"2026-11-19T11:00:00Z"},"complete":false},""" +
+        """"backfill":{"from":"2026-01-01T00:00:00Z","to":"2026-03-01T00:00:00.000001Z",""" +
+        """"chunk_ms":129600000}}}"""
+    )
+    // A chunk is a number of whole milliseconds, as a backfill is created with.
+    an[IllegalArgumentException] shouldBe thrownBy(range.copy(chunk = 1500.micros))
+    an[IllegalArgumentException] shouldBe thrownBy(range.copy(chunk = 0.millis))
+  }
+
+  test("the state that a commit says is read back as it was said") {
+    Seq(
+      CommitMetadata.State(plane, None),
+      CommitMetadata.State(plane, Some(reached)),
+      CommitMetadata.State(plane, Some(reached), Some(range)),
+      CommitMetadata.State(plane, Some(reached), Some(range.copy(complete = true)))
+    ).foreach { state =>
+      CommitMetadata.stateOf(CommitMetadata(run, source, batch, state = Some(state)).text) shouldBe
+        Some(state)
+    }
+    // Beside everything else that a commit says.
+    val whole = CommitMetadata(
+      run,
+      source,
+      batch,
+      SchemaChange.Unchanged.copy(missing = Vector("note")),
+      sourceClock = Some(Instant.parse("2026-11-19T11:00:00Z")),
+      state = Some(CommitMetadata.State(plane, Some(reached)))
+    ).text
+    CommitMetadata.stateOf(whole) shouldBe Some(CommitMetadata.State(plane, Some(reached)))
+    CommitMetadata.runOf(whole) shouldBe Some(run)
+  }
+
+  test("no state is made of a commit that says none, another format, or a part of one") {
+    def saying(state: String): String =
+      s"""{"run_id":"$run","source_id":"sales.returns","txn_app_id":"sales.returns/bronze",""" +
+        s""""batch_seq":42,"state":$state}"""
+    val after = """"after":{"watermark":null}"""
+    val backfill =
+      """"backfill":{"from":"2026-01-01T00:00:00Z","to":"2026-03-01T00:00:00Z","chunk_ms":1000}"""
+    CommitMetadata.stateOf(saying(s"""{"format":1,"control_plane":"$plane",$after}""")) shouldBe
+      Some(CommitMetadata.State(plane, None))
+    Seq(
+      // Said by a commit that says no state, by one of before, and by another writer.
+      CommitMetadata(run, source, batch).text,
+      "",
+      "epoch=3",
+      // Another format, which this version does not know how to read.
+      saying(s"""{"format":2,"control_plane":"$plane",$after}"""),
+      saying(s"""{"control_plane":"$plane",$after}"""),
+      // No control plane, or none that is an identity.
+      saying(s"""{"format":1,$after}"""),
+      saying(s"""{"format":1,"control_plane":"this one",$after}"""),
+      // Nothing of what comes after the batch: a state that says no watermark says null.
+      saying(s"""{"format":1,"control_plane":"$plane"}"""),
+      saying(s"""{"format":1,"control_plane":"$plane","after":{}}"""),
+      // A backfill that does not say whether the chunk ends it, and one said by halves.
+      saying(s"""{"format":1,"control_plane":"$plane",$after,$backfill}"""),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true},""" +
+          """"backfill":{"from":"2026-01-01T00:00:00Z","chunk_ms":1000}}"""
+      ),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true},""" +
+          """"backfill":{"from":"2026-01-01T00:00:00Z","to":"then","chunk_ms":1000}}"""
+      ),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true},""" +
+          """"backfill":{"from":"2026-01-01T00:00:00Z","to":"2026-03-01T00:00:00Z","chunk_ms":0}}"""
+      ),
+      // And whether a range is read whole, said of no backfill.
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true}}"""
+      ),
+      // A number in quotes, an identity that is not written as one is, and a chunk that is no
+      // length of time that can be held: none of them is as a commit of the engine says it.
+      saying(s"""{"format":"1","control_plane":"$plane",$after}"""),
+      saying(s"""{"format":1.5,"control_plane":"$plane",$after}"""),
+      saying(s"""{"format":1,"control_plane":"1-1-1-1-1",$after}"""),
+      saying(s"""{"format":1,"control_plane":"${plane.toString.toUpperCase}",$after}"""),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":"true"},""" +
+          backfill + "}"
+      ),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true},""" +
+          """"backfill":{"from":"2026-01-01T00:00:00Z","to":"2026-03-01T00:00:00Z","chunk_ms":"1000"}}"""
+      ),
+      saying(
+        s"""{"format":1,"control_plane":"$plane","after":{"watermark":null,"complete":true},""" +
+          """"backfill":{"from":"2026-01-01T00:00:00Z","to":"2026-03-01T00:00:00Z",""" +
+          s""""chunk_ms":${Long.MaxValue}}}"""
+      )
+    ).foreach(text => withClue(text)(CommitMetadata.stateOf(text) shouldBe None))
+  }
+
+  test("a commit that says more than is read of one says no state that is read") {
+    // What a commit says of the schema that its rows change has no limit, and what is read of a
+    // commit has one: the write of a batch asks this before it commits (`BatchWrite`).
+    val state = CommitMetadata.State(plane, Some(reached))
+    def adding(columns: Int) = CommitMetadata(
+      run,
+      source,
+      batch,
+      SchemaChange.Unchanged.copy(
+        added =
+          Vector.tabulate(columns)(n => StructField(f"a_column_of_the_source_$n%05d", StringType))
+      ),
+      state = Some(state)
+    ).text
+    CommitMetadata.stateOf(adding(100)) shouldBe Some(state)
+    adding(1500).length should be > 64 * 1024
+    CommitMetadata.stateOf(adding(1500)) shouldBe None
+    // A watermark nested deeper than a commit is read to: no connector of the engine has one.
+    val deep = (1 to 8).foldLeft(Json.fromInt(1))((inner, _) => Json.obj("in" -> inner))
+    val nested = CommitMetadata.State(plane, Some(deep))
+    CommitMetadata.stateOf(CommitMetadata(run, source, batch, state = Some(nested)).text) shouldBe
+      None
+  }
+
 }

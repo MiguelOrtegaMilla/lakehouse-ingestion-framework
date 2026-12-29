@@ -1,11 +1,13 @@
 package lakehouse.ingestion.it.ingestion
 
 import java.time.Instant
+import java.util.UUID
 
 import scala.concurrent.duration._
 
 import io.circe.Json
 import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.it.ingestion.IngestionLedger._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -517,6 +519,126 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
     rules(backfilled.copy(state = Some(State(reached(day(4)), 4, b3)))) shouldBe
       Set(Rule.StateNotOfLastBatch)
     rules(backfilled.copy(state = None)) shouldBe Set(Rule.StateNotOfLastBatch)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The state that the commit of a batch says (E12)
+  // -----------------------------------------------------------------------------------------------
+
+  private val plane = UUID.fromString("7c0e7f0a-52a1-4c7e-8a51-0d1f6f6a2b01")
+  private val another = UUID.fromString("7c0e7f0a-52a1-4c7e-8a51-0d1f6f6a2b02")
+
+  private def says(
+      watermark: Option[Json],
+      backfill: Option[CommitMetadata.State.Backfill] = None,
+      of: UUID = plane
+  ): Option[CommitMetadata.State] = Some(CommitMetadata.State(of, watermark, backfill))
+
+  private def commit(facts: Facts, version: Long)(change: Commit => Commit): Facts =
+    table(facts)(t =>
+      t.copy(commits = t.commits.map(c => if (c.version == version) change(c) else c))
+    )
+
+  /** The source, with commits that say its state: that of a source of files, which has no watermark. */
+  private val saying = table(clean.copy(controlPlane = Some(plane))) { t =>
+    t.copy(commits = t.commits.map(_.copy(state = says(None))))
+  }
+
+  /** The backfill, with chunk 4 in its table, and commits that say what the backfill is. */
+  private def ofTheBackfill(complete: Boolean) =
+    Some(CommitMetadata.State.Backfill(day(1), day(4), 1.day, complete))
+  private val backfillSaying = backfilled.copy(
+    batches = backfilled.batches.init :+ chunk(4, BatchStatus.Committed, 3, 4, Some(b4)),
+    data = Seq(
+      Table(
+        T,
+        Seq(
+          Commit(3, Seq(1), says(reached(day(2)), ofTheBackfill(complete = false))),
+          Commit(5, Seq(3), says(reached(day(3)), ofTheBackfill(complete = false))),
+          Commit(6, Seq(4), says(reached(day(4)), ofTheBackfill(complete = true)))
+        ),
+        keptFrom = Some(0),
+        lastTxn = Some(4),
+        rows = Seq(Rows(b1.toString, 1, 2), Rows(b3.toString, 3, 1))
+      )
+    ),
+    backfill = Some(Backfill(day(1), day(4), complete = true, Some(1.day))),
+    controlPlane = Some(plane)
+  )
+
+  test("commits that say the state of their batch, of the control plane of the facts") {
+    IngestionLedger.check(saying) shouldBe empty
+    IngestionLedger.check(backfillSaying) shouldBe empty
+    // Nothing is asked of a sequence whose facts name no control plane: its commits say none yet.
+    IngestionLedger.check(clean) shouldBe empty
+    // The quarantine says no state, and is asked for none.
+    saying.quarantine.commits.flatMap(_.state) shouldBe empty
+  }
+
+  test("a commit that holds the transaction of a batch and says no state") {
+    val silent = commit(saying, 1)(_.copy(state = None))
+    rules(silent) shouldBe Set(Rule.CommitWithoutItsState)
+    IngestionLedger.check(silent).map(_.message) shouldBe Seq(
+      s"the commit of batch 2 at version 1 of $T says no state of its sequence that can be read"
+    )
+    // A commit of the table that holds no transaction of the sequence says none, and need not.
+    rules(table(saying)(t => t.copy(commits = t.commits :+ Commit(3, Nil)))) shouldBe empty
+  }
+
+  test("a commit that says the state of another control plane") {
+    val anothers = commit(saying, 2)(_.copy(state = says(None, of = another)))
+    rules(anothers) shouldBe Set(Rule.StateOfAnotherControlPlane)
+    IngestionLedger.check(anothers).map(_.message) shouldBe Seq(
+      s"the commit of batch 3 at version 2 of $T says the control plane $another, and this one " +
+        s"is $plane"
+    )
+  }
+
+  test("a commit that says another state than the plan of its batch gives") {
+    val moved = commit(saying, 0)(_.copy(state = says(Some(at))))
+    rules(moved) shouldBe Set(Rule.StateNotOfItsBatch)
+    IngestionLedger.check(moved).map(_.message) shouldBe Seq(
+      s"the commit of batch 1 at version 0 of $T says the watermark ${at.noSpaces}, and the " +
+        "plan of the batch gives none"
+    )
+    // A batch that is written and not committed says what its commit will record.
+    val written = table(planned.copy(controlPlane = Some(plane))) { t =>
+      t.copy(
+        commits = t.commits.map(_.copy(state = says(None))) :+ Commit(3, Seq(6), says(None)),
+        lastTxn = Some(6)
+      )
+    }
+    rules(written) shouldBe empty
+    rules(commit(written, 3)(_.copy(state = says(Some(at))))) shouldBe Set(Rule.StateNotOfItsBatch)
+    // The state of the sequence after a reset is not that of its last commit, which says what
+    // its batch left (ADR-0037 §9): what an operator sets is said to the table by its action.
+    rules(table(reset.copy(controlPlane = Some(plane))) { t =>
+      t.copy(commits = t.commits.map(_.copy(state = says(None))))
+    }) shouldBe empty
+  }
+
+  test(
+    "a commit of a chunk that does not say its backfill as it is, and one of no backfill that says one"
+  ) {
+    def chunkSays(version: Long, watermark: Instant)(of: CommitMetadata.State.Backfill) =
+      commit(backfillSaying, version)(_.copy(state = says(reached(watermark), Some(of))))
+    val whole = ofTheBackfill(complete = false).get
+
+    rules(commit(backfillSaying, 5)(_.copy(state = says(reached(day(3)))))) shouldBe
+      Set(Rule.StateNotOfItsBatch)
+    rules(chunkSays(5, day(3))(whole.copy(to = day(5)))) shouldBe Set(Rule.StateNotOfItsBatch)
+    rules(chunkSays(5, day(3))(whole.copy(from = day(2)))) shouldBe Set(Rule.StateNotOfItsBatch)
+    rules(chunkSays(5, day(3))(whole.copy(chunk = 2.days))) shouldBe Set(Rule.StateNotOfItsBatch)
+    // Whether the chunk ends the range is said, and is as its plan has it.
+    rules(chunkSays(5, day(3))(whole.copy(complete = true))) shouldBe Set(Rule.StateNotOfItsBatch)
+    rules(chunkSays(6, day(4))(whole)) shouldBe Set(Rule.StateNotOfItsBatch)
+    IngestionLedger.check(chunkSays(6, day(4))(whole)).map(_.message) shouldBe Seq(
+      s"the commit of batch 4 at version 6 of $T says the backfill (${day(1)},${day(4)},false), " +
+        s"and the control plane has (${day(1)},${day(4)},true) for the batch"
+    )
+    // The regular sequence says nothing of a backfill.
+    rules(commit(saying, 0)(_.copy(state = says(None, ofTheBackfill(complete = false))))) shouldBe
+      Set(Rule.StateNotOfItsBatch)
   }
 
   // -----------------------------------------------------------------------------------------------

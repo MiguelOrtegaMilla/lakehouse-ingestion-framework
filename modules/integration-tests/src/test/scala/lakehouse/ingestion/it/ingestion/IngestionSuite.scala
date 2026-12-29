@@ -23,7 +23,7 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.{ConnectorRegistry, SourceConnector}
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.DeltaTableTransactions
+import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
@@ -31,6 +31,7 @@ import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
 import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.SparkSession
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{Args, Status, Suite}
@@ -258,6 +259,17 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
   protected def rowsAt(of: Source, seq: Long): Long =
     delta.committedAt(bronze(of), batchId(of, seq)).value
 
+  /** What the commit at a version of the table of a source says of itself, as its log has it. */
+  protected def commitSays(of: Source, version: Long): String =
+    DeltaLog
+      .forTable(spark, bronze(of).uri)
+      .getChanges(version)
+      .next()
+      ._2
+      .collectFirst { case info: CommitInfo => info.userMetadata }
+      .flatten
+      .getOrElse("")
+
   /** The output of a batch in the table of its source, which is the commit of its rows. */
   protected def inBronze(of: Source, seq: Long): BatchOutput =
     BatchOutput(of.targets.bronze.table, rowsAt(of, seq))
@@ -275,6 +287,17 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
 
   protected def runOf(id: RunId): RunRecord = database.run(Runs.find(_, id)).value
   protected def batchOf(id: BatchId): BatchRecord = database.run(Batches.find(_, id)).value
+
+  /**
+   * The state of the sequence of a batch once it is committed, as the commit of the batch says
+   * it (ADR-0037 §1): of this control plane, and what the plan of the batch gives. It is what
+   * any writer of the sequence says that writes the batch from its plan, a test among them.
+   */
+  protected def saidAfter(of: Source, batch: BatchId): CommitMetadata.State =
+    CommitMetadata.State(
+      database.run(ControlSchema.identity),
+      connectors.bind(of).progress(batchOf(batch).plan).watermark
+    )
   protected def stateOf(of: Source): Option[SourceState] =
     database.run(SourceStates.find(_, of.id, Layer.Bronze))
   protected def holderOf(of: Source): Option[RunId] =

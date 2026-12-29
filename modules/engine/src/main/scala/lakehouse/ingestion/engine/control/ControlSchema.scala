@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine.control
 
 import java.sql.{Connection, SQLException}
+import java.util.UUID
 
 import scala.util.Using
 
@@ -24,6 +25,24 @@ object ControlSchema {
   val Migrations = "classpath:db/migration/control"
 
   private val VersionQuery = "SELECT version FROM control.schema_version"
+
+  private val IdentityQuery = "SELECT id FROM control.control_plane"
+
+  /**
+   * The identity of the control plane that `connection` reaches, made with its schema (control
+   * V20): what the state that a commit says names, so that a control plane made anew over a
+   * lake is told from the one that wrote it (ADR-0037 §10).
+   *
+   * @throws java.lang.IllegalStateException for a schema that has none, which no migration leaves
+   */
+  @throws[SQLException]
+  def identity(connection: Connection): UUID =
+    Using.resource(connection.createStatement()) { statement =>
+      Using.resource(statement.executeQuery(IdentityQuery)) { rows =>
+        if (rows.next()) rows.getObject(1, classOf[UUID])
+        else throw new IllegalStateException("the control plane has no identity")
+      }
+    }
 
   // undefined_table, invalid_schema_name, insufficient_privilege: no schema that this role can use.
   private val NotThere = Set("42P01", "3F000", "42501")

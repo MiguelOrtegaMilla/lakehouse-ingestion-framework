@@ -180,7 +180,8 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
       run.start.id,
       held.id,
       batch.id,
-      SchemaChange.Unchanged.copy(missing = Vector("note"))
+      SchemaChange.Unchanged.copy(missing = Vector("note")),
+      state = Some(saidAfter(held, batch.id))
     ).text
     entry(held, theOthers).changesMetadata shouldBe Some(true)
     entry(held, theOthers + 1).basedOn shouldBe Some(theOthers)
@@ -203,7 +204,8 @@ final class ChangedAfterShapeSpec extends AnyFunSuite with Matchers with Ingesti
     batch.committedBy shouldBe Some(run.start.id)
     val theOthers = rowsAt(other, 2)
     versionIn(held, batch) shouldBe theOthers + 1
-    says(held, theOthers + 1) shouldBe CommitMetadata(run.start.id, held.id, batch.id).text
+    says(held, theOthers + 1) shouldBe
+      CommitMetadata(run.start.id, held.id, batch.id, state = Some(saidAfter(held, batch.id))).text
     entry(held, theOthers).changesMetadata shouldBe Some(false)
     entry(held, theOthers + 1).basedOn shouldBe Some(shapedAt)
     rowsIn(held, "amount") shouldBe Seq(Row("1", "10"), Row("2", "20"), Row("r1", "5"))

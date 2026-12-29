@@ -227,7 +227,8 @@ final class FanInSpec extends AnyFunSuite with Matchers with GeneratedDeliveries
           batch.committedBy.value,
           of.id,
           batch.id,
-          changeAt(of, version, delivery)
+          changeAt(of, version, delivery),
+          state = Some(saidAfter(of, batch.id))
         ).text
       }
     }

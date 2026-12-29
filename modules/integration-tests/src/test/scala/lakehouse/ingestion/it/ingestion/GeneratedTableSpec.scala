@@ -522,8 +522,13 @@ final class GeneratedTableSpec extends AnyFunSuite with Matchers with JdbcIngest
     ).foreach { case (seq, change) =>
       withClue(s"batch $seq: ") {
         val batch = batchOf(batchId(orders, seq))
-        commitOf(orders, seq) shouldBe
-          CommitMetadata(batch.committedBy.value, orders.id, batch.id, change).text
+        commitOf(orders, seq) shouldBe CommitMetadata(
+          batch.committedBy.value,
+          orders.id,
+          batch.id,
+          change,
+          state = Some(saidAfter(orders, batch.id))
+        ).text
       }
     }
     assertLedger(orders)

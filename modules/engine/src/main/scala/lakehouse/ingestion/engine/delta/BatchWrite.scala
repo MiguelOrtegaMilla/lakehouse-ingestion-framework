@@ -81,6 +81,11 @@ import org.slf4j.LoggerFactory
  * (`CommitContext`), so that the LogStore records the run in the entry of each commit and
  * counts the versions that the write lost to other writers.
  *
+ * '''The commit that holds the transaction of a batch says the state of its sequence after
+ * it''' (ADR-0037 §1), where the batch has one to say (`Batch.state`): the rows, the number of
+ * the batch and the state are one commit. A commit that the write makes before it, to turn
+ * something on for its table, holds no transaction and says no state.
+ *
  * '''The schema of a table is changed by a write only as its rows say''' (ADR-0025 §11). The rows of
  * each attempt are shaped against the table as it is when the attempt starts, and a write merges
  * into the schema of its table only where its shape changes the table, whatever the session is
@@ -976,6 +981,30 @@ final class BatchWrite(
   }
 
   /**
+   * Refuses a commit that would say the state of its sequence in a way that nothing reads back
+   * (ADR-0037 §3), before anything is written: a commit that holds the transaction of a batch and
+   * says no state that can be read is a table that every run is refused. What a commit says of
+   * itself is read within a limit (`CommitMetadata.stateOf`), and it says in the same line what
+   * its rows change of the schema of the table, by names and types, which has none: a change of
+   * a thousand columns at once, or of a struct of as many fields, goes past it.
+   *
+   * @throws RunFailedException a permanent failure. Nothing was written
+   */
+  private def readBack(table: TableLocation, batch: Batch, says: String): Unit =
+    batch.state.foreach { state =>
+      if (!CommitMetadata.stateOf(says).contains(state))
+        throw RunFailedException.permanent(
+          s"the commit of ${batch.id} to ${table.uri} would say the state of its sequence in " +
+            s"${says.length} characters, with what its rows change of the schema of the table, " +
+            "and that is more than is read back of a commit, or a state that is not read as it " +
+            "was said: the table would have a batch whose state nothing can read. Nothing was " +
+            "written, and the batch stays planned. Where its rows add, widen or lack very many " +
+            "columns at once, the table is given them in parts: by batches that bring fewer of " +
+            "them each, or by a schema policy that rescues the new ones (on_new_column: rescue)"
+        )
+    }
+
+  /**
    * One write of the batch.
    *
    * @param against the schema of the table that the rows were shaped against
@@ -1001,21 +1030,23 @@ final class BatchWrite(
               case whole: Way.Whole if against.nonEmpty => guarded(table, batch, shaped, whole)
               case _ => shaped.rows
             }
+            val says = CommitMetadata(
+              batch.run,
+              batch.source,
+              batch.id,
+              shaped.change,
+              shaped.sourceClock,
+              shaped.plan,
+              // In the commit that holds the transaction of the batch, and in no other of the
+              // write (ADR-0037 §1).
+              state = batch.state
+            ).text
+            readBack(table, batch, says)
             val told = writer
               .of(rows.write.format("delta"), batch.source)
               .option("txnAppId", batch.id.app.value)
               .option("txnVersion", batch.id.seq.value)
-              .option(
-                CommitMetadata.WriteOption,
-                CommitMetadata(
-                  batch.run,
-                  batch.source,
-                  batch.id,
-                  shaped.change,
-                  shaped.sourceClock,
-                  shaped.plan
-                ).text
-              )
+              .option(CommitMetadata.WriteOption, says)
             // The schema of the rows, only where the shape gives a column another type, which an
             // overwrite of the whole table alone is given; else a merge into the schema of the
             // table, on only where the shape changes the table: Delta merges nothing that it did
@@ -1193,8 +1224,16 @@ object BatchWrite {
    * The batch that a write is of.
    *
    * @param run the attempt that writes it, which need not be the run that planned it
+   * @param state the state of its sequence once it is committed, which the commit that holds its
+   *   transaction says (ADR-0037 §1): for a batch written to the table of its sequence. None, for
+   *   what a batch writes to a quarantine or a staging, which say no state
    */
-  final case class Batch(run: RunId, source: SourceId, id: BatchId)
+  final case class Batch(
+      run: RunId,
+      source: SourceId,
+      id: BatchId,
+      state: Option[CommitMetadata.State] = None
+  )
 
   /**
    * How rows are merged into those that a table has of their source.

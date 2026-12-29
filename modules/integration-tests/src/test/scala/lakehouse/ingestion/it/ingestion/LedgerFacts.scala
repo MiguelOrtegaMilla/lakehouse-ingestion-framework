@@ -20,7 +20,7 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.connector.{ConnectorRegistry, Progress}
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.DeltaTableTransactions
+import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions}
 import lakehouse.ingestion.engine.silver.{SilverPlan, SilverSchema}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.ingestion.IngestionLedger.{Facts, Reads, TakenFile, Violation}
@@ -247,12 +247,32 @@ trait LedgerFacts {
             }
             (
               progress,
-              Some(IngestionLedger.Backfill(record.from, record.to, record.completedAt.nonEmpty))
+              Some(
+                IngestionLedger.Backfill(
+                  record.from,
+                  record.to,
+                  record.completedAt.nonEmpty,
+                  Some(record.chunk)
+                )
+              )
             )
         }
     }
 
-    Facts(batches, runs, state, taken, data, apart, resets, backfill, failed)
+    // Whose the states are that the commits of the sequence say (ADR-0037 §10).
+    val controlPlane = database.run(ControlSchema.identity)
+    Facts(
+      batches,
+      runs,
+      state,
+      taken,
+      data,
+      apart,
+      resets,
+      backfill,
+      failed,
+      controlPlane = Some(controlPlane)
+    )
   }
 
   /**
@@ -488,8 +508,11 @@ trait LedgerFacts {
     IngestionLedger.Table(
       uri,
       log.commits.map(commit =>
-        IngestionLedger
-          .Commit(commit.version, commit.txns.filter(_.appId == app.value).map(_.version))
+        IngestionLedger.Commit(
+          commit.version,
+          commit.txns.filter(_.appId == app.value).map(_.version),
+          commit.said.flatMap(CommitMetadata.stateOf)
+        )
       ),
       log.versions.minOption,
       lastTxn,

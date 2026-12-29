@@ -252,7 +252,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
         CommitContext.forRun(other.uuid)
       ).write(
         bronze(source),
-        BronzeBatch(other, source.id, batch.id, Now),
+        BronzeBatch(other, source.id, batch.id, Now, saidAfter(source, batch.id)),
         spark.range(0, 5).toDF("id"),
         source.schema,
         source.columns,
@@ -308,7 +308,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
           CommitContext.forRun(other.uuid)
         ).write(
           bronze(overtaken),
-          BronzeBatch(other, overtaken.id, batch.id, Now),
+          BronzeBatch(other, overtaken.id, batch.id, Now, saidAfter(overtaken, batch.id)),
           spark.range(0, 5).toDF("id"),
           overtaken.schema,
           overtaken.columns,

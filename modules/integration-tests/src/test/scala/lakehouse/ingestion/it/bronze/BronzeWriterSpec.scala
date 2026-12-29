@@ -50,6 +50,7 @@ import lakehouse.ingestion.engine.delta.{
   TableShape
 }
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
 import org.apache.spark.sql.functions.{col, lit, udf}
@@ -103,7 +104,8 @@ final class BronzeWriterSpec
       run,
       source,
       BatchId(TxnAppId.of(source, Layer.Bronze), BatchSeq.of(seq).value),
-      readAt
+      readAt,
+      SaidByHand.NoWatermark
     )
 
   /** A writer of the run of a batch, as a run has one. */
@@ -176,7 +178,7 @@ final class BronzeWriterSpec
       .select("userMetadata")
       .head()
       .getString(0) shouldBe
-      CommitMetadata(first.run, returns, first.id).text
+      CommitMetadata(first.run, returns, first.id, state = Some(first.state)).text
     delta.lastVersion(target, first.id.app) shouldBe Some(1)
     delta.committedAt(target, first.id) shouldBe Some(0)
     entry(target.uri, 0).runId shouldBe Some(first.run.uuid)
@@ -476,6 +478,37 @@ final class BronzeWriterSpec
       Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
   }
 
+  test(
+    "rows whose change of the table is more than a commit is read back for are refused, and " +
+      "nothing is written"
+  ) {
+    // The commit of a batch says the state of its sequence and what its rows change of the
+    // schema of the table in one line, which is read within a limit: a commit past it would
+    // hold the transaction of the batch and say no state that anything reads (ADR-0037 §3).
+    val target = table("bronze/shop/too_many_added")
+    val session = spark
+    import session.implicits._
+    write(target, batch(returns, 1), rows("1" -> "10"))
+
+    val names = (1 to 1500).map(n => f"a_column_that_the_source_added_$n%05d")
+    val wide = Seq("2").toDF("id").select(col("id") +: names.map(lit("x").as(_)): _*)
+    val second = batch(returns, 2)
+    val refused = refusal(write(target, second, wide))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
+    refused.getMessage should include("Nothing was written, and the batch stays planned")
+    // Nothing of it is in the table: no commit, no column, no transaction.
+    DeltaLog.forTable(spark, target.uri).update().version shouldBe 0L
+    read(target).columns.toSeq shouldBe
+      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
+    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+
+    // Fewer of them at once are added, and their commit says its state, which is read back.
+    val fewer = Seq("2").toDF("id").select(col("id") +: names.take(100).map(lit("x").as(_)): _*)
+    write(target, second, fewer).asInstanceOf[Written].version shouldBe 1L
+    CommitMetadata.stateOf(says(target, 1)) shouldBe Some(second.state)
+  }
+
   test("under add, a new column goes at the end of the table, in the commit of the rows") {
     val target = table("bronze/shop/added")
     val session = spark
@@ -495,7 +528,8 @@ final class BronzeWriterSpec
       Seq(Row("1", null), Row("2", "a note"))
     // The commit of the rows is the commit of the change, and says it, by names and types.
     changedTheMetadata(target, 1) shouldBe true
-    says(target, 1) shouldBe CommitMetadata(second.run, returns, second.id, added).text
+    says(target, 1) shouldBe
+      CommitMetadata(second.run, returns, second.id, added, state = Some(second.state)).text
     says(target, 1) should include(""""schema":{"added":[{"name":"note","type":"STRING"}]""")
   }
 
@@ -713,7 +747,8 @@ final class BronzeWriterSpec
     // type widening on, and so are not refused for it (ADR-0026).
     (entry(target.uri, 1).basedOn, entry(target.uri, 2).basedOn) shouldBe ((Some(0L), Some(1L)))
     transactionsIn(target, 2).map(_.version) shouldBe Seq(2L)
-    says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, widened).text
+    says(target, 2) shouldBe
+      CommitMetadata(second.run, orders, second.id, widened, state = Some(second.state)).text
     read(target).schema("v").dataType shouldBe IntegerType
     typeChangesOf(target, "v") shouldBe Seq("short" -> "integer")
     read(target).select("id", "v").orderBy("id").collect().toSeq shouldBe
@@ -845,7 +880,8 @@ final class BronzeWriterSpec
       )
     ) shouldBe Written(1, conflicts = 0, rows = Some(1), change = change)
 
-    says(target, 1) shouldBe CommitMetadata(second.run, orders, second.id, change).text
+    says(target, 1) shouldBe
+      CommitMetadata(second.run, orders, second.id, change, state = Some(second.state)).text
     read(target).schema.simpleString should include(
       "s:struct<a:string,b:string,c:int>,l:array<struct<a:string,b:string,c:int>>," +
         "m:map<string,struct<a:string,b:string,c:int>>"
@@ -1715,7 +1751,8 @@ final class BronzeWriterSpec
 
     val missing = SchemaChange.Unchanged.copy(missing = Vector("note"))
     held.value shouldBe Written(2, conflicts = 1, rows = Some(1), change = missing)
-    says(target, 2) shouldBe CommitMetadata(second.run, orders, second.id, missing).text
+    says(target, 2) shouldBe
+      CommitMetadata(second.run, orders, second.id, missing, state = Some(second.state)).text
     // The commit names the version that its rows were shaped against the second time.
     entry(target.uri, 2).basedOn shouldBe Some(1L)
   }
