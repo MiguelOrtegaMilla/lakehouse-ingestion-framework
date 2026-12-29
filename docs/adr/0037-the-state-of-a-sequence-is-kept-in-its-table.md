@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | Accepted (E12, 2026-12-28), corrected that day after its review (§2, §4, §6, §7 and §8 say where), and again with what was decided of the four changes of design that the review brought, and of what the plan of its first step asked (§2, §3, §4, §5, §6, §7 and §8); not built. The facts and the measures that it stands on are tests with no code of the engine (`DeltaDomainMetadataContractSpec`, `DeltaKernelDomainContractSpec`, `StateInTheTableMeasureSpec`). **What the commit of more costs a batch was measured wrong, and is corrected (2026-12-29; Alternatives and Consequences): it is over what was set, and what is done about it is not decided** |
+| **Status** | Accepted (E12, 2026-12-28). **Made again on 2026-12-29, before any of it reached `main`**: the state of a sequence goes in the commit of the rows of its batch, and no longer in a commit of its own before them, which is among the alternatives with its measures and why it was left. Built so far, of what stands: the interface of the saved state and its commit by Kernel (§6), the identity of a control plane (§10), and the transaction that every committed batch of Bronze leaves (§4). The rest is not built. The facts and the measures that it stands on are tests with no code of the engine (`DeltaDomainMetadataContractSpec`, `DeltaKernelDomainContractSpec`, `StateInTheTableMeasureSpec`) |
 | **Supersedes** | [ADR-0005](0005-batch-wal-and-idempotent-writes.md), in where the state of a sequence is: it was in the control plane alone, and the table had the number of the last batch. The protocol of a batch, its numbering and the idempotent write stand. And the design that discovery §17 gave E12 on 2026-12-24, a state made again from what a table lets one deduce |
-| **Related** | [ADR-0003](0003-control-plane-in-postgresql.md), [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0010](0010-concurrent-write-conflict-handling.md), [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0020](0020-the-watermark-of-an-incremental-load.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md), [ADR-0028](0028-the-silver-of-a-source.md), [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md), [ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md), [ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md), [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md), [ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md) |
+| **Related** | [ADR-0003](0003-control-plane-in-postgresql.md), [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0010](0010-concurrent-write-conflict-handling.md), [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0020](0020-the-watermark-of-an-incremental-load.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0025](0025-the-schema-policy-of-a-source.md), [ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md), [ADR-0028](0028-the-silver-of-a-source.md), [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md), [ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md), [ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md), [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md), [ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md) |
 
 ## Context
 
@@ -18,171 +18,224 @@ Decided on 2026-12-28, before anything was built:
 - **No compatibility with the tables of 1.0.0.** Nobody uses the engine yet. A table without its state is refused, with a clear message.
 - **It must not close the door to several nodes and several clusters** (E1, E2).
 
-What Delta has for it was looked for first, with no code of the engine (E12, step a):
+What Delta has for it was looked for first, with no code of the engine (E12, step a). A table has three places where a writer can leave something that is not a row:
 
-- **What a commit says of itself does not last.** The `commitInfo` of a commit, where `userMetadata` is, is in no checkpoint, and is gone when Delta cleans the log. The transactions of a table (`txn`) and its domains of metadata (`domainMetadata`) are in the checkpoint and outlive both (`DeltaDomainMetadataContractSpec`, "a domain outlives the commit that said it, and what a commit says of itself does not").
-- **A domain cannot go in the commit of the rows.** delta-spark has no public way to say a domain, in 4.4.1 or in 4.5.0 (read in the sources of both): not in `DeltaTable`, not in the options of a write, not in a setting. A `MERGE` opens a transaction of its own and commits the actions that it made, and nothing public reaches it. The transaction of a batch (`txnAppId`, `txnVersion`) is what a write can say.
-- **Delta Kernel says a domain by a public method.** `Transaction.addDomainMetadata`, in `delta-kernel-api`, which delta-spark 4.4.1 depends on at its own version: it is in the classpath already.
+| | What a commit says of itself (`commitInfo`, where `userMetadata` is) | The transactions of a table (`txn`) | Its domains of metadata (`domainMetadata`) |
+|---|---|---|---|
+| Who can say it | Any write by the public interface, a `MERGE` among them, in the commit of its rows | A write by the public interface, in the commit of its rows: a name and a number | No public way in delta-spark, in 4.4.1 or in 4.5.0, and none into the commit of a `MERGE`. Delta Kernel says one by a public method (`Transaction.addDomainMetadata`), in a commit of its own |
+| How long it lasts | Until Delta cleans the commit out of the log: at a checkpoint, once the commit is older than the table keeps its log for (`delta.logRetentionDuration`, thirty days unless the table says otherwise). It is in no checkpoint | For as long as the table: it is in the checkpoint | For as long as the table: it is in the checkpoint |
 
-So the state cannot be in the same commit as the rows. It can be in the same table, in a commit of its own, tied to the commit of the rows by the number of the batch.
+(`DeltaDomainMetadataContractSpec`, "a domain outlives the commit that said it, and what a commit says of itself does not"; the sources of both versions for what is not public.)
+
+So what can go in the commit of the rows does not last, and what lasts cannot go in the commit of the rows. The design of 2026-12-28 took the second: the state in a domain, said by a commit of its own before the rows of each batch. It was built for Bronze up to its measure, and the measure found what a commit more costs: delta-spark works out the state of a table again at each version at which it is asked for its transactions, so a batch with two commits took 0.6 s to 1.5 s more, more the more files its table has (Alternatives).
+
+Decided on 2026-12-29: **the state goes in the commit of the rows, and the domain is where it is saved before that commit leaves the log.**
 
 ## Decision
 
-### 1. The state of a sequence is a domain of its table
+### 1. The state of a sequence is in the commit of its last batch
 
-Each sequence has one domain in the table that it writes, named after it (`lakehouse.ingestion/<source>/<layer>`, and the id of a backfill for a backfill, which is a sequence of its own, [ADR-0021](0021-operator-actions-and-backfills.md)). Its value is a JSON object:
+The commit that carries the rows of a batch and its transaction says, in what it says of itself, the state of the sequence once that batch is committed. It is one commit: the rows, the number of the batch and the state are in the table together, or none of them is.
 
-| Field | What it is |
+It is a field more of what every commit of the engine says already (its run, its source, its layer, the number of its batch, its counts; `CommitMetadata`):
+
+| Field of `state` | What it is |
 |---|---|
 | `format` | The version of this object, for the day it changes |
-| `control_plane` | The identity of the control plane that said it (§8) |
-| `run` | The run that said it (§8) |
-| `batch` | The number of the batch that said it: the last one that wrote anything to the lake for the sequence (§2) |
-| `before` | The state of the sequence before that batch |
-| `after` | The state of the sequence once that batch is committed |
-| `backfill` | For the sequence of a backfill alone: its range and the length of its chunks, as they were fixed when it was created (§7) |
+| `control_plane` | The identity of the control plane that the run of the commit is of (§10) |
+| `after` | The state of the sequence once the batch is committed |
+| `backfill` | For the sequence of a backfill alone: its range and the length of its chunks, as they were fixed when it was created (§9) |
 
-`before` and `after` hold what the control plane keeps today as the state of a sequence, by its kind of load: the bound of the last window of an incremental load ([ADR-0020](0020-the-watermark-of-an-incremental-load.md)), the version of Bronze that Silver has read to and the fingerprint of the key of its masks ([ADR-0028](0028-the-silver-of-a-source.md)), the progress of a backfill, nothing for a full load.
+`after` holds what the control plane keeps today as the state of a sequence, by its kind of load: the bound of the last window of an incremental load ([ADR-0020](0020-the-watermark-of-an-incremental-load.md)), the version of Bronze that Silver has read to and the fingerprint of the key of its masks ([ADR-0028](0028-the-silver-of-a-source.md)), the progress of a backfill and whether it has read its range whole, nothing for a full load. None of it is a value of a person: the column of a watermark cannot be one that holds personal data (D-256), so the state adds nothing to what an erasure has to take out of a log ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)).
 
-**The files that a source has read are not in the domain**, which would grow without bound. They are in the rows: each row of Bronze names the file that it came from, as today, and from here on its size and its modification time too, which is what the engine tells a file that changed by. A recovery takes the set from the rows (§7).
+**It is said in Bronze, in the `MERGE` of Silver and in the commit of a batch that has no rows** (§4), by the public interface: the option of a write, and the setting of the session that a `MERGE` reads, which is how those commits say their run and their counts today.
 
-A sequence that shares its table with others has its own domain there, and they do not get in each other's way: two commits that say two domains from one version both commit, and a domain said while a `MERGE` or an append of another source is in flight fails neither (`DeltaDomainMetadataContractSpec`).
+**The files that a source has read are not in the state**, which would grow without bound. They are in the rows: each row of Bronze names the file that it came from, as today, and from here on its size and its modification time too, which is what the engine tells a file that changed by. A recovery takes the set from the rows (§9).
 
-### 2. The order of a batch, and how the state is read
+**There is no state before a batch.** A batch that is planned and not committed has nothing in its table but what its quarantine and its staging have under its number (§3): the table says the state of the batch before it, which is the state of the sequence.
 
-**The domain is the first thing that a batch writes to the lake** (corrected 2026-12-28, after the review of this record, and decided that day): before its staging, before its quarantine and before its rows.
+### 2. The state is saved in a domain before its commit leaves the log
+
+What a commit says of itself is gone when Delta cleans the commit out of the log. A sequence that is stopped for longer than its table keeps its log would have a transaction in its table and no state. **So the state of a sequence is saved in a domain of its table** (`lakehouse.ingestion/<source>/<layer>`, and the id of a backfill for a backfill, which is a sequence of its own, [ADR-0021](0021-operator-actions-and-backfills.md)), which lasts as long as the table does. It is said when it is needed, and not with each batch.
+
+| Field of the domain | What it is |
+|---|---|
+| `format` | The version of this object |
+| `batch` | The number of the batch whose state it is: the transaction that the table had of the sequence when the domain was said. None, for a sequence that has no transaction in the table |
+| `state` | The state of the sequence after that batch |
+| `backfill` | As in §1 |
+| `control_plane`, `run` | Whose the state is: those of the commit of the batch, for a state that was saved; those of the action, for one that an action set (§9) |
+| `from` | Where it was taken from: `commit`, what the commit of the batch says; `control plane`, the copy of the control plane, where that commit was out of the log; `reset-state`; `recover-state` |
+| `saved_by` | For a state that was saved: the control plane and the run that said the domain |
+
+**A domain counts only for the batch that it names.** A domain of batch 5 in a table whose transaction is 7 says nothing of the state of the sequence: it is a state of before. This is what keeps a state that was saved from ever being taken for a later one (§3).
+
+**Who saves** (decided 2026-12-29). Delta goes on cleaning its log as it does, by what the table says, and the engine calls nothing that is not public for it: what [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) says of a log that lets its commits go stands as it is.
+
+| Who | When | Which sequences |
+|---|---|---|
+| `vacuum` ([ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md)) | Before it does anything else to the table, and so before its checkpoint, which is when Delta cleans. Also when its guard lets it delete nothing | Every sequence that has a transaction in the table and whose domain does not name it |
+| `erase` | Before the checkpoint that it writes of each table | The same |
+| `save-state --source <id>` | When an operator asks: before a source is stopped or disabled for long | Every sequence of the source: its Bronze, its Silver and its backfills |
+| `reset-state`, `recover-state` | Always: they set the state, and say it (§9) | Their own |
+
+`compact` and `expire-quarantine` write no checkpoint of their own, and save nothing. A quarantine and a staging have no sequence whose state is theirs, and nothing is saved there.
+
+**Where a saved state is taken from.** The saver looks, for each sequence, at the transaction that the table has, N:
+
+1. **The commit of batch N, if it is in the log**: the state that it says, with its control plane and its run. With the control plane at hand the version of that commit is known, since the row of a committed batch has it; without, the log is read backwards from its end, as the engine does today to finish a batch that another run left.
+2. **The copy of the control plane, if that commit is out of the log** and the control plane has batch N as committed: the number of the last batch and the state are read in one statement, and the domain is said only if that number is N. The state is in PostgreSQL, and nothing is deduced.
+3. **Neither: nothing is saved, and it is said** (a warning, and in the row of the run): the table has no state of that sequence, and this control plane has none either.
+
+If the commit and the copy are both there and do not say one state, nothing is saved either, and it is said: one of the two is wrong.
+
+**A saved state does not replace one that was set meanwhile.** The saver holds the lease of the table, and `reset-state` that of the sequence: the two can run at once. A domain is said in place of the one that the saver read, or not at all (§6): where a `reset-state` said its domain in between, the saver finds it, sees that it names the transaction of the table, and saves nothing. It has its test.
+
+**All the sequences of a table are saved in one commit**, which changes nothing of the table and takes nothing from a batch in flight (`DeltaDomainMetadataContractSpec`: a domain said while a `MERGE` or an append of another source is in flight fails neither).
+
+**A saver that cannot save writes no checkpoint.** If the commit of a domain fails, the run of the vacuum or of the erasure ends there, as any failure of it does, and is tried again: its checkpoint, which may clean the commit that was to be saved, comes after.
+
+**How often.** The commit of a batch is in the log for at least the time that the table keeps its log for, counted from the commit, and Delta goes by whole days. **A vacuum of each table within that time is enough**, and nothing more is asked of a table that takes batches all the time. With what the guide gives a table that holds personal data, seven days for its files and for its log ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)), that is a vacuum a week, which an erasure needs already to be done with a person. A table whose log is kept for a shorter time than before loses at its next checkpoint the commits that the new time leaves out: the guide says to run `vacuum` before the property is lowered.
+
+**What is not saved is seen** (decided 2026-12-29). Each save is recorded in the control plane: the sequence, the batch, where the state was taken from, and what the table said of its log. A view of `observability` lists the sequences whose last batch is not saved, with the time of its commit and how long the table keeps its log, so that the ones that come near that time are there to be alerted on. And each command that saves says in its output what it saved and what it could not.
+
+**`save-state --source <id>`** (decided 2026-12-29; the name may change in its step). It does what the vacuum does for the sequences of one source, by the same code, and nothing else: it deletes nothing and writes no checkpoint. It takes the lease of each sequence, so that the state that it saves is the last, and where a run of the source holds one it says so and saves nothing of that sequence. Run again, it finds the domains that it said and says nothing. It says what it saved, for which batch and from where. The guide recommends it before a source is stopped or disabled for longer than its tables keep their logs.
+
+### 3. The order of a batch, and how the state is read
 
 | | A batch of Bronze, and one of Silver that does not stage | A batch of Silver that stages its rows ([ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md)) |
 |---|---|---|
 | 1 | The plan, in the control plane | The plan, in the control plane |
-| 2 | The read, which writes nothing | **The domain**, batch N |
-| 3 | **The domain**, batch N, with the state before and after | The read, which writes the staging under N |
-| 4 | The quarantine, under N, where records were set apart | The quarantine, under N |
-| 5 | The rows, with the transaction N | The rows, with the transaction N |
-| 6 | The batch and its state, in the control plane | The batch and its state, in the control plane |
+| 2 | The read, which writes nothing | The read, which writes the staging under N |
+| 3 | The quarantine, under N, where records were set apart | The quarantine, under N |
+| 4 | **The rows, the transaction N and the state after N, in one commit** | **The rows, the transaction N and the state after N, in one commit** |
+| 5 | The batch and its state, in the control plane | The batch and its state, in the control plane |
 
-Whether a batch stages is in its plan, so the order of a batch is known before it reads. The domain is said under the lease of the sequence and its epoch, through the LogStore of the engine, as every write of the batch is.
+It is the order of 1.0.0. Nothing is written to the table before the rows, and no table has to be there before the batch (§5).
 
-Why first. The quarantine and the staging are written under the number of the batch, and Delta skips a write under a number that a table has. A domain said after them would leave, at a death between, a quarantine with a number that the state does not have; and two writers that plan the same number would each find the other's records there, taken for their own. Said first, the domain is where two writers of one sequence meet before either has written anything else (§8).
-
-The transaction of the rows is what commits the batch, as it always was: it is in the same commit as the rows. The domain says what that commit means.
+**What the table says of a sequence**, with N the transaction that it has of it:
 
 | What the table has | The state of the sequence |
 |---|---|
-| No table; or the feature, no domain of the sequence and no transaction of it | The beginning. With no table, only for a sequence that never wrote to one (§3, §6) |
-| A transaction equal to `batch` | `after`: the batch is committed |
-| A transaction less than `batch`, or none | `before`: the batch said its domain, and its rows are not in the table |
-| Anything else: a transaction and no domain, a transaction greater than `batch`, a table without the feature | No state that can be read: the table is refused |
+| No table; or no transaction of the sequence and no domain of it | The beginning. With no table, only for a sequence that never had an output in one (§4, §7) |
+| No transaction, and a domain that names no batch | What the domain says: a state set before the first batch (§9) |
+| The transaction N, and a domain that names N | What the domain says: a state that was saved, or that an action set under that number |
+| The transaction N, a domain of an earlier batch or none, and the commit of N in the log | What that commit says |
+| The transaction N, and neither | **It is not in the table.** A run whose control plane has batch N goes on with what the control plane has (§7). With no control plane it is lost, and `recover-state` says so (§9) |
+| A domain that names a batch after N; a commit of N that says no state; a table without the feature of §5 | No state that can be read: the table is refused |
 
-**What `batch` is, and is not.** It is the last batch of the sequence that wrote anything to the lake: no quarantine, no staging and no table has a number of this sequence in this table greater than it. It is not the greatest number that was ever planned. A batch that is given up before it says its domain ([ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), `abandon-batch`) has a number that the control plane alone knows, and nothing in the lake has it. One that is given up after its domain leaves the table at `before`, and the next batch says its own number over it. So the number of the next batch is never taken from the domain alone: the control plane has every number that it gave, and where it is lost, the floor of §7.
+**The state is never deduced, and never taken from another batch.** A transaction lasts as long as its table (§13), so a table always says which batch of a sequence was the last; and a state counts only if it names that batch. A sequence whose state is gone is known to be so.
 
-A writer that lost its lease and commits the rows of a batch late, after the domain of the next was said, is refused by its epoch at the LogStore, as today ([ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md); `PostgresLogStoreDeltaSpec`, "Delta's commit under an epoch that a later one replaced is refused, and not tried again"). The commit of the domain is held to the epoch in the same way (`DeltaKernelDomainContractSpec`, "a commit of Kernel under an epoch that a later one replaced is refused").
+The transaction of the rows is what commits the batch, as it always was. A writer that lost its lease and commits the rows of a batch late is refused by its epoch at the LogStore, as today ([ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md)).
 
-### 3. Every batch that is committed leaves its transaction, with rows or without
+### 4. Every batch that is committed leaves its transaction, with rows or without
 
-Today a batch whose files are empty is committed in the control plane and leaves nothing in its table, which it does not even make, and one whose records were all rejected writes no data (`IngestionServiceSpec`). From here on every batch that the control plane has as committed leaves its transaction in its table (decided 2026-12-28), but for one: a batch with no row whose table is not there yet, below.
+In 1.0.0 a batch whose files are empty is committed in the control plane and leaves nothing in its table, and one whose records were all rejected writes no data. From here on every batch that the control plane has as committed leaves its transaction in its table (decided 2026-12-28; built for Bronze), but for one: a batch with no row whose table is not there yet, below.
 
-- **A batch that writes nothing else to the lake is one commit**: no staging, no record set apart and no row. The transaction N and the domain go together, with nothing else, and the state reads as `after` at once. Kernel makes it (`DeltaKernelDomainContractSpec`, "a batch of no rows is one commit of Kernel, with its transaction and its domain"): delta-spark reads the transaction, a write of the batch under its number is skipped, and Kernel does not take the number twice. This is why a batch that does not stage says its domain after its read: it knows by then.
-- **A batch with records set apart and no row** says its domain, writes its quarantine, and then commits its transaction alone: two commits in its table.
-- **A batch that staged and has no row** has said its domain before its read, and commits its transaction as a batch of Silver with no rows does today.
+- **A batch with no row is a commit with no row**: an append of nothing that has the transaction N, and says its state as the commit of any batch does. It is made by the public interface of delta-spark.
+- **A batch with records set apart and no row** writes its quarantine and then that commit.
+- **A batch of Silver with no row** commits its transaction as it does today, with its state.
 
-**A batch with no row whose table is not there makes no table, and leaves nothing in one** (decided 2026-12-28): the first batches of a source whose files are empty, or whose records were all set apart. Its read may have no column at all, and a table made of it would have the columns of the engine alone, for the policy of the source to judge its first rows against (§4). It says no domain, since there is no table to say it to, and it is committed in the control plane with no output, as today. Its records set apart, where it has any, go to the quarantine of its source under its number, which the guard of the numbers holds (§6). The table is made by the first batch that has a row, and from then on every batch of the sequence leaves its transaction there.
+**A batch with no row whose table is not there makes no table, and leaves nothing in one** (decided 2026-12-28): the first batches of a source whose files are empty, or whose records were all set apart. Its read may have no column at all, and a table made of it would have the columns of the engine alone, for the policy of the source to judge its first rows against. It is committed in the control plane with no output, as in 1.0.0. Its records set apart, where it has any, go to the quarantine of its source under its number, which the guard of the numbers holds (§7). The table is made by the first batch that has a row, and from then on every batch of the sequence leaves its transaction there.
 
-So a sequence with no table is at the beginning **only if no batch of it ever had an output in its table**: the control plane has the outputs of every batch. Where one had, the table is lost, and the run is refused (§6).
+So a sequence with no table is at the beginning **only if no batch of it ever had an output in its table**: the control plane has the outputs of every batch. Where one had, the table is lost, and the run is refused (§7).
 
-### 4. A table is made before its first batch, with the feature
+### 5. A table is made by its first write, with the feature
 
-A domain needs a table to be in, and a feature of the table (`domainMetadata`). The feature is of the writers of a table alone: it raises the protocol from (1, 2) to (1, 7), readers are not held to it, and a writer that is not the engine has to support version 7.
+A domain needs a feature of the table (`domainMetadata`). It is of the writers of a table alone: it raises the protocol from (1, 2) to (1, 7), readers are not held to it, and a writer that is not the engine has to support version 7.
 
-The first commit that says a domain to a table without the feature gives it the feature, and so carries the metadata and the protocol of the table, which the LogStore takes for a change of the table under every other writer ([ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md)). **So the feature is given as the table is made** (decided 2026-12-28): the run that finds no table makes it, with an append of no rows that has the schema of its batch and the properties of the table, the feature among them. It is a write by the public interface, as the first write of a table is today. The domain said to a table made so is a commit of two lines, and changes nothing of the table (`DeltaKernelDomainContractSpec`, "a table made with the feature takes a domain with no change of what it is").
+A commit that says a domain to a table without the feature gives it the feature, and so carries the metadata and the protocol of the table, which the LogStore takes for a change of the table under every other writer ([ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md)). **So the first write of a table gives it the feature, among its properties** (decided 2026-12-28), and the domain said to it later is a commit of two lines that changes nothing of the table (`DeltaKernelDomainContractSpec`, "a table made with the feature takes a domain with no change of what it is").
 
-**A run that dies between making the table and saying its domain** leaves a table with the feature and no state, which reads as the beginning: what it is. The run that follows plans its batch as the first.
+**The first write is that of the rows of the first batch that has any, as in 1.0.0** (decided 2026-12-29). The table that the design of 2026-12-28 made before the first batch, with no row, is not made: nothing is said to a table before the rows. With it go its commit, the race of two processes that make one table at once, the table that was made and never written to, and the refusal that named it (Alternatives).
 
-**Two sources that share a table, and make it at once.** One of the two commits takes version 0. The other is told by Delta of the first, and is tried again against the table that is there, as the first writes of two sources to one table are today ([ADR-0010](0010-concurrent-write-conflict-handling.md); `PostgresLogStoreEndToEndSpec`, `SilverConflictSpec`, "two sources whose first batches make one table of Silver at once both have their rows"): its rows are judged by the policy of its source against the schema of the first.
+**Two sources that share a table, and make it at once**, are what they are in 1.0.0: one of the two first writes takes version 0, and the other is told by Delta and tried again against the table that is there ([ADR-0010](0010-concurrent-write-conflict-handling.md)).
 
-**A table that nothing was ever written to is a table as any other** (decided 2026-12-28; after its review this record had the engine make it again, which is among the alternatives). A table made for a batch that was never committed has the schema of a read that nobody kept. If the files changed meanwhile ([ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md)), the next read may differ, and it is judged against that table by the schema policy of its source, as the rows of any batch are against any table ([ADR-0025](0025-the-schema-policy-of-a-source.md)). The engine does not make the table again, and the LogStore is asked for nothing that it does not have.
+A table without the feature is one of 1.0.0, or one that the engine did not make, and is refused.
 
-Where the policy refuses the rows, and the table has **no transaction and no file of data, of any sequence**, the refusal says so: that the table is empty, and the commands that take it out of the way, its directory deleted and its registry reset (`maintain-table reset`), after which the next run makes it with the schema of its batch. A domain does not make a table less empty: a batch that said its domain and was given up, or that set too many records apart, leaves one, and that is the empty table that there is to find. But a domain may be of another source, with a batch on its way to its rows. **So the refusal names every sequence that has a domain in the table, and says that none of them may be running when the table is taken away.** A table that has a transaction or a file of data is refused as the policy refuses any other, with the ways on of the policy.
+### 6. A domain is said with Delta Kernel, behind an interface of the engine
 
-**It is a limit, and accepted**: an operator takes away by hand a table that the engine could have made again.
+**Kernel, and only what is needed of it** (decided 2026-12-28): the commit that says a domain, and the reading of one. It is no longer in the path of a batch but for one reading, of some 15 ms as measured, before a run plans (§7). The transaction of a batch goes on being read with delta-spark, as today.
 
-### 5. The commit of the domain is made with Delta Kernel, behind an interface of the engine
+What is used, all of it public: `Table.forPath`, `Table.createTransactionBuilder`, `TransactionBuilder.withDomainMetadataSupported`, `withMaxRetries` and `build`, `Transaction.addDomainMetadata`, `getReadTableVersion` and `commit`, `Table.getLatestSnapshot` and `getSnapshotAsOfVersion`, `Snapshot.getDomainMetadata`, `DefaultEngine.create`, and the Hadoop setting that names the LogStore of a scheme to Kernel (`io.delta.kernel.logStore.<scheme>.impl`), which the engine sets to its own.
 
-**Kernel, and only what is needed of it** (decided 2026-12-28): the commit that says a domain, the commit of a batch that writes nothing else, and the reading of a domain. The transaction of a batch goes on being read with delta-spark, as today.
-
-What is used, all of it public: `Table.forPath`, `Table.createTransactionBuilder`, `TransactionBuilder.withDomainMetadataSupported`, `withTransactionId`, `withMaxRetries` and `build`, `Transaction.addDomainMetadata`, `getReadTableVersion` and `commit`, `Table.getLatestSnapshot` and `getSnapshotAsOfVersion`, `Snapshot.getDomainMetadata`, `DefaultEngine.create`, and the Hadoop setting that names the LogStore of a scheme to Kernel (`io.delta.kernel.logStore.<scheme>.impl`), which the engine sets to its own.
-
-- **Its commit goes through the LogStore of the engine**, on the thread that asks: the registry has the commit with its run, and a commit under an epoch that another replaced is refused. This was the condition for using it.
-- **It shares the table with delta-spark.** Batches with their transaction, a `MERGE`, a `DELETE` and a checkpoint between its commits, and each reads what the other wrote. Kernel writes no checksum file where delta-spark writes its own, and nothing fails for it. A commit that a dead writer took and did not publish is written after.
-- **It is built with no retries, and the engine retries.** By itself Kernel asks for a version again up to 200 times after a failure of its storage, which is what a refusal of the LogStore is to it: a commit refused for its epoch took 2,963 ms to fail so, and 23 ms with none. With none, the two failures are told apart by their causes (`DeltaKernelDomainContractSpec`, "a transaction of Kernel with no retries that another writer beat to its version is told so, and not as one whose epoch is not in force"): a version that another writer took has the file that was there (`FileAlreadyExistsException`), and the engine starts the transaction again from the table as it is, up to a number of times; an epoch that is not in force has that refusal (`EpochNotInForceException`), and the run ends.
-- **A domain is said in place of the one that the run read, or not at all** (corrected 2026-12-28, and decided that day; §8). The transaction says the version that it read (`getReadTableVersion`). The domain of the sequence at that version must be the one that the run compared with its copy before it planned (§6), or nothing is said. And Kernel refuses a commit that says a domain which another commit said after that version (`DeltaKernelDomainContractSpec`: the same domain twice from one version, and one of the two commits). The engine starts again from the table as it is, and finds the domain of the other. *The two halves are public and the second is tested; the whole, as one test, is what the step that builds Bronze starts with.*
+- **Its commit goes through the LogStore of the engine**, on the thread that asks: the registry has the commit with its run, and a commit under an epoch that another replaced is refused (`DeltaKernelDomainContractSpec`, "a commit of Kernel under an epoch that a later one replaced is refused"). This was the condition for using it. The epoch is that of the lease that the run holds: of the table for a vacuum and an erasure, of the sequence for `save-state`, `reset-state` and `recover-state`.
+- **It shares the table with delta-spark.** Batches with their transaction, a `MERGE`, a `DELETE` and a checkpoint between its commits, and each reads what the other wrote. Kernel writes no checksum file where delta-spark writes its own, and nothing fails for it. It writes no checkpoint and cleans no log by itself.
+- **It is built with no retries, and the engine retries.** By itself Kernel asks for a version again up to 200 times after a failure of its storage, which is what a refusal of the LogStore is to it: a commit refused for its epoch took 2,963 ms to fail so, and 23 ms with none. With none, the two failures are told apart by their causes (`DeltaKernelDomainContractSpec`): a version that another writer took has the file that was there, and the engine starts the transaction again from the table as it is, up to a number of times; an epoch that is not in force has that refusal, and the run ends.
+- **A domain is said in place of the one that was read, or not at all** (decided 2026-12-28; built, `KernelSequenceStatesSpec`). The transaction says the version that it read. The domain of the sequence at that version must be the one that the run read, or nothing is said. And Kernel refuses a commit that says a domain which another commit said after that version. The engine starts again from the table as it is, and finds the domain of the other.
 - **It adds no dependency.** `delta-kernel-api` and `delta-kernel-defaults` 4.4.1 are in the graph of delta-spark 4.4.1.
-- **Its interfaces are marked `@Evolving`.** Between 4.4.1 and 4.5.0 nothing of the list above changes or is deprecated (read from the classes of both). The public `Snapshot` loses nine methods in that one version, `getLatestTransactionVersion` among them, which is why the transaction is not read with it. `DeltaKernelDomainContractSpec` is the alarm: it uses what the engine will use, and fails to compile or to pass when that changes.
+- **Its interfaces are marked `@Evolving`.** Between 4.4.1 and 4.5.0 nothing of the list above changes or is deprecated (read from the classes of both). `DeltaKernelDomainContractSpec` is the alarm: it uses what the engine uses, and fails to compile or to pass when that changes.
 
-**The place of the state is behind an interface of the engine, with no type of Kernel or of Delta in it** (decided 2026-12-28): what the state of a sequence in a table is, to say the domain of a batch in place of the one that was read, to commit a batch that writes nothing else. Its answers are of the engine too: said, the version was lost, the domain is another's, the epoch is not in force. Its tests are written against the interface, as a contract that another implementation would have to pass.
+**What is not known yet, and is the first thing that the step of Bronze fixes**: that Kernel 4.4.1 says a domain to a table that has change data, type widening or deletion vectors on, which the tables of the engine may have. Its sources say that it writes such tables; no test of this repository has run it. If one of the three fails, the step stops there: the saving of §2 needs another way for that table.
 
-### 6. Before a run plans: the numbers of three tables, and the state
+**The saved state is behind an interface of the engine, with no type of Kernel or of Delta in it** (decided 2026-12-28; built): what the domain of a sequence in a table is, and to say one in place of the one that was read. Its answers are of the engine too: said, the version was lost, the domain is another's, the epoch is not in force. Its tests are written against the interface, as a contract that another implementation would have to pass. What the design of 2026-12-28 had more in it, the commit of a batch with nothing else and the reading of a state before and after, is taken out in the step that builds the copy.
 
-Two checks, under the lease and before anything is planned. Neither takes the place of the other (corrected 2026-12-28).
+### 7. Before a run plans: the numbers of three tables, and the state
 
-**The numbers, as today** ([ADR-0005](0005-batch-wal-and-idempotent-writes.md), As built P12.6 and P12.8). No batch is planned under a number that a table has. The run asks every table that its sequence writes under the number of a batch for the last one that it has: **its own, the quarantine of its source in the layer, and the staging of a sequence that has one**. A quarantine is of a source and not of the table that the source is given, so it can have numbers that the domain of a new table does not: without this check, the records set apart by the batch that used such a number again would be skipped by Delta, and counted as written. The control plane is ahead of all three, or nothing is planned.
+Two checks, under the lease and before anything is planned. Neither takes the place of the other.
 
-**The state, new.** The run reads the domain of its sequence from the snapshot of its table, with no scan: 10 ms with Kernel on a table loaded anew, beside the 6 ms of the question that a run asks its table today. It compares it with its copy.
+**The numbers, as today** ([ADR-0005](0005-batch-wal-and-idempotent-writes.md), As built P12.6 and P12.8). No batch is planned under a number that a table has. The run asks every table that its sequence writes under the number of a batch for the last one that it has: **its own, the quarantine of its source in the layer, and the staging of a sequence that has one**. The control plane is ahead of all three, or nothing is planned.
+
+**The state.** The run has the transaction of its sequence from the question that it asks its table today, and reads the domain of the sequence with Kernel. It reads no commit: with the control plane sound, the commit of the last batch may be out of the log, and that stops nothing.
 
 | What the copy has | What the table has | What the run does |
 |---|---|---|
-| No batch planned | The state of the copy, said by a run that the control plane has | It plans |
-| No batch that ever had an output in the table of the sequence | No table | It plans: the beginning (§3). The first batch that has a row makes the table |
-| Batch N planned | The transaction N: the rows are there, or the one commit of a batch that wrote nothing else | **It rolls the batch forward** ([ADR-0005](0005-batch-wal-and-idempotent-writes.md) §3, step 7), as today. The table is ahead of the copy by the batch that the copy planned, and by nothing else: this is no refusal |
-| Batch N planned | The domain N, and no transaction N | It runs the plan again. The domain is not said twice |
-| Batch N planned | The domain of the batch before, as the copy has it | It runs the plan again, and says the domain |
-| Batch N given up | The domain N, and no transaction N | It plans the next: the state is `before`, which is the state of the copy |
-| Anything | A domain or a transaction of a batch that the copy does not know; a domain said by a run that the control plane does not have, or by another control plane (§8) | **Refused.** The table is ahead of the copy: a control plane restored from an earlier copy, made anew, or another. The message names `recover-state` |
-| Anything | The numbers of the copy, and another state | **Refused.** An action that sets the state did not end (§7), and the message names it and `recover-state` |
-| A batch committed that had an output in the table | No table, or no transaction of it: the target of the source was changed, the table lost, replaced or put back from a copy | **Refused** until a `reset-state`, with the command in the message (decided 2026-12-28). What the table has is held to the last batch of the copy that had an output in it: a batch that was committed with none, before there was a table, has no transaction to be asked for |
-| Anything | No state that can be read (§2) | **Refused** |
+| Batch N committed, and none planned | The transaction N, and no domain that names N | **It plans** (decided 2026-12-29). The state is in the control plane, whether the commit of N and a domain of before are there or not: a source that runs every three months is not stopped with its control plane sound |
+| The same | The transaction N, and a domain that names N: the state of the copy, of this control plane and of a run that it has | It plans |
+| The same | The transaction N, and a domain that names N with another state | **Refused.** An action that sets the state did not end (§9), and the message names it and `recover-state` |
+| The same | The transaction N, and a domain that names N, of another control plane or of a run that this one does not have | **Refused.** Another control plane took the table over (§10). The message names `recover-state` |
+| No batch that ever had an output in the table of the sequence | No table, or no transaction of the sequence | It plans: the beginning (§4). The first batch that has a row makes the table |
+| Batch N planned | The transaction N | It looks at whose that commit is (§8), and **rolls the batch forward** ([ADR-0005](0005-batch-wal-and-idempotent-writes.md) §3, step 7), as today. The table is ahead of the copy by the batch that the copy planned, and by nothing else |
+| Batch N planned | The transaction of the batch before | It runs the plan again |
+| Anything | A transaction of a batch that the copy does not know | **Refused.** The table is ahead of the copy: a control plane restored from an earlier copy, made anew, or another. The message names `recover-state` |
+| A batch committed that had an output in the table | No table, or no transaction of it, or an earlier one: the target of the source was changed, the table lost, replaced or put back from a copy | **Refused** until a `reset-state`, with the command in the message (decided 2026-12-28). What the table has is held to the last batch of the copy that had an output in it |
+| Anything | No state that can be read (§3) | **Refused** |
 
-In every row but the last four the planned batch, where there is one, is held to the three tables as today: its quarantine and its staging are written again under its number, which Delta skips where they are there.
+Where a batch is planned, the domain is compared with what the control plane has for the batch that the domain names: the state of its row if it is committed, that of its plan if it is planned.
 
-### 7. `recover-state` and `reset-state` write the table first, and then the copy
+### 8. A batch whose transaction is in a table already
 
-**Everything that sets the state of a sequence says it in the table, and then in the control plane**: a batch, `reset-state` and `recover-state` alike. What dies between the two leaves the table ahead of the copy, which the check of §6 refuses with the command that finishes it. The other order would leave a copy that the table does not bear out, and the table is what a recovery reads.
+Delta skips a write under a number that a table has. In 1.0.0 the engine takes such a batch for its own, in its table, its quarantine and its staging: a batch that another run of the sequence wrote and did not finish. The design of 2026-12-28 had two writers of one sequence meet at the domain, before either had written anything; here they meet at the first write that Delta skips. **So a write that finds its number in a table looks at whose the commit is before it takes it** (decided 2026-12-29): the commit that has the transaction says its control plane and its run, and the control plane must have that run. It is the rule of §10, asked where the engine learns that its number is there, in the table of the sequence, in the quarantine and in the staging alike. Another's commit ends the run with the batch planned and nothing taken, and the message names `recover-state`.
+
+**Where that commit is out of the log** (asked 2026-12-29; this is what is proposed). It can be only for a batch that was left planned for longer than its table keeps its log, with no vacuum meanwhile, since a vacuum saves the state of a transaction that is in the table, planned in the control plane or not.
+
+1. The domain of the sequence, if it names N: it says the control plane and the run of that commit.
+2. Neither: nothing in the table says whose the commit is, and **the run is refused**, with the batch planned. The message names `recover-state`, by which an operator answers for the table and says why: it says the domain of N, with the state that the plan of the batch has in the control plane, and the run that follows rolls the batch forward. For a quarantine or a staging, which have no domain, the row of that action in the control plane is what the run finds.
+
+The other way was to roll the batch forward with a warning, as 1.0.0 does without one. It would take for its own, in a case that nobody is looking at, the one commit that it cannot tell from another's.
+
+**What this is weaker in than the design of 2026-12-28**: the loser of two writers of one sequence may have written before it is stopped. Its records set apart may be in the quarantine, or its rows in its staging, under a number that the other writer's batch then finds there, and refuses for not being its own. Neither commits its batch in its control plane for the rows of the other. Two writers of one sequence are two control planes over one lake, which stays unsupported (§10).
+
+### 9. `recover-state`, `reset-state`, and the backfills
+
+**Everything that sets the state of a sequence says it in the table, and then in the control plane**: a batch, `reset-state` and `recover-state` alike. What dies between the two leaves the table ahead of the copy, which the check of §7 refuses with the command that finishes it.
 
 **`recover-state`** is an action of an operator, a run of its own under the lease of the sequence, with `--reason` ([ADR-0021](0021-operator-actions-and-backfills.md)). On a control plane that was made anew, or restored, the order is:
 
 | | What | If it dies after it |
 |---|---|---|
 | 1 | `migrate`, where the control plane is new | Nothing of the lake was touched. Run it again |
-| 2 | `maintain-table align-epochs` ([ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md)): the epochs of the leases are raised to those that the coordination store has in force | The leases are raised and no state is recovered: every run of the sequence is refused by §6, and names `recover-state`. It never lowers an epoch, and is run again as it was |
-| 3 | `recover-state` takes the lease, announces its epoch, and reads the state from the table. Without step 2 its epoch is refused by the store, with the command of step 2 in the message, and nothing is written | Nothing was written |
-| 4 | **It says the domain again, as it is, with its own control plane and its own run in it** (corrected 2026-12-28). Without this the next run would find a domain of another control plane, and be refused | The table says this control plane, and the copy has nothing: every run is refused by §6, and names `recover-state`, which run again finds its own domain, says nothing, and goes on with step 5 |
+| 2 | `maintain-table align-epochs` ([ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md)): the epochs of the leases are raised to those that the coordination store has in force | The leases are raised and no state is recovered: every run of the sequence is refused by §7, and names `recover-state`. It never lowers an epoch, and is run again as it was |
+| 3 | `recover-state` takes the lease, announces its epoch, and reads the state from the table, by the rule of §3. Without step 2 its epoch is refused by the store, with the command of step 2 in the message, and nothing is written | Nothing was written |
+| 4 | **It says the domain, under the number that the table has, with its own control plane and its own run in it** | The table says this control plane, and the copy has nothing: every run is refused by §7, and names `recover-state`, which run again finds its own domain, says nothing, and goes on with step 5 |
 | 5 | In one transaction of the control plane: the state, the floor of the numbers, the files, and the row of the action | Done |
 
-- **The state** is the one that §2 reads. A batch that the table has as said and not committed is not made up: the copy is left at `before`, and the audit trail that was lost is not made again.
-- **The floor** is the greatest number that the domain, the transactions of the table, those of the quarantine of the source and those of its staging have (corrected 2026-12-28). The next batch is numbered after the greater of the floor and what the control plane knows, as the design of 2026-12-24 had it.
+- **The state** is the one that §3 reads: the domain if it names the transaction of the table, the commit of that batch if it is in the log. Where the table has neither, and the control plane has that batch, committed or planned, it is what the control plane has for it (§8). **Where the control plane does not have it either, the state of the sequence is lost, and `recover-state` says so and writes nothing**: the transaction is there, nothing says what came after it, and nothing is made up. It takes a control plane lost, a sequence stopped for longer than its table keeps its log, and no vacuum of the table nor `save-state` in that time. What an operator can do then is say a state by hand, as `reset-state` does; with which option is for the step that builds the command.
+- **The floor** is the greatest number that the domain, the transactions of the table, those of the quarantine of the source and those of its staging have. The next batch is numbered after the greater of the floor and what the control plane knows.
 - **The files**, for a source of files, are those that the rows of Bronze name, with their size and their time: 376 ms for the thousand files of a million rows, and 640 ms for a hundred thousand files, on the machine that measured it.
 - **A staging that the batch of a lost control plane left** is emptied before the next plan, as what a batch that is no longer planned leaves is today.
+- **With no table** (decided 2026-12-28) it works too: the state is that of the beginning, and the floor comes from the quarantine of the source.
 
-**`reset-state`** ([ADR-0021](0021-operator-actions-and-backfills.md) §3) is refused with a batch planned, as today. It says the domain with the state that it sets, under the number that the domain has, and then records it in the control plane with its reason. If it dies between the two, the table has the state that was set and the copy the one of before: every run is refused by §6, and the action run again as it was says nothing new to the table and ends in the control plane. `recover-state` ends it too, by taking what the table says, with its own reason in place of the one that was lost.
+**`reset-state`** ([ADR-0021](0021-operator-actions-and-backfills.md) §3) is refused with a batch planned, as today. It says the domain with the state that it sets, under the number that the table has, in place of the domain that it read, and then records it in the control plane with its reason. From then on the domain is the state of the sequence, over what the commit of that batch says (§3), until the next batch commits. If it dies between the two writes, every run is refused by §7, and the action run again as it was says nothing new to the table and ends in the control plane. `recover-state` ends it too. For a sequence with no transaction in a table that is there, the domain names no batch; with no table there, the state is set in the control plane alone, and a control plane that is lost before the first batch takes it with it.
 
-`abandon-batch` writes nothing to the table: a batch that is given up leaves the state at `before`, whether the control plane remembers that it was given up or not.
+`abandon-batch` writes nothing to the table: a batch that is given up was never in it.
 
-**A backfill** ([ADR-0021](0021-operator-actions-and-backfills.md) §5) has a domain of its own, with its range and the length of its chunks, as they were fixed when it was created, and as its state its progress and whether it has read its range whole, which is said and not deduced from a bound. **`recover-state --backfill <id>` makes it again in the control plane** (decided 2026-12-28), with its range, its chunk and its progress, complete or not, and the command of the backfill run again as it was resumes it. This takes the place of what the design of 2026-12-24 had, a backfill created again under another id. What is not recovered is who created it and why: the run and the reason of the recovery stand for them.
+**A backfill** ([ADR-0021](0021-operator-actions-and-backfills.md) §5) is a sequence of its own. The commit of each of its chunks says its range and the length of its chunks, as they were fixed when it was created, and as its state its progress and whether it has read its range whole, which is said and not deduced from a bound. **`recover-state --backfill <id>` makes it again in the control plane** (decided 2026-12-28), with its range, its chunk and its progress, complete or not, and the command of the backfill run again as it was resumes it. What is not recovered is who created it and why: the run and the reason of the recovery stand for them.
 
-**`recover-state` of a source says which backfills of it the table has that are not complete, and so does its dry run** (decided 2026-12-28). With the control plane lost nobody knows that they were there, and what is left of their range would be read by no run, without a word. For each one that the control plane does not have, or has behind the table, it says its id, its range, its chunk, how far it got, and the command that recovers it. The dry run prints them. The action prints them as a warning, records their ids in its row, and does not fail for them: whether a backfill that was left half way is still wanted is an operator's to say.
+**`recover-state` of a source says which backfills of it the table has that are not complete, and so does its dry run** (decided 2026-12-28). For each one that the control plane does not have, or has behind the table, it says its id, its range, its chunk, how far it got, and the command that recovers it; and of one whose state is not in the table, that it is not. The action prints them as a warning, records their ids in its row, and does not fail for them.
 
-*How they are found* (decided 2026-12-28). The domains of the backfills of a source are those whose name starts with that of its sequence (`lakehouse.ingestion/<source>/<layer>/backfill/`). No public method lists the domains of a table: Kernel reads one by its name (`Snapshot.getDomainMetadata`), in 4.4.1 and in 4.5.0, and delta-spark has no public way to a domain at all (read from the classes of both versions of each).
+*How they are found* (changed 2026-12-29). By the transactions of the table: a backfill that committed a chunk has one, under the name of its sequence, and the engine reads the transactions of a table already (`Snapshot.transactions`, in [the inventory](../architecture/internal-interfaces.md)). The listing of the domains of a table by a member that is not public, which the design of 2026-12-28 chose, is not needed, and its row leaves the inventory with the code that used it.
 
-| What lists them | What it uses | What it costs |
-|---|---|---|
-| `Snapshot.domainMetadata` of delta-spark (chosen) | A member that is not public, of the class that the engine reads the transactions of a table from already (`Snapshot.transactions`, in [the inventory](../architecture/internal-interfaces.md)). It is there in 4.4.1 and in 4.5.0 | A row more in the inventory, and a test of contract that fails when it changes. Nothing is written, and it is outside the path of a batch: `recover-state` alone asks |
-| `SnapshotImpl.getActiveDomainMetadataMap` of Kernel | A class of Kernel that is not public, in 4.4.1 and in 4.5.0 | The same, in a library of which the engine uses the public part alone (§5) |
-| An index in the domain of the source | Public methods alone | The domain of a source is said by the runs of its sequence, under its lease, each in place of the one that it read (§5). A backfill runs under a lease of its own, beside the load of its source: each backfill created would be said into a domain that a batch of the source is about to say, which then finds another's and starts again, and the domain would name a run that is not of its sequence (§8) |
-| An index in a domain of its own (`…/<source>/<layer>/backfills`) | Public methods alone | A commit when a backfill is created and another when it is complete, and a third place to keep in step with the domain of the backfill and with the control plane, with its own deaths between |
-
-The first is chosen: it reads, of a class that the engine uses already, what is there, and there is nothing to keep in step. It is used to read, and for nothing else. It goes behind the interface of §5 as one question more, the sequences that have a state in a table, so that the index in a domain of its own is what another implementation would do where that class is not to be had. It is built with the interface, in the first commit of the step of Bronze, with its row in the inventory and its test of contract: the refusal of an empty table asks the same question (§4).
-
-*What no listing finds* is a backfill that was created and has said no chunk: it has nothing in the table. **It is a limit, and accepted** (decided 2026-12-28): a control plane that is lost takes such a backfill with it, and its command is launched again. A backfill that said its domain as it was created was offered, and is not built: it needs the table to be there, and a backfill may be the first to write one.
+*What no listing finds* is a backfill that was created and has committed no chunk: it has nothing in the table. **It is a limit, and accepted** (decided 2026-12-28).
 
 **What the rows do not name is a limit, and accepted** (decided 2026-12-28): a file that left no row in Bronze, because it was empty, was skipped as one that cannot be read, or had all its records rejected. After a recovery such a file is read again. Its records may be in the quarantine twice. And if the configuration of the source changed since, a file that was rejected then may be taken now. `recover-state --dry-run` lists the files of the landing zone that would be read again, and writes nothing.
 
@@ -195,131 +248,192 @@ The first is chosen: it reads, of a class that the engine uses already, what is 
 
 Accepted (decided 2026-12-28). A table with wider rows grows by the same bytes and a smaller share.
 
-### 8. Whose a domain is: the control plane, and the run
+### 10. Whose a state is: the control plane, and the run
 
-A control plane has an identity, made when its schema is. The state says which one wrote it, and a run of another is refused: it is how a control plane that was made anew over a lake is told from the one that wrote it. `recover-state` is what takes a table over, by an operator who says why.
+A control plane has an identity, made when its schema is (built). The state says which one wrote it, in the commit of a batch and in a domain, and a run of another is refused: it is how a control plane that was made anew over a lake is told from the one that wrote it. `recover-state` is what takes a table over, by an operator who says why.
 
-It is a field, and not part of the `txnAppId` (weighed, as discovery §17 asked): in the name of the transaction it would make the numbers of two control planes impossible to mix, and would change the naming of ADR-0005, what `_batch_seq` means and the views, and leave the history of a table in two sequences. The refusal gives the same safety without them.
+It is a field, and not part of the `txnAppId` (weighed, as discovery §17 asked): in the name of the transaction it would make the numbers of two control planes impossible to mix, and would change the naming of ADR-0005, what `_batch_seq` means and the views, and leave the history of a table in two sequences.
 
-**The identity does not tell a control plane from a copy of itself** (found by the review of this record, 2026-12-28). A PostgreSQL that is restored from a copy has the identity of the original. If the original is not gone, the two are one control plane to this field. What tells them apart is the run:
+**The identity does not tell a control plane from a copy of itself.** A PostgreSQL that is restored from a copy has the identity of the original. If the original is not gone, the two are one control plane to this field. What tells them apart is the run: **a commit or a domain is of a control plane only if the control plane has the run that it names.** A copy does not have the runs that came after it was taken, and the original does not have those of the copy.
 
-- **The domain names the run that said it, and a run takes a domain for its own control plane's only if the control plane has that run.** A copy does not have the runs that came after it was taken, and the original does not have those of the copy: each is refused at the first domain that the other said (§6).
-- **And a domain is said in place of the one that was read, or not at all** (§5). Two runs that plan the same number from the same state, one in each, both come to say the domain first, before either has written anything else (§2): one says it, and the other finds a domain of a run that it does not have, and is refused with nothing written.
+Where each of the two is stopped:
 
-So the state of a sequence is not written by two control planes, with one identity or with two, and neither takes a batch of the other for its own (decided 2026-12-28).
+| What a run finds | Where | What it has written by then |
+|---|---|---|
+| A transaction of a batch that its control plane does not know | Before it plans (§7) | Nothing |
+| A domain that names the transaction of the table, of a run that it does not have: the other took the table over | Before it plans (§7) | Nothing |
+| The number of its own planned batch in a table, in a commit of a run that it does not have: both planned the same number | At the write that Delta skips (§8): its staging, its quarantine or its rows | What it wrote before that write: its staging, or its records set apart |
+| An epoch that a run of the other announced, where they share the coordination store; a table with a commit that its registry does not have, where each has its own | At the claim of a version, by the LogStore ([ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md) §4, [ADR-0004](0004-postgresql-coordinated-delta-logstore.md)) | The same |
 
-**The run that the domain of a sequence names is never deleted from the control plane** (decided 2026-12-28). A control plane that no longer had it would take the state of its own sequence for another's, and refuse every run of it until a `recover-state`. Nothing deletes a run today: the control plane keeps its history whole. The day that its history is cleaned, the cleaning leaves the run that the domain of each sequence names, of a backfill that ended as of any other, whose domain stays in its table. It asks the table for it, and not the copy: a death between the two writes of §7 leaves the copy one domain behind. *For the step that builds the copy:* the copy of a state names the run that said it by a foreign key, so that PostgreSQL itself refuses to delete every such run but the one of a domain that the copy does not have yet.
+So neither takes a batch of the other for its own, and the rows of a batch are in the table once. With two coordination stores each may win one table of a batch, the quarantine one and the rows the other, and both end stopped.
+
+**The run that the last commit of a sequence names, and the one that its domain names, are never deleted from the control plane** (decided 2026-12-28). Nothing deletes a run today. The day that the history of a control plane is cleaned, the cleaning leaves them. *For the step that builds the copy:* the copy of a state names the run that said it by a foreign key.
 
 **What this does not make of two control planes over one lake: supported.** It is a limit, and it stays:
 
-- Their leases do not see each other. What holds two of their writers to one turn is the coordination store, where they share it ([ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md) §4: an epoch is of the run that announced it), and where each has a copy of it, the LogStore, which taints a table that has a commit that its registry does not ([ADR-0004](0004-postgresql-coordinated-delta-logstore.md)).
-- The maintenance of one does not see the runs of the other: a vacuum counts the runs in flight of its own control plane ([ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md)), and an erasure takes the leases of its own ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)).
+- Their leases do not see each other. What holds two of their writers to one turn is the coordination store, where they share it, and where each has a copy of it, the LogStore, which taints a table that has a commit that its registry does not.
+- The maintenance of one does not see the runs of the other: a vacuum counts the runs in flight of its own control plane ([ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md)), and an erasure takes the leases of its own ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)). A vacuum of one saves the states of the sequences of the other as their commits say them, with their control plane and their run, and never from its own copy, which does not have them.
 - **The runbook of a control plane that is restored says it first** (the step of the runbooks): the original is stopped for good, its roles revoked or its database gone, before the copy runs anything but `migrate`.
 
-### 9. A RESTORE is refused by the LogStore
+### 11. A RESTORE is refused by the LogStore
 
-A `RESTORE` takes the files of a table back to a version, and neither its transactions nor its domains (`DeltaDomainMetadataContractSpec`, "a table restored to a version of before has the rows of then, and not its state of then"): the table says that a batch is committed whose rows it no longer has, and that batch written again is skipped. Nothing of the engine sees it today: through its LogStore the commit is taken as any other, with no run to its name (`DeltaKernelDomainContractSpec`, "a RESTORE through the LogStore of the engine is a commit as any other, which says what it is").
+A `RESTORE` takes the files of a table back to a version, and neither its transactions nor its domains (`DeltaDomainMetadataContractSpec`, "a table restored to a version of before has the rows of then, and not its state of then"): the table says that a batch is committed whose rows it no longer has, and that batch written again is skipped.
 
 **The LogStore refuses a commit whose operation is `RESTORE`** (decided 2026-12-28), by version or by time, which have one name. It reads the first line of a commit already, for its counts ([ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md)), and the operation is in it. The message says the way to go.
 
 What else brings rows back was looked at:
 
-- **A clone of an earlier version** is another table, with the rows of that version and neither the domains nor the transactions of its source (`DeltaDomainMetadataContractSpec`, "a clone of a version of before has the rows of it and nothing of its state"). It would read as the beginning, with rows in it. A table comes to the engine by `maintain-table adopt`, and that is where one with rows of the engine and no state is to be refused: for the step that builds the reading of the state.
+- **A clone of an earlier version** is another table, with the rows of that version and neither the domains nor the transactions of its source. It would read as the beginning, with rows in it. A table comes to the engine by `maintain-table adopt`, and that is where one with rows of the engine and no state is to be refused: for the step of the runbooks.
 - **A write in place of every row** brings none back, and keeps both.
 
-**A command that restores a table and its state together** is a phase of its own after this one (discovery §17, E14). What this record leaves ready for it: the state of a version is in the snapshot of that version; `before` and `after` are whole in the domain, so that a state can be said again under a number that goes on rising; and the refusal of the LogStore is of a commit that no run of the engine vouches for, which a command of the engine can be let through.
+**A command that restores a table and its state together** is a phase of its own after this one (discovery §17, E14). What it will find here (asked 2026-12-29): the transaction that a sequence had at a version is in the snapshot of that version, and its state is in the commit of that batch. For the sequence that wrote near the version that is restored the commit is there: a version can be restored while its files are kept, which by what Delta gives a table is a shorter time than its log is. **The limit is real for another sequence of the same table that had been stopped, at that version, for longer than the table keeps its log**: its last commit may be gone though the version is there. Then its state is in the domain, if it was saved, and in the row of that batch in the control plane, which keeps every batch; with neither, the command refuses for that sequence.
 
-### 10. An erasure and the files of the landing zone
+### 12. An erasure and the files of the landing zone
 
 An erasure deletes rows ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)). If it deletes the last rows that name a file, and the file is still in the landing zone, a recovery would read the file again, and the person with it. The guide has the order already: the source, the landing zone, and then `erase`.
 
-An erasure that would delete the last rows of a file that is still in the landing zone is refused, and names the files. It goes on with an option by which the operator says that those files are to stay. It does not refuse otherwise: a file that has other rows left, or is gone from the landing zone, is no risk. *What the check costs was not measured*; it is for the step that builds it.
+An erasure that would delete the last rows of a file that is still in the landing zone is refused, and names the files. It goes on with an option by which the operator says that those files are to stay. It does not refuse otherwise. *What the check costs was not measured*; it is for the step that builds it.
 
-### 11. A table that forgets its transactions
+### 13. A table that forgets its transactions
 
-A table that sets `delta.setTransactionRetentionDuration` forgets its transactions after that time, and the state of its sequence would read as `before`: the batch would be written again. The engine refuses to read or write such a table already, wherever it asks a table for its transactions, and a profile cannot set the property by default. From here on each layer has its test of it: Bronze has one, and Silver and the quarantines get theirs.
+A table that sets `delta.setTransactionRetentionDuration` forgets its transactions after that time: the batch would be written again, and nothing would say which batch a state is to name. The engine refuses to read or write such a table already, wherever it asks a table for its transactions, and a profile cannot set the property by default. From here on each layer has its test of it: Bronze has one, and Silver and the quarantines get theirs.
 
-### 12. What the tests of the steps cover
+### 14. What the tests of the steps cover
 
-The matrices of faults of each step that builds this have a death **between each pair of writes**, in the order of §2, §4 and §7, each in two ways: with the control plane kept, where the next run finishes the batch; and **with the control plane lost after it**, made anew and restored from a copy taken before the batch, where `recover-state` and the run after it do. The ledger says the same of both: each row of the source is in its table once, and what is twice in a quarantine is what §7 names.
+The matrices of faults of each step that builds this have a death **between each pair of writes**, in the order of §3 and §9, each in two ways: with the control plane kept, where the next run finishes the batch; and **with the control plane lost after it**, made anew and restored from a copy taken before the batch, where `recover-state` and the run after it do. The ledger says the same of both: each row of the source is in its table once, and what is twice in a quarantine is what §9 names. And an oracle says, after each run and at each point of a fault, that what the table says of a sequence is what the control plane has.
 
 | The writes of | Between which a run dies |
 |---|---|
-| A batch | The plan, the table made (§4), the domain, the staging, the quarantine, the rows, the control plane; and the one commit of a batch that writes nothing else |
+| A batch | The plan, the staging, the quarantine, the rows with their state, the control plane; and the commit of a batch with no row |
+| A save | The domain and its record in the control plane; and a `reset-state` between its read and its commit |
 | `reset-state` | The domain and the control plane |
 | A control plane made anew | `align-epochs`, the domain of `recover-state`, and its transaction in the control plane |
 | A backfill | The same as a batch, for a chunk, and its recovery half way |
 
+And the cases of a commit that is out of the log, with a log that is cleaned for the test: a run with its control plane sound, which goes on; a vacuum, which saves from the control plane; a `recover-state` with the state saved, and one with the state lost, which says so.
+
 ## Alternatives
 
-### The three ways to say the state before the rows
+### The state in a commit of its own before the rows (the design of 2026-12-28)
 
-Measured on one machine, with a local disk and PostgreSQL in a container, as the median of twenty (`StateInTheTableMeasureSpec`). The commit of more was to cost less than a tenth of a small batch, a file of ten records through the engine from end to end. The first row is the commit by itself, and not what it costs a batch: that is below the table, and none of the three is within what was set.
+What this record had until 2026-12-29, and what was built of it for Bronze. The state of a sequence was its domain: each batch said it, by Kernel, as **the first thing that it wrote to the lake**, with the state before and after it, and the transaction of the rows said which of the two held. A table was made before its first batch, with no row, for the domain to be said to. Two writers of one sequence met at the domain, before either had written anything else, and the state lasted as long as the table with nothing to save.
 
-| | A domain, by Kernel (chosen) | A domain, by a transaction of delta-spark | A row in a table of state apart |
+**What it cost a batch.** Measured on one machine, with a local disk and PostgreSQL in a container: a file of ten records through the engine from end to end, on tables of Bronze that have files already, the three in turn, as the median of twelve. The commit of more was to cost less than a tenth of such a batch.
+
+| The files of the table | No state, as 1.0.0 | The state in the commit of the rows (chosen) | The state in a commit before them | What the commit of more costs |
+|---|---|---|---|---|
+| 100, in a process that runs batch after batch | 1,020 ms | 1,073 ms | 1,623 ms | 603 ms, 59 % |
+| 100, in a process of its own | 1,424 ms | 1,446 ms | 2,014 ms | 590 ms, 41 % |
+| 10,000, batch after batch | 1,094 ms | 1,206 ms | 1,950 ms | 856 ms, 78 % |
+| 10,000, in a process of its own | 1,544 ms | 1,530 ms | 2,180 ms | 636 ms, 41 % |
+| 100,000, batch after batch | 2,183 ms | 2,158 ms | 3,674 ms | 1,491 ms, 68 % |
+| 100,000, in a process of its own | 3,288 ms | 3,342 ms | 4,676 ms | 1,388 ms, 42 % |
+
+The batch that says its state in its commit reads the domain of its sequence before it plans, as §7 has it; it does not save, and the first batch of a table was not measured. The code that the fourth column measured is not in the repository, since that design was left before it was committed: its numbers are those of 2026-12-29, and are not to be had again from a test. The measure that the repository keeps is of the step that builds the copy, a batch that reads the domain of its sequence beside one that reads none.
+
+- **Why a commit costs that.** delta-spark works out the state of a table again, with jobs, at each version at which it is asked for the transactions of the table, and a write that names its transaction asks, as the engine does before and after it. A commit more is a version more. Of the 603 ms, reading the domain and saying it are 77; the jobs that work out the state of the version of more are 232 ms with 100 files and 1,067 ms with 100,000; and some 300 ms are around them. **The cost is not fixed: it grows with the files of the table.**
+- **The checkpoint, twice as often.** A table has a checkpoint every ten commits, which a batch with two commits writes every five batches: the batch that writes it takes 0.8 s more with 100 files and 3.5 s more with 100,000.
+- **Just before and just after a checkpoint** no batch of the three differs.
+- **What the engine pays without any of this**: one working out of the state for each batch in a process that runs batch after batch, and two in a process of its own, which is why the first column grows from 1.0 s to 2.2 s and 3.3 s (discovery §17, E3).
+- **In a batch of a minute**, a file of thirteen to fifteen million records in a process of its own, three of each: with 100 and with 10,000 files the two cannot be told apart, since one batch differs from the next by more than that, and with 100,000 the batch with a commit more took 68.0 s and the other 65.3 s.
+- **What this record had before** (2026-12-28): the commit by Kernel at 2.0 % of a small batch. It was measured wrong: its 41 ms were divided by a batch that ran after a commit of Kernel each time, and so had the cost of that commit inside it.
+
+**Why it was left** (decided 2026-12-29). Its cost is over what was set, in every case, and grows with the table. And the other design is the one that was asked for first, the state in the commit of the rows, which is one write where this had two and a protocol between them. What went with it:
+
+- the state before and after a batch, and the reading of which holds;
+- the table made before its first batch: its commit, its point of fault, the race of two processes that make one table at once inside `DeltaTable.create` (Delta looks at the directory when it analyses and again when it runs, and fails if another process made it in between), the table made and never written to, and the refusal that named it;
+- the table of Silver that would have had to be made before the read of a batch that stages;
+- Kernel in the path of every batch, and its commit lost to another writer, tried again up to a number of times, with eight sources on one table;
+- twice the commits, the checkpoints and the claims of a version in PostgreSQL.
+
+What it had and this does not: a state that lasts with nothing to save (§2); two writers of one sequence that meet before either has written (§8); and a state that any process reads from the snapshot of a table, where here a state that is not saved is read from a commit of the log.
+
+### How the saved state is kept
+
+The state in the commit of the rows was among the alternatives of this record until 2026-12-29, left for what §2 answers: a source that stops for longer than the log is kept would lose it. Four ways to save it were weighed.
+
+| | How | A table that several sources write, one of them stopped | Who never runs a vacuum | What [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) says of the log |
+|---|---|---|---|---|
+| The cleaning of the log turned off in the tables of the engine, and done by the vacuum alone, after it saves | `delta.enableExpiredLogCleanup` off; the vacuum calls the cleaning | Sound | Loses no state. Its log and its checkpoints grow without bound | Holds, but it is the vacuum and not Delta that cleans: the cleaning with the property off has no public way (`DeltaLog.cleanUpExpiredLogs` is not public, and that of Kernel is in a package that is not) |
+| Each sequence saves its own state now and then | A commit of the domain every so many batches, or so much time | **Loses the state**: the checkpoint that another source writes cleans the last commit of the one that is stopped, after its last save | The same | Stands |
+| Everything that writes a table saves first the sequences whose commit is old | A rule in every writer | Sound | Sound | Stands |
+| **The vacuum saves, and Delta cleans as it does (chosen)** | §2 | Sound with a vacuum within the time that the table keeps its log for. Without one, the state of the stopped source is in the control plane alone | The state of a sequence that is stopped for longer than its table keeps its log is in the control plane alone | Stands, with no call that is not public |
+
+**The first** was what the study of 2026-12-29 recommended. It never leaves a state unsaved, and it costs a destructive call that is not public, the vacuum as the only thing that shortens a log, and the part of P12.4 that leaves the cleaning to Delta made again.
+
+**The second** alone is not sound, in a table of one source either: the checkpoint of a vacuum or of an erasure cleans too.
+
+**The third** puts a rule in every writer, saves inside the batch of another source, which one day takes much longer with nothing to say why, and stands on margins of time.
+
+**The fourth** was looked at for a case where it loses a state with nothing said, and none was found (2026-12-29). What holds it is §3: a transaction lasts as long as its table, and a state counts only for the batch that it names, so a state that was not saved is never replaced by an older one. What it does lose, and says, is the state of a sequence whose control plane is lost after the sequence was stopped for longer than its table keeps its log with no vacuum of the table in that time. The cases that were tried:
+
+| The case | What happens |
+|---|---|
+| A domain of an earlier batch, and the commit of the last out of the log | The domain does not count. With the control plane, the run goes on with what it has; without, `recover-state` says that the state is lost |
+| A save and a batch at once | The domain names a batch that is no longer the last, and counts for nothing: the commit of the new batch is there |
+| A save and a `reset-state` at once | The domain is said in place of the one that was read: the save finds the domain of the action, and says nothing (§2) |
+| A save from the control plane while a batch commits | The number and the state are read in one statement, and said only if that number is the transaction of the table |
+| A `reset-state` that died between the table and the control plane | Its domain names the transaction of the table: nothing is saved over it, and the run is refused before it plans (§7) |
+| Another control plane that took the table over | Its domain names the transaction of the table: the run of the first is refused before it plans (§7) |
+| A batch left planned, with its rows in the table, for longer than the log is kept | A vacuum in that time saves its state from its commit. Without one, the run is refused, with the command (§8) |
+| A vacuum that cannot save | It writes no checkpoint (§2) |
+| The time that a table keeps its log for, lowered | The commits that the new time leaves out go at the next checkpoint: the guide says to run `vacuum` first |
+
+### The three ways to say a domain
+
+Measured as the median of twenty (`StateInTheTableMeasureSpec`). They were weighed for a commit with each batch; they stand for the commit of a save.
+
+| | By Kernel (chosen) | By a transaction of delta-spark | A row in a table of state apart |
 |---|---|---|---|
-| The commit of more, by itself | 41 ms | 676 ms | 672 ms appended; 1,252 ms merged |
+| The commit, by itself | 41 ms | 676 ms | 672 ms appended; 1,252 ms merged |
 | What it uses | A public interface, marked `@Evolving` | Classes that are not public: `OptimisticTransaction`, `DomainMetadata`, `DeltaOperations` | The public interface of delta-spark, and nothing else |
 | The state and the rows | One table: copied, restored and deleted together | One table | Two tables, which can be restored, deleted or vacuumed apart |
 | One domain more in a table with a thousand | 52 ms | 788 ms | Not measured |
 | Where the version of Delta is not chosen | Needs Kernel in the runtime, and that it takes the LogStore of the engine | Needs classes that a platform may change or not have | Needs nothing but Delta |
 
-**What the commit of more costs a batch** (corrected 2026-12-29). This record had the commit by Kernel at 2.0 % of a small batch, and that was measured wrong. The 41 ms were divided by a batch of 2,026 ms that ran after a commit of Kernel each time, and so had the cost of that commit inside it: a version more of the table. delta-spark works out the state of a table again, with jobs, at each version at which it is asked for the transactions of the table, and a write that names its transaction asks, as the engine does before and after it. A batch with nothing said before it was never measured beside it.
+**By a transaction of delta-spark** costs sixteen times as much by itself because it works out the state of the version that it writes within its commit, the same work that a commit of Kernel leaves for the write after it.
 
-Measured again with the order of §2, a batch that says its state and one that says none, in turn, on tables of Bronze that have files already, as the median of twelve. The measure is of the step that builds Bronze, and is in the repository with it.
-
-| The files of the table | A batch that says none | One that says its state | The state costs |
-|---|---|---|---|
-| 100, in a process that runs batch after batch | 1,020 ms | 1,623 ms | 603 ms, 59 % |
-| 100, in a process of its own | 1,424 ms | 2,014 ms | 590 ms, 41 % |
-| 10,000, batch after batch | 1,094 ms | 1,950 ms | 856 ms, 78 % |
-| 10,000, in a process of its own | 1,544 ms | 2,180 ms | 636 ms, 41 % |
-| 100,000, batch after batch | 2,183 ms | 3,674 ms | 1,491 ms, 68 % |
-| 100,000, in a process of its own | 3,288 ms | 4,676 ms | 1,388 ms, 42 % |
-
-Of the 603 ms, reading the domain and saying it are 77. The rest is the version of more: the jobs that work out its state, 232 ms with 100 files and 1,067 ms with 100,000, and some 300 ms around them. So the cost is not fixed: **it grows with the files of the table**. And a table has a checkpoint every ten commits, which a batch with two commits writes twice as often: the batch that writes it takes 0.8 s more with 100 files and 3.5 s more with 100,000.
-
-In a batch of a minute, a file of thirteen million records in a process of its own, the same seconds are a small share: with 100 and with 10,000 files the two cannot be told apart, since one batch differs from the next by more than that, and with 100,000 the batch that says its state took 68.0 s and the one that says none 65.3 s.
-
-**By Kernel** is the only one of the first two that stands on a public interface. What it risks is that interface changing, which a test watches.
-
-**By a transaction of delta-spark** costs sixteen times as much by itself. Why is known now (2026-12-29): it works out the state of the version that it writes within its commit, the same work that a commit of Kernel leaves for the batch after it. A batch that says its state so takes as long as one that says it by Kernel. It would add to what the engine uses that is not public ([the inventory](../architecture/internal-interfaces.md)), in the path of every batch.
-
-**A table of state apart** is what stays possible where there is no Kernel: a second implementation of the interface of §5 (decided 2026-12-28: not built). What it would need: a table of state for each table of the engine, made with it; a row appended before the rows of a batch, and the reading rule of §2 with the transaction of the table of the rows; the claims of two tables at the LogStore; its own compaction and vacuum, since it grows by a commit for each batch; `erase`, `vacuum`, the restore of E14 and `adopt` taught that a table is two; and a decision on its cost, which is over what was set here, as that of the other two is. What `platforms.md` says of each platform is what would call for it ([the platforms](../architecture/platforms.md)).
+**A table of state apart** is what stays possible where there is no Kernel: a second implementation of the interface of §6 (decided 2026-12-28: not built). With the state in the commit of the rows it would hold the saved states alone, written by the vacuum, and no longer a row for each batch. What [the page of the platforms](../architecture/platforms.md) says of each platform is what would call for it.
 
 ### Others
 
-- **The state in the commit of the rows.** What was asked for first. Not possible with a `MERGE`, nor with an append by the public interface.
-- **The state in `userMetadata`.** A write can say it, and it is gone at the first cleaning of the log. A source that stops for longer than the log is kept would lose its state.
 - **The state deduced from the table** (the design of 2026-12-24). It needs no change to the tables. Each deduction has a case where it is wrong: a watermark from statistics that a table does not keep, a batch that left no transaction.
-- **The identity of the control plane in the `txnAppId`.** §8.
+- **The identity of the control plane in the `txnAppId`.** §10.
 - **Kernel with its own retries.** It retries a refusal that is the end of a run two hundred times.
-- **The domain said last, just before the rows** (what this record had first). A batch with no rows would always be one commit. But the quarantine and the staging would be written before the state knew of the batch, and two writers of one sequence would meet there, where Delta skips the second and says nothing (§2).
-- **A table that nothing was written to, made again by the engine** (what this record had after its review). It saves an operator two commands where a table was made for a batch that was never committed and the next read has a schema that the policy of its source refuses. It asked the LogStore for a commit that is refused if anything at all came after the version that it names, which [ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md) does not have, and for a condition of the whole table that two sources at once had to hold to. Not built (decided 2026-12-28; §4).
-- **The backfills of a source in an index**, in the domain of the source or in one of its own, in place of a listing of the domains of the table by a member that is not public (§7).
-- **A backfill that says its domain as it is created**, so that one with no chunk is in the table too. Not built (decided 2026-12-28; §7).
-- **A table made by a first batch that has no row**, so that every committed batch leaves its transaction with no exception. The table would have the schema of a read of nothing (§3).
-- **The comparison of the state in place of the guard of the numbers** (what this record had first). The quarantine is of the source and not of its table, and has numbers that the state of a new table does not (§6).
+- **A commit of a batch that is out of the log, taken for the run's own with a warning.** §8.
+- **The saved state taken from the control plane always, where the control plane has it.** It reads no commit. But the table is what a state is read from, and the copy what it is compared with: the commit is taken where it is there, and the two are held to say one state.
+- **`compact` saves too.** It holds the lease of the table. It writes no checkpoint, so nothing is cleaned for its sake, and a commit more in every compaction would be a version more for the batch after it.
+- **A backfill that says its domain as it is created**, so that one with no chunk is in the table too. Not built (decided 2026-12-28; §9).
+- **A table made by a first batch that has no row**, so that every committed batch leaves its transaction with no exception. The table would have the schema of a read of nothing (§4).
+- **The comparison of the state in place of the guard of the numbers.** The quarantine is of the source and not of its table, and has numbers that the state of a new table does not (§7).
 
 ## Consequences
 
-- **The tables of 1.0.0 are not read.** They have no feature and no domain, and are refused. The number of the version that carries this is decided at its tag.
-- **A commit more for each batch that writes something**: 0.6 s for a small batch on a table of a hundred files, here, on a local disk, and 1.4 s on one of a hundred thousand, since delta-spark works out the state of one version more of the table (corrected 2026-12-29; Alternatives). It is over the tenth of a small batch that was set, and what is done about it is not decided. On object storage it was not measured, and a commit there costs more: it is to be measured where E1 runs. A batch that writes nothing is one commit, where today it is none, and one with records set apart and no row is two.
+- **The tables of 1.0.0 are not read.** They have no feature and their commits say no state, and are refused. The number of the version that carries this is decided at its tag.
+- **A batch is the commits that it is in 1.0.0**, and measures as one of 1.0.0 (Alternatives). A batch that writes no row is one commit, where in 1.0.0 it is none. On object storage it was not measured: it is to be measured where E1 runs.
+- **A vacuum of each table, within the time that the table keeps its log for, is part of running the engine**, as it is already for an erasure to be done with a person. Without it nothing fails while the control plane is sound: what is at stake is the state of the sequences that were stopped for longer than that, if the control plane is then lost.
 - **The protocol of every table of the engine is (1, 7)**, with `domainMetadata`. A reader is not held to it; a writer that is not the engine is.
-- **The engine depends on an interface that may change between versions of Delta.** An upgrade runs `DeltaKernelDomainContractSpec` first.
-- **`OPTIMIZE`, `DELETE`, `REORG … PURGE`, `VACUUM`, a checkpoint and the cleaning of the log leave the state where it is** (`DeltaDomainMetadataContractSpec`), so the compaction, the vacuum, the erasure and the expiry of the engine need nothing for it.
+- **The engine depends on an interface that may change between versions of Delta**, outside the path of a batch. An upgrade runs `DeltaKernelDomainContractSpec` first.
+- **`OPTIMIZE`, `DELETE`, `REORG … PURGE`, `VACUUM`, a checkpoint and the cleaning of the log leave a domain and a transaction where they are** (`DeltaDomainMetadataContractSpec`). The cleaning of the log takes the state that a commit says, which is what §2 is for.
 - **A table with the domains of a thousand sequences** has a checkpoint of 83 KB where one domain makes 21 KB, and Kernel loads it in 13 ms. The domain of a backfill that ended stays.
 - **The control plane is still what coordinates**: the leases, the epochs and the claim of each version are in PostgreSQL, and no run starts without it. What changes is that a control plane that is lost no longer takes the state of its sources with it.
-- **For several clusters (E1, E2):** any process that can read a table can read the state of its sequences, and a second control plane is refused, by its identity or by the runs that it does not have (§8). A run does not take a table over by itself: taking over is an operator's, by `recover-state`. Two control planes over one lake stay unsupported (§8).
+- **For several clusters (E1, E2):** any process that can read a table can read the state of its sequences, from its domain or from the commit of its last batch, and a second control plane is refused, by its identity or by the runs that it does not have (§10). A run does not take a table over by itself: taking over is an operator's, by `recover-state`. Two control planes over one lake stay unsupported.
 
 **Limits, accepted:**
 
-- The files that left no row in Bronze are read again after a recovery (§7).
-- A table cannot be restored until the command of E14 is built (§9).
-- A batch that said its domain and was not committed when the control plane was lost may have left its rejected records in the quarantine, and they are there twice once it is read again.
-- Two control planes over one lake, a control plane and a copy of it among them (§8).
-- A table that was made and never written to is not made again by the engine. Where the policy of its source refuses the next read, an operator takes the table away, by the commands that the refusal names (§4).
-- A backfill that was created and said no chunk is not in the table, and a control plane that is lost takes it with it: its command is launched again (§7).
-- The batches of a source that had no row before its table was made leave nothing in the lake: a control plane that is lost does not know of them, and their files are read again, as any file that left no row (§3, §7).
+- **The state of a sequence that was stopped for longer than its table keeps its log, with no vacuum of the table nor `save-state` in that time, is in the control plane alone.** If the control plane is then lost, `recover-state` says that the state is lost, and an operator says one by hand (§9).
+- A batch that was left planned for that long, with no vacuum, and whose number is in a table, is refused until an operator answers for it (§8).
+- The loser of two writers of one sequence may leave its staging or its records set apart before it is stopped (§8).
+- The files that left no row in Bronze are read again after a recovery (§9).
+- A table cannot be restored until the command of E14 is built, and that command will not have the state of a sequence that was stopped for longer than the log is kept, and not saved, before the version that it restores (§11).
+- Two control planes over one lake, a control plane and a copy of it among them (§10).
+- A backfill that was created and committed no chunk is not in the table, and a control plane that is lost takes it with it: its command is launched again (§9).
+- The batches of a source that had no row before its table was made leave nothing in the lake, and a state set by `reset-state` before there is a table is in the control plane alone: a control plane that is lost does not know of them (§4, §9).
 
-**Left for the steps that build it**, each with its test: the foreign key from the copy of a state to the run that said it (§8); the table of Silver made before the read of a batch that stages, from the schema that the batch will have (§2); what Silver reads of the commit of a whole snapshot with no row in Bronze, which Kernel would write with no `userMetadata`: if it needs what delta-spark writes there, that batch is two commits; `adopt` and a table with rows and no state (§9); what the check of an erasure against the landing zone costs (§10); what the views read of a commit that says no `userMetadata`, as the commit of a domain cannot; and what the state says of the configuration that a sequence was loaded with ([ADR-0021](0021-operator-actions-and-backfills.md)).
+**Proposed with this record on 2026-12-29, and not decided.** Each closes a way in which a state is left with no saving, or with none to save, and none is in the path of a batch that has something to write:
+
+1. **The LogStore holds the commit of a batch to its state, as it holds it to its counts** ([ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md)): a commit made in the context of the rows of a batch that does not say the state that its run gave it gets no version. A commit of rows with no state is what this design cannot see until the control plane is lost, and the LogStore reads that line of every commit already.
+2. **A run that plans nothing saves the state of its sequence, once the transaction of its last batch is older than half the time that the table keeps its log for.** A source of files that runs every day and has had nothing new for a month writes no commit, and its last one goes out of the log though the source is not stopped. The age of a transaction is in the snapshot that the run has, with no search of the log, and the domain is said once for each such stop.
+3. **The run that completes a backfill saves its state.** A backfill that ended runs no more, and its table may be one that nobody vacuums. One commit for each backfill.
+
+**Left for the steps that build it**, each with its test: that Kernel says a domain to a table with change data, type widening or deletion vectors (§6), first of all; how a write learns that Delta skipped it, at a point of wait (§8); what the search of a commit costs in a log of thirty days of a table that takes a commit a minute (§2); the foreign key from the copy of a state to the run that said it (§10); the first write of a table of Silver, with the feature (§5); `adopt` and a table with rows and no state (§11); what the check of an erasure against the landing zone costs (§12); the option by which an operator says a state that was lost (§9); and what the state says of the configuration that a sequence was loaded with ([ADR-0021](0021-operator-actions-and-backfills.md)).
