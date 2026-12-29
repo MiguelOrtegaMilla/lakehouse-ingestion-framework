@@ -29,6 +29,7 @@ import lakehouse.ingestion.logstore.{
   CommitMissingException,
   CommitPublicationPendingException,
   EpochNotInForceException,
+  NotSaidException,
   RegistrationChangedException,
   StaleRegistrationException,
   TableChangedSinceBaseException,
@@ -200,6 +201,27 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
         "another writer changed the schema or the protocol of a table after a write of the run " +
           "was shaped against it: version 7 of"
       )
+    }
+  }
+
+  test("a commit that the LogStore refuses for the state that it does not say is a mistake") {
+    // Of the application, as a count that does not agree (ADR-0032): no run after it passes
+    // until it is mended, and nothing of the batch reached its table (ADR-0037 §1).
+    val refused = new NotSaidException(
+      table,
+      7L,
+      """"state":{"format":1}""",
+      "what its commitInfo says of the commit (userMetadata) does not have it"
+    )
+    Seq(refused, inAJob(refused)).foreach { error =>
+      val known = Failures.classify(error).value
+      known.failure shouldBe FailureClass.Internal
+      known.getMessage should startWith(
+        "a commit of the run does not say the state of its sequence as the run gave it: " +
+          "version 7 of"
+      )
+      known.getMessage should include("Nothing of it was committed, and the batch stays planned")
+      known.getMessage should include("abandon-batch")
     }
   }
 

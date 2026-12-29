@@ -305,7 +305,8 @@ object LayerSequence {
     /**
      * What the commit of the rows of a batch of Bronze says that it wrote is what the run read
      * of its source (ADR-0032 §3): counted before the write, of what the read keeps apart from
-     * its source, or as the write reads them, of a source that is read as it is written.
+     * its source, or as the write reads them, of a source that is read as it is written. And it
+     * says the state of the sequence after the batch (ADR-0037 §1), or it gets no version.
      */
     private def held(rows: Rows): BatchWrite.Held =
       BatchWrite.Held(
@@ -315,7 +316,8 @@ object LayerSequence {
           case Counted.AsWritten(count) =>
             CommitContext.Expected.askedAtCommit(DeltaTableTransactions.RowsWritten, count)
         }),
-        rows.given
+        rows.given,
+        Some(rows.state)
       )
 
     override val setApartAs: String =

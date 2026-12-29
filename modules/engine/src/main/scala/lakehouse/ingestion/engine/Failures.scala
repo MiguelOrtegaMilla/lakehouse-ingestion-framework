@@ -22,6 +22,7 @@ import lakehouse.ingestion.logstore.{
   CommitPublicationPendingException,
   CountNotExpectedException,
   EpochNotInForceException,
+  NotSaidException,
   RegistrationChangedException,
   StaleRegistrationException,
   TableChangedSinceBaseException,
@@ -202,6 +203,20 @@ object Failures {
               "and the batch stays planned: the next run reads it again, and meets the same " +
               "difference until the application is mended or the batch is given up " +
               "(abandon-batch) (ADR-0032)",
+            error
+          )
+        )
+      // The commit of a batch does not say the state of its sequence that the run gave it
+      // (ADR-0037 §1): a mistake of the application, as a count that does not agree is, and one
+      // that nothing of the batch reached its table by.
+      case _: NotSaidException =>
+        Some(
+          RunFailedException.internal(
+            "a commit of the run does not say the state of its sequence as the run gave it: " +
+              s"${firstLine(cause.getMessage).stripSuffix(".")}. Nothing of it was committed, " +
+              "and the batch stays planned: the next run reads it again, and meets the same " +
+              "until the application is mended or the batch is given up (abandon-batch) " +
+              "(ADR-0037)",
             error
           )
         )

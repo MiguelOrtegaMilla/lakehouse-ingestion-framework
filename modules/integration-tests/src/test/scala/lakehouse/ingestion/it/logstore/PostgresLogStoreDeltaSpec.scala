@@ -32,6 +32,9 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
 
   import CoordinatedDeltaSuite.EmptyCommit
 
+  // The setting of a session that says what its commits say of themselves: all that a MERGE has.
+  private val SaidByCommits = "spark.databricks.delta.commitInfo.userMetadata"
+
   test("Delta creates, appends to and reads a table, and the registry has every commit") {
     val path = create("orders")
     append(path, 10L, 20L)
@@ -284,6 +287,96 @@ final class PostgresLogStoreDeltaSpec extends AnyFunSuite with Matchers with Coo
     }
     read.sum shouldBe 3L
     countOf(path) shouldBe 15L
+  }
+
+  test(
+    "a commit in the context of the rows of a batch that does not say the state that its run " +
+      "gave it gets no version"
+  ) {
+    val path = create("said")
+    val run = CommitContext.forRun(UUID.randomUUID())
+    // As the engine says the state of a sequence in the commit of a batch (ADR-0037 §1): a
+    // field of what the commit says of itself, which Delta writes as a text in its commitInfo.
+    def state(at: String) =
+      s""""state":{"format":1,"control_plane":"0bde0d73-51be-4a2a-a47a-c10d2258749e",""" +
+        s""""after":{"watermark":{"version":1,"value":"$at"}}}"""
+    val given = state("2026-11-19T11:00:00Z")
+    def batch(says: Option[String]): Unit = run.saying(path, given) {
+      val writer = rows(10L, 15L).write.format("delta").mode("append")
+      says.fold(writer)(writer.option("userMetadata", _)).save(path)
+    }
+
+    // A commit that says its batch and no state, one that says the state of another batch, and
+    // one that says nothing of itself: none of them is in the table, and no version was taken.
+    Seq(
+      Some("""{"run_id":"r","batch_seq":2}"""),
+      Some(s"""{"run_id":"r","batch_seq":2,${state("2026-11-19T12:00:00Z")}}"""),
+      None
+    ).foreach { says =>
+      withClue(says) {
+        val failure = intercept[Exception](batch(says))
+        val refusal = causesOf(failure).collectFirst { case e: NotSaidException => e }
+        refusal.map(e => (e.version, e.expected)) shouldBe Some((1L, given))
+        versionOf(path) shouldBe 0L
+        countOf(path) shouldBe 10L
+        store.latestEntry(keyOf(path)).map(_.version) shouldBe Some(0L)
+        Files.exists(commitFile(path, 1)) shouldBe false
+      }
+    }
+
+    // Said as it was given, it is written; and the commit after it in the block is held to
+    // nothing, as it is of no batch.
+    run.saying(path, given) {
+      rows(10L, 15L).write
+        .format("delta")
+        .mode("append")
+        .option("userMetadata", s"""{"run_id":"r","batch_seq":2,$given}""")
+        .save(path)
+      append(path, 15L, 16L)
+    }
+    versionOf(path) shouldBe 2L
+    countOf(path) shouldBe 16L
+
+    // A MERGE says it by the setting of its session, which is all that it has, and is held to
+    // it the same.
+    def merge(): Unit =
+      DeltaTable
+        .forPath(spark, path)
+        .as("t")
+        .merge(rows(14L, 18L).as("s"), "t.id = s.id")
+        .whenNotMatched()
+        .insertAll()
+        .execute(): Unit
+    an[Exception] should be thrownBy run.saying(path, given)(merge())
+    versionOf(path) shouldBe 2L
+    spark.conf.set(SaidByCommits, s"""{"run_id":"r","batch_seq":3,$given}""")
+    try run.saying(path, given)(merge())
+    finally spark.conf.unset(SaidByCommits)
+    versionOf(path) shouldBe 3L
+    countOf(path) shouldBe 18L
+
+    // And beside a count and a base, each of which holds the same commit.
+    an[Exception] should be thrownBy
+      run.saying(path, given) {
+        run.expecting(path, Expected.exactly("numOutputRows", 2L)) {
+          run.basedOn(path, 3L)(append(path, 18L, 20L))
+        }
+      }
+    versionOf(path) shouldBe 3L
+
+    // A state with what a text of JSON escapes, and with letters that it does not: quotes, a
+    // backslash and a line break as JSON writes them, and letters outside ASCII as they are.
+    // Delta writes each as the LogStore looks for it.
+    val escaped =
+      """"state":{"after":{"watermark":{"value":"a \"b\" \\ c\nd \u00f1 € 日"}}}"""
+    run.saying(path, escaped) {
+      rows(18L, 19L).write
+        .format("delta")
+        .mode("append")
+        .option("userMetadata", s"""{"batch_seq":4,$escaped}""")
+        .save(path)
+    }
+    versionOf(path) shouldBe 4L
   }
 
   test("what no epoch numbers is written as before: maintenance, and a run that names none") {

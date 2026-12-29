@@ -243,6 +243,31 @@ final class CommitContextSpec extends AnyFunSuite with Matchers with LakeFixture
     run.contention shouldBe writers.toLong
   }
 
+  test("what a commit is held to say is of the block that says it, on its thread alone") {
+    val run = newRun()
+    def held: Option[(String, String)] = CommitContext.currentSaying.map(s => (s.table, s.text))
+
+    held shouldBe None
+    run.saying("/lake/orders", "a state") {
+      CommitContext.current shouldBe Some(run)
+      held shouldBe Some(("/lake/orders", "a state"))
+      // A block of the same context that names a base, or a count, keeps it; one that only
+      // attributes its commits holds them to nothing, and a block of another context has its own.
+      run.basedOn("/lake/orders", 4L)(held) shouldBe Some(("/lake/orders", "a state"))
+      run.attribute(held) shouldBe None
+      newRun().saying("/lake/returns", "another")(held) shouldBe Some(("/lake/returns", "another"))
+      held shouldBe Some(("/lake/orders", "a state"))
+      // A thread started in the block is in no context.
+      Concurrently.atOnce(Seq(1))(_ => held) shouldBe Seq(None)
+    }
+    held shouldBe None
+    // And it keeps the base that the thread named in the context before it.
+    run.basedOn("/lake/orders", 4L) {
+      run.saying("/lake/orders", "a state")(CommitContext.currentBase.map(_.version))
+    } shouldBe Some(4L)
+    an[IllegalArgumentException] should be thrownBy run.saying("/lake/orders", "")(())
+  }
+
   /** The base of the calling thread, as the table and the version that its block names. */
   private def base: Option[(String, Long)] =
     CommitContext.currentBase.map(b => (b.table, b.version))

@@ -156,6 +156,26 @@ final class CountNotExpectedException(
     )
 
 /**
+ * The commit does not say of itself what its writer holds it to say (ADR-0037 §1): the state of
+ * the sequence of a batch, which the commit of the rows of the batch is to carry. Nothing of it
+ * was committed, and no version was taken. It is a mistake of the writer or of what it writes
+ * with, which writing again does not mend: Delta does not try the commit again, and the writer is
+ * not to.
+ *
+ * @param expected what the commit was to say of itself, as its writer gave it
+ * @param why what the commit says in its place
+ */
+final class NotSaidException(
+    val table: TableUri,
+    val version: Long,
+    val expected: String,
+    val why: String
+) extends IOException(
+      s"version $version of $table was not committed: its writer holds it to say of itself " +
+        s"$expected, and $why (a commit is held to what it says of itself as Delta writes it)"
+    )
+
+/**
  * The commit took its version and its file could not be given its name (ADR-0017). The commit
  * will appear: the next reader or writer of the table publishes it. The caller must therefore
  * not assume that it failed, and has to look at the table before writing the same data again.

@@ -966,17 +966,20 @@ final class BatchWrite(
 
   /**
    * Runs a write of a table in the context of the run, naming its base if it has one, and held to
-   * what is expected of its commit if anything is.
+   * what is expected of its commit and to what it is to say of itself, if anything is.
    */
   private def inContext[A](
       table: TableLocation,
       base: Option[Long],
-      expected: Option[CommitContext.Expected]
+      expected: Option[CommitContext.Expected],
+      saying: Option[String]
   )(write: => A): A = {
-    // Each of the two enters the context of the run; a base named inside an expectation keeps
-    // it, and an attribution would not.
-    def held(body: => A): A =
+    // Each of the three enters the context of the run; a base named inside an expectation keeps
+    // it, as what the commit is to say keeps both, and an attribution would keep none.
+    def counted(body: => A): A =
       expected.fold(context.attribute(body))(context.expecting(table.uri, _)(body))
+    def held(body: => A): A =
+      counted(saying.fold(body)(context.saying(table.uri, _)(body)))
     base.fold(held(write))(version => held(context.basedOn(table.uri, version)(write)))
   }
 
@@ -1023,7 +1026,7 @@ final class BatchWrite(
   ): Option[Throwable] = {
     val shaped = shapedOfTheAttempt.copy(rows = held.given(shapedOfTheAttempt.rows))
     try {
-      inContext(table, base, held.expected.map(way.counted)) {
+      inContext(table, base, held.expected.map(way.counted), held.state.map(_.said)) {
         way match {
           case writer: Way.ByWriter =>
             val rows = writer match {
@@ -1549,14 +1552,25 @@ object BatchWrite {
    *   say. None, and the table is left as it is: what is no table of a source
    */
   /**
-   * What the commit of the rows of a write is held to (ADR-0032): a count of its operation, which
-   * the LogStore reads in the commit and refuses the commit for where it is not as expected; and
-   * what a test does to the rows that the write is given, after they were counted
-   * (`FaultHooks.given`).
+   * What the commit of the rows of a write is held to: a count of its operation (ADR-0032), which
+   * the LogStore reads in the commit and refuses the commit for where it is not as expected; the
+   * state of the sequence of the batch (ADR-0037 §1), which the LogStore looks for in what the
+   * commit says of itself, and refuses the commit for where it is not there; and what a test
+   * does to the rows that the write is given, after they were counted (`FaultHooks.given`).
+   *
+   * The state is given here by the run, apart from the batch that the write says in its commit
+   * (`Batch.state`): the commit is held to it as Delta wrote the commit, whatever the write
+   * told Delta to say, and by whatever way of writing. A write that is held to one and says none
+   * in its commit, as a `MERGE` would, writes nothing.
+   *
+   * @param state what the commit that holds the transaction of the batch is to say of its
+   *   sequence; none, where the commit of the write is held to none: what is no table of the
+   *   rows of a sequence, as a quarantine
    */
   final case class Held(
       expected: Option[CommitContext.Expected],
-      given: DataFrame => DataFrame = identity
+      given: DataFrame => DataFrame = identity,
+      state: Option[CommitMetadata.State] = None
   )
 
   object Held {
