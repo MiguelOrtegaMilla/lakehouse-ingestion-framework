@@ -40,7 +40,7 @@ import lakehouse.ingestion.engine.silver.{
   SilverPlan
 }
 import lakehouse.ingestion.it.ingestion.IngestionSuite
-import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.{CapturedLogs, SaidByHand}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.DataFrame
@@ -108,7 +108,8 @@ final class BronzeRangesSpec
       run,
       of.id,
       BatchId(TxnAppId.of(of.id, Layer.Bronze), BatchSeq.of(seq).value),
-      Now
+      Now,
+      SaidByHand.NoWatermark
     )
     new BronzeWriter(lake, delta, CommitContext.forRun(run.uuid))
       .write(

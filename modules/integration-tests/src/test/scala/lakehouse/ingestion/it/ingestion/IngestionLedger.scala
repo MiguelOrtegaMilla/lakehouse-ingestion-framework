@@ -1,11 +1,13 @@
 package lakehouse.ingestion.it.ingestion
 
 import java.time.Instant
+import java.util.UUID
 
 import scala.concurrent.duration.FiniteDuration
 
 import io.circe.Json
 import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, RunStatus}
+import lakehouse.ingestion.engine.delta.CommitMetadata
 
 /**
  * What the control plane, the tables of a source and `processed_file` must say of each other
@@ -50,6 +52,14 @@ import lakehouse.ingestion.core.control.{BatchStatus, Layer, RunId, RunKind, Run
  * on the disks of its run has none. And once an operator's action has swept it, the staging has
  * no file but those written within a lease of the action, which a sweep of a staging with no
  * table keeps; what a run that died left is the next sweep's.
+ *
+ * '''What a table says of a sequence is what the control plane has''' (E12, ADR-0037 §1, §14):
+ * the commit that holds the transaction of a batch says the state of the sequence after that
+ * batch, of this control plane, and it is the state that the plan of the batch gives, which the
+ * control plane records when it commits the batch. So the state of the last batch of a sequence
+ * is in its table as it is in the control plane, by the rule of the state above; and a table
+ * that is ahead of the control plane, by a batch that is written and not committed, says what
+ * the commit of that batch will record. Asked of the sequences of Bronze.
  *
  * A planned batch is not a fault: it is what a run that died leaves, and what the next run
  * recovers. Whether that run replays it or rolls it forward is decided by the table of its data
@@ -123,8 +133,16 @@ object IngestionLedger {
   /**
    * A backfill, for the facts of its sequence: its range `(from, to]`, and whether it is
    * complete. Its progress is the state of the facts.
+   *
+   * @param chunk the length of its chunks, as it was created with; none, where the facts do not
+   *   say it
    */
-  final case class Backfill(from: Instant, to: Instant, complete: Boolean)
+  final case class Backfill(
+      from: Instant,
+      to: Instant,
+      complete: Boolean,
+      chunk: Option[FiniteDuration] = None
+  )
 
   final case class Output(table: String, version: Option[Long])
 
@@ -142,8 +160,17 @@ object IngestionLedger {
   /** A reset of the state by an operator's run, as `state_change_log` has it (ADR-0021 §3). */
   final case class Reset(run: RunId, before: State, after: State)
 
-  /** A commit of a table, with the `txnVersion`s of the sequence that it carries. */
-  final case class Commit(version: Long, txns: Seq[Long])
+  /**
+   * A commit of a table, with the `txnVersion`s of the sequence that it carries.
+   *
+   * @param state the state of the sequence that the commit says, as the engine reads it
+   *   (`CommitMetadata.stateOf`, ADR-0037 §1); none, for a commit that says none that can be read
+   */
+  final case class Commit(
+      version: Long,
+      txns: Seq[Long],
+      state: Option[CommitMetadata.State] = None
+  )
 
   /** The rows of the sequence that a table has under one run and one batch number. */
   final case class Rows(run: String, batch: Long, count: Long)
@@ -206,6 +233,9 @@ object IngestionLedger {
    * @param backfill the backfill whose sequence it is; none, for the regular sequence
    * @param layer the layer that the sequence writes
    * @param staging the staging of the sequence, for one of Silver
+   * @param controlPlane the identity of the control plane that the facts are of, for a sequence
+   *   whose commits say its state (ADR-0037 §1): those of Bronze. None, for one whose commits
+   *   say none yet, which are then not asked for it
    */
   final case class Facts(
       batches: Seq[Batch],
@@ -218,7 +248,8 @@ object IngestionLedger {
       backfill: Option[Backfill] = None,
       failed: Set[(TakenFile, Long)] = Set.empty,
       layer: Layer = Layer.Bronze,
-      staging: Option[Staging] = None
+      staging: Option[Staging] = None,
+      controlPlane: Option[UUID] = None
   )
 
   sealed abstract class Rule(val name: String) {
@@ -256,6 +287,9 @@ object IngestionLedger {
     case object StagedOfALocalBatch extends Rule("StagedOfALocalBatch")
     case object WrittenNotStaged extends Rule("WrittenNotStaged")
     case object LeftAfterASweep extends Rule("LeftAfterASweep")
+    case object CommitWithoutItsState extends Rule("CommitWithoutItsState")
+    case object StateOfAnotherControlPlane extends Rule("StateOfAnotherControlPlane")
+    case object StateNotOfItsBatch extends Rule("StateNotOfItsBatch")
   }
 
   final case class Violation(rule: Rule, message: String) {
@@ -266,7 +300,7 @@ object IngestionLedger {
   def check(facts: Facts): Seq[Violation] =
     tables(facts) ++ txns(facts) ++ rows(facts) ++ state(facts) ++ resets(facts) ++
       files(facts) ++ failed(facts) ++ reprocesses(facts) ++ runs(facts) ++ backfill(facts) ++
-      silver(facts)
+      silver(facts) ++ said(facts)
 
   // -----------------------------------------------------------------------------------------------
   // Batches and the commits of the tables
@@ -688,6 +722,73 @@ object IngestionLedger {
         else s"the chunks committed read up to ${range.to}, and the backfill is not complete"
       )
     )
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The state of the sequence, as the commits of its batches say it (ADR-0037 §1)
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * The commit that holds the transaction of a batch, in a table of the data of the sequence,
+   * says the state of the sequence once that batch is committed: one that can be read, of the
+   * control plane of the facts, and what the control plane has for that batch, which is what
+   * its plan gives. The watermark that its commit in the control plane records; and, for a
+   * chunk of a backfill, the range and the chunk of the backfill, and whether the chunk ends its
+   * range. A commit of the regular sequence says nothing of a backfill.
+   *
+   * It is asked of every such commit that the log keeps, whatever the batch came to: one that
+   * is written and not committed says what its commit will record, and so the table is never
+   * ahead of the control plane by more than the batch that the control plane planned. The
+   * quarantine of a source says no state, and is not asked.
+   */
+  private def said(facts: Facts): Seq[Violation] = facts.controlPlane.toSeq.flatMap { plane =>
+    val batches = facts.batches.map(batch => batch.seq -> batch).toMap
+    for {
+      table <- facts.data
+      commit <- table.commits
+      seq <- commit.txns
+      at = s"the commit of batch $seq at version ${commit.version} of ${table.uri}"
+      violation <- commit.state match {
+        case None =>
+          Seq(
+            Violation(
+              Rule.CommitWithoutItsState,
+              s"$at says no state of its sequence that can be read"
+            )
+          )
+        case Some(state) =>
+          val ofAnother = Option.when(state.controlPlane != plane)(
+            Violation(
+              Rule.StateOfAnotherControlPlane,
+              s"$at says the control plane ${state.controlPlane}, and this one is $plane"
+            )
+          )
+          // A transaction of no batch is told by its own rule.
+          val notOfItsBatch = batches.get(seq).toSeq.flatMap { batch =>
+            val expected = facts.backfill.map { range =>
+              (range.from, range.to, batch.window.exists(_.upper == range.to))
+            }
+            val saidOfIt = state.backfill.map(of => (of.from, of.to, of.complete))
+            val chunk = for {
+              range <- facts.backfill
+              length <- range.chunk
+              of <- state.backfill if of.chunk != length
+            } yield s"chunks of ${of.chunk}, and the backfill has chunks of $length"
+            Seq(
+              Option.when(state.watermark != batch.watermark)(
+                s"the watermark ${state.watermark.fold("none")(_.noSpaces)}, and the plan of " +
+                  s"the batch gives ${batch.watermark.fold("none")(_.noSpaces)}"
+              ),
+              Option.when(saidOfIt != expected)(
+                s"${saidOfIt.fold("no backfill")(of => s"the backfill $of")}, and the control " +
+                  s"plane has ${expected.fold("none")(of => s"$of")} for the batch"
+              ),
+              chunk
+            ).flatten.map(why => Violation(Rule.StateNotOfItsBatch, s"$at says $why"))
+          }
+          ofAnother.toSeq ++ notOfItsBatch
+      }
+    } yield violation
   }
 
   // -----------------------------------------------------------------------------------------------

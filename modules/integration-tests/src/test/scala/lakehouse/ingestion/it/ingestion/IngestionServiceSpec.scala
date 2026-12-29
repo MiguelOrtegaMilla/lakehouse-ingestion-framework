@@ -109,7 +109,8 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       .history(1)
       .select("userMetadata")
       .head()
-      .getString(0) shouldBe CommitMetadata(done.run, orders.id, first).text
+      .getString(0) shouldBe
+      CommitMetadata(done.run, orders.id, first, state = Some(saidAfter(orders, first))).text
 
     // The control plane: the batch, its files, the state of the source, the run, the lease.
     val committed = batchOf(first)
@@ -356,6 +357,44 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     isThere(quarantine(orders)) shouldBe false
     batchOf(first).status shouldBe BatchStatus.Committed
     takenOf(orders) should have size 1
+    assertLedger(orders)
+  }
+
+  test(
+    "the commit of the rows of a batch says the state of its sequence after it, with its " +
+      "control plane"
+  ) {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+
+    // Read from the log, as it is written there: the commit that holds the transaction of the
+    // batch says the state, under a name of its own, beside what it said before (ADR-0037 §1).
+    // A source of files has no watermark: its files are in the rows.
+    val identity =
+      asSuperuser(c => query(c, "SELECT id::text FROM control.control_plane")).head.head
+    val ofFiles = Json.obj(
+      "format" -> Json.fromInt(1),
+      "control_plane" -> Json.fromString(identity),
+      "after" -> Json.obj("watermark" -> Json.Null)
+    )
+    def stateAt(version: Long): Option[Json] =
+      StoredJson
+        .parse(commitSays(orders, version))
+        .toOption
+        .flatMap(_.hcursor.get[Json]("state").toOption)
+    stateAt(rowsAt(orders, 1)) shouldBe Some(ofFiles)
+
+    // A batch with no row says it as one with rows does, in the commit of its transaction alone
+    // (§4): the table says the state of the last batch of the sequence, whatever the batch had.
+    drop(orders, "empty.csv", "")
+    val nothing = ingested(launch(orders))
+    rowsAt(orders, 2) shouldBe tableVersion(orders)
+    val alone = DeltaLog.forTable(spark, bronze(orders).uri).getChanges(rowsAt(orders, 2)).next()._2
+    alone.collect { case t: SetTransaction => t.appId -> t.version } shouldBe
+      Seq(nothing.batch.app.value -> 2L)
+    alone.collect { case f: FileAction => f.path } shouldBe empty
+    stateAt(rowsAt(orders, 2)) shouldBe Some(ofFiles)
     assertLedger(orders)
   }
 
@@ -1436,7 +1475,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         CommitContext.forRun(other.uuid)
       ).write(
         bronze(orders),
-        BronzeBatch(other, orders.id, batch.id, Now),
+        BronzeBatch(other, orders.id, batch.id, Now, saidAfter(orders, batch.id)),
         Seq("1").toDF("id"),
         orders.schema,
         orders.columns,

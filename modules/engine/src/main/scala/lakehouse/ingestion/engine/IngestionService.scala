@@ -37,6 +37,7 @@ import lakehouse.ingestion.engine.control.{
   BatchesNotRememberedException,
   ConfigSnapshots,
   ControlDatabase,
+  ControlSchema,
   LeasedRun,
   LeaseLostException,
   ProcessedFiles,
@@ -45,6 +46,7 @@ import lakehouse.ingestion.engine.control.{
 import lakehouse.ingestion.engine.delta.{
   BatchCommit,
   BatchWrite,
+  CommitMetadata,
   DeltaTableTransactions,
   Lake,
   SchemaChange,
@@ -260,6 +262,9 @@ final class IngestionService(
   private val hadoop = spark.sessionState.newHadoopConf()
   private val confinement = new Lake(lake, hadoop)
   private val tables = new DeltaTableTransactions(spark)
+  // Whose the state is that a commit of a batch says (ADR-0037 §10): asked once, by the first
+  // batch that is written.
+  private lazy val controlPlane = database.run(ControlSchema.identity)
 
   /**
    * Runs `source` once.
@@ -1362,6 +1367,29 @@ final class IngestionService(
     private def completed(last: Boolean): String =
       if (last) s", and the backfill ${start.txnAppId} is complete" else ""
 
+    // The backfill whose sequence the run is of, for what the commits of its chunks say of it:
+    // its range and its chunk, which the control plane holds as they were when it was created.
+    private lazy val itsBackfill: Option[BackfillRecord] = start.backfill.map { id =>
+      database.run(Backfills.find(_, source.id, start.layer, id)).getOrElse {
+        throw new IllegalStateException(s"the backfill ${start.txnAppId} is not there")
+      }
+    }
+
+    /**
+     * The state of the sequence once `batch` is committed, which the commit of the batch in its
+     * table says (ADR-0037 §1): what the commit of the batch in the control plane records
+     * (`commit`, `rollForward`), by the same plan. It is of the plan alone, so a run that writes
+     * the batch that another planned, or wrote and did not commit, says the same.
+     */
+    private def stateAfter(batch: PlannedBatch): CommitMetadata.State =
+      CommitMetadata.State(
+        controlPlane,
+        bound.progress(batch.plan).watermark,
+        itsBackfill.map { of =>
+          CommitMetadata.State.Backfill(of.from, of.to, of.chunk, complete = completes(batch))
+        }
+      )
+
     private def has(in: TableLocation, batch: PlannedBatch): Boolean =
       tables.lastVersion(in, batch.id.app).exists(_ >= batch.id.seq.value)
 
@@ -1382,6 +1410,10 @@ final class IngestionService(
       val progress = bound.progress(batch.plan)
       // Nor is anything read by a run that has lost its lease.
       leased.verify()
+      // What the commit of the batch is to say of its sequence asks the control plane whose it
+      // is, and what its backfill is, once for the run: here, and not as the rows are written,
+      // where a failure is taken for one of the source that they are read from.
+      stateAfter(batch): Unit
       // A read that starts jobs beyond those of its plan asks the lease before each, and waits
       // within the budget of the run, while the run may go on.
       val context = ReadContext(
@@ -1725,7 +1757,7 @@ final class IngestionService(
     /**
      * What a batch with no rows leaves in the table of its sequence (`LayerSequence.writeNoRows`):
      * a batch of Silver is a commit of its table whatever it has (ADR-0028 §6), and one of
-     * Bronze is a commit of its transaction alone, to a table that is there (ADR-0037 §3), so
+     * Bronze is a commit of its transaction alone, to a table that is there (ADR-0037 §4), so
      * that the table says each batch that is committed. No table is made of no row: a batch
      * of Bronze whose table is not there leaves nothing.
      */
@@ -1770,7 +1802,8 @@ final class IngestionService(
         () => { afterShape(); hooks.afterShape(batch) },
         counted,
         rows => hooks.given(batch, rows),
-        told
+        told,
+        stateAfter(batch)
       )
 
     /**

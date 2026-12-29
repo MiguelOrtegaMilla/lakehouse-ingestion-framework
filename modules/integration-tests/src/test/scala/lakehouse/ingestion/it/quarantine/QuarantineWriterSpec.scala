@@ -24,7 +24,7 @@ import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
-import lakehouse.ingestion.it.support.CapturedLogs
+import lakehouse.ingestion.it.support.{CapturedLogs, SaidByHand}
 import lakehouse.ingestion.logstore.{CommitContext, CountNotExpectedException}
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
@@ -360,7 +360,7 @@ final class QuarantineWriterSpec
     import session.implicits._
     new BronzeWriter(lake, delta, CommitContext.forRun(first.run.uuid)).write(
       data,
-      BronzeBatch(first.run, source, first.id, setApartAt),
+      BronzeBatch(first.run, source, first.id, setApartAt, SaidByHand.NoWatermark),
       Seq("1").toDF("id"),
       SchemaPolicy.Default,
       Map.empty,

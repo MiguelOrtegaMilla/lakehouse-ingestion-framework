@@ -1,10 +1,12 @@
 package lakehouse.ingestion.engine.delta
 
 import java.time.Instant
+import java.util.UUID
 
+import scala.concurrent.duration.{DurationLong, FiniteDuration}
 import scala.util.Try
 
-import io.circe.Json
+import io.circe.{ACursor, Json}
 import lakehouse.ingestion.core.config.SourceId
 import lakehouse.ingestion.core.control.{
   BatchId,
@@ -39,6 +41,13 @@ import lakehouse.ingestion.engine.control.StoredJson
  * (ADR-0025 §11): atomic with the rows, and exact even where the run dies before its state is
  * committed. Names and types alone, and never a value.
  *
+ * '''The commit of the rows of a batch says the state of its sequence once the batch is
+ * committed''' (`state`, ADR-0037 §1), with the control plane that its run is of: it is the one
+ * commit that holds the transaction of the batch, so the rows, the number of the batch and the
+ * state are in the table together, or none of them is. A commit of a batch with no row says it
+ * as one with rows does. It is what a sequence is recovered from where its control plane is
+ * lost, and what tells a commit of another control plane from one's own (§10).
+ *
  * '''A commit that changes a table and not its rows''' says the same of itself, and what it
  * changes (`tableChange`): one that turns change data or type widening on, or gives the table
  * another partitioning, for a batch that needs it; and those that empty a staging
@@ -60,6 +69,9 @@ import lakehouse.ingestion.engine.control.StoredJson
  *   table that they were counted against, for the merge that counted them (P12.0): so that the
  *   run that finds the batch written, and reads none of it, records what its commits say of it
  *   (ADR-0032 §5). Numbers alone
+ * @param state the state of the sequence of the batch once the batch is committed, for the commit
+ *   that holds its transaction (ADR-0037 §1); none, for a commit that holds no transaction, and
+ *   for that of a table that is not the table of a sequence: a quarantine, a staging
  */
 final case class CommitMetadata(
     run: RunId,
@@ -69,7 +81,8 @@ final case class CommitMetadata(
     sourceClock: Option[Instant] = None,
     plan: Option[String] = None,
     tableChange: Option[TableChange] = None,
-    late: Option[CommitMetadata.Late] = None
+    late: Option[CommitMetadata.Late] = None,
+    state: Option[CommitMetadata.State] = None
 ) {
 
   /** As it is written in a commit: one line of JSON, with these names, in this order. */
@@ -83,7 +96,8 @@ final case class CommitMetadata(
         Option.when(!schema.isEmpty)("schema" -> schema.json) ++
         sourceClock.map(at => "source_clock" -> Json.fromString(at.toString)) ++
         plan.map(of => "plan" -> Json.fromString(of)) ++
-        late.map(CommitMetadata.cameLate)
+        late.map(CommitMetadata.cameLate) ++
+        state.map(after => "state" -> after.json)
     )
 }
 
@@ -98,6 +112,112 @@ object CommitMetadata {
    *   commits between the two (`BatchWrite.stillSo`)
    */
   final case class Late(rows: Long, asOfVersion: Long)
+
+  /**
+   * The state of a sequence once a batch of it is committed, as the commit of the batch says it
+   * (ADR-0037 §1). It is what the control plane keeps as the state of the sequence, and a
+   * function of the plan of the batch alone: whoever writes the batch from its plan says the
+   * same.
+   *
+   * The files that a source has read are not in it: each row of Bronze names its file.
+   *
+   * @param controlPlane the identity of the control plane that the run of the commit is of
+   *   (`ControlSchema.identity`, ADR-0037 §10)
+   * @param watermark where the next batch of the sequence starts from; none, for a sequence that
+   *   has none: a load of a table whole, a source of files
+   * @param backfill for the sequence of a backfill alone, what the backfill is and whether this
+   *   batch ends it
+   */
+  final case class State(
+      controlPlane: UUID,
+      watermark: Option[Json],
+      backfill: Option[State.Backfill] = None
+  ) {
+
+    /** As it is written in a commit, under `state`: these names, in this order. */
+    def json: Json = Json.fromFields(
+      Seq(
+        "format" -> Json.fromInt(State.Format),
+        "control_plane" -> Json.fromString(controlPlane.toString),
+        "after" -> Json.fromFields(
+          Seq("watermark" -> watermark.getOrElse(Json.Null)) ++
+            backfill.map(of => "complete" -> Json.fromBoolean(of.complete))
+        )
+      ) ++ backfill.map(of =>
+        "backfill" -> Json.obj(
+          "from" -> Json.fromString(of.from.toString),
+          "to" -> Json.fromString(of.to.toString),
+          "chunk_ms" -> Json.fromLong(of.chunk.toMillis)
+        )
+      )
+    )
+  }
+
+  object State {
+
+    /** The version of what a commit says under `state`, for the day that it changes. */
+    val Format = 1
+
+    /**
+     * What the commit of a chunk says of its backfill (ADR-0037 §9): its range and the length of
+     * its chunks, as they were fixed when it was created, which is what makes it again in a
+     * control plane that lost it; and whether the chunk ends its range, which is said, and not
+     * deduced from a bound.
+     *
+     * @param chunk a number of whole milliseconds, as a backfill is created with
+     */
+    final case class Backfill(
+        from: Instant,
+        to: Instant,
+        chunk: FiniteDuration,
+        complete: Boolean
+    ) {
+      require(
+        chunk.toNanos > 0 && chunk.toNanos % 1000000 == 0,
+        s"a chunk of $chunk is no stretch of whole milliseconds"
+      )
+    }
+  }
+
+  /**
+   * The state that a commit says, where it says one as this version of the engine writes it. It
+   * is asked of the commit that holds the transaction of a batch alone, as `sourceClockOf` is.
+   *
+   * @param text the `userMetadata` of a commit
+   * @return none, for a commit that says no state, one of another format, or one that does not
+   *   say all of it as `State.json` writes it: nothing is made of a part, nor of a number or an
+   *   identity written another way. And none for a commit whose text is beyond what is read of
+   *   a commit (`Said`), whatever it says: a write looks at that before it commits
+   *   (`BatchWrite`)
+   */
+  def stateOf(text: String): Option[State] =
+    StoredJson.parse(text, Said).toOption.map(_.hcursor.downField("state")).flatMap { said =>
+      val after = said.downField("after")
+      val backfill = said.downField("backfill")
+      def instant(name: String): Option[Instant] =
+        backfill.get[String](name).toOption.flatMap(at => Try(Instant.parse(at)).toOption)
+      // A number, as a number is written: a decoder would take one written in quotes.
+      def number(of: ACursor, name: String): Option[Long] =
+        of.downField(name).focus.flatMap(_.asNumber).flatMap(_.toLong)
+      for {
+        format <- number(said, "format") if format == State.Format
+        plane <- said.get[String]("control_plane").toOption
+        controlPlane <- Try(UUID.fromString(plane)).toOption if controlPlane.toString == plane
+        watermark <- after.get[Json]("watermark").toOption
+        ofItsBackfill <-
+          // One that says no backfill says nothing of a range read whole either.
+          if (backfill.failed) Option.when(after.downField("complete").failed)(None)
+          else
+            for {
+              from <- instant("from")
+              to <- instant("to")
+              chunk <- number(backfill, "chunk_ms")
+              complete <- after.downField("complete").focus.flatMap(_.asBoolean)
+              // A length that is no length of time, or beyond what one holds, is no backfill.
+              range <- Try(State.Backfill(from, to, chunk.millis, complete)).toOption
+            } yield Some(range)
+      } yield State(controlPlane, Option.when(!watermark.isNull)(watermark), ofItsBackfill)
+    }
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */
   val WriteOption = "userMetadata"

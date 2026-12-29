@@ -14,6 +14,7 @@ import lakehouse.ingestion.core.watermark.{BackfillRange, WatermarkHorizon, Wate
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.control.{Backfills, Leases}
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
@@ -251,6 +252,19 @@ final class BackfillSpec extends AnyFunSuite with Matchers with JdbcIngestionSui
     stateOf(orders) shouldBe None
     holderOf(orders) shouldBe None
     holderOfBackfill(orders, "history-2025") shouldBe None
+
+    // The commit of each chunk says the backfill as it was created, how far the chunk leaves
+    // it, and whether the chunk ends its range (ADR-0037 §9): what makes the backfill again in
+    // a control plane that lost it.
+    val said = chunks.map { chunk =>
+      val version = delta.committedAt(bronze(orders), chunk.batch).value
+      CommitMetadata.stateOf(commitSays(orders, version)).value
+    }
+    said.map(_.backfill.value) shouldBe Seq(false, false, true).map { last =>
+      CommitMetadata.State.Backfill(day(1), day(4), 1.day, complete = last)
+    }
+    said.map(_.watermark) shouldBe chunks.map(chunk => saidAfter(orders, chunk.batch).watermark)
+    said.last.watermark shouldBe record.progress.map(_.watermark)
 
     // A backfill that is complete has nothing more to read, and its run ends well.
     val after = backfill(orders, "history-2025", day(1), day(4))

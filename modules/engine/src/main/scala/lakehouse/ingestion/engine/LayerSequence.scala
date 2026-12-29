@@ -13,7 +13,13 @@ import lakehouse.ingestion.core.config.{
 import lakehouse.ingestion.core.control.{Layer, PlannedBatch, RunId, RunKind, SourceLayer}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.{BoundSource, ReadResult}
-import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake, TableWarnings}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  CommitMetadata,
+  DeltaTableTransactions,
+  Lake,
+  TableWarnings
+}
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{DataFrame, SparkSession}
 
@@ -175,6 +181,21 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
 object LayerSequence {
 
   /**
+   * The run that a sequence is run by, for what it does of its own beside its batches.
+   *
+   * @param run the run, as what it commits says it
+   * @param commits the context of the run, in which it commits to a table
+   * @param verify stops a run that has lost its lease (`LeasedRun.verify`): what a sequence asks
+   *   before it deletes anything
+   */
+  final case class Run(
+      run: RunId,
+      spark: SparkSession,
+      commits: CommitContext,
+      verify: () => Unit
+  )
+
+  /**
    * The rows of a batch, as the run that read them gives them to be written.
    *
    * @param to the table of the sequence, where the lake of the run has it
@@ -193,22 +214,9 @@ object LayerSequence {
    * @param given what a test does to the rows that the write is given, after they were counted
    *   (`FaultHooks.given`): nothing, outside tests
    * @param warnings where a write says what whoever started the run is to look at in its table
+   * @param state the state of the sequence once the batch is committed, as its plan has it and
+   *   the control plane records it with the batch (ADR-0037 §1)
    */
-  /**
-   * The run that a sequence is run by, for what it does of its own beside its batches.
-   *
-   * @param run the run, as what it commits says it
-   * @param commits the context of the run, in which it commits to a table
-   * @param verify stops a run that has lost its lease (`LeasedRun.verify`): what a sequence asks
-   *   before it deletes anything
-   */
-  final case class Run(
-      run: RunId,
-      spark: SparkSession,
-      commits: CommitContext,
-      verify: () => Unit
-  )
-
   final case class Rows(
       to: TableLocation,
       run: RunId,
@@ -221,7 +229,8 @@ object LayerSequence {
       afterShape: () => Unit,
       counted: Counted,
       given: DataFrame => DataFrame,
-      warnings: TableWarnings
+      warnings: TableWarnings,
+      state: CommitMetadata.State
   )
 
   /**
@@ -272,7 +281,7 @@ object LayerSequence {
     override def writeNoRows(rows: Rows): Option[BatchWrite.Result] =
       writer(rows).transactionAlone(
         rows.to,
-        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt, rows.state),
         rows.read.rows.sparkSession
       )
 
@@ -338,7 +347,7 @@ object LayerSequence {
     override def write(rows: Rows): BatchWrite.Result =
       writer(rows).write(
         rows.to,
-        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt),
+        BronzeBatch(rows.run, source.id, rows.batch.id, rows.readAt, rows.state),
         rows.read.rows,
         source.schema,
         source.columns,

@@ -263,6 +263,11 @@ object LogReader {
       def struct(r: Row, name: String): Option[Row] = Option(r.getAs[Row](name))
       def paths(name: String): Seq[String] =
         rows.flatMap(struct(_, name)).map(s => decode(s.getAs[String]("path")))
+      // What the writer of the commit said of it, in the commit itself.
+      val said = rows
+        .flatMap(struct(_, "commitInfo"))
+        .headOption
+        .flatMap(info => Option(info.getAs[String]("userMetadata")))
       Right(
         Commit(
           version = version,
@@ -272,12 +277,8 @@ object LogReader {
           added = paths("add"),
           removed = paths("remove"),
           operation = rows.flatMap(struct(_, "commitInfo")).headOption.map(_.getAs[String](0)),
-          // What the writer of the commit said of its epoch, in the commit itself.
-          epoch = rows
-            .flatMap(struct(_, "commitInfo"))
-            .headOption
-            .flatMap(info => Option(info.getAs[String]("userMetadata")))
-            .flatMap(Turn.epochIn)
+          epoch = said.flatMap(Turn.epochIn),
+          said = said
         )
       )
     }

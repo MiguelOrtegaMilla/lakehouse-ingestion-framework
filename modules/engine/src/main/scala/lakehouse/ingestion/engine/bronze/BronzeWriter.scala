@@ -15,6 +15,7 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
+  CommitMetadata,
   DeltaTableTransactions,
   KernelSequenceStates,
   Lake,
@@ -51,8 +52,20 @@ import org.slf4j.LoggerFactory
  *
  * @param run the attempt that writes it, which need not be the run that planned it
  * @param ingestedAt when the run read the rows of the batch, by the clock of its instance
+ * @param state the state of the sequence of the batch once it is committed, which its commit
+ *   says with its rows (ADR-0037 §1). No batch is written to Bronze without one
  */
-final case class BronzeBatch(run: RunId, source: SourceId, id: BatchId, ingestedAt: Instant)
+final case class BronzeBatch(
+    run: RunId,
+    source: SourceId,
+    id: BatchId,
+    ingestedAt: Instant,
+    state: CommitMetadata.State
+) {
+
+  /** The batch, as its write says it. */
+  private[bronze] def ofItsWrite: BatchWrite.Batch = BatchWrite.Batch(run, source, id, Some(state))
+}
 
 /**
  * Writes the rows of a batch to a table of Bronze, once (ADR-0005 §3, step 5; ADR-0008).
@@ -139,12 +152,7 @@ final class BronzeWriter(
         Vector(
           Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
         )
-    writes.appendShaped(
-      table,
-      BatchWrite.Batch(batch.run, batch.source, batch.id),
-      OfItsTable,
-      changeData
-    ) { schema =>
+    writes.appendShaped(table, batch.ofItsWrite, OfItsTable, changeData) { schema =>
       SchemaDecision.decide(read, schema, policy, declared) match {
         case Left(refusal) => throw refused(table, batch, refusal)
         case Right(adjustment) =>
@@ -160,9 +168,9 @@ final class BronzeWriter(
 
   /**
    * Leaves in a table of Bronze a batch that has no row for it: a commit of its transaction
-   * alone, with no file, which is where the table says that the batch is committed (ADR-0037
-   * §3): what recovers the state of the sequence from its table finds each batch there, and a
-   * run that finds the batch planned rolls it forward.
+   * alone, with no file, which is where the table says that the batch is committed, and the
+   * state of its sequence after it (ADR-0037 §4): what recovers the state of the sequence from
+   * its table finds each batch there, and a run that finds the batch planned rolls it forward.
    *
    * For a batch that read its source whole, it says besides that the source had no row when it
    * was read (ADR-0028 §8). The snapshots before it stay as they were, and the last snapshot of
@@ -193,11 +201,7 @@ final class BronzeWriter(
     )
     lake.confine(table)
     Option.when(tables.shapeOf(table).nonEmpty) {
-      val written = writes.appendShaped(
-        table,
-        BatchWrite.Batch(batch.run, batch.source, batch.id),
-        Map.empty
-      ) { schema =>
+      val written = writes.appendShaped(table, batch.ofItsWrite, Map.empty) { schema =>
         val columns = schema.getOrElse {
           throw new IllegalStateException(
             s"the table at ${table.uri} was there when ${batch.id} looked at it, and is gone"

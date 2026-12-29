@@ -36,6 +36,7 @@ import lakehouse.ingestion.engine.delta.{
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
@@ -82,7 +83,8 @@ final class BronzeChangeDataSpec
       RunId.generate(),
       source,
       BatchId(TxnAppId.of(source, Layer.Bronze), BatchSeq.of(seq).value),
-      readAt
+      readAt,
+      SaidByHand.NoWatermark
     )
 
   /**

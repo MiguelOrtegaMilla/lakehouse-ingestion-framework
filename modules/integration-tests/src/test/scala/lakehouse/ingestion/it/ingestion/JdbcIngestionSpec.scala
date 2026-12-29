@@ -16,6 +16,7 @@ import lakehouse.ingestion.core.jdbc.FullLoadPlan
 import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
@@ -433,6 +434,15 @@ final class JdbcIngestionSpec
     val next = windowOf(second.batch)
     next.lower shouldBe Some(window.upper)
     watermarkOf(orders) shouldBe Some(next.upper)
+    // And the commit of the rows of each window says where the next one starts from, as the
+    // control plane has it once the window is committed (ADR-0037 §1).
+    val saidBySecond =
+      CommitMetadata.stateOf(commitSays(orders, rowsAt(orders, 2))).value
+    saidBySecond.watermark should not be empty
+    saidBySecond.watermark shouldBe stateOf(orders).value.watermark
+    saidBySecond.backfill shouldBe None
+    CommitMetadata.stateOf(commitSays(orders, rowsAt(orders, 1))).value shouldBe
+      saidAfter(orders, first.batch)
     eventually {
       rowsAskedSince(again, "orders").last should endWith(
         s""" WHERE ("updated_at" IS NOT NULL) AND ("updated_at" > '${literal(window.upper)}') """ +

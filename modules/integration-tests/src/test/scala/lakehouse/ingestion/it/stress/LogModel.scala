@@ -15,6 +15,8 @@ object LogModel {
    *
    * @param epoch the epoch that its writer said it committed under, in the commit itself
    *   (`Turn.metadata`, in the `userMetadata` of the commit); none, for a commit that says none
+   * @param said what the commit says of itself, whole (its `userMetadata`); none, for one that
+   *   says nothing
    */
   final case class Commit(
       version: Long,
@@ -22,7 +24,8 @@ object LogModel {
       added: Seq[String],
       removed: Seq[String],
       operation: Option[String],
-      epoch: Option[Long] = None
+      epoch: Option[Long] = None,
+      said: Option[String] = None
   )
 
   /** A commit file that could not be read as a commit: a malformed line, or no actions at all. */
