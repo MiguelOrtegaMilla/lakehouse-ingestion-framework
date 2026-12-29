@@ -1441,9 +1441,6 @@ final class IngestionService(
         // held to (ADR-0032 §3): whole when the job of the write ends, and counted again from
         // nothing at each attempt of the write, once its rows are shaped.
         if (some) {
-          // The table first, where it is not there (ADR-0037 §4): made of the columns of the
-          // query, with the source asked for no row.
-          madeFirst(batch, rowsOf(batch, readAt, read, LayerSequence.Counted.Before(0L)))
           val counter = spark.sparkContext.longAccumulator(s"the rows of ${batch.id} as read")
           val counted = rowsOf(
             batch,
@@ -1649,11 +1646,6 @@ final class IngestionService(
       )
       hooks.at(FaultPoint.AfterCounts, batch)
 
-      // The table of a batch that has rows, where it is not there, before anything else of the
-      // batch is in the lake (ADR-0037 §4). A batch with no row makes none.
-      if (rows > 0)
-        madeFirst(batch, rowsOf(batch, readAt, read, LayerSequence.Counted.Before(rows)))
-
       // The quarantine before the data (ADR-0005 §3, step 5), and whatever becomes of the batch:
       // a record that was rejected is there to be looked at, the more so when there are too many.
       val apart = read.unparsed.filter(_ => unparsed > 0).map { records =>
@@ -1714,15 +1706,6 @@ final class IngestionService(
         )
         commit(batch, progress, outputs, counts, data, read.asOf)
       }
-    }
-
-    /**
-     * Makes the table of the sequence for a batch that has rows, where it is not there, once
-     * the lease is looked at (`LayerSequence.makeItsTable`).
-     */
-    private def madeFirst(batch: PlannedBatch, rows: LayerSequence.Rows): Unit = {
-      leased.verify()
-      if (overItsRows(sequence.makeItsTable(rows))) hooks.at(FaultPoint.AfterTableMade, batch)
     }
 
     /**

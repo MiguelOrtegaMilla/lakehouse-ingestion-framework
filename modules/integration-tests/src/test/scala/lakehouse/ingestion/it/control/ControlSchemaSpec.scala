@@ -437,10 +437,8 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
           "table_changes = ?::jsonb WHERE txn_app_id = ? AND batch_seq = 1",
         run.uuid,
         // Each of the changes that a batch makes of its table before its rows: the columns that
-        // the table keeps statistics of among them, since V17 (ADR-0035), and the table made,
-        // since V21 (ADR-0037 §4).
-        s"""[{"table": "bronze/t", "version": 0, "change": "made"},
-           | $one, {"table": "bronze/t", "version": 4, "change": "change_data"},
+        // the table keeps statistics of among them, since V17 (ADR-0035).
+        s"""[$one, {"table": "bronze/t", "version": 4, "change": "change_data"},
            | {"table": "bronze/t", "version": 5, "change": "statistics"},
            | {"table": "bronze/t", "version": 6, "change": "partitioning"}]""".stripMargin,
         s"$source/bronze"

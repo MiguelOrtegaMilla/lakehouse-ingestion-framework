@@ -49,30 +49,25 @@ object RecoveryOracle {
     case _ => Recovery.Replay
   }
 
-  /**
-   * The commits of a first batch of files to its tables, in the order that it makes them: the
-   * one that makes its table of Bronze (ADR-0037 §4), that of its quarantine, and that of its
-   * rows.
-   */
+  /** The tables that a batch of files commits to, in the order that it does. */
   sealed abstract class LogTable(val name: String)
 
   object LogTable {
-    case object Made extends LogTable("Bronze that makes the table")
     case object Quarantine extends LogTable("its quarantine")
     case object Bronze extends LogTable("Bronze")
 
-    val All: Seq[LogTable] = Seq(Made, Quarantine, Bronze)
+    val All: Seq[LogTable] = Seq(Quarantine, Bronze)
   }
 
   /**
    * At a point of the LogStore, inside the commit to a table (ADR-0004 §3.8). Before the insert of
    * its version, the commit is not there; from it on, it is durable, and the next reader publishes
    * it if it is not published yet. A commit to the quarantine, durable or not, leaves the data
-   * unwritten, and so does the commit that makes the table of the data.
+   * unwritten.
    */
   def recoveryInside(table: LogTable, point: LogPoint): Recovery = (table, point) match {
     case (LogTable.Bronze, LogPoint.BeforeInsert) => Recovery.Replay
     case (LogTable.Bronze, _) => Recovery.RollForward
-    case (LogTable.Quarantine | LogTable.Made, _) => Recovery.Replay
+    case (LogTable.Quarantine, _) => Recovery.Replay
   }
 }

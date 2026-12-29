@@ -11,7 +11,7 @@ import lakehouse.ingestion.core.config.{
   SourceId,
   TableLocation
 }
-import lakehouse.ingestion.core.control.{BatchId, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
@@ -133,80 +133,28 @@ final class BronzeWriter(
       s"the batch is written by run ${batch.run}, and the context is of ${context.runId}"
     )
     lake.confine(table)
+    val read =
+      if (parts.nonEmpty) parts
+      else
+        Vector(
+          Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
+        )
     writes.appendShaped(
       table,
       BatchWrite.Batch(batch.run, batch.source, batch.id),
       OfItsTable,
       changeData
-    )(shaped(table, batch, rows, policy, declared, parts))
-  }
-
-  /**
-   * Makes the table of a batch that has rows, where it is not there, before the batch writes
-   * anything else to the lake (ADR-0037 §4; `BatchWrite.made`): with the columns that the
-   * policy of the source gives its rows against no table, and none of the rows. The write of
-   * the rows then finds a table, and shapes them against it, as it does against any other.
-   *
-   * Arguments as for `write`, which is given the same.
-   *
-   * Rows that the policy of the source refuses whatever their table make none, and nothing is
-   * said of it here: the batch goes on as one whose table is there does, with its quarantine
-   * first (ADR-0005 §3), and the write of its rows refuses them, with nothing written.
-   *
-   * @return whether this made the table: not so where it was there, where another writer made
-   *   it first, or where the policy refuses the rows
-   * @throws RunFailedException a permanent failure: a table outside the lake
-   */
-  def make(
-      table: TableLocation,
-      batch: BronzeBatch,
-      rows: DataFrame,
-      policy: SchemaPolicy,
-      declared: Map[String, ColumnSpec],
-      parts: Vector[Part],
-      changeData: Boolean = false
-  ): Boolean = {
-    require(
-      context.runId == batch.run.uuid,
-      s"the table is made by run ${batch.run}, and the context is of ${context.runId}"
-    )
-    lake.confine(table)
-    SchemaDecision.decide(readOf(batch, rows, parts), None, policy, declared).isRight &&
-    writes.made(
-      table,
-      BatchWrite.Batch(batch.run, batch.source, batch.id),
-      OfItsTable,
-      changeData
-    )(shaped(table, batch, rows, policy, declared, parts))
-  }
-
-  /** What a batch read, part by part, or whole where its connector says no parts. */
-  private def readOf(batch: BronzeBatch, rows: DataFrame, parts: Vector[Part]): Vector[Part] =
-    if (parts.nonEmpty) parts
-    else
-      Vector(
-        Part.Whole(s"the read of ${batch.id}", StructType(ofTheSource(rows.schema.fields.toSeq)))
-      )
-
-  /** The rows of a batch as the policy of their source has them against a table, or refuses. */
-  private def shaped(
-      table: TableLocation,
-      batch: BronzeBatch,
-      rows: DataFrame,
-      policy: SchemaPolicy,
-      declared: Map[String, ColumnSpec],
-      parts: Vector[Part]
-  )(schema: Option[StructType]): BatchWrite.Shaped = {
-    SchemaDecision.decide(readOf(batch, rows, parts), schema, policy, declared) match {
-      case Left(refusal) =>
-        throw refused(table, batch, refusal, schema.map(_ => tables.emptyOf(table)))
-      case Right(adjustment) =>
-        BatchWrite.Shaped(
-          withEngineColumns(adjusted(rows, adjustment), batch),
-          adjustment.change,
-          statistics = statistics,
-          noStatistics = noStatistics
-        )
+    ) { schema =>
+      SchemaDecision.decide(read, schema, policy, declared) match {
+        case Left(refusal) => throw refused(table, batch, refusal)
+        case Right(adjustment) =>
+          BatchWrite.Shaped(
+            withEngineColumns(adjusted(rows, adjustment), batch),
+            adjustment.change,
+            statistics = statistics,
+            noStatistics = noStatistics
+          )
+      }
     }
   }
 
@@ -275,10 +223,10 @@ object BronzeWriter {
   private val log = LoggerFactory.getLogger(classOf[BronzeWriter])
 
   /**
-   * What a table of Bronze is made with, whichever write makes it: the feature of Delta that
-   * keeps the state of the sequences that write it (ADR-0037 §4). A run makes the table before
-   * its batch writes anything (`make`); a write of rows that finds no table, as that of a
-   * writer that no run is behind, makes it the same.
+   * What a table of Bronze is made with by the write that makes it, which is that of the rows
+   * of its first batch: the feature of Delta that a domain needs, for the state of the
+   * sequences that write the table to be saved in (ADR-0037 §2, §5). Given as the table is
+   * made, a domain said to it later is a commit that changes nothing of what the table is.
    */
   private[engine] val OfItsTable: Map[String, String] =
     Map(KernelSequenceStates.FeatureProperty -> "supported")
@@ -415,46 +363,18 @@ object BronzeWriter {
    */
   private def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 
-  /**
-   * @param empty for a table that is there: the sequences that keep their state in it, where
-   *   it has no batch and no file of data of any sequence (`DeltaTableTransactions.emptyOf`)
-   */
   private def refused(
       table: TableLocation,
       batch: BronzeBatch,
-      refusal: SchemaDecision.Refusal,
-      empty: Option[Option[Vector[TxnAppId]]]
+      refusal: SchemaDecision.Refusal
   ): RunFailedException =
     RunFailedException.permanent(
       s"the table at ${table.uri} does not take the rows of ${batch.id} under the schema " +
         s"policy of ${batch.source}, and nothing was written: ${refusal.message}. The batch " +
         "stays planned, and is written once the policy of the source takes it (schema), a " +
         "rename gives a column another name (schema.renames), or, for a source of files, the " +
-        "file is taken out of its landing zone, which gives the batch up" +
-        empty.flatten.fold("")(emptyTable(table, _))
+        "file is taken out of its landing zone, which gives the batch up"
     )
-
-  /**
-   * What the refusal of a table that nothing was ever written to says besides (ADR-0037 §4):
-   * that it is empty, and how it is taken out of the way. The engine made it for a batch that
-   * was never committed, with the columns of a read that nobody kept, and does not make it
-   * again by itself.
-   *
-   * @param sequences those that keep their state in the table: one of them may be on its way
-   *   to its rows
-   */
-  private[bronze] def emptyTable(table: TableLocation, sequences: Vector[TxnAppId]): String = {
-    val running =
-      if (sequences.isEmpty) "No sequence keeps its state in it"
-      else
-        s"These sequences keep their state in it, and none of them may be running when it is " +
-          s"taken away: ${sequences.map(_.value).mkString(", ")}"
-    s". Or the table is taken away: it is empty, with no batch and no file of data of any " +
-      "sequence, as a table that was made for a batch that was never committed is, and the " +
-      "next run makes it again with the columns of its batch. Delete its directory, and reset " +
-      s"its registry (lakehouse-ingestion maintain-table reset --table ${table.uri} " +
-      s"--profile <file> --password <reference> --reason <text>). $running"
-  }
 
   private def withEngineColumns(rows: DataFrame, batch: BronzeBatch): DataFrame =
     rows.select(

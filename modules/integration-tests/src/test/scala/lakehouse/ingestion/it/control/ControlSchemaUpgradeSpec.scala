@@ -472,12 +472,6 @@ final class ControlSchemaUpgradeSpec
           "(pg_get_constraintdef(oid) LIKE '%\"change_data\"%')::text FROM pg_constraint " +
           "WHERE conname = 'ingestion_batch_table_changes_check'"
       ) shouldBe Seq(Seq("true", "true"))
-      // V21: and a batch may say that it made its table (ADR-0037 §4).
-      query(
-        c,
-        "SELECT (pg_get_constraintdef(oid) LIKE '%\"made\"%')::text FROM pg_constraint " +
-          "WHERE conname = 'ingestion_batch_table_changes_check'"
-      ) shouldBe Seq(Seq("true"))
       // V18: a vacuum of before said nothing of the log of its table, and nothing found says it.
       query(
         c,

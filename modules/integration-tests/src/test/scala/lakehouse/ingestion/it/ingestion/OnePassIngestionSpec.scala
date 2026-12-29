@@ -347,8 +347,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     failed.message should include("its commitInfo says no count numOutputRows")
     runOf(failed.run).status shouldBe RunStatus.Failed
     batchesOf(source) shouldBe Seq((1L, "PLANNED"))
-    // No commit of its rows: what the write wrote of its files is in no table.
-    nothingWrittenTo(source) shouldBe true
+    // No commit: what the write wrote of its files is no table.
+    delta.shapeOf(bronze(source)) shouldBe None
 
     // The session as a run has it, and the batch is written.
     ingested(launch(source, numbers()))
@@ -376,8 +376,8 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     failed.failure shouldBe FailureClass.Internal
     failed.message should include("expected the count numOutputRows 5, and it says 4")
     batchesOf(source) shouldBe Seq((1L, "PLANNED"))
-    // No commit of its rows: what the write wrote of its files is in no table.
-    nothingWrittenTo(source) shouldBe true
+    // No commit: what the write wrote of its files is no table.
+    delta.shapeOf(bronze(source)) shouldBe None
 
     // The next run reads the source as it is by then, and counts and writes the same rows.
     val done = ingested(launch(source, numbers(held = true)))

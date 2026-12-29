@@ -435,8 +435,8 @@ final class FailureClassesSpec
     // feature and the property: a LogStore of its own, in a thread of its own.
     def turnedOnByAnother(version: Path): Unit = Await.result(
       Future {
-        // As Delta turns it on for a table of Bronze, which is made with the feature of the
-        // state of its sequences (ADR-0037 §4) and so with its features by name.
+        // As Delta turns it on for a table of Bronze, which its first write makes with the
+        // feature that a domain needs (ADR-0037 §5), and so with its features by name.
         before.protocol shouldBe
           Protocol(1, 7, None, Some(Set("appendOnly", "invariants", "domainMetadata")))
         val protocol = Protocol(

@@ -83,12 +83,6 @@ final class TableChangesSpec
   private def changed(of: Source, version: Long, change: TableChange) =
     BatchTableChange(of.targets.bronze.table, version, change)
 
-  /**
-   * What the first batch of a table records: the commit that made it, with the feature of the
-   * state of its sequences, before anything else of the batch (ADR-0037 §4).
-   */
-  private def made(of: Source) = Some(Vector(changed(of, 0L, TableChange.Made)))
-
   /** Hooks that make a run die once the rows of its write were shaped `times` times. */
   private def diesAtShape(times: Int): FaultHooks = new FaultHooks {
     private var shapes = 0
@@ -103,7 +97,7 @@ final class TableChangesSpec
     val orders = widening()
     dropIds(orders, "a.parquet", 1, "INT")
     val first = ingested(launch(orders))
-    batchOf(first.batch).tableChanges shouldBe made(orders)
+    batchOf(first.batch).tableChanges shouldBe None
 
     dropIds(orders, "b.parquet", 9000000000L, "BIGINT")
     val second = ingested(launch(orders))
@@ -134,7 +128,7 @@ final class TableChangesSpec
     val alone = fileSource()
     drop(alone, "a.csv", "id,amount\n1,10\n")
     val first = ingested(launch(alone))
-    batchOf(first.batch).tableChanges shouldBe made(alone)
+    batchOf(first.batch).tableChanges shouldBe None
     val ofTheEngine = statisticsOf(alone).value
     ofTheEngine should contain allOf ("_run_id", "_batch_seq", "_source_id", "_source_file")
     ofTheEngine should contain noneOf ("id", "amount", "_rescued_data")

@@ -75,13 +75,6 @@ sealed abstract class TableChange(val name: String) {
 
 object TableChange {
 
-  /**
-   * The table made, with no row: by the first batch of it that has one, before that batch
-   * writes anything else to the lake, so that the state of its sequence has a table to be said
-   * to (ADR-0037 §4).
-   */
-  case object Made extends TableChange("made")
-
   /** Change data turned on, for a layer that follows the table by its versions. */
   case object ChangeData extends TableChange("change_data")
 
@@ -115,16 +108,7 @@ object TableChange {
   case object Vacuum extends TableChange("vacuum")
 
   val All: Seq[TableChange] =
-    Seq(
-      Made,
-      ChangeData,
-      TypeWidening,
-      Statistics,
-      Partitioning,
-      StagingEmptied,
-      Compaction,
-      Vacuum
-    )
+    Seq(ChangeData, TypeWidening, Statistics, Partitioning, StagingEmptied, Compaction, Vacuum)
 
   def parse(name: String): Either[String, TableChange] =
     All.find(_.name == name).toRight(s"'$name' is no change of a table")

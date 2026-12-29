@@ -337,30 +337,46 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       (FaultPoint.AfterPlan, "PLANNED", None, 0),
       (FaultPoint.AfterRead, "PLANNED", None, 0),
       (FaultPoint.AfterCounts, "PLANNED", None, 0),
-      (FaultPoint.AfterTableMade, "PLANNED", None, 0),
       (FaultPoint.AfterBronzeCommit, "PLANNED", Some(1L), 0),
       (FaultPoint.BeforeStateCommit, "PLANNED", Some(1L), 0)
     )
-    // The table is made before anything of the batch is written, with no row (ADR-0037 §4), in a
-    // commit that the batch records as what it changed of its table before its rows.
+    // No table is there until the rows of the batch are written: nothing is said to a table
+    // before them (ADR-0037 §5).
     tables.toSeq shouldBe Seq(
       FaultPoint.AfterPlan -> None,
       FaultPoint.AfterRead -> None,
       FaultPoint.AfterCounts -> None,
-      FaultPoint.AfterTableMade -> Some(0L),
       FaultPoint.AfterBronzeCommit -> Some(1L),
       FaultPoint.BeforeStateCommit -> Some(1L)
     )
-    val made = delta.committedAt(bronze(orders), first).value - 1
-    batchOf(first).tableChanges shouldBe Some(
-      Vector(BatchTableChange(orders.targets.bronze.table, made, TableChange.Made))
-    )
-    done.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, made + 1))
+    batchOf(first).tableChanges shouldBe None
+    done.outputs shouldBe Seq(inBronze(orders, 1))
     // Every point but the one after the quarantine, which a batch with nothing rejected has not.
     seen.map(_._1).toSeq shouldBe FaultPoint.All.filterNot(_ == FaultPoint.AfterQuarantineWrite)
     isThere(quarantine(orders)) shouldBe false
     batchOf(first).status shouldBe BatchStatus.Committed
     takenOf(orders) should have size 1
+    assertLedger(orders)
+  }
+
+  test("the first batch of a table makes it with its rows: one commit, with the feature") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val first = batchId(orders, 1)
+
+    val done = ingested(launch(orders))
+
+    // Nothing is said to a table before the rows of its first batch (ADR-0037 §5): the commit
+    // that makes it is the one that has them, and the transaction of the batch.
+    tableVersion(orders) shouldBe 0L
+    rowsAt(orders, 1) shouldBe 0L
+    done.outputs shouldBe Seq(BatchOutput(orders.targets.bronze.table, 0L))
+    batchOf(first).tableChanges.toSeq.flatten shouldBe empty
+    rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"))
+    // And it has the feature that a domain needs, for the state of its sequences to be saved in
+    // (§2), with nothing said in a commit of its own.
+    val protocol = DeltaLog.forTable(spark, bronze(orders).uri).update().protocol
+    protocol.writerFeatures.getOrElse(Set.empty) should contain("domainMetadata")
     assertLedger(orders)
   }
 
@@ -532,7 +548,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val first = batchId(orders, 1)
     val dead = dies(orders, FaultPoint.AfterQuarantineWrite)
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    nothingWrittenTo(orders) shouldBe true
+    tableIsThere(orders) shouldBe false
 
     val done = ingested(launch(orders))
 
@@ -817,7 +833,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     val ofTheBatch = tableVersion(orders)
     deltaLog.startTransaction(None).commit(Nil, DeltaOperations.ManualUpdate) shouldBe
       ofTheBatch + 1
-    // The commits of the batch: the one that made its table, and the one of its rows.
+    // The commits of the table up to that of the batch.
     val commitsOfTheBatch = (0L to ofTheBatch).map { version =>
       Paths
         .get(URI.create(bronze(orders).uri))
@@ -1708,7 +1724,6 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       (FaultPoint.AfterPlan, None, None),
       (FaultPoint.AfterRead, None, None),
       (FaultPoint.AfterCounts, None, None),
-      (FaultPoint.AfterTableMade, None, None),
       (FaultPoint.AfterQuarantineWrite, Some(1L), None),
       (FaultPoint.AfterBronzeCommit, Some(1L), Some(1L)),
       (FaultPoint.BeforeStateCommit, Some(1L), Some(1L))
@@ -1785,7 +1800,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // The rejected record is where whoever owns the source finds it, and nothing else is
     // anywhere: no row in Bronze, no file taken, no state moved, and the batch still planned.
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    nothingWrittenTo(orders) shouldBe true
+    tableIsThere(orders) shouldBe false
     delta.lastVersion(bronze(orders), first.app) shouldBe None
     takenOf(orders) shouldBe empty
     stateOf(orders) shouldBe None
@@ -1809,7 +1824,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
         message should include("0.49 (quality.max_rejected_ratio)")
       case other => fail(s"the run did not fail: $other")
     }
-    nothingWrittenTo(less) shouldBe true
+    tableIsThere(less) shouldBe false
     quarantinedOf(less) shouldBe Seq((1L, "a.csv", "3"))
     assertLedger(half)
   }
@@ -1951,7 +1966,7 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
 
     // The batch is written in part: its quarantine has it, and its data does not.
     quarantinedOf(orders) shouldBe Seq((1L, "a.csv", "3"))
-    nothingWrittenTo(orders) shouldBe true
+    tableIsThere(orders) shouldBe false
     val left = batchOf(first)
     left.status shouldBe BatchStatus.Planned
     takenOf(orders) shouldBe empty

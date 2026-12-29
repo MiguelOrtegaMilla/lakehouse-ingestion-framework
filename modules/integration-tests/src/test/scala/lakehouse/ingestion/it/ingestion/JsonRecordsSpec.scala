@@ -109,7 +109,7 @@ final class JsonRecordsSpec extends AnyFunSuite with Matchers with IngestionSuit
         runOf(run).status shouldBe RunStatus.Failed
       case other => fail(s"the run did not fail for its data: $other")
     }
-    nothingWrittenTo(of) shouldBe true
+    tableIsThere(of) shouldBe false
     apart(of).map(_._1) shouldBe Seq("duplicate_field", "trailing_text")
     batchesOf(of) shouldBe Seq(1L -> "PLANNED")
     assertLedger(of)

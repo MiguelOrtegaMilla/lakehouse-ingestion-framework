@@ -119,7 +119,7 @@ final class KernelSequenceStates(
       alone: Boolean
   ): Answer = {
     // A commit that says a domain to a table without the feature gives it the feature, and so
-    // changes what the table is under every other writer (ADR-0037 §4). A sequence that has a
+    // changes what the table is under every other writer (ADR-0037 §5). A sequence that has a
     // state there has a table with the feature.
     if (inPlaceOf.isEmpty && !keepsStates(table))
       throw new IllegalStateException(

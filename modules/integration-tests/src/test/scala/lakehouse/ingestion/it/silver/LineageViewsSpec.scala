@@ -48,8 +48,6 @@ final class LineageViewsSpec
         "ORDER BY layer, version",
       source.id.value
     ) shouldBe Seq(
-      // The commit that made the table of Bronze, for its first batch (ADR-0037 §4).
-      Seq(bronze, "0", "made", "bronze", "1", committedBy(source, 1)),
       Seq(bronze, first.toString, "rows", "bronze", "1", committedBy(source, 1)),
       Seq(bronze, second.toString, "rows", "bronze", "2", committedBy(source, 2)),
       Seq(silver, "0", "rows", "silver", "1", rebuilt.run.toString)
@@ -79,11 +77,10 @@ final class LineageViewsSpec
         "WHERE source_id = ? ORDER BY version, made_by",
       followed.id.value
     ) shouldBe Seq(
-      Seq("0", "made", "1"),
-      Seq("1", "rows", "1"),
-      Seq("2", "change_data", "2"),
-      Seq("3", "statistics", "2"),
-      Seq("4", "rows", "2")
+      Seq("0", "rows", "1"),
+      Seq("1", "change_data", "2"),
+      Seq("2", "statistics", "2"),
+      Seq("3", "rows", "2")
     )
     read(
       "SELECT DISTINCT table_path FROM observability.table_versions WHERE source_id = ?",
@@ -97,10 +94,9 @@ final class LineageViewsSpec
       followed.id.value
     ) shouldBe Seq(
       Seq("0", first.run.toString, "regular", s"${followed.id}/bronze", "1", "SUCCEEDED", "true"),
-      Seq("1", first.run.toString, "regular", s"${followed.id}/bronze", "1", "SUCCEEDED", "true"),
+      Seq("1", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true"),
       Seq("2", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true"),
-      Seq("3", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true"),
-      Seq("4", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true")
+      Seq("3", second.run.toString, "regular", s"${followed.id}/bronze", "2", "SUCCEEDED", "true")
     )
   }
 

@@ -29,9 +29,7 @@ import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
-import lakehouse.ingestion.logstore.TableMaintenance
 import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
-import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.SparkSession
 import org.scalatest.matchers.should.Matchers
@@ -216,32 +214,6 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       EpochAlignment.align(database, store, asked, Some(key))(_ => ()).map(_.fate)
     }
 
-  /**
-   * What an operator does about a table that was made for a batch whose rows never reached it,
-   * and that its batch now comes to with other columns (ADR-0037 §4): its directory deleted, and
-   * its registry reset as the role of maintenance, which the run that it refuses says how to.
-   */
-  protected def takenAway(table: TableLocation): Unit = {
-    val path = new HadoopPath(table.uri)
-    LocalSparkSuite.deleteRecursively(Paths.get(URI.create(table.uri)))
-    DeltaLog.clearCache()
-    Using.resource(
-      new PostgresRegistryMaintenance(
-        CoordinationStores.settings(
-          pg.jdbcUrl(CoordinationSchema.Database),
-          pg,
-          role = CoordinationSchema.MaintenanceRole
-        )
-      )
-    ) { registry =>
-      new TableMaintenance(registry).reset(
-        path,
-        path.getFileSystem(spark.sparkContext.hadoopConfiguration),
-        MaintenanceRequest("an operator", "an empty table, made for a batch that was not written")
-      )
-    }
-  }
-
   protected def ingested(outcome: Outcome): Outcome.Ingested = outcome match {
     case done: Outcome.Ingested => done
     case other => fail(s"no batch was committed: $other")
@@ -280,8 +252,8 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
 
   /**
    * The version of the commit that has the rows of a batch of a source in its table of Bronze:
-   * a batch makes other commits to its table before that one (ADR-0037), and a test names the
-   * commit that it means, and no number.
+   * a batch may make other commits to its table before that one, which turn something on for
+   * it, and a test names the commit that it means, and no number.
    */
   protected def rowsAt(of: Source, seq: Long): Long =
     delta.committedAt(bronze(of), batchId(of, seq)).value
@@ -289,13 +261,6 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
   /** The output of a batch in the table of its source, which is the commit of its rows. */
   protected def inBronze(of: Source, seq: Long): BatchOutput =
     BatchOutput(of.targets.bronze.table, rowsAt(of, seq))
-
-  /**
-   * Whether nothing was written to the table of a source: it is not there, or it was made for
-   * a batch whose rows are not in it, and has no batch and no file of data (ADR-0037 §4).
-   */
-  protected def nothingWrittenTo(of: Source): Boolean =
-    !tableIsThere(of) || delta.emptyOf(bronze(of)).nonEmpty
 
   /** The rows of Bronze, each by its id, the batch that wrote it and the file it came from. */
   protected def rowsOf(of: Source): Seq[(String, Long, String)] =

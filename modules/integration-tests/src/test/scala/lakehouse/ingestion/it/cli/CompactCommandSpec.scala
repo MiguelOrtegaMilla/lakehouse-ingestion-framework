@@ -75,8 +75,8 @@ final class CompactCommandSpec
 
   /**
    * The operation of each commit of a table that adds a file or removes one, in their order, as
-   * the files of its log say them. A commit that makes the table, or that says something to
-   * it, has no file (ADR-0037), and is none of what is compacted.
+   * the files of its log say them. A commit that says something to the table, or that is of a
+   * batch of no rows, has no file, and is none of what is compacted.
    */
   private def operationsOf(table: Path): Seq[String] =
     commitsOf(table).flatMap { commit =>
