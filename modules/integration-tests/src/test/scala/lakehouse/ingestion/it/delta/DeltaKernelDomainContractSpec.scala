@@ -362,6 +362,214 @@ final class DeltaKernelDomainContractSpec
     countOf(path) shouldBe 17L
   }
 
+  /** A table of the ids 0 to 9 made by delta-spark with the feature and `properties`: version 0. */
+  private def madeWith(name: String, properties: (String, String)*): String = {
+    val path = tablePath(name)
+    rows(0L, 10L).write
+      .format("delta")
+      .option(Feature, "supported")
+      .options(properties.toMap)
+      .save(path)
+    path
+  }
+
+  /** A `MERGE` of delta-spark that changes the ids that the table has, and adds the others. */
+  private def merge(path: String, from: Long, until: Long): Unit =
+    DeltaTable
+      .forPath(spark, path)
+      .as("target")
+      .merge(rows(from, until).as("source"), "target.id = source.id")
+      .whenMatched()
+      .updateAll()
+      .whenNotMatched()
+      .insertAll()
+      .execute(): Unit
+
+  // The three that follow are what the saving of a state stands on (ADR-0037 §6): the tables of
+  // the engine may keep change data (ADR-0028), have a column widened (ADR-0025) and have
+  // deletion vectors (ADR-0035), and a domain is said to them by Kernel.
+
+  test("Kernel says a domain to a table that keeps change data, and delta-spark goes on with it") {
+    val path = madeWith("with-change-data", "delta.enableChangeDataFeed" -> "true")
+    batch(path, Orders, 1L) // 1: the ids 10 to 19
+    merge(path, 5L, 15L) // 2: ten rows changed, with their change data
+    val before = protocolOf(path)
+    before._4 should contain("changeDataFeed")
+    Files.isDirectory(directoryOf(path).resolve("_change_data")) shouldBe true
+
+    say(path, Orders, """{"batch":1}""") shouldBe 3L
+
+    actionsOf(path, 3).toSet shouldBe Set("commitInfo", "domainMetadata")
+    entry(path, 3).complete shouldBe true
+    protocolOf(path) shouldBe before
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":1}""")
+    domainByKernel(path, Orders) shouldBe Some("""{"batch":1}""")
+    // delta-spark writes after it, with change data, and reads the changes across its commit.
+    merge(path, 0L, 5L) // 4: five rows changed
+    batch(path, Orders, 2L) // 5
+    countOf(path) shouldBe 30L
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 0L)
+      .load(path)
+    changes.filter("_commit_version = 3").count() shouldBe 0L
+    changes.filter("_change_type = 'update_postimage'").count() shouldBe 15L
+    changes.filter("_change_type = 'insert'").count() shouldBe 30L
+    // And Kernel says another after the changes of delta-spark.
+    say(path, Orders, """{"batch":2}""") shouldBe 6L
+    transactionsBySpark(path) shouldBe Map(Orders -> 2L)
+    protocolOf(path) shouldBe before
+    info(s"MEASURE the protocol of a table with change data and a domain: ${protocolOf(path)}")
+  }
+
+  test("Kernel says a domain to a table with a column widened, and delta-spark goes on with it") {
+    val path = tablePath("widened")
+    spark
+      .range(0L, 10L)
+      .selectExpr("CAST(id AS INT) AS id")
+      .write
+      .format("delta")
+      .option(Feature, "supported")
+      .save(path) // 0
+    // As the engine does it: the property set on in a commit of its own, and the column widened
+    // by the write whose rows have the wider type (ADR-0025).
+    spark.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+    rows(10L, 20L).write
+      .format("delta")
+      .mode("append")
+      .option("mergeSchema", "true")
+      .save(path) // 2
+    def typeOfId: String =
+      DeltaLog.forTable(spark, path).update().metadata.schema("id").dataType.simpleString
+    typeOfId shouldBe "bigint"
+    val before = protocolOf(path)
+    before._3 should contain("typeWidening")
+    before._4 should contain("typeWidening")
+    val widened = DeltaLog.forTable(spark, path).update().metadata.schema("id").metadata.json
+    widened should include("delta.typeChanges")
+
+    say(path, Orders, """{"batch":1}""") shouldBe 3L
+
+    actionsOf(path, 3).toSet shouldBe Set("commitInfo", "domainMetadata")
+    entry(path, 3).complete shouldBe true
+    protocolOf(path) shouldBe before
+    typeOfId shouldBe "bigint"
+    DeltaLog.forTable(spark, path).update().metadata.schema("id").metadata.json shouldBe widened
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":1}""")
+    domainByKernel(path, Orders) shouldBe Some("""{"batch":1}""")
+    // delta-spark reads the rows of both types and writes after it.
+    countOf(path) shouldBe 20L
+    idsOf(path) shouldBe (0L until 20L)
+    batch(path, Orders, 2L) // 4
+    idsOf(path) shouldBe (0L until 30L)
+    say(path, Orders, """{"batch":2}""") shouldBe 5L
+    protocolOf(path) shouldBe before
+    info(s"MEASURE the protocol of a table with a column widened and a domain: ${protocolOf(path)}")
+  }
+
+  test("Kernel says a domain to a table with deletion vectors, and delta-spark goes on with it") {
+    val path = madeWith("with-deletion-vectors", "delta.enableDeletionVectors" -> "true")
+    batch(path, Orders, 1L) // 1
+    DeltaTable.forPath(spark, path).delete("id < 3") // 2: a deletion vector, and no file again
+    linesOf(path, 2).exists(_.contains(""""deletionVector":{""")) shouldBe true
+    val before = protocolOf(path)
+    before._3 should contain("deletionVectors")
+    before._4 should contain("deletionVectors")
+
+    say(path, Orders, """{"batch":1}""") shouldBe 3L
+
+    actionsOf(path, 3).toSet shouldBe Set("commitInfo", "domainMetadata")
+    entry(path, 3).complete shouldBe true
+    protocolOf(path) shouldBe before
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":1}""")
+    domainByKernel(path, Orders) shouldBe Some("""{"batch":1}""")
+    // delta-spark reads the rows without those that the vector deletes, deletes more, writes
+    // and purges after it.
+    countOf(path) shouldBe 17L
+    DeltaTable.forPath(spark, path).delete("id = 15") // 4
+    batch(path, Orders, 2L) // 5
+    countOf(path) shouldBe 26L
+    spark.sql(s"REORG TABLE delta.`$path` APPLY (PURGE)").collect(): Unit
+    countOf(path) shouldBe 26L
+    val version = say(path, Orders, """{"batch":2}""")
+    version shouldBe versionOf(path)
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":2}""")
+    transactionsBySpark(path) shouldBe Map(Orders -> 2L)
+    protocolOf(path) shouldBe before
+    info(s"MEASURE the protocol of a table with deletion vectors and a domain: ${protocolOf(path)}")
+  }
+
+  test("a table with the three at once, and a checkpoint: Kernel says a domain after it") {
+    val path = madeWith(
+      "with-the-three",
+      "delta.enableChangeDataFeed" -> "true",
+      "delta.enableDeletionVectors" -> "true",
+      "delta.enableTypeWidening" -> "true"
+    )
+    batch(path, Orders, 1L) // 1
+    merge(path, 5L, 15L) // 2
+    DeltaTable.forPath(spark, path).delete("id < 3") // 3
+    val log = DeltaLog.forTable(spark, path)
+    log.checkpoint(log.update())
+    DeltaLog.clearCache()
+    val before = protocolOf(path)
+
+    say(path, Orders, """{"batch":1}""") shouldBe 4L
+
+    protocolOf(path) shouldBe before
+    countOf(path) shouldBe 17L
+    batch(path, Orders, 2L) // 5
+    countOf(path) shouldBe 27L
+    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":1}""")
+    info(s"MEASURE the protocol of a table with the three and a domain: ${protocolOf(path)}")
+  }
+
+  test("a transaction of Kernel says several domains in one commit, or none of them") {
+    val path = madeWith("several-at-once")
+    val Refunds = "lakehouse.ingestion/shop.refunds/bronze"
+    val all = started(path)
+    all.addDomainMetadata(Orders, """{"batch":1}""")
+    all.addDomainMetadata(Returns, """{"batch":4}""")
+    all.addDomainMetadata(Refunds, """{"batch":9}""")
+
+    all.commit(kernel, CloseableIterable.emptyIterable()).getVersion shouldBe 1L
+
+    // One commit of four lines: what it says of itself, and a line for each domain.
+    actionsOf(path, 1).sorted shouldBe
+      Seq("commitInfo", "domainMetadata", "domainMetadata", "domainMetadata")
+    domainsBySpark(path) shouldBe
+      Map(Orders -> """{"batch":1}""", Returns -> """{"batch":4}""", Refunds -> """{"batch":9}""")
+
+    // Three said again from one version, and one of the three said meanwhile by another commit:
+    // the whole commit is refused, and the two that nobody else said are as they were.
+    val again = started(path)
+    again.addDomainMetadata(Orders, """{"batch":2}""")
+    again.addDomainMetadata(Returns, """{"batch":5}""")
+    again.addDomainMetadata(Refunds, """{"batch":10}""")
+    say(path, Returns, """{"batch":5,"by":"another"}""") shouldBe 2L
+    val refused = intercept[Exception](again.commit(kernel, CloseableIterable.emptyIterable()))
+    info(s"MEASURE one of several domains said meanwhile: ${refused.getClass.getName}")
+    refused shouldBe a[ConcurrentWriteException]
+    versionOf(path) shouldBe 2L
+    domainsBySpark(path) shouldBe Map(
+      Orders -> """{"batch":1}""",
+      Returns -> """{"batch":5,"by":"another"}""",
+      Refunds -> """{"batch":9}"""
+    )
+
+    // Where what was said meanwhile is a domain that is none of its own, and rows, it commits.
+    val others = started(path)
+    others.addDomainMetadata(Orders, """{"batch":2}""")
+    others.addDomainMetadata(Refunds, """{"batch":10}""")
+    say(path, Returns, """{"batch":6}""") shouldBe 3L
+    batch(path, Returns, 6L) // 4
+    others.commit(kernel, CloseableIterable.emptyIterable()).getVersion shouldBe 5L
+    domainsBySpark(path) shouldBe
+      Map(Orders -> """{"batch":2}""", Returns -> """{"batch":6}""", Refunds -> """{"batch":10}""")
+    countOf(path) shouldBe 20L
+  }
+
   test("a commit that a dead writer took and did not publish: Kernel writes after it") {
     val path = create("after-the-dead")
     say(path, Orders, """{"batch":1}""") shouldBe 1L
