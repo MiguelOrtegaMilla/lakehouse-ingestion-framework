@@ -17,7 +17,7 @@ import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.delta.actions.DomainMetadata
+import org.apache.spark.sql.delta.actions.{Action, CommitInfo, DomainMetadata, SetTransaction}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -26,9 +26,10 @@ import org.scalatest.matchers.should.Matchers
 /**
  * What Delta 4.4.1 does with a domain of metadata that a commit of its own says, beside the
  * commits of the rows of a table: a contract of Delta, with no code of the engine in it
- * (discovery §17, E12). A domain is where the state of a sequence would be kept in its table:
- * said by a commit with no rows before the commit of the rows of a batch, which has the
- * transaction of the batch.
+ * (discovery §17, E12). A domain is where the state of a sequence is saved in its table, by a
+ * commit with no rows, before the commit of the rows of its last batch leaves the log; that
+ * commit has the transaction of the batch, and says the state in what it says of itself
+ * (ADR-0037 §1 and §2).
  *
  * A commit that says a domain is made in two ways here, and each fact is held for both where it
  * is of the commit and not of what reads it:
@@ -246,6 +247,145 @@ final class DeltaDomainMetadataContractSpec
     transactions(path) shouldBe Map(Orders -> 1L, Returns -> 1L)
     // What the commit of a batch said of itself went with its file: of the two, the last.
     userMetadataOf(path) shouldBe Map(5L -> """{"batch":1}""")
+  }
+
+  /** The transaction that the commit of `version` has, and what that commit says of itself. */
+  private def saidWith(path: String, version: Long): (Option[SetTransaction], Option[String]) = {
+    val actions =
+      Files.readAllLines(commitFile(path, version)).asScala.toSeq.map(Action.fromJson)
+    (
+      actions.collectFirst { case transaction: SetTransaction => transaction },
+      actions.collectFirst { case info: CommitInfo => info.userMetadata }.flatten
+    )
+  }
+
+  /** A `MERGE` under the number of a batch, which it takes from the session, as what it says. */
+  private def mergedAs(path: String, app: String, number: Long, from: Long, until: Long): Unit = {
+    val settings = Seq(
+      "spark.databricks.delta.write.txnAppId" -> app,
+      "spark.databricks.delta.write.txnVersion" -> number.toString,
+      "spark.databricks.delta.commitInfo.userMetadata" -> s"""{"batch":$number}"""
+    )
+    settings.foreach { case (setting, value) => spark.conf.set(setting, value) }
+    try merge(path, from, until)
+    finally settings.foreach { case (setting, _) => spark.conf.unset(setting) }
+  }
+
+  // The three that follow are what the state of a sequence in the commit of its rows stands on
+  // (ADR-0037 §1 and §2).
+
+  test(
+    "an append, a MERGE and an append of no rows say what they say of themselves in the commit " +
+      "that has their transaction"
+  ) {
+    val path = created("said-with-its-transaction") // 0 and 1
+    batch(path, Orders, 1L) // 2
+    mergedAs(path, Orders, 2L, 5L, 25L) // 3
+    rows(0L, 0L).write
+      .format("delta")
+      .mode("append")
+      .option("txnAppId", Orders)
+      .option("txnVersion", 3L)
+      .option("userMetadata", """{"batch":3}""")
+      .save(path) // 4
+
+    for ((version, number) <- Seq(2L -> 1L, 3L -> 2L, 4L -> 3L)) {
+      val (transaction, said) = saidWith(path, version)
+      transaction.map(of => of.appId -> of.version) shouldBe Some(Orders -> number)
+      said shouldBe Some(s"""{"batch":$number}""")
+    }
+    actionsOf(path, 4) should not contain "add"
+    versionOf(path) shouldBe 4L
+    transactions(path) shouldBe Map(Orders -> 3L)
+
+    // Asked again under a number that the table has, each is skipped whole: no commit, and so
+    // nothing that says another thing of that batch.
+    mergedAs(path, Orders, 2L, 5L, 45L)
+    batch(path, Orders, 3L)
+    versionOf(path) shouldBe 4L
+    countOf(path) shouldBe 25L
+    // And the commit of a transaction is the last one that names its application: found from
+    // the end of the log, with no index of it.
+    val last = (versionOf(path) to 0L by -1L).find(saidWith(path, _)._1.exists(_.appId == Orders))
+    last shouldBe Some(4L)
+  }
+
+  test("a transaction says when it was written, and the snapshot has it after a checkpoint") {
+    val path = created("when-it-was-written")
+    batch(path, Orders, 1L) // 2
+    mergedAs(path, Returns, 1L, 5L, 25L) // 3
+    def written(app: String): Option[Long] =
+      log(path).update().setTransactions.find(_.appId == app).flatMap(_.lastUpdated)
+
+    val ofOrders = written(Orders).getOrElse(fail("the transaction of an append says no time"))
+    val ofReturns = written(Returns).getOrElse(fail("the transaction of a MERGE says no time"))
+    // It is the time of the writer as it made its commit: that of the file of the commit, and
+    // what the commit says of itself, to within what a write takes.
+    for ((version, time) <- Seq(2L -> ofOrders, 3L -> ofReturns)) {
+      saidWith(path, version)._1.flatMap(_.lastUpdated) shouldBe Some(time)
+      val ofTheFile = Files.getLastModifiedTime(commitFile(path, version)).toMillis
+      info(s"MEASURE a transaction written ${ofTheFile - time} ms before the file of its commit")
+      math.abs(ofTheFile - time) should be < 60000L
+    }
+
+    log(path).checkpoint(log(path).update())
+    DeltaLog.clearCache()
+
+    written(Orders) shouldBe Some(ofOrders)
+    written(Returns) shouldBe Some(ofReturns)
+    // A batch after it leaves the time of the other as it was, and has its own.
+    batch(path, Orders, 2L)
+    written(Returns) shouldBe Some(ofReturns)
+    written(Orders).exists(_ >= ofOrders) shouldBe true
+  }
+
+  test(
+    "a commit older than its table keeps its log for leaves the log at a checkpoint, and its " +
+      "transaction and a domain stay"
+  ) {
+    val path = created("kept-for-a-week") // 0 and 1
+    spark.sql(
+      s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.logRetentionDuration' = 'interval 7 days')"
+    ) // 2
+    byKernel(path, Returns, """{"batch":0}""") // 3
+    batch(path, Orders, 1L) // 4
+    batch(path, Returns, 1L) // 5
+    batch(path, Returns, 2L) // 6
+    val written = log(path).update().setTransactions.find(_.appId == Orders).flatMap(_.lastUpdated)
+    userMetadataOf(path) shouldBe
+      Map(4L -> """{"batch":1}""", 5L -> """{"batch":1}""", 6L -> """{"batch":2}""")
+
+    // Nine days pass for the commits before the last, that of the batch of Orders among them:
+    // the table keeps its log for seven. A checkpoint is when Delta cleans, and the commits
+    // before one go together, once the last of them is old enough (`DeltaErasureContractSpec`).
+    val nineDaysAgo = Instant.now().minus(9, ChronoUnit.DAYS)
+    (0L to 5L).foreach(version =>
+      Files.setLastModifiedTime(
+        commitFile(path, version),
+        FileTime.from(nineDaysAgo.plusMillis(version))
+      )
+    )
+    log(path).checkpoint(log(path).update())
+    val left = (0L to 6L).filter(version => Files.exists(commitFile(path, version)))
+    info(s"MEASURE the commits left by a table that keeps its log for seven days: $left")
+    left shouldBe Seq(6L)
+    DeltaLog.clearCache()
+
+    // The batch of Orders is in its table, with when it was written, and nothing says what its
+    // commit said: what is to be kept of it has to be in a domain by then.
+    transactions(path) shouldBe Map(Orders -> 1L, Returns -> 2L)
+    log(path)
+      .update()
+      .setTransactions
+      .find(_.appId == Orders)
+      .flatMap(_.lastUpdated) shouldBe written
+    userMetadataOf(path) shouldBe Map(6L -> """{"batch":2}""")
+    intercept[Exception](saidWith(path, 4L))
+    domains(path) shouldBe Map(Returns -> """{"batch":0}""")
+    domainByKernel(path, Returns) shouldBe Some("""{"batch":0}""")
+    // And a domain is said to the table after it, and read with the transaction.
+    byKernel(path, Orders, """{"batch":1}""") shouldBe 7L
+    domains(path) shouldBe Map(Orders -> """{"batch":1}""", Returns -> """{"batch":0}""")
   }
 
   test("what writes the files of a table again, or deletes them, leaves its domains") {
