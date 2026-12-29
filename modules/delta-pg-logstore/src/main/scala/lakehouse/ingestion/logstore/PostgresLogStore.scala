@@ -117,6 +117,16 @@ final class PostgresLogStore private[logstore] (
           !expected.spent && isOf(expected.table, log, hadoopConf)
         }
         val lines = actions.asScala.buffered
+        // And what the commit is to say of itself (ADR-0037 §1), held the same way, by the same
+        // line: the state of the sequence of a batch, in the commit of its rows.
+        val saying = CommitContext.currentSaying.filter { said =>
+          !said.spent && isOf(said.table, log, hadoopConf)
+        }
+        saying.foreach { said =>
+          CommitSaid.lacks(lines.headOption, said.text).foreach { why =>
+            throw new NotSaidException(log.table, version, said.text, why)
+          }
+        }
         val refusedIfItAddsAFile =
           expectation.flatMap(expected => held(log, version, lines.headOption, expected.expected))
         protocol.commit(
@@ -130,6 +140,7 @@ final class PostgresLogStore private[logstore] (
         )
         base.foreach(_.spend())
         expectation.foreach(_.spend())
+        saying.foreach(_.spend())
       case None =>
         writeWhole(storage, file, actions.asScala, overwrite)
     }

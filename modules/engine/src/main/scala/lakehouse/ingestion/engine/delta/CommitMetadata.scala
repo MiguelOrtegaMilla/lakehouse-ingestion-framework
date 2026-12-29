@@ -151,6 +151,12 @@ object CommitMetadata {
         )
       )
     )
+
+    /**
+     * As the text of a commit that says it has it, name and all: what the LogStore holds the
+     * commit of the batch to (`CommitContext.saying`).
+     */
+    def said: String = s"\"state\":${json.noSpaces}"
   }
 
   object State {

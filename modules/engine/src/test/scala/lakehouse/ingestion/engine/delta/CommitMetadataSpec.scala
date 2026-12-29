@@ -564,6 +564,30 @@ final class CommitMetadataSpec
     ).foreach(text => withClue(text)(CommitMetadata.stateOf(text) shouldBe None))
   }
 
+  test("the state as the LogStore is given it is in the text of the commit that says it, whole") {
+    // What the commit of a batch is held to (`BatchWrite.Held`) is given apart from what the
+    // write tells Delta to say, and is looked for in it as it is written.
+    Seq(
+      CommitMetadata.State(plane, None),
+      CommitMetadata.State(plane, Some(reached)),
+      CommitMetadata.State(
+        plane,
+        Some(Json.obj("value" -> Json.fromString("a \"b\" \\ c\nd \u00f1 €"))),
+        Some(
+          CommitMetadata.State.Backfill(
+            Instant.parse("2026-01-01T00:00:00Z"),
+            Instant.parse("2026-03-01T00:00:00Z"),
+            1.day,
+            complete = true
+          )
+        )
+      )
+    ).foreach { state =>
+      state.said should startWith(""""state":{"format":1,"control_plane":""")
+      CommitMetadata(run, source, batch, state = Some(state)).text should endWith(state.said + "}")
+    }
+  }
+
   test("a commit that says more than is read of one says no state that is read") {
     // What a commit says of the schema that its rows change has no limit, and what is read of a
     // commit has one: the write of a batch asks this before it commits (`BatchWrite`).

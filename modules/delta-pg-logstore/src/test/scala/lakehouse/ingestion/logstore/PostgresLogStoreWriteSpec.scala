@@ -738,6 +738,111 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(2).value.basedOn shouldBe Some(1L)
   }
 
+  // What a commit says of itself (ADR-0037 §1)
+
+  /** The state of a sequence, as the commit of a batch is to say it. */
+  private val State = """"state":{"format":1,"after":{"watermark":{"value":"2026-11-19"}}}"""
+
+  /** A commit of an append whose commitInfo says `text` of the commit, as Delta writes it. */
+  private def saying(version: Long, text: String): Seq[String] =
+    LakeFixture
+      .append(version)
+      .prepended(
+        s"""{"commitInfo":{"timestamp":1763200000000,"operation":"WRITE","userMetadata":"""" +
+          text.replace("\\", "\\\\").replace("\"", "\\\"") + """"}}"""
+      )
+
+  test("a commit that does not say what it is held to say is refused, and leaves nothing") {
+    val lake = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val (tempsBefore, callsBefore) = (lake.temps, lake.store.calls.size)
+
+    val refused = the[NotSaidException] thrownBy
+      run.saying(lake.location, State)(lake.commit(1)(saying(1, """{"batch_seq":1}""")))
+
+    refused.table shouldBe lake.table
+    (refused.version, refused.expected) shouldBe ((1L, State))
+    refused.getMessage should include(
+      s"its writer holds it to say of itself $State, and what its commitInfo says of the " +
+        "commit (userMetadata) does not have it"
+    )
+    // Not the exception that Delta answers by trying the next version.
+    refused should not be a[FileAlreadyExistsException]
+    lake.store.calls.size shouldBe callsBefore
+    lake.temps shouldBe tempsBefore
+    Files.exists(lake.commitFile(1)) shouldBe false
+    lake.entry(1) shouldBe None
+
+    // One that says nothing of itself, and one whose first line is no commitInfo.
+    Seq(counted(1, 2), append(1)).foreach { actions =>
+      a[NotSaidException] should be thrownBy run.saying(lake.location, State)(
+        lake.commit(1)(actions)
+      )
+    }
+    lake.entry(1) shouldBe None
+
+    // Said, it is written as any other; and a writer that holds it to nothing is held to nothing.
+    val said = saying(1, s"""{"batch_seq":1,$State}""")
+    run.saying(lake.location, State)(lake.commit(1)(said))
+    lake.committed(1) shouldBe said
+    run.attribute(lake.commit(2)(saying(2, """{"batch_seq":2}""")))
+    lake.entry(2).value.runId shouldBe Some(run.runId)
+  }
+
+  test(
+    "what a commit is to say is of its table, held by its first commit in the block, and not " +
+      "by a lost version; beside a count and a base"
+  ) {
+    val orders = new Lake().withCommits(last = 1)
+    val returns = new Lake().withCommits(last = 0)
+    val run = CommitContext.forRun(UUID.randomUUID())
+    val said = s"""{"batch_seq":2,$State}"""
+
+    run.saying(orders.location, State) {
+      // A commit of another table is held to nothing.
+      returns.commit(1)(counted(1, 7))
+      // A version lost to another writer is not the commit that is held.
+      a[FileAlreadyExistsException] should be thrownBy orders.commit(1)(saying(1, said))
+      orders.commit(2)(saying(2, said))
+      // A commit after it in the operation of the write is held to nothing.
+      orders.commit(3)(counted(3, 9))
+    }
+    returns.committed(1) shouldBe counted(1, 7)
+    orders.committed(2) shouldBe saying(2, said)
+    orders.committed(3) shouldBe counted(3, 9)
+
+    // With a count and a base, in whatever order the blocks are entered: the one commit is held
+    // to the three, and refused by the one that it does not meet.
+    def both(text: String, rows: Long): Seq[String] = {
+      val info = counted(4, rows)
+      val first = info.head.stripSuffix("}}") + ""","userMetadata":"""" +
+        text.replace("\\", "\\\\").replace("\"", "\\\"") + """"}}"""
+      first +: info.tail
+    }
+    a[NotSaidException] should be thrownBy
+      run.saying(orders.location, State) {
+        run.expecting(orders.location, Expected.exactly(Written, 2L)) {
+          run.basedOn(orders.location, 3L)(orders.commit(4)(both("""{"batch_seq":3}""", 2)))
+        }
+      }
+    a[CountNotExpectedException] should be thrownBy
+      run.expecting(orders.location, Expected.exactly(Written, 2L)) {
+        run.basedOn(orders.location, 3L) {
+          run.saying(orders.location, State)(orders.commit(4)(both(said, 5)))
+        }
+      }
+    orders.entry(4) shouldBe None
+    run.basedOn(orders.location, 3L) {
+      run.saying(orders.location, State) {
+        run.expecting(orders.location, Expected.exactly(Written, 2L)) {
+          orders.commit(4)(both(said, 2))
+        }
+      }
+    }
+    orders.committed(4) shouldBe both(said, 2)
+    orders.entry(4).value.basedOn shouldBe Some(3L)
+  }
+
   test("F9: a table deleted and created again at its path is refused until its registry is reset") {
     val lake = new Lake().withCommits(last = 2)
     val entriesBefore = (0L to 2L).map(lake.entry)

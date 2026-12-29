@@ -69,6 +69,14 @@ import lakehouse.ingestion.logstore.coordination.WriterEpoch
  * is held to nothing, as it names no base. A block that expects a count may name a base inside
  * it, or the other way round: each holds the first commit of its table.
  *
+ * '''Nor is what the commit says of itself''' (ADR-0037 §1). A write whose commit is to say
+ * something of itself, as the commit of the rows of a batch says the state of its sequence,
+ * enters the context with the table and that text, `saying(table, text)`, on the thread that
+ * writes. The first commit of that table that the block writes is held to it, and is refused
+ * where what it says of itself (its `userMetadata`) does not have the text
+ * (`NotSaidException`); a version that it loses to another writer does not spend it. It is held
+ * beside a base and a count, each of which holds the same commit.
+ *
  * One context may be entered on several threads at once, and any number of times.
  *
  * @param epoch the epoch that the commits of the run are made under, if it has one
@@ -87,7 +95,7 @@ final class CommitContext private (
    * Runs `body` with this thread's commits attributed to the run. Inside another context, this
    * one applies until `body` ends, and then the outer one again.
    */
-  def attribute[A](body: => A): A = CommitContext.entered(this, None, None)(body)
+  def attribute[A](body: => A): A = CommitContext.entered(this, None, None, None)(body)
 
   /**
    * Runs `body` as `attribute` does, and has the first commit of `table` that it writes on this
@@ -101,7 +109,12 @@ final class CommitContext private (
    */
   def basedOn[A](table: String, base: Long)(body: => A): A = {
     require(base >= -1, s"the base of a commit is a version of its table, or -1: $base")
-    CommitContext.entered(this, Some(new CommitContext.Base(table, base)), expectedHere)(body)
+    CommitContext.entered(
+      this,
+      Some(new CommitContext.Base(table, base)),
+      expectedHere,
+      sayingHere
+    )(body)
   }
 
   /**
@@ -112,7 +125,32 @@ final class CommitContext private (
    * @param table where the table is, as Delta is given it, as for `basedOn`
    */
   def expecting[A](table: String, count: CommitContext.Expected)(body: => A): A =
-    CommitContext.entered(this, baseHere, Some(new CommitContext.Expectation(table, count)))(body)
+    CommitContext.entered(
+      this,
+      baseHere,
+      Some(new CommitContext.Expectation(table, count)),
+      sayingHere
+    )(body)
+
+  /**
+   * Runs `body` as `attribute` does, and holds the first commit of `table` that it writes on
+   * this thread to what it says of itself (ADR-0037 §1): one whose `userMetadata` does not have
+   * `text` in it, or that says nothing of itself, is refused, with nothing of it committed. A
+   * base and a count that the thread named in this context are kept.
+   *
+   * @param table where the table is, as Delta is given it, as for `basedOn`
+   * @param text what the commit is to say of itself, as its writer gives it to Delta: a part of
+   *   the text, which is looked for whole
+   */
+  def saying[A](table: String, text: String)(body: => A): A = {
+    require(text.nonEmpty, "a commit is held to something that it says of itself")
+    CommitContext.entered(
+      this,
+      baseHere,
+      expectedHere,
+      Some(new CommitContext.Saying(table, text))
+    )(body)
+  }
 
   /** The base that the calling thread named in this context, which a block inside it keeps. */
   private def baseHere: Option[CommitContext.Base] =
@@ -121,6 +159,10 @@ final class CommitContext private (
   /** And the count that it expects in this context. */
   private def expectedHere: Option[CommitContext.Expectation] =
     Option(CommitContext.onThisThread.get()).filter(_.context eq this).flatMap(_.expected)
+
+  /** And what it holds a commit to say of itself in this context. */
+  private def sayingHere: Option[CommitContext.Saying] =
+    Option(CommitContext.onThisThread.get()).filter(_.context eq this).flatMap(_.saying)
 
   /**
    * How many times a commit of this run found its version taken by another writer, so far. Each
@@ -250,13 +292,31 @@ object CommitContext {
   }
 
   /**
-   * A context as a thread is in it: with the base of its commits, and what it expects of them,
-   * where it names them.
+   * What a block holds the first commit of its table to say of itself: as a base, of the thread
+   * that entered the block alone, and spent once a commit of its table was written held to it.
+   *
+   * @param table where the table is, as Delta is given it
+   * @param text what the commit is to say of itself
+   */
+  final private[logstore] class Saying(val table: String, val text: String) {
+    private var held = false
+
+    /** Whether a commit of its table in its block was written held to it. */
+    def spent: Boolean = held
+
+    /** A commit of its table was written held to it. */
+    def spend(): Unit = held = true
+  }
+
+  /**
+   * A context as a thread is in it: with the base of its commits, what it expects of them and
+   * what it holds them to say, where it names them.
    */
   final private case class Entered(
       context: CommitContext,
       base: Option[Base],
-      expected: Option[Expectation]
+      expected: Option[Expectation],
+      saying: Option[Saying]
   )
 
   // Not inheritable, on purpose: see the class.
@@ -266,10 +326,11 @@ object CommitContext {
   private def entered[A](
       context: CommitContext,
       base: Option[Base],
-      expected: Option[Expectation]
+      expected: Option[Expectation],
+      saying: Option[Saying]
   )(body: => A): A = {
     val outer = onThisThread.get()
-    onThisThread.set(Entered(context, base, expected))
+    onThisThread.set(Entered(context, base, expected, saying))
     try body
     finally
       if (outer == null) onThisThread.remove()
@@ -318,4 +379,8 @@ object CommitContext {
   /** What the block that the calling thread is in expects of a commit, if it expects a count. */
   private[logstore] def currentExpectation: Option[Expectation] =
     Option(onThisThread.get()).flatMap(_.expected)
+
+  /** What the block that the calling thread is in holds a commit to say of itself, if anything. */
+  private[logstore] def currentSaying: Option[Saying] =
+    Option(onThisThread.get()).flatMap(_.saying)
 }

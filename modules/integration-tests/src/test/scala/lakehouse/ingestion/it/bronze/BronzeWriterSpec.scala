@@ -15,6 +15,7 @@ import com.fasterxml.jackson.core.json.JsonReadFeature
 import com.fasterxml.jackson.core.{JsonProcessingException, StreamReadFeature}
 import com.fasterxml.jackson.databind.json.JsonMapper
 import com.fasterxml.jackson.databind.{DeserializationFeature, JsonNode}
+import io.circe.Json
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.SchemaPolicy.{OnMissingColumn, OnNewColumn, OnTypeChange}
 import lakehouse.ingestion.core.config.{
@@ -52,7 +53,12 @@ import lakehouse.ingestion.engine.delta.{
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
+import lakehouse.ingestion.logstore.{
+  CommitContext,
+  EpochNotInForceException,
+  NotSaidException,
+  WriterEpochs
+}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, SetTransaction}
@@ -507,6 +513,53 @@ final class BronzeWriterSpec
     val fewer = Seq("2").toDF("id").select(col("id") +: names.take(100).map(lit("x").as(_)): _*)
     write(target, second, fewer).asInstanceOf[Written].version shouldBe 1L
     CommitMetadata.stateOf(says(target, 1)) shouldBe Some(second.state)
+  }
+
+  test("a write held to a state that its commit does not say writes nothing, at no version") {
+    // The run gives the state to the write twice: in the batch, which the commit says, and in
+    // what the commit is held to, which the LogStore looks for in the commit as Delta wrote it
+    // (ADR-0037 §1). A write whose commit says another state than it is held to gets no version.
+    val target = table("bronze/shop/held_to_its_state")
+    write(target, batch(returns, 1), rows("1" -> "10"))
+    val second = batch(returns, 2)
+    val moved = second.state.copy(watermark = Some(Json.obj("value" -> Json.fromInt(7))))
+    def heldTo(state: CommitMetadata.State) = new BronzeWriter(
+      lake,
+      delta,
+      CommitContext.forRun(second.run.uuid),
+      held = BatchWrite.Held(None, state = Some(state))
+    )
+
+    val failure = intercept[Exception](
+      heldTo(moved)
+        .write(target, second, rows("2" -> "20"), SchemaPolicy.Default, Map.empty, Vector.empty)
+    )
+    causesOf(failure).collectFirst { case e: NotSaidException => e.expected } shouldBe
+      Some(moved.said)
+    DeltaLog.forTable(spark, target.uri).update().version shouldBe 0L
+    idsOf(target) shouldBe Seq("1")
+    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+
+    // Held to the state that it says, it is written; and so is its transaction alone.
+    heldTo(second.state)
+      .write(target, second, rows("2" -> "20"), SchemaPolicy.Default, Map.empty, Vector.empty)
+      .asInstanceOf[Written]
+      .version shouldBe 1L
+    val third = batch(returns, 3)
+    an[Exception] should be thrownBy new BronzeWriter(
+      lake,
+      delta,
+      CommitContext.forRun(third.run.uuid),
+      held = BatchWrite.Held(None, state = Some(moved))
+    ).transactionAlone(target, third, spark)
+    delta.lastVersion(target, third.id.app) shouldBe Some(2L)
+    new BronzeWriter(
+      lake,
+      delta,
+      CommitContext.forRun(third.run.uuid),
+      held = BatchWrite.Held(None, state = Some(third.state))
+    ).transactionAlone(target, third, spark).value.asInstanceOf[Written].version shouldBe 2L
+    idsOf(target) shouldBe Seq("1", "2")
   }
 
   test("under add, a new column goes at the end of the table, in the commit of the rows") {
