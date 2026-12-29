@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Accepted (E12, 2026-12-28), corrected that day after its review (§2, §4, §6, §7 and §8 say where), and again with what was decided of the four changes of design that the review brought, and of what the plan of its first step asked (§2, §3, §4, §5, §6, §7 and §8); not built. The facts and the measures that it stands on are tests with no code of the engine (`DeltaDomainMetadataContractSpec`, `DeltaKernelDomainContractSpec`, `StateInTheTableMeasureSpec`) |
+| **Status** | Accepted (E12, 2026-12-28), corrected that day after its review (§2, §4, §6, §7 and §8 say where), and again with what was decided of the four changes of design that the review brought, and of what the plan of its first step asked (§2, §3, §4, §5, §6, §7 and §8); not built. The facts and the measures that it stands on are tests with no code of the engine (`DeltaDomainMetadataContractSpec`, `DeltaKernelDomainContractSpec`, `StateInTheTableMeasureSpec`). **What the commit of more costs a batch was measured wrong, and is corrected (2026-12-29; Alternatives and Consequences): it is over what was set, and what is done about it is not decided** |
 | **Supersedes** | [ADR-0005](0005-batch-wal-and-idempotent-writes.md), in where the state of a sequence is: it was in the control plane alone, and the table had the number of the last batch. The protocol of a batch, its numbering and the idempotent write stand. And the design that discovery §17 gave E12 on 2026-12-24, a state made again from what a table lets one deduce |
 | **Related** | [ADR-0003](0003-control-plane-in-postgresql.md), [ADR-0004](0004-postgresql-coordinated-delta-logstore.md), [ADR-0010](0010-concurrent-write-conflict-handling.md), [ADR-0018](0018-a-run-gives-up-a-batch-whose-source-changed.md), [ADR-0019](0019-a-commit-names-the-epoch-of-its-lease.md), [ADR-0020](0020-the-watermark-of-an-incremental-load.md), [ADR-0021](0021-operator-actions-and-backfills.md), [ADR-0026](0026-a-commit-names-the-version-its-rows-were-shaped-against.md), [ADR-0028](0028-the-silver-of-a-source.md), [ADR-0029](0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md), [ADR-0032](0032-a-commit-is-held-to-the-rows-that-its-run-counted.md), [ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md), [ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md), [ADR-0036](0036-the-epochs-of-another-control-plane-are-taken-up.md) |
 
@@ -254,21 +254,38 @@ The matrices of faults of each step that builds this have a death **between each
 
 ### The three ways to say the state before the rows
 
-Measured on one machine, with a local disk and PostgreSQL in a container, as the median of twenty (`StateInTheTableMeasureSpec`). The batch beside them is a file of ten records through the engine from end to end: 2,026 ms. The commit of more was to cost less than a tenth of a small batch.
+Measured on one machine, with a local disk and PostgreSQL in a container, as the median of twenty (`StateInTheTableMeasureSpec`). The commit of more was to cost less than a tenth of a small batch, a file of ten records through the engine from end to end. The first row is the commit by itself, and not what it costs a batch: that is below the table, and none of the three is within what was set.
 
 | | A domain, by Kernel (chosen) | A domain, by a transaction of delta-spark | A row in a table of state apart |
 |---|---|---|---|
-| The commit of more | 41 ms, 2.0 % of the batch | 676 ms, 33.4 % | 672 ms appended, 33.2 %; 1,252 ms merged, 61.8 % |
+| The commit of more, by itself | 41 ms | 676 ms | 672 ms appended; 1,252 ms merged |
 | What it uses | A public interface, marked `@Evolving` | Classes that are not public: `OptimisticTransaction`, `DomainMetadata`, `DeltaOperations` | The public interface of delta-spark, and nothing else |
 | The state and the rows | One table: copied, restored and deleted together | One table | Two tables, which can be restored, deleted or vacuumed apart |
 | One domain more in a table with a thousand | 52 ms | 788 ms | Not measured |
 | Where the version of Delta is not chosen | Needs Kernel in the runtime, and that it takes the LogStore of the engine | Needs classes that a platform may change or not have | Needs nothing but Delta |
 
-**By Kernel** is the only one within the cost, and the only one of the first two that stands on a public interface. What it risks is that interface changing, which a test watches.
+**What the commit of more costs a batch** (corrected 2026-12-29). This record had the commit by Kernel at 2.0 % of a small batch, and that was measured wrong. The 41 ms were divided by a batch of 2,026 ms that ran after a commit of Kernel each time, and so had the cost of that commit inside it: a version more of the table. delta-spark works out the state of a table again, with jobs, at each version at which it is asked for the transactions of the table, and a write that names its transaction asks, as the engine does before and after it. A batch with nothing said before it was never measured beside it.
 
-**By a transaction of delta-spark** costs sixteen times as much. Why was not looked into, and may be reducible. It would add to what the engine uses that is not public ([the inventory](../architecture/internal-interfaces.md)), in the path of every batch.
+Measured again with the order of §2, a batch that says its state and one that says none, in turn, on tables of Bronze that have files already, as the median of twelve. The measure is of the step that builds Bronze, and is in the repository with it.
 
-**A table of state apart** is what stays possible where there is no Kernel: a second implementation of the interface of §5 (decided 2026-12-28: not built). What it would need: a table of state for each table of the engine, made with it; a row appended before the rows of a batch, and the reading rule of §2 with the transaction of the table of the rows; the claims of two tables at the LogStore; its own compaction and vacuum, since it grows by a commit for each batch; `erase`, `vacuum`, the restore of E14 and `adopt` taught that a table is two; and a decision on its cost, a third of a small batch, which is over what was set here. What `platforms.md` says of each platform is what would call for it ([the platforms](../architecture/platforms.md)).
+| The files of the table | A batch that says none | One that says its state | The state costs |
+|---|---|---|---|
+| 100, in a process that runs batch after batch | 1,020 ms | 1,623 ms | 603 ms, 59 % |
+| 100, in a process of its own | 1,424 ms | 2,014 ms | 590 ms, 41 % |
+| 10,000, batch after batch | 1,094 ms | 1,950 ms | 856 ms, 78 % |
+| 10,000, in a process of its own | 1,544 ms | 2,180 ms | 636 ms, 41 % |
+| 100,000, batch after batch | 2,183 ms | 3,674 ms | 1,491 ms, 68 % |
+| 100,000, in a process of its own | 3,288 ms | 4,676 ms | 1,388 ms, 42 % |
+
+Of the 603 ms, reading the domain and saying it are 77. The rest is the version of more: the jobs that work out its state, 232 ms with 100 files and 1,067 ms with 100,000, and some 300 ms around them. So the cost is not fixed: **it grows with the files of the table**. And a table has a checkpoint every ten commits, which a batch with two commits writes twice as often: the batch that writes it takes 0.8 s more with 100 files and 3.5 s more with 100,000.
+
+In a batch of a minute, a file of thirteen million records in a process of its own, the same seconds are a small share: with 100 and with 10,000 files the two cannot be told apart, since one batch differs from the next by more than that, and with 100,000 the batch that says its state took 68.0 s and the one that says none 65.3 s.
+
+**By Kernel** is the only one of the first two that stands on a public interface. What it risks is that interface changing, which a test watches.
+
+**By a transaction of delta-spark** costs sixteen times as much by itself. Why is known now (2026-12-29): it works out the state of the version that it writes within its commit, the same work that a commit of Kernel leaves for the batch after it. A batch that says its state so takes as long as one that says it by Kernel. It would add to what the engine uses that is not public ([the inventory](../architecture/internal-interfaces.md)), in the path of every batch.
+
+**A table of state apart** is what stays possible where there is no Kernel: a second implementation of the interface of §5 (decided 2026-12-28: not built). What it would need: a table of state for each table of the engine, made with it; a row appended before the rows of a batch, and the reading rule of §2 with the transaction of the table of the rows; the claims of two tables at the LogStore; its own compaction and vacuum, since it grows by a commit for each batch; `erase`, `vacuum`, the restore of E14 and `adopt` taught that a table is two; and a decision on its cost, which is over what was set here, as that of the other two is. What `platforms.md` says of each platform is what would call for it ([the platforms](../architecture/platforms.md)).
 
 ### Others
 
@@ -287,7 +304,7 @@ Measured on one machine, with a local disk and PostgreSQL in a container, as the
 ## Consequences
 
 - **The tables of 1.0.0 are not read.** They have no feature and no domain, and are refused. The number of the version that carries this is decided at its tag.
-- **A commit more for each batch that writes something**: 41 ms here, on a local disk. On object storage it was not measured, and a commit there costs more: it is to be measured where E1 runs. A batch that writes nothing is one commit, where today it is none, and one with records set apart and no row is two.
+- **A commit more for each batch that writes something**: 0.6 s for a small batch on a table of a hundred files, here, on a local disk, and 1.4 s on one of a hundred thousand, since delta-spark works out the state of one version more of the table (corrected 2026-12-29; Alternatives). It is over the tenth of a small batch that was set, and what is done about it is not decided. On object storage it was not measured, and a commit there costs more: it is to be measured where E1 runs. A batch that writes nothing is one commit, where today it is none, and one with records set apart and no row is two.
 - **The protocol of every table of the engine is (1, 7)**, with `domainMetadata`. A reader is not held to it; a writer that is not the engine is.
 - **The engine depends on an interface that may change between versions of Delta.** An upgrade runs `DeltaKernelDomainContractSpec` first.
 - **`OPTIMIZE`, `DELETE`, `REORG … PURGE`, `VACUUM`, a checkpoint and the cleaning of the log leave the state where it is** (`DeltaDomainMetadataContractSpec`), so the compaction, the vacuum, the erasure and the expiry of the engine need nothing for it.
