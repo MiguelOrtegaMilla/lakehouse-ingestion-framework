@@ -16,7 +16,7 @@ import lakehouse.ingestion.core.jdbc.FullLoadPlan
 import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.FaultPoint
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{CommitMetadata, SchemaChange}
 import lakehouse.ingestion.it.support.{Died, ProxiedPostgres}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
@@ -92,7 +92,8 @@ final class JdbcIngestionSpec
       url: String = pg.jdbcUrl("sales"),
       password: String = "env:SALES_RO_PASSWORD",
       textColumns: Seq[String] = Nil,
-      schema: Option[String] = None
+      schema: Option[String] = None,
+      bronze: Option[String] = None
   ): Source =
     jdbcSource(
       table,
@@ -101,7 +102,8 @@ final class JdbcIngestionSpec
       password = Some(password),
       statement = statement,
       textColumns = textColumns,
-      schema = schema
+      schema = schema,
+      bronze = bronze
     )
 
   /**
@@ -1395,6 +1397,72 @@ final class JdbcIngestionSpec
     bronzeOf(numbered, "id", "seq_of_the_table", "_batch_seq") shouldBe Seq(Seq[Any](1, 7, 1L))
     assertLedger(ofAFile)
     assertLedger(numbered)
+  }
+
+  test("a table of a database and files in one table of Bronze, whichever is ingested first") {
+    // The rows of a table have no file, and those of a file say theirs (ADR-0008): the table
+    // of Bronze gains the columns that a read of files gives a row when the first of them
+    // come, whatever the policy of their source says of a new column, which they are not.
+    asOwner { c =>
+      execute(c, "CREATE TABLE notes_first (id text, amount text)")
+      execute(c, "INSERT INTO notes_first VALUES ('t1', '10')")
+      execute(c, "CREATE TABLE notes_after (id text, amount text)")
+      execute(c, "INSERT INTO notes_after VALUES ('t1', '10')")
+    }
+    val strict = Some("on_new_column: fail, on_missing_column: fail")
+    val gained = SchemaChange.Unchanged.copy(ofTheRead = Vector("_source_file", "_rescued_data"))
+    def filesOf(of: Source): Seq[(String, String, String)] =
+      spark.read
+        .format("delta")
+        .load(bronze(of).uri)
+        .select("id", "_source_id", "_source_file")
+        .collect()
+        .map(row => (row.getString(0), row.getString(1), row.getString(2)))
+        .sortBy(row => (row._1, row._2))
+        .toSeq
+    def columnsOf(of: Source): Seq[String] =
+      spark.read.format("delta").load(bronze(of).uri).columns.toSeq
+
+    // The table first, and the files after.
+    val ofATable = tableSource("public.notes_first", schema = strict)
+    val ofFiles = fileSource(table = Some(ofATable.targets.bronze.table.value), schema = strict)
+    ingested(launch(ofATable, reading())).changed.schema shouldBe SchemaChange.Unchanged
+    columnsOf(ofATable) should contain noneOf ("_source_file", "_rescued_data")
+    drop(ofFiles, "a.csv", "id,amount\nf1,5\n")
+    ingested(launch(ofFiles)).changed.schema shouldBe gained
+    columnsOf(ofATable).takeRight(2) shouldBe Seq("_source_file", "_rescued_data")
+    // Each goes on, and nothing more is said of the table.
+    asOwner(execute(_, "INSERT INTO notes_first VALUES ('t2', '20')"))
+    ingested(launch(ofATable, reading())).changed.schema shouldBe SchemaChange.Unchanged
+    drop(ofFiles, "b.csv", "id,amount\nf2,6\n")
+    ingested(launch(ofFiles)).changed.schema shouldBe SchemaChange.Unchanged
+    val file = s"${directoryOf(ofFiles).getFileName}/"
+    filesOf(ofATable) shouldBe Seq(
+      ("f1", ofFiles.id.value, s"${file}a.csv"),
+      ("f2", ofFiles.id.value, s"${file}b.csv"),
+      ("t1", ofATable.id.value, null),
+      ("t1", ofATable.id.value, null),
+      ("t2", ofATable.id.value, null)
+    )
+    assertLedger(ofATable)
+    assertLedger(ofFiles)
+
+    // The files first, and the table after: it lacks nothing that is its source's to have.
+    val files = fileSource(schema = strict)
+    val table = tableSource(
+      "public.notes_after",
+      schema = strict,
+      bronze = Some(files.targets.bronze.table.value)
+    )
+    drop(files, "a.csv", "id,amount\nf1,5\n")
+    ingested(launch(files)).changed.schema shouldBe SchemaChange.Unchanged
+    ingested(launch(table, reading())).changed.schema shouldBe SchemaChange.Unchanged
+    drop(files, "b.csv", "id,amount\nf2,6\n")
+    ingested(launch(files)).changed.schema shouldBe SchemaChange.Unchanged
+    filesOf(files).map(row => row._1 -> Option(row._3).isDefined) shouldBe
+      Seq("f1" -> true, "f2" -> true, "t1" -> false)
+    assertLedger(files)
+    assertLedger(table)
   }
 
   test("a table that is not there fails its run for good, before a batch is planned") {

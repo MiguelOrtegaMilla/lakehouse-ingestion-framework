@@ -67,6 +67,7 @@ trait JdbcIngestionSuite extends IngestionSuite {
    * @param password where the password of the role is; the variable of the role, unless said
    * @param statement the longest that a statement of it may run; that of a source, unless said
    * @param textColumns the columns that it reads as text
+   * @param bronze its table of Bronze; one of its own, unless said
    */
   protected def jdbcSource(
       table: String,
@@ -77,7 +78,8 @@ trait JdbcIngestionSuite extends IngestionSuite {
       password: Option[String] = None,
       statement: Option[String] = None,
       textColumns: Seq[String] = Nil,
-      schema: Option[String] = None
+      schema: Option[String] = None,
+      bronze: Option[String] = None
   ): Source =
     Source
       .load(
@@ -94,7 +96,7 @@ trait JdbcIngestionSuite extends IngestionSuite {
            |  table: $table
            |  text_columns: [${textColumns.mkString(", ")}]
            |$load
-           |targets: { bronze: { table: bronze/${id.replace('.', '/')} } }
+           |targets: { bronze: { table: ${bronze.getOrElse(s"bronze/${id.replace('.', '/')}")} } }
            |${schema.fold("")(section => s"schema: { $section }")}
            |""".stripMargin
       )

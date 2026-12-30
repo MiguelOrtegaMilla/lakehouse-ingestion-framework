@@ -2104,6 +2104,163 @@ final class BronzeWriterSpec
     entry(target.uri, 2).basedOn shouldBe Some(1L)
     idsOf(target) shouldBe Seq("1", "2", "r1")
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // The columns that a read gives a row, in a table that does not have them
+  // ---------------------------------------------------------------------------------------------
+
+  private val refunds = SourceId.parse("shop.refunds").value
+
+  /** The columns that a table has after those of its first source and of the writer. */
+  private def gainedBy(target: TableLocation): Seq[String] =
+    read(target).columns.toSeq.dropWhile(_ != "_source_id").drop(1)
+
+  private def filesIn(target: TableLocation): Seq[Row] =
+    read(target).select("id", "_source_file", "_rescued_data").orderBy("id").collect().toSeq
+
+  test("a table that a source with no file made takes the rows of a source of files") {
+    // A table of two sources, one of a database and one of files (ADR-0008): the first has no
+    // file to say. The columns that a read gives a row are the engine's, and the table gains
+    // them whatever the policy of the source says of a new column, which they are not.
+    val target = table("bronze/shop/of-a-table-then-of-files")
+    val strict = policy(onNewColumn = OnNewColumn.Fail, onMissingColumn = OnMissingColumn.Fail)
+    write(target, batch(orders, 1), rows("1" -> "10")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+    gainedBy(target) shouldBe empty
+
+    val gained = SchemaChange.Unchanged.copy(ofTheRead = Vector("_source_file", "_rescued_data"))
+    write(target, batch(returns, 1), asRead(rows("2" -> "20")), strict) shouldBe
+      Written(1, conflicts = 0, rows = Some(1), change = gained)
+
+    // At the end of the table, in the commit of the rows, which says them; and the rows of
+    // the source with no file have nothing in them.
+    gainedBy(target) shouldBe Seq("_source_file", "_rescued_data")
+    changedTheMetadata(target, 1) shouldBe true
+    says(target, 1) should include(""""of_the_read":["_source_file","_rescued_data"]""")
+    filesIn(target) shouldBe Seq(Row("1", null, null), Row("2", "landing/returns/a.csv", null))
+
+    // Said once: the batches after it change nothing, of either source.
+    write(target, batch(returns, 2), asRead(rows("3" -> "30")), strict) shouldBe
+      Written(2, conflicts = 0, rows = Some(1))
+    write(target, batch(orders, 2), rows("4" -> "40"), strict) shouldBe
+      Written(3, conflicts = 0, rows = Some(1))
+    (2L to 3L).map(changedTheMetadata(target, _)) shouldBe Seq(false, false)
+    says(target, 2) should not include "schema"
+    filesIn(target).map(_.get(1)) shouldBe
+      Seq(null, "landing/returns/a.csv", "landing/returns/a.csv", null)
+  }
+
+  test("a table that a source of files made takes the rows of a source with no file") {
+    val target = table("bronze/shop/of-files-then-of-a-table")
+    val strict = policy(onNewColumn = OnNewColumn.Fail, onMissingColumn = OnMissingColumn.Fail)
+    write(target, batch(returns, 1), asRead(rows("1" -> "10")), strict) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+
+    // The columns of a read are not the source's to lack: nothing is missing, and nothing said.
+    write(target, batch(orders, 1), rows("2" -> "20"), strict) shouldBe
+      Written(1, conflicts = 0, rows = Some(1))
+    changedTheMetadata(target, 1) shouldBe false
+    says(target, 1) should not include "schema"
+    filesIn(target) shouldBe Seq(Row("1", "landing/returns/a.csv", null), Row("2", null, null))
+  }
+
+  test("a table of types takes the rows of a read of text, with _rescued_data, said once") {
+    // A table that a read of types made has the file of a row, and no `_rescued_data`
+    // (ADR-0025): a read of text gives the column, with nothing in it.
+    val target = table("bronze/shop/of-types-then-of-text")
+    val session = spark
+    import session.implicits._
+    val ofTypes = rows("1" -> "10").withColumn("_source_file", lit("landing/orders/a.parquet"))
+    write(target, batch(orders, 1), ofTypes) shouldBe Written(0, conflicts = 0, rows = Some(1))
+    gainedBy(target) shouldBe empty
+
+    write(target, batch(returns, 1), asRead(rows("2" -> "20"))) shouldBe Written(
+      1,
+      conflicts = 0,
+      rows = Some(1),
+      change = SchemaChange.Unchanged.copy(ofTheRead = Vector("_rescued_data"))
+    )
+    gainedBy(target) shouldBe Seq("_rescued_data")
+    says(target, 1) should include(""""of_the_read":["_rescued_data"]""")
+    says(target, 1) should include(""""rescued_data_added":false""")
+
+    // A value rescued after it goes to the column that the table has by now.
+    val more = asRead(Seq(("3", "30", "late")).toDF("id", "amount", "note"))
+    write(target, batch(returns, 2), more, Rescue) shouldBe Written(
+      2,
+      conflicts = 0,
+      rows = Some(1),
+      change = SchemaChange.Unchanged.copy(rescued = Vector("note"))
+    )
+    rescuedIn(target) shouldBe Seq("1" -> null, "2" -> null, "3" -> """{"note":"late"}""")
+  }
+
+  test("a table gains _rescued_data once, by the rescue that adds it, with the file of its rows") {
+    // The rescue says the column that it adds as it always did, and the file beside it.
+    val target = table("bronze/shop/of-a-table-then-rescued")
+    val session = spark
+    import session.implicits._
+    write(target, batch(orders, 1), rows("1" -> "10"))
+
+    val more = asRead(Seq(("2", "20", "late")).toDF("id", "amount", "note"))
+    write(target, batch(returns, 1), more, Rescue) shouldBe Written(
+      1,
+      conflicts = 0,
+      rows = Some(1),
+      change = SchemaChange.Unchanged.copy(
+        rescued = Vector("note"),
+        rescuedData = true,
+        ofTheRead = Vector("_source_file")
+      )
+    )
+    gainedBy(target) shouldBe Seq("_source_file", "_rescued_data")
+    rescuedIn(target) shouldBe Seq("1" -> null, "2" -> """{"note":"late"}""")
+  }
+
+  test("two sources of files that write at once a table without their columns are both in it") {
+    // The one that commits second finds the columns in the table: its rows are shaped again,
+    // and its commit says nothing.
+    val gained = SchemaChange.Unchanged.copy(ofTheRead = Vector("_source_file", "_rescued_data"))
+    val under = table("bronze/shop/gained-under-a-write")
+    write(under, batch(orders, 1), rows("1" -> "10"))
+    val held = whileWriting(under, batch(returns, 1), asRead(rows("r1" -> "5"))) {
+      write(under, batch(refunds, 1), asRead(rows("f1" -> "7"))) shouldBe
+        Written(1, conflicts = 0, rows = Some(1), change = gained)
+    }
+    held.value shouldBe Written(2, conflicts = 1, rows = Some(1))
+    gainedBy(under) shouldBe Seq("_source_file", "_rescued_data")
+    (1L to 2L).map(changedTheMetadata(under, _)) shouldBe Seq(true, false)
+    filesIn(under).map(_.get(1)) shouldBe
+      Seq(null, "landing/returns/a.csv", "landing/returns/a.csv")
+    idsOf(under) shouldBe Seq("1", "f1", "r1")
+
+    // And where the other commits after the rows were shaped: the commit that would add them
+    // again names a base that the table has changed since.
+    val after = table("bronze/shop/gained-after-the-shape")
+    write(after, batch(orders, 1), rows("1" -> "10"))
+    val shaped = shapedThen(after, batch(returns, 1), asRead(rows("r1" -> "5"))) {
+      write(after, batch(refunds, 1), asRead(rows("f1" -> "7"))) shouldBe
+        Written(1, conflicts = 0, rows = Some(1), change = gained)
+    }
+    shaped.value shouldBe Written(2, conflicts = 1, rows = Some(1))
+    gainedBy(after) shouldBe Seq("_source_file", "_rescued_data")
+    (1L to 2L).map(changedTheMetadata(after, _)) shouldBe Seq(true, false)
+    idsOf(after) shouldBe Seq("1", "f1", "r1")
+
+    // A source with no file that writes meanwhile is not held up by them.
+    val beside = table("bronze/shop/gained-beside-a-table")
+    write(beside, batch(orders, 1), rows("1" -> "10"))
+    val ofATable = whileWriting(beside, batch(orders, 2), rows("2" -> "20")) {
+      write(beside, batch(returns, 1), asRead(rows("r1" -> "5"))) shouldBe
+        Written(1, conflicts = 0, rows = Some(1), change = gained)
+    }
+    ofATable.value shouldBe Written(2, conflicts = 1, rows = Some(1))
+    filesIn(beside) shouldBe Seq(
+      Row("1", null, null),
+      Row("2", null, null),
+      Row("r1", "landing/returns/a.csv", null)
+    )
+  }
 }
 
 object BronzeWriterSpec {
