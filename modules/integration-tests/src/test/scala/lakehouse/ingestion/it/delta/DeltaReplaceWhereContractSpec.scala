@@ -1,5 +1,8 @@
 package lakehouse.ingestion.it.delta
 
+import java.net.URI
+import java.nio.file.{Files, Paths}
+
 import scala.util.Try
 
 import io.delta.exceptions.ConcurrentAppendException
@@ -943,6 +946,154 @@ final class DeltaReplaceWhereContractSpec
   }
 
   // ---------------------------------------------------------------------------------------------
+  // What the commit of an overwrite says of itself, and which commit has its transaction
+  // ---------------------------------------------------------------------------------------------
+
+  test("the commit that has the transaction of an overwrite is the one that says what it says") {
+    // What a rebuild of Silver says the state of its sequence by (ADR-0037 §1): the commit that
+    // has the transaction of the batch says what the write was told to, and it is one commit.
+    def said(batch: Long): String =
+      s"""{"batch":$batch,"state":{"format":1,"after":{"watermark":"a \\"b\\" \\\\ c"}}}"""
+    def held(path: String, batch: Long, before: Option[Long]): Commit = {
+      val commit = lastCommit(path)
+      withClue(s"the batch $batch: ") {
+        commit.version shouldBe before.fold(0L)(_ + 1)
+        commit.operation shouldBe Some("WRITE")
+        commit.transactions shouldBe Seq(OrdersSilver -> batch)
+        commit.userMetadata shouldBe Some(said(batch))
+        // As the LogStore reads it (`CommitSaid`): in the first line of the commit, once.
+        val first = firstLineOf(path, commit.version)
+        first should startWith("{\"commitInfo\":{")
+        val escaped = said(batch).replace("\\", "\\\\").replace("\"", "\\\"")
+        first should include("\"userMetadata\":\"" + escaped + "\"")
+        "\"userMetadata\":".r.findAllIn(first) should have size 1
+      }
+      commit
+    }
+    def version(path: String): Option[Long] = Some(snapshot(path).version)
+
+    // Of the rows of a source: with rows, with none, and with none where the table has none.
+    val shared = made("says")((Orders, 1, 10), (Returns, 1, 30))
+    val saying = (batch: Long) => "userMetadata" -> said(batch)
+    var before = version(shared)
+    replace(shared, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L), saying(1L))
+    held(shared, 1L, before).added should not be empty
+    before = version(shared)
+    replace(shared, Orders, ints(), Some(OrdersSilver -> 2L), saying(2L))
+    held(shared, 2L, before).added shouldBe empty
+    before = version(shared)
+    replace(shared, Orders, ints(), Some(OrdersSilver -> 3L), saying(3L))
+    val alone = held(shared, 3L, before)
+    (alone.added, alone.removed) shouldBe ((Nil, Nil))
+
+    // The one that makes its table, with rows and with none.
+    count += 1
+    val madeByIt = tablePath(s"says-made-$count")
+    replace(madeByIt, Orders, ints((Orders, 1, 11)), Some(OrdersSilver -> 1L), saying(1L))
+    held(madeByIt, 1L, None)
+    count += 1
+    val madeOfNone = tablePath(s"says-made-of-none-$count")
+    replace(madeOfNone, Orders, ints(), Some(OrdersSilver -> 1L), saying(1L))
+    held(madeOfNone, 1L, None)
+
+    // Of the whole table: as it is, with no rows, and with the schema of its rows.
+    val own = made("says-whole")((Orders, 1, 10), (Orders, 2, 20))
+    before = version(own)
+    overwrite(own, ints((Orders, 1, 11)), Seq(Source), Some(OrdersSilver -> 1L), Static, saying(1L))
+    held(own, 1L, before)
+    before = version(own)
+    overwrite(own, ints(), Seq(Source), Some(OrdersSilver -> 2L), Static, saying(2L))
+    held(own, 2L, before)
+    before = version(own)
+    val typed = spark.sql(s"SELECT '$Orders' AS $Source, 1 AS id, 'eleven' AS n")
+    overwrite(
+      own,
+      typed,
+      Seq(Source),
+      Some(OrdersSilver -> 3L),
+      Static,
+      "overwriteSchema" -> "true",
+      saying(3L)
+    )
+    held(own, 3L, before).metadata should have size 1
+    count += 1
+    val wholeMadeByIt = tablePath(s"says-whole-made-$count")
+    overwrite(
+      wholeMadeByIt,
+      ints((Orders, 1, 11)),
+      Seq(Source),
+      Some(OrdersSilver -> 1L),
+      Static,
+      saying(1L)
+    )
+    held(wholeMadeByIt, 1L, None)
+  }
+
+  test("of the commits that a rebuild makes before that of its rows, none has its transaction") {
+    // The rebuild of a table that its source alone writes may change the table in commits of
+    // its own before it writes its rows: a property of the table, set by a statement whose
+    // commit says what the session says, and another partitioning, by an overwrite of every row
+    // that the table has. Neither names a transaction, and the commit of the rows alone has it:
+    // the state of the sequence is said there, and in no other (ADR-0037 §1).
+    val path = made("before-its-rows")((Orders, 1, 10), (Orders, 2, 20))
+    val start = snapshot(path).version
+    val session = spark.newSession()
+    val ofTheBatch = "spark.databricks.delta.commitInfo.userMetadata"
+
+    session.conf.set(ofTheBatch, "statistics")
+    try
+      session
+        .sql(
+          s"ALTER TABLE delta.`$path` SET TBLPROPERTIES " +
+            "('delta.dataSkippingStatsColumns' = 'n')"
+        )
+        .collect(): Unit
+    finally session.conf.unset(ofTheBatch)
+    session.read
+      .format("delta")
+      .load(path)
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option(Static._1, Static._2)
+      .partitionBy("id")
+      .option("overwriteSchema", "true")
+      .option("userMetadata", "partitioning")
+      .save(path)
+    ints((Orders, 1, 11), (Orders, 3, 33)).write
+      .format("delta")
+      .mode("overwrite")
+      .option(Static._1, Static._2)
+      .partitionBy("id")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 1L)
+      .option("userMetadata", "the rows, and the state")
+      .save(path)
+
+    val ofTheRebuild = commitsOf(path).filter(_.version > start)
+    ofTheRebuild.map(_.userMetadata) shouldBe
+      Seq(Some("statistics"), Some("partitioning"), Some("the rows, and the state"))
+    ofTheRebuild.map(_.transactions) shouldBe Seq(Nil, Nil, Seq(OrdersSilver -> 1L))
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 1L)
+    snapshot(path).metadata.partitionColumns shouldBe Seq("id")
+    rowsOf(path) shouldBe Seq((Orders, 1, 11L), (Orders, 3, 33L))
+
+    // Written again from its first commit, as the run that finds the batch planned would: the
+    // table has the transaction, the write of the rows is not committed, and the commits of
+    // before it are not asked for, by a write that asks the table for its batch first.
+    ints((Orders, 9, 99)).write
+      .format("delta")
+      .mode("overwrite")
+      .option(Static._1, Static._2)
+      .partitionBy("id")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 1L)
+      .option("userMetadata", "the rows, again")
+      .save(path)
+    snapshot(path).version shouldBe start + 3
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------------------------
 
@@ -1133,13 +1284,22 @@ final class DeltaReplaceWhereContractSpec
   private def allFilesOf(path: String): Seq[String] =
     snapshot(path).allFiles.collect().toSeq.map(_.path).sorted
 
-  private def lastCommit(path: String): Commit =
+  private def commitsOf(path: String): Seq[Commit] =
     DeltaLog
       .forTable(spark, path)
       .getChanges(0L)
       .toSeq
       .map { case (v, actions) => Commit(v, actions) }
-      .last
+
+  private def lastCommit(path: String): Commit = commitsOf(path).last
+
+  /** The first line of the file of a commit, as Delta wrote it. */
+  private def firstLineOf(path: String, version: Long): String =
+    Files
+      .readAllLines(
+        Paths.get(URI.create(path)).resolve("_delta_log").resolve(f"$version%020d.json")
+      )
+      .get(0)
 }
 
 object DeltaReplaceWhereContractSpec {
@@ -1197,5 +1357,9 @@ object DeltaReplaceWhereContractSpec {
     def removed: Seq[String] = actions.collect { case r: RemoveFile => r.path }
     def metadata: Seq[Metadata] = actions.collect { case m: Metadata => m }
     def operation: Option[String] = actions.collectFirst { case c: CommitInfo => c.operation }
+
+    /** What the commit says of itself, as the session or the writer of it told it to. */
+    def userMetadata: Option[String] =
+      actions.collectFirst { case c: CommitInfo => c.userMetadata }.flatten
   }
 }

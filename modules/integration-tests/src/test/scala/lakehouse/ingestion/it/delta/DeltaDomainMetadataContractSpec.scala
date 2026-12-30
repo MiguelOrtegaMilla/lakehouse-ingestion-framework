@@ -16,7 +16,7 @@ import io.delta.kernel.{Operation, Table}
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.LocalSparkSuite
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, DataFrameWriter, Row}
 import org.apache.spark.sql.delta.actions.{Action, CommitInfo, DomainMetadata, SetTransaction}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.scalatest.BeforeAndAfterEach
@@ -208,6 +208,152 @@ final class DeltaDomainMetadataContractSpec
     bySpark(path, Returns, """{"batch":7}""")
     domains(path) shouldBe Map(Orders -> """{"batch":2}""", Returns -> """{"batch":7}""")
     countOf(path) shouldBe 10L
+  }
+
+  test("the write that makes a table as Silver makes one gives it the feature, if it is told to") {
+    // The first write of a table of Silver is the rebuild of a batch (ADR-0028 §9): an
+    // overwrite of the rows of its source, or of the whole table, under the transaction of the
+    // batch. Told the feature as a property of the table that it makes, it makes the table
+    // with it (ADR-0037 §5), with rows or with none, and a domain said later changes nothing
+    // of what the table is.
+    def images(count: Long, v: String): DataFrame =
+      spark.range(0L, count).selectExpr(s"'$Shop' AS _source_id", "id", s"'$v' AS v")
+    type Told = DataFrameWriter[Row] => DataFrameWriter[Row]
+    val ways = Seq[(String, Told)](
+      "an overwrite of the rows of its source" ->
+        (_.mode("overwrite")
+          .partitionBy("_source_id")
+          .option("replaceWhere", s"_source_id = '$Shop'")),
+      "an overwrite of the whole table" ->
+        (_.mode("overwrite").option("partitionOverwriteMode", "static").partitionBy("_source_id"))
+    )
+    val withTheFeature =
+      (1, 7, Set.empty[String], Set("appendOnly", "invariants", "domainMetadata"))
+    for (((way, told), index) <- ways.zipWithIndex; count <- Seq(10L, 0L))
+      withClue(s"$way, of $count rows: ") {
+        val path = tablePath(s"made-as-silver-$index-$count")
+        def rebuilt(batch: Long, v: String): Unit =
+          told(images(count, v).write.format("delta"))
+            .option(Feature, "supported")
+            .option("txnAppId", OrdersSilver)
+            .option("txnVersion", batch)
+            .save(path)
+
+        rebuilt(1L, "a")
+        versionOf(path) shouldBe 0L
+        protocolOf(path) shouldBe withTheFeature
+        transactions(path) shouldBe Map(OrdersSilver -> 1L)
+        byKernel(path, Orders, """{"batch":1}""") shouldBe 1L
+        actionsOf(path, 1L) shouldBe Seq("commitInfo", "domainMetadata")
+
+        // Told again to a table that has it, it changes nothing of the table: no protocol and
+        // no metadata in the commit, which is of the rows and of the transaction.
+        rebuilt(2L, "b")
+        versionOf(path) shouldBe 2L
+        actionsOf(path, 2L) should contain noneOf ("protocol", "metaData")
+        protocolOf(path) shouldBe withTheFeature
+        domains(path) shouldBe Map(Orders -> """{"batch":1}""")
+        transactions(path) shouldBe Map(OrdersSilver -> 2L)
+        countOf(path) shouldBe count
+      }
+  }
+
+  test("what a rebuild writes in place of the rows of a table leaves its feature and its domains") {
+    // An overwrite of every row that gives the table another partitioning, with the schema
+    // that it has, which the rebuild of a table that its source alone writes makes in a commit
+    // of its own (ADR-0028 §9); and the overwrite of the whole table with the schema of its
+    // rows, which follows it.
+    val path = tablePath("rebuilt-with-a-domain")
+    spark
+      .range(0L, 10L)
+      .selectExpr(s"'$Shop' AS _source_id", "id", "'a' AS v")
+      .write
+      .format("delta")
+      .partitionBy("_source_id")
+      .option(Feature, "supported")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 1L)
+      .save(path)
+    byKernel(path, Orders, """{"batch":1}""") shouldBe 1L
+    val before = protocolOf(path)
+
+    spark.read
+      .format("delta")
+      .load(path)
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("partitionOverwriteMode", "static")
+      .partitionBy("v")
+      .option("overwriteSchema", "true")
+      .save(path)
+    versionOf(path) shouldBe 2L
+    actionsOf(path, 2L) should contain("metaData")
+    actionsOf(path, 2L) should contain noneOf ("protocol", "domainMetadata", "txn")
+    log(path).update().metadata.partitionColumns shouldBe Seq("v")
+
+    spark
+      .range(0L, 4L)
+      .selectExpr(s"'$Shop' AS _source_id", "CAST(id AS STRING) AS id", "'b' AS v")
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("partitionOverwriteMode", "static")
+      .partitionBy("v")
+      .option("overwriteSchema", "true")
+      .option(Feature, "supported")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 2L)
+      .save(path)
+    versionOf(path) shouldBe 3L
+    actionsOf(path, 3L) should contain noneOf ("protocol", "domainMetadata")
+    protocolOf(path) shouldBe before
+    domains(path) shouldBe Map(Orders -> """{"batch":1}""")
+    domainByKernel(path, Orders) shouldBe Some("""{"batch":1}""")
+    transactions(path) shouldBe Map(OrdersSilver -> 2L)
+    countOf(path) shouldBe 4L
+  }
+
+  test("the feature told to a write of a table that is there, and has it not") {
+    // A table that was made without the feature, as one of a version of the engine before this
+    // one: what a write that is told the feature does to it, by each way that Silver writes.
+    def made(name: String): String = {
+      val path = tablePath(name)
+      spark
+        .range(0L, 10L)
+        .selectExpr(s"'$Shop' AS _source_id", "id", "'a' AS v")
+        .write
+        .format("delta")
+        .partitionBy("_source_id")
+        .save(path)
+      path
+    }
+    val rows = spark.range(0L, 4L).selectExpr(s"'$Shop' AS _source_id", "id", "'b' AS v")
+    val ways = Seq[(String, DataFrameWriter[Row] => DataFrameWriter[Row])](
+      "an append" -> (_.mode("append")),
+      "an overwrite of the rows of a source" ->
+        (_.mode("overwrite").option("replaceWhere", s"_source_id = '$Shop'")),
+      "an overwrite of the whole table" ->
+        (_.mode("overwrite").option("partitionOverwriteMode", "static")),
+      "an overwrite of the whole table with the schema of its rows" ->
+        (_.mode("overwrite")
+          .option("partitionOverwriteMode", "static")
+          .option("overwriteSchema", "true"))
+    )
+    for (((way, told), index) <- ways.zipWithIndex) withClue(s"$way: ") {
+      val path = made(s"told-late-$index")
+      val before = protocolOf(path)
+      told(rows.write.format("delta").partitionBy("_source_id"))
+        .option(Feature, "supported")
+        .save(path)
+      info(s"MEASURE the feature told to $way of a table without it: ${protocolOf(path)}")
+      // Delta takes a property of a table from the options of the write that makes it, and
+      // from no other: the table is as it was, and takes no domain.
+      protocolOf(path) shouldBe before
+      actionsOf(path, 1L) should not contain "protocol"
+      intercept[Exception](bySpark(path, Orders, """{"batch":1}""")).getMessage should
+        include("DELTA_DOMAIN_METADATA_NOT_SUPPORTED")
+    }
   }
 
   test("a table that Kernel gives the feature to has it as one that delta-spark gave it to") {
@@ -540,6 +686,13 @@ object DeltaDomainMetadataContractSpec {
   /** Two domains, named as the engine names the sequences of two sources. */
   private val Orders = "lakehouse.ingestion/shop.orders/bronze"
   private val Returns = "lakehouse.ingestion/shop.returns/bronze"
+
+  /** A source, and the name of the transactions of its batches of Silver. */
+  private val Shop = "shop.orders"
+  private val OrdersSilver = "shop.orders/silver"
+
+  /** The property that gives a table the feature as it is made, as delta-spark takes it. */
+  private val Feature = "delta.feature.domainMetadata"
 
   private def option[A](value: Optional[A]): Option[A] =
     if (value.isPresent) Some(value.get) else None

@@ -1,5 +1,8 @@
 package lakehouse.ingestion.it.delta
 
+import java.net.URI
+import java.nio.file.{Files, Paths}
+
 import scala.util.Try
 
 import io.delta.exceptions.{
@@ -445,6 +448,69 @@ final class DeltaMergeContractSpec
     upsert(sessionOf(OrdersSilver -> 4L), path, Seq((Orders, 1, "a4")))
     lastCommit(path).version shouldBe 7L
     lastCommit(path).userMetadata shouldBe None
+  }
+
+  test(
+    "the commit that has the transaction of a MERGE is the one that says what its session says"
+  ) {
+    // What a batch of Silver says the state of its sequence by (ADR-0037 §1): the commit that
+    // has the transaction of the batch says it, whatever the MERGE does, and it is one commit.
+    // A text as the engine writes one, with what a line of JSON escapes in it.
+    def said(batch: Long): String =
+      s"""{"batch":$batch,"state":{"format":1,"after":{"watermark":"a \\"b\\" \\\\ c"}}}"""
+    val path = made("says-with-its-transaction", (Orders, 1, "a"), (Orders, 3, "c"))
+
+    def merged(batch: Long)(merge: SparkSession => Unit): Commit = {
+      val before = snapshot(path).version
+      val session = sessionOf(OrdersSilver -> batch)
+      session.conf.set(UserMetadata, said(batch))
+      merge(session)
+      val commit = lastCommit(path)
+      withClue(s"the batch $batch: ") {
+        // One commit, which has the transaction and says the text, as it was given.
+        commit.version shouldBe before + 1
+        commit.operation shouldBe Some("MERGE")
+        commit.transactions shouldBe Seq(OrdersSilver -> batch)
+        commit.userMetadata shouldBe Some(said(batch))
+        // And as the LogStore reads it (`CommitSaid`): in the first line of the commit, which is
+        // its commitInfo, once, with its quotes and its backslashes after a backslash each.
+        val first = firstLineOf(path, commit.version)
+        first should startWith("{\"commitInfo\":{")
+        val escaped = said(batch).replace("\\", "\\\\").replace("\"", "\\\"")
+        first should include("\"userMetadata\":\"" + escaped + "\"")
+        "\"userMetadata\":".r.findAllIn(first) should have size 1
+      }
+      commit
+    }
+
+    // Rows changed and added.
+    val changed = merged(1L)(upsert(_, path, Seq((Orders, 1, "a1"), (Orders, 2, "b"))))
+    changed.added should not be empty
+    // Given no row: a commit of the transaction alone.
+    val none = merged(2L)(upsert(_, path, Nil))
+    (none.added, none.removed) shouldBe ((Nil, Nil))
+    // Given a row that its clause does not let through: no row is written, either.
+    val kept = merged(3L)(guarded(_, path, Seq((Orders, 1, Kept))))
+    kept.metric("numTargetRowsUpdated") shouldBe Some(0L)
+    // Told to evolve its schema, with a column to add: the schema is in that commit too.
+    val evolved = merged(4L) { session =>
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(withExtra(session, (1, "a4", "x")).as("s"), OfOrders)
+        .withSchemaEvolution()
+        .whenMatched()
+        .updateAll()
+        .whenNotMatched()
+        .insertAll()
+        .execute(): Unit
+    }
+    evolved.metadata should have size 1
+    columnsOf(path) shouldBe Columns :+ "extra"
+
+    // No other commit of the table has a transaction, and the table has the last.
+    commits(path).filter(_.transactions.nonEmpty).map(_.version) shouldBe Seq(1L, 2L, 3L, 4L)
+    snapshot(path).transactions shouldBe Map(OrdersSilver -> 4L)
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1592,6 +1658,14 @@ final class DeltaMergeContractSpec
     }
 
   private def lastCommit(path: String): Commit = commits(path).last
+
+  /** The first line of the file of a commit, as Delta wrote it. */
+  private def firstLineOf(path: String, version: Long): String =
+    Files
+      .readAllLines(
+        Paths.get(URI.create(path)).resolve("_delta_log").resolve(f"$version%020d.json")
+      )
+      .get(0)
 }
 
 object DeltaMergeContractSpec {
