@@ -19,6 +19,11 @@ import org.apache.spark.sql.types.{DataType, StructField}
  * @param retyped the columns given a type that is no widening of theirs: by the rebuild of a
  *   table of Silver that one source writes, which overwrites the table whole with the schema of
  *   its rows (ADR-0028 §12). None, in a write of Bronze
+ * @param ofTheRead the columns of the engine that a read gives its rows (`ReadNames.OfTheRead`)
+ *   and that the table gains: the file of a row, in a table that a source with no file made,
+ *   and `_rescued_data` with nothing in it, which a read of text gives a table of types. They
+ *   are not the source's, and no policy is asked about them. Where a rescue adds
+ *   `_rescued_data`, `rescuedData` says it, and it is not here
  */
 final case class SchemaChange(
     added: Vector[StructField],
@@ -27,13 +32,15 @@ final case class SchemaChange(
     missing: Vector[String],
     rescuedData: Boolean,
     within: SchemaChange.Within = SchemaChange.Within.Empty,
-    retyped: Vector[SchemaChange.Widening] = Vector.empty
+    retyped: Vector[SchemaChange.Widening] = Vector.empty,
+    ofTheRead: Vector[String] = Vector.empty
 ) {
   import SchemaChange._
 
   /** Whether the table is changed: its write is the one that is to merge into its schema. */
   def changesTable: Boolean =
-    added.nonEmpty || widened.nonEmpty || rescuedData || within.changesTable || replacesSchema
+    added.nonEmpty || widened.nonEmpty || rescuedData || within.changesTable ||
+      replacesSchema || ofTheRead.nonEmpty
 
   /**
    * Whether the write gives the table the schema of its rows (`overwriteSchema`), and does not
@@ -67,14 +74,16 @@ final case class SchemaChange(
       Option.when(retypings.nonEmpty)("retyped " + retypings.mkString(", ")),
       Option.when(rescues.nonEmpty)("rescued " + rescues.mkString(", ")),
       Option.when(missings.nonEmpty)("missing " + missings.mkString(", ")),
-      Option.when(rescuedData)("_rescued_data added")
+      Option.when(rescuedData)("_rescued_data added"),
+      Option.when(ofTheRead.nonEmpty)(ofTheRead.map(shown).mkString(", ") + " added")
     ).flatten.mkString("; ")
   }
 
   /**
    * As a commit records it: these names, in this order. A change within a column is under
-   * `within`, and a column given another type under `retyped`, each there only where there is
-   * one: a commit with neither is written as before.
+   * `within`, a column given another type under `retyped`, and the columns of a read that the
+   * table gains under `of_the_read`, each there only where there is one: a commit with none of
+   * them is written as before.
    */
   def json: Json =
     Json.fromFields(
@@ -99,7 +108,10 @@ final case class SchemaChange(
             "from" -> typeOf(r.from),
             "to" -> typeOf(r.to)
           )
-        }))
+        })) ++
+        Option.when(ofTheRead.nonEmpty)(
+          "of_the_read" -> Json.fromValues(ofTheRead.map(Json.fromString))
+        )
     )
 }
 

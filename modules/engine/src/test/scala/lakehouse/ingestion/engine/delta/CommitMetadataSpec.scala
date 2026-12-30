@@ -168,6 +168,38 @@ final class CommitMetadataSpec
       "extra; missing old; _rescued_data added"
   }
 
+  test("the columns of a read that a table gains are said under of_the_read, only where any is") {
+    // The file of a row, and `_rescued_data` with nothing in it: the engine's, which a read
+    // gives its rows, in a table that a source with no such column made.
+    val gained = SchemaChange.Unchanged.copy(ofTheRead = Vector("_source_file", "_rescued_data"))
+
+    CommitMetadata(run, source, batch, gained).text shouldBe
+      """{"run_id":"019a9a2c-7f3e-7c4d-8a1b-2c3d4e5f6a7b","source_id":"sales.returns",""" +
+      """"txn_app_id":"sales.returns/bronze","batch_seq":42,"schema":{"added":[],""" +
+      """"widened":[],"rescued":[],"missing":[],"rescued_data_added":false,""" +
+      """"of_the_read":["_source_file","_rescued_data"]}}"""
+    gained.summary shouldBe "_source_file, _rescued_data added"
+    gained.changesTable shouldBe true
+    gained.isEmpty shouldBe false
+    gained.widens shouldBe false
+    gained.replacesSchema shouldBe false
+
+    // Beside a rescue that adds `_rescued_data`, which says so as it always did.
+    val rescued = SchemaChange.Unchanged.copy(
+      rescued = Vector("extra"),
+      rescuedData = true,
+      ofTheRead = Vector("_source_file")
+    )
+    rescued.summary shouldBe "rescued extra; _rescued_data added; _source_file added"
+    CommitMetadata(run, source, batch, rescued).text should endWith(
+      """"rescued":["extra"],"missing":[],"rescued_data_added":true,""" +
+        """"of_the_read":["_source_file"]}}"""
+    )
+    // And a change that has none is written as it was.
+    SchemaChange.Unchanged.copy(missing = Vector("old")).json.hcursor.keys.value.toSeq shouldBe
+      Seq("added", "widened", "rescued", "missing", "rescued_data_added")
+  }
+
   test("a change within a column is said under within, by its path, and only where there is one") {
     import SchemaChange.{Inside, Step, Within}
     val items = Inside("order", Vector(Step.Field("items"), Step.Element, Step.Field("qty")))

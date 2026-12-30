@@ -1,5 +1,7 @@
 package lakehouse.ingestion.it.silver
 
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 import java.sql.Timestamp
 import java.time.temporal.ChronoUnit
 import java.time.Instant
@@ -7,6 +9,7 @@ import java.time.Instant
 import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Source}
 import lakehouse.ingestion.core.control.{FailureClass, OperatorRequest}
 import lakehouse.ingestion.engine.IngestionService
+import lakehouse.ingestion.engine.delta.SchemaChange
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverCursor
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Unreadable}
@@ -731,6 +734,75 @@ final class SilverEquivalenceSpec extends AnyFunSuite with Matchers with Waterma
     wholeMarkedIn(marked) shouldBe ranged.map { row =>
       if (row._1 <= 2L) row.copy(_4 = fifth) else row
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table of Bronze that another source gives columns of the engine
+  // ---------------------------------------------------------------------------------------------
+
+  test("a range of Silver is read across the version at which files gave Bronze their columns") {
+    // The table of Bronze of a table of a database has no file of a row, until a source of
+    // files that writes it too brings its first batch (ADR-0008): a version in the middle of
+    // what the Silver of the first source reads next, which changes the schema of the table
+    // and none of its rows.
+    val name = "silver_beside_files"
+    markedTable(name)
+    val orders = watermarked(name)
+    val files = fileSource(
+      format = "parquet",
+      table = Some(orders.targets.bronze.table.value),
+      schema = Some("on_new_column: fail, on_missing_column: fail")
+    )
+    def order(id: Long, amount: Int, at: Instant): Unit =
+      stamp(name, id, amount, deleted = false, at)
+    def columnsOfBronze: Seq[String] =
+      spark.read.format("delta").load(bronze(orders).uri).columns.toSeq
+
+    order(1, 10, on(1, 10))
+    order(2, 20, on(1, 11))
+    val first = bronzeBatch(orders)
+    ingested(toSilver(orders)): Unit
+    cursorOf(orders).value shouldBe SilverCursor(first, None)
+    columnsOfBronze should not contain EngineColumns.SourceFile
+
+    order(1, 11, on(2, 10))
+    bronzeBatch(orders): Unit
+    // The file has the columns of the table, with its types: nothing of the table changes but
+    // the column that the read gives its rows.
+    val written = workDir.resolve("orders-of-a-file")
+    spark
+      .sql(
+        "SELECT CAST(900 AS BIGINT) AS order_id, CAST(9 AS DECIMAL(12,2)) AS amount, " +
+          "false AS deleted, TIMESTAMP'2026-01-02 12:00:00' AS updated_at"
+      )
+      .coalesce(1)
+      .write
+      .parquet(written.toString)
+    val part = Files.list(written).filter(_.toString.endsWith(".parquet")).findFirst().get
+    val landed = directoryOf(files).resolve("a.parquet")
+    Files.copy(part, landed)
+    Files.setLastModifiedTime(landed, FileTime.from(anHourAgo))
+    val gained = ingested(launch(files))
+    gained.changed.schema shouldBe
+      SchemaChange.Unchanged.copy(ofTheRead = Vector(EngineColumns.SourceFile))
+    val added = gained.outputs.find(_.table == orders.targets.bronze.table).value.version.value
+    columnsOfBronze should contain(EngineColumns.SourceFile)
+
+    order(3, 30, on(3, 10))
+    val last = bronzeBatch(orders)
+    added should (be > first and be < last)
+
+    val done = ingested(toSilver(orders))
+    planOf(orders, done.batch.seq.value) shouldBe Range(first, last, None)
+    // The rows of its own source, of the versions before the columns and after them; and none
+    // of the source of files, which has no Silver.
+    rowsIn(orders, "order_id", "amount").map { row =>
+      row.getLong(0) -> row.getDecimal(1).intValueExact()
+    } shouldBe Vector(1L -> 11, 2L -> 20, 3L -> 30)
+    spark.read.format("delta").load(silver(orders).uri).count() shouldBe 3
+    cursorOf(orders).value shouldBe SilverCursor(last, None)
+    assertLedger(orders)
+    assertLedger(files)
   }
 }
 

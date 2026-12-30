@@ -19,10 +19,12 @@ import lakehouse.ingestion.engine.delta.{
   DeltaTableTransactions,
   KernelSequenceStates,
   Lake,
+  SchemaChange,
   TableWarnings
 }
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.{Column => SparkColumn, DataFrame, Row, SparkSession}
+import lakehouse.ingestion.engine.connector.ReadNames
 import lakehouse.ingestion.engine.connector.ReadResult.Part
 import org.apache.spark.sql.functions.{
   coalesce,
@@ -156,9 +158,10 @@ final class BronzeWriter(
       SchemaDecision.decide(read, schema, policy, declared) match {
         case Left(refusal) => throw refused(table, batch, refusal)
         case Right(adjustment) =>
+          val shaped = adjusted(rows, adjustment)
           BatchWrite.Shaped(
-            withEngineColumns(adjusted(rows, adjustment), batch),
-            adjustment.change,
+            withEngineColumns(shaped, batch),
+            adjustment.change.copy(ofTheRead = gained(shaped, schema, adjustment.change)),
             statistics = statistics,
             noStatistics = noStatistics
           )
@@ -241,7 +244,7 @@ object BronzeWriter {
    * its first batch (ADR-0008); what is in it is the policy's alone (ADR-0025 §2), and what the
    * read has in it is not written.
    */
-  private val OfTheRead = Set(EngineColumns.SourceFile, EngineColumns.RescuedData)
+  private val OfTheRead = ReadNames.OfTheRead.toSet
 
   /**
    * How the values rescued are written, whatever the session says: each value as the JSON of
@@ -268,6 +271,34 @@ object BronzeWriter {
    */
   def ofTheSource(columns: Seq[StructField]): Seq[StructField] =
     columns.filterNot(field => OfTheRead(field.name))
+
+  /**
+   * The columns of the engine that a read gave the rows, and that the table does not have: the
+   * file of a row, where the table was made by a source that has none, a table of a database
+   * among them; and `_rescued_data`, which a read of text gives with nothing in it, where the
+   * table was made by a read of types (ADR-0008, ADR-0025 §2). They are the engine's and not
+   * the source's, so the policy of the source says nothing of them, `on_new_column: fail`
+   * neither: the table gains them in the commit of the rows, which says them, as it gains the
+   * columns that the writer adds when it is made. A write that did not say so would be refused
+   * by Delta, at every run, for rows that the table is to take.
+   *
+   * @param shaped the rows as they are written, before the columns that the writer adds
+   * @param table the schema of the table that the rows were shaped against; none, for the
+   *   write that makes the table, which gains nothing
+   * @param change what the policy decided: `_rescued_data` that a rescue adds is said there
+   */
+  private def gained(
+      shaped: DataFrame,
+      table: Option[StructType],
+      change: SchemaChange
+  ): Vector[String] =
+    table.fold(Vector.empty[String]) { schema =>
+      val has = schema.fieldNames.map(keyOf).toSet
+      ReadNames.OfTheRead.toVector.filter { name =>
+        shaped.columns.contains(name) && !has(keyOf(name)) &&
+        !(name == EngineColumns.RescuedData && change.rescuedData)
+      }
+    }
 
   /**
    * The rows as the table is to take them, with the file of a row after them, and what was
