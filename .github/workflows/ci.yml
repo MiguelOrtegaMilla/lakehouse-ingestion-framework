@@ -101,17 +101,17 @@ jobs:
           if-no-files-found: ignore
 
   # Every component against a real PostgreSQL (Testcontainers; Docker is on the runner), real
-  # Delta and real files, in thirteen parts side by side. Stress runs are tagged and left out
+  # Delta and real files, in fourteen parts side by side. Stress runs are tagged and left out
   # (`sbt stress`).
   integration-tests:
-    name: Integration tests (${{ matrix.part }} of 13)
+    name: Integration tests (${{ matrix.part }} of 14)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       # A part that fails does not stop the others: what each found is in its report.
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     env:
       # The suites of every part but the eighth, by their whole names, as `testOnly` takes them.
       # The heaviest are shared between them, by the times of each suite that the jobs publish
@@ -281,6 +281,23 @@ jobs:
       # eighth's, whose step took 1,473 seconds in the build of da1f069b with the first of
       # them, of the 1,800 that a job has. Both go to the eleventh, the shortest step of that
       # build, at 462.
+      #
+      # The fourteenth, and the parts shared again (E12). In the build of 59527fe6 four steps
+      # were over their budget of 1,200 seconds, the seventh (1,471), the fifth (1,298), the
+      # ninth (1,246) and the eighth (1,226), and in that of da1f069b the eighth (1,473), the
+      # seventh (1,463) and the first (1,216): the suites of every part came to some 11,900
+      # seconds at their longest in the two, which thirteen parts do not hold under some 1,000
+      # each. The fourteenth is the vacuum: its engine (258 seconds at its longest), the matrix
+      # of its faults (210), what Delta does in a `VACUUM` (108), a vacuum cut off from its
+      # control plane (87), the cells of every build of one killed with -9 (50), one beside a
+      # run of another process (49) and its command (47), from the seventh, the fourth, the
+      # first and the fifth. The command `run` (194) goes from the fifth to the thirteenth; how
+      # each type compares in a `MERGE` (190), from the ninth to the eleventh; and the ledger
+      # of Silver and the ranges of Bronze (57 and 56), from the third, which is left with the
+      # matrix of the faults of Silver alone (872), to the tenth. And twelve suites of the
+      # eighth, some 30 to 47 seconds each on its slowest runner and 400 together, are listed
+      # in the eleventh, the twelfth and the thirteenth. By those times the seventh has the
+      # most, some 950 seconds of suites, and the eighth some 780.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -298,7 +315,6 @@ jobs:
         lakehouse.ingestion.it.ingestion.SqlInjectionSpec
         lakehouse.ingestion.it.compaction.KilledCompactionSpec
         lakehouse.ingestion.it.silver.SilverReadsOfBronzeSpec
-        lakehouse.ingestion.it.delta.DeltaVacuumContractSpec
         lakehouse.ingestion.it.ingestion.FrozenClaimSpec
         lakehouse.ingestion.it.silver.SilverSharedRebuildSpec
       PART_2: >-
@@ -318,8 +334,6 @@ jobs:
         lakehouse.ingestion.it.vacuum.VacuumViewsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
-        lakehouse.ingestion.it.silver.SilverLedgerSpec
-        lakehouse.ingestion.it.silver.BronzeRangesSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -328,9 +342,7 @@ jobs:
         lakehouse.ingestion.it.compaction.CompactionViewsSpec
         lakehouse.ingestion.it.silver.SilverCountsHeldSpec
         lakehouse.ingestion.it.silver.SilverLateChangesSpec
-        lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
       PART_5: >-
-        lakehouse.ingestion.it.cli.RunCommandSpec
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandSpec
         lakehouse.ingestion.it.delta.DeltaSchemaContractSpec
@@ -340,8 +352,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
-        lakehouse.ingestion.it.cli.VacuumCommandSpec
-        lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
@@ -357,16 +367,12 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
-        lakehouse.ingestion.it.vacuum.VacuumSpec
-        lakehouse.ingestion.it.vacuum.KilledVacuumSpec
-        lakehouse.ingestion.it.vacuum.VacuumControlPlaneFaultSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
         lakehouse.ingestion.it.stress.CoordinatedHarnessSpec
         lakehouse.ingestion.it.ingestion.BackfillBesideRunSpec
         lakehouse.ingestion.it.silver.KilledSilverRunSpec
-        lakehouse.ingestion.it.delta.DeltaMergeContractSpec
         lakehouse.ingestion.it.logstore.PostgresLogStoreVacuumSpec
         lakehouse.ingestion.it.delta.DeltaErasureContractSpec
       PART_10: >-
@@ -379,12 +385,18 @@ jobs:
         lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverWriterSpec
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
+        lakehouse.ingestion.it.silver.SilverLedgerSpec
+        lakehouse.ingestion.it.silver.BronzeRangesSpec
       PART_11: >-
         lakehouse.ingestion.it.erasure.ErasureSpec
         lakehouse.ingestion.it.erasure.DeletionViewsSpec
         lakehouse.ingestion.it.cli.EraseCommandSpec
         lakehouse.ingestion.it.silver.SilverStateInItsCommitSpec
         lakehouse.ingestion.it.silver.SilverWhoseCommitSpec
+        lakehouse.ingestion.it.delta.DeltaMergeContractSpec
+        lakehouse.ingestion.it.silver.SilverWithDeletionVectorsSpec
+        lakehouse.ingestion.it.silver.SilverOperatorActionsSpec
+        lakehouse.ingestion.it.silver.SilverOneSourceSpec
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
@@ -393,12 +405,30 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaDomainMetadataContractSpec
         lakehouse.ingestion.it.delta.KernelSequenceStatesSpec
         lakehouse.ingestion.it.silver.KernelCommitsInBronzeSpec
+        lakehouse.ingestion.it.cli.MaintainTableCommandSpec
+        lakehouse.ingestion.it.control.LeasesSpec
+        lakehouse.ingestion.it.ingestion.FailureClassesSpec
+        lakehouse.ingestion.it.delta.DeltaCommitMetricsContractSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
         lakehouse.ingestion.it.expiry.KilledExpirySpec
         lakehouse.ingestion.it.erasure.ErasedBytesSpec
         lakehouse.ingestion.it.expiry.ExpirationControlPlaneFaultSpec
+        lakehouse.ingestion.it.cli.RunCommandSpec
+        lakehouse.ingestion.it.spark.SparkLocalDiskContractSpec
+        lakehouse.ingestion.it.ingestion.LocalDirectoriesOfARunSpec
+        lakehouse.ingestion.it.ingestion.ListeningOfARunSpec
+        lakehouse.ingestion.it.silver.BronzeAsSourceSpec
+        lakehouse.ingestion.it.ingestion.GeneratedFilesSpec
+      PART_14: >-
+        lakehouse.ingestion.it.vacuum.VacuumSpec
+        lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
+        lakehouse.ingestion.it.delta.DeltaVacuumContractSpec
+        lakehouse.ingestion.it.vacuum.VacuumControlPlaneFaultSpec
+        lakehouse.ingestion.it.vacuum.KilledVacuumSpec
+        lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
+        lakehouse.ingestion.it.cli.VacuumCommandSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -420,12 +450,13 @@ jobs:
             5) suites="$PART_5" ;;
             6) suites="$PART_6" ;;
             7) suites="$PART_7" ;;
-            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9 $PART_10 $PART_11 $PART_12 $PART_13)" ;;
+            8) suites="* $(printf -- '-%s ' $PART_1 $PART_2 $PART_3 $PART_4 $PART_5 $PART_6 $PART_7 $PART_9 $PART_10 $PART_11 $PART_12 $PART_13 $PART_14)" ;;
             9) suites="$PART_9" ;;
             10) suites="$PART_10" ;;
             11) suites="$PART_11" ;;
             12) suites="$PART_12" ;;
             13) suites="$PART_13" ;;
+            14) suites="$PART_14" ;;
             *) echo "no part $PART" >&2; exit 2 ;;
           esac
           sbt -batch "integration-tests/testOnly $suites"
@@ -450,7 +481,7 @@ jobs:
 
   # The check that main requires, under the name that it had when it was one job. It runs
   # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
-  # result of the integration tests is that of their thirteen parts: success only if each is): a
+  # result of the integration tests is that of their fourteen parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:
