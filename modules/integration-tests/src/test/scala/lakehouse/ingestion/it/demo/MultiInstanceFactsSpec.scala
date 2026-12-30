@@ -6,9 +6,10 @@ import java.nio.file.{Files, Paths}
 
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.Source
-import lakehouse.ingestion.core.control.{Layer, Quarantine, RunStatus}
+import lakehouse.ingestion.core.control.{Layer, Quarantine, RunStatus, TxnAppId}
 import lakehouse.ingestion.it.compaction.CompactionSuite
 import lakehouse.ingestion.it.demo.MultiInstanceVerifier._
+import lakehouse.ingestion.it.support.ControlPlaneSchema.query
 import lakehouse.ingestion.logstore.{FaultPoint => LogPoint}
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
@@ -98,8 +99,8 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     bronze.commits.filter(_.version < compactedBronze.version).foreach(_.changesData shouldBe true)
 
     // The quarantine of ours, written by its sequence into Bronze alone.
-    table(Quarantine.table(ours.id, Layer.Bronze).value).writers shouldBe
-      Set(Writer(ours.id, Layer.Bronze))
+    val setApart = table(Quarantine.table(ours.id, Layer.Bronze).value)
+    setApart.writers shouldBe Set(Writer(ours.id, Layer.Bronze))
 
     val silver = table(s)
     val compactedSilver = silver.commits.maxBy(_.version).version
@@ -110,6 +111,22 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     facts.runs.find(_.id == inBronze).flatMap(_.compaction) shouldBe Some(
       Compaction(b, Some(compactedBronze.version), Some(false), Viewed.Yes(compactedBronze.version))
     )
+
+    // The commit of each batch, in the table of its rows, holds the transaction of its sequence
+    // and says the state of it, of this control plane (ADR-0037 §1); the commit of what a batch
+    // set apart holds the transaction, and says no state.
+    val plane = asSuperuser(query(_, "SELECT id::text FROM control.control_plane")).head.head
+    facts.controlPlane shouldBe plane
+    Seq(bronze -> Layer.Bronze, silver -> Layer.Silver).foreach { case (rows, layer) =>
+      rows.ofRows shouldBe true
+      val ofBatches = rows.commits.filter(_.batches.nonEmpty)
+      ofBatches.flatMap(_.batches).toSet shouldBe
+        Set(TxnAppId.of(ours.id, layer).value, TxnAppId.of(theirs.id, layer).value)
+      ofBatches.map(_.controlPlane).distinct shouldBe Seq(Some(plane))
+    }
+    setApart.ofRows shouldBe false
+    setApart.commits.map(c => c.batches -> c.controlPlane) shouldBe
+      Seq(Seq(TxnAppId.of(ours.id, Layer.Bronze).value) -> None)
 
     // The rows on each side of each compaction: the same, and some.
     facts.kept.map(k => k.table -> k.version) should contain theSameElementsAs
@@ -164,16 +181,32 @@ final class MultiInstanceFactsSpec extends AnyFunSuite with Matchers with Compac
     // of a row that is there, and a compaction of the table.
     spark.read.format("delta").load(uri).limit(1).write.format("delta").mode("append").save(uri)
     DeltaTable.forPath(spark, uri).optimize().executeCompaction(): Unit
+    // And one under a number of the sequence of the source, as another control plane over the
+    // lake would write its batch: of no run of this one, and with no state of this one.
+    val sequence = TxnAppId.of(orders.id, Layer.Bronze).value
+    spark.read
+      .format("delta")
+      .load(uri)
+      .limit(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .option("txnAppId", sequence)
+      .option("txnVersion", 99L)
+      .save(uri)
 
     val facts = factsOf(orders)
     broken(facts).map(_.toString) shouldBe Seq(
       s"CommitOfNoRun: version ${ofTheEngine + 1} of $name says no run",
-      s"CommitOfNoRun: version ${ofTheEngine + 2} of $name says no run"
+      s"CommitOfNoRun: version ${ofTheEngine + 2} of $name says no run",
+      s"CommitOfNoRun: version ${ofTheEngine + 3} of $name says no run",
+      s"CommitWithoutItsState: version ${ofTheEngine + 3} of $name holds the batch of " +
+        s"$sequence, and says no state of its sequence"
     )
     facts.tables
       .find(_.name == name)
       .map(_.commits.filter(_.version > ofTheEngine).map(_.operation)) shouldBe
-      Some(Seq(Some("WRITE"), Some("OPTIMIZE")))
+      Some(Seq(Some("WRITE"), Some("OPTIMIZE"), Some("WRITE")))
   }
 
   test(

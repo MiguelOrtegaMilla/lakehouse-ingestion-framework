@@ -126,18 +126,41 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
   )
 
   /** A table whose commits each have their complete entry, under the run that they say. */
-  private def table(name: String, writers: Set[Writer], commits: Commit*): Table =
+  private def table(name: String, writers: Set[Writer], ofRows: Boolean, commits: Commit*): Table =
     Table(
       name,
       commits.map(_.version),
       commits,
       registeredAt = Some(-1),
       entries = commits.map(commit => Entry(commit.version, complete = true, commit.run)),
-      writers
+      writers,
+      ofRows = ofRows
     )
 
+  /** The control plane of the demo, and another. */
+  private val Plane = "5d0c1b9e-3c1f-4e0a-8a55-2f1f6d0b7a11"
+  private val AnotherPlane = "c2a7e1f4-9b1d-4c7e-b0a3-7e5d4c3b2a19"
+
+  /** The commit of a batch in the table of its rows: its transaction, and its state. */
   private def write(version: Long, run: RunId, operation: String = "WRITE"): Commit =
-    Commit(version, Some(run), Some(operation), changesData = true)
+    Commit(
+      version,
+      Some(run),
+      Some(operation),
+      changesData = true,
+      batches = Seq("a sequence of the demo"),
+      controlPlane = Some(Plane)
+    )
+
+  /** The commit of the records that a batch set apart: its transaction, and no state. */
+  private def setApart(version: Long, run: RunId): Commit =
+    Commit(
+      version,
+      Some(run),
+      Some("WRITE"),
+      changesData = true,
+      batches = Seq("a sequence of the demo")
+    )
 
   private def optimize(version: Long, run: RunId): Commit =
     Commit(version, Some(run), Some("OPTIMIZE"), changesData = false)
@@ -146,16 +169,18 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     table(
       B,
       Set(Writer(Shop, Layer.Bronze), Writer(Web, Layer.Bronze)),
+      ofRows = true,
       write(0, a1),
       // The commit that turns change data on, for the batch of b1: no row changes.
       Commit(1, Some(b1), Some("SET TBLPROPERTIES"), changesData = false),
       write(2, b1),
       optimize(3, c1)
     ),
-    table(Q, Set(Writer(Shop, Layer.Bronze)), write(0, a1)),
+    table(Q, Set(Writer(Shop, Layer.Bronze)), ofRows = false, setApart(0, a1)),
     table(
       S,
       Set(Writer(Shop, Layer.Silver), Writer(Web, Layer.Silver)),
+      ofRows = true,
       write(0, a3, "CREATE OR REPLACE TABLE AS SELECT"),
       write(1, b2, "MERGE"),
       optimize(2, c2),
@@ -361,7 +386,7 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     )
   )
 
-  private val clean = Facts(tables, runs, kept, invocations)
+  private val clean = Facts(tables, runs, kept, invocations, Plane)
 
   private def rules(facts: Facts): Set[Rule] = MultiInstanceVerifier.check(facts).map(_.rule).toSet
 
@@ -473,6 +498,37 @@ final class MultiInstanceVerifierSpec extends AnyFunSuite with Matchers with Eit
     rules(ofVersion(clean, S, 1)(_.copy(run = None))) shouldBe Set(Rule.CommitOfNoRun)
     rules(ofVersion(clean, S, 1)(_.copy(run = Some(RunId.generate())))) shouldBe
       Set(Rule.CommitOfNoRun)
+  }
+
+  test(
+    "a commit of a batch in the table of its rows that says no state of its sequence, and a " +
+      "state of another control plane"
+  ) {
+    rules(ofVersion(clean, S, 1)(_.copy(controlPlane = None))) shouldBe
+      Set(Rule.CommitWithoutItsState)
+    MultiInstanceVerifier
+      .check(ofVersion(clean, B, 2)(_.copy(controlPlane = None)))
+      .map(_.message) shouldBe Seq(
+      s"version 2 of $B holds the batch of a sequence of the demo, and says no state of its " +
+        "sequence"
+    )
+    // Of another control plane: one made anew over the lake, or a copy that went on.
+    MultiInstanceVerifier
+      .check(ofVersion(clean, S, 0)(_.copy(controlPlane = Some(AnotherPlane))))
+      .map(found => found.rule -> found.message) shouldBe Seq(
+      (
+        Rule.StateOfAnotherControlPlane,
+        s"version 0 of $S says a state of the control plane $AnotherPlane, and that of the " +
+          s"demo is $Plane"
+      )
+    )
+    // In whatever table it is said. And a quarantine says none, as a commit that holds no
+    // batch does: the one that turns change data on, and a compaction.
+    rules(ofVersion(clean, Q, 0)(_.copy(controlPlane = Some(AnotherPlane)))) shouldBe
+      Set(Rule.StateOfAnotherControlPlane)
+    clean.tables.find(_.name == Q).toSeq.flatMap(_.commits.flatMap(_.controlPlane)) shouldBe empty
+    clean.tables.find(_.name == B).toSeq.flatMap(_.commits).filter(_.batches.isEmpty) should
+      have size 2
   }
 
   test("a commit of one run that the registry took under another") {

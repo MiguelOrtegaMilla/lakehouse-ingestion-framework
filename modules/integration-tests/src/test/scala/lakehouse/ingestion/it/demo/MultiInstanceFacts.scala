@@ -73,19 +73,40 @@ object MultiInstanceFacts {
     val runs = runsOf(control, sources.map(_.id))
     val compactions = runs.filter(_.kind == RunKind.Compact).map(_.id).toSet
     val writing = writersOf(sources)
+    // The tables that a source names for its rows: the others are quarantines and stagings.
+    val ofRows =
+      sources.flatMap(source => Layer.All.flatMap(SourceLayer.table(source, _))).map(_.value).toSet
     val read = directoriesOf(lake)
       .filter { case (name, _) => whole || writing.contains(name) }
       .map { case (name, directory) =>
         val uri = s"${lake.value}/$name"
-        tableOf(session, control, name, uri, directory, writing.getOrElse(name, Set.empty)) -> uri
+        tableOf(
+          session,
+          control,
+          name,
+          uri,
+          directory,
+          writing.getOrElse(name, Set.empty),
+          ofRows(name)
+        ) -> uri
       }
     val kept = for {
       (table, uri) <- read
       commit <- table.commits.sortBy(_.version)
       if commit.run.exists(compactions) && commit.version > 0
     } yield keptAt(session, table.name, uri, commit.version)
-    Facts(read.map(_._1), runs, kept, invocations)
+    Facts(read.map(_._1), runs, kept, invocations, controlPlaneOf(control))
   }
+
+  /** The identity of the control plane, as its schema has it. */
+  private def controlPlaneOf(control: Connection): String =
+    Using.resource(control.prepareStatement("SELECT id::text FROM control.control_plane")) {
+      statement =>
+        Using.resource(statement.executeQuery()) { rows =>
+          if (rows.next()) rows.getString(1)
+          else throw new IllegalStateException("the control plane has no identity")
+        }
+    }
 
   /** Why something could not be read: what was thrown, and each cause of it. */
   def why(failure: Throwable): String =
@@ -132,7 +153,8 @@ object MultiInstanceFacts {
       name: String,
       uri: String,
       directory: Path,
-      writers: Set[Writer]
+      writers: Set[Writer],
+      ofRows: Boolean
   ): Table = {
     // A commit that a writer took and did not publish is published by the next reader.
     val notPublished = Try(DeltaLog.forTable(session, uri).update()).failed.toOption.map(why)
@@ -164,7 +186,8 @@ object MultiInstanceFacts {
       writers,
       registry.taint,
       commits.collect { case (version, Left(why)) => version -> why }.toMap,
-      notPublished
+      notPublished,
+      ofRows
     )
   }
 
@@ -181,16 +204,21 @@ object MultiInstanceFacts {
         val info = all.flatMap(_.hcursor.downField("commitInfo").focus).headOption
         def said(field: String): Option[String] =
           info.flatMap(_.hcursor.get[String](field).toOption)
-        val run = said("userMetadata")
-          .flatMap(StoredJson.parse(_).toOption)
+        val itself = said("userMetadata").flatMap(StoredJson.parse(_).toOption)
+        val run = itself
           .flatMap(_.hcursor.get[String]("run_id").toOption)
           .flatMap(RunId.parse(_).toOption)
+        // Read from the file, and not as the engine reads it: what the commit says in its text.
+        val controlPlane =
+          itself.flatMap(_.hcursor.downField("state").get[String]("control_plane").toOption)
+        val batches =
+          all.flatMap(_.hcursor.downField("txn").get[String]("appId").toOption)
         val changesData = all.exists { action =>
           Seq("add", "remove").exists { kind =>
             action.hcursor.downField(kind).get[Boolean]("dataChange").contains(true)
           }
         }
-        Right(Commit(version, run, said("operation"), changesData))
+        Right(Commit(version, run, said("operation"), changesData, batches, controlPlane))
     }
   }
 
