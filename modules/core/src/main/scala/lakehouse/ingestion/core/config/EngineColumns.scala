@@ -27,6 +27,14 @@ object EngineColumns {
   val SourceFile = "_source_file"
 
   /**
+   * The size of that file, in bytes, and when it was last changed, as the plan of the batch
+   * had them: with its name, what the engine tells a file from one written again under the
+   * same name by (ADR-0037 §1). The files that a table has read are in its rows.
+   */
+  val SourceFileSize = "_source_file_size"
+  val SourceFileModifiedAt = "_source_file_modified_at"
+
+  /**
    * The source of the row. Several sources may write one table (ADR-0010), and this is what
    * tells their rows apart: a table that several merge into is partitioned by it.
    */
@@ -51,7 +59,19 @@ object EngineColumns {
   val DeletedAt = "_deleted_at"
 
   /** The columns that the engine adds to every row of Bronze. */
-  val All: Seq[String] = Seq(RunId, BatchSeq, IngestedAt, SourceFile, SourceId, RescuedData)
+  val All: Seq[String] = Seq(
+    RunId,
+    BatchSeq,
+    IngestedAt,
+    SourceFile,
+    SourceFileSize,
+    SourceFileModifiedAt,
+    SourceId,
+    RescuedData
+  )
+
+  /** Those that say the file of a row, which a read of files gives it, in their order. */
+  val OfTheFile: Seq[String] = Seq(SourceFile, SourceFileSize, SourceFileModifiedAt)
 
   /**
    * The columns that the engine adds to a row of Silver, and that Bronze does not have

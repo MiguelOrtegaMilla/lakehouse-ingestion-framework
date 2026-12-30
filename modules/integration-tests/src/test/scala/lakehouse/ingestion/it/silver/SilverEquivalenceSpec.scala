@@ -784,7 +784,7 @@ final class SilverEquivalenceSpec extends AnyFunSuite with Matchers with Waterma
     Files.setLastModifiedTime(landed, FileTime.from(anHourAgo))
     val gained = ingested(launch(files))
     gained.changed.schema shouldBe
-      SchemaChange.Unchanged.copy(ofTheRead = Vector(EngineColumns.SourceFile))
+      SchemaChange.Unchanged.copy(ofTheRead = EngineColumns.OfTheFile.toVector)
     val added = gained.outputs.find(_.table == orders.targets.bronze.table).value.version.value
     columnsOfBronze should contain(EngineColumns.SourceFile)
 

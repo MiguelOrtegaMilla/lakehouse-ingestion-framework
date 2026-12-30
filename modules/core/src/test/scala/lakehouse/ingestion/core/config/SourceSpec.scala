@@ -1321,6 +1321,8 @@ final class SourceSpec extends AnyFunSuite with Matchers with EitherValues {
       "_batch_seq",
       "_ingested_at",
       "_source_file",
+      "_source_file_size",
+      "_source_file_modified_at",
       "_source_id",
       "_rescued_data"
     )

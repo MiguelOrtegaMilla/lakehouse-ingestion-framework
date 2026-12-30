@@ -1,6 +1,7 @@
 package lakehouse.ingestion.it.files
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.sql.Timestamp
 import java.nio.file.attribute.{BasicFileAttributeView, FileTime, PosixFilePermissions}
 import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
 import java.time.Instant
@@ -27,7 +28,14 @@ import lakehouse.ingestion.engine.files.{
 }
 import lakehouse.ingestion.it.support.{CapturedLogs, HeardJobs, LocalSparkSuite}
 import org.apache.spark.sql.functions.col
-import org.apache.spark.sql.types.{DataType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{
+  DataType,
+  LongType,
+  StringType,
+  StructField,
+  StructType,
+  TimestampType
+}
 import org.apache.spark.sql.{DataFrame, Row}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -158,6 +166,13 @@ final class FileSourceConnectorSpec
 
   private def rows(frame: DataFrame): Seq[Row] = frame.collect().toSeq.sortBy(_.toString)
 
+  /**
+   * The columns that a read of text gives a row after those of its source: its file, with its
+   * size and its time, and what is rescued of it. Written out, and not taken from the engine.
+   */
+  private val OfTheRead =
+    Seq("_source_file", "_source_file_size", "_source_file_modified_at", "_rescued_data")
+
   private def refused(body: => Any): String = {
     val failure = the[RunFailedException] thrownBy body
     failure.failure shouldBe FailureClass.Permanent
@@ -250,16 +265,89 @@ final class FileSourceConnectorSpec
 
     val result = ingest(root, source("csv"))
 
-    result.rows.schema shouldBe StructType(
+    result.rows.columns.toSeq shouldBe Seq("id", "amount", "note") ++ OfTheRead
+    // The size and the time of a file are of another test: what is read of a file is text.
+    val asText = result.rows.drop("_source_file_size", "_source_file_modified_at")
+    asText.schema shouldBe StructType(
       Seq("id", "amount", "note", "_source_file", "_rescued_data")
         .map(StructField(_, StringType))
     )
-    rows(result.rows) shouldBe Seq(
+    rows(asText) shouldBe Seq(
       Row("1", "10.50", "two\nlines", "shop/orders/a.csv", null),
       Row("2", "007", null, "shop/orders/a.csv", null),
       Row("3", "1e3", "a, b", "shop/orders/b.csv", null)
     )
     result.unparsed.value.count() shouldBe 0
+  }
+
+  test("every row says its file, its size and its time, as its plan has them") {
+    // What the engine tells a file that changed by is its name, its size and when it was last
+    // changed: a row says the three, so that the files that a table has read are in its rows
+    // (ADR-0037 §1, §9).
+    val session = spark
+    import session.implicits._
+    def planned(json: Json): Map[String, (Long, Timestamp)] =
+      FilePlan
+        .fromJson(json)
+        .value
+        .files
+        .map { file =>
+          s"shop/orders/${file.name.value}" -> ((file.size, Timestamp.from(file.modifiedAt)))
+        }
+        .toMap
+    def said(result: ReadResult.Kept): Map[String, (Long, Timestamp)] =
+      result.rows
+        .select("_source_file", "_source_file_size", "_source_file_modified_at")
+        .distinct()
+        .collect()
+        .map(row => row.getString(0) -> ((row.getLong(1), row.getTimestamp(2))))
+        .toMap
+
+    val csv = landingZone()
+    val a = drop(csv, "a.csv", "id\n1\n2\n")
+    val b = drop(csv, "b.csv", "id\n3\n", at = anHourAgo.minusSeconds(90))
+    val ofCsv = plan(csv, source("csv")).value
+    val result = read(csv, source("csv"), ofCsv)
+    result.rows.schema shouldBe StructType(
+      Seq(
+        StructField("id", StringType),
+        StructField("_source_file", StringType),
+        StructField("_source_file_size", LongType),
+        StructField("_source_file_modified_at", TimestampType),
+        StructField("_rescued_data", StringType)
+      )
+    )
+    rows(result.rows.drop("_rescued_data")) shouldBe Seq(
+      Row("1", "shop/orders/a.csv", Files.size(a), Timestamp.from(anHourAgo)),
+      Row("2", "shop/orders/a.csv", Files.size(a), Timestamp.from(anHourAgo)),
+      Row("3", "shop/orders/b.csv", Files.size(b), Timestamp.from(anHourAgo.minusSeconds(90)))
+    )
+    said(result) shouldBe planned(ofCsv)
+
+    // The lines of JSON, and the files of Parquet, which are read otherwise.
+    val json = landingZone()
+    drop(json, "a.json", """{"id": "1"}""" + "\n")
+    drop(json, "b.json", """{"id": "2"}""" + "\n", at = anHourAgo.minusSeconds(30))
+    val ofJson = plan(json, source("json")).value
+    val lines = read(json, source("json"), ofJson)
+    lines.rows.columns.toSeq shouldBe Seq(
+      "id",
+      "_source_file",
+      "_source_file_size",
+      "_source_file_modified_at",
+      "_rescued_data"
+    )
+    said(lines) shouldBe planned(ofJson)
+    said(lines).keySet shouldBe Set("shop/orders/a.json", "shop/orders/b.json")
+
+    val parquet = landingZone()
+    dropParquet(parquet, "a.parquet", Seq(1L, 2L).toDF("id"))
+    val ofParquet = plan(parquet, source("parquet")).value
+    val typed = read(parquet, source("parquet"), ofParquet)
+    typed.rows.columns.toSeq shouldBe
+      Seq("id", "_source_file", "_source_file_size", "_source_file_modified_at")
+    said(typed) shouldBe planned(ofParquet)
+    said(typed).keySet shouldBe Set("shop/orders/a.parquet")
   }
 
   test("a record of CSV with more values or fewer than the header is set apart, as written") {
@@ -502,7 +590,7 @@ final class FileSourceConnectorSpec
 
     val result = ingest(root, source("csv"))
 
-    result.rows.columns.toSeq shouldBe Seq("id", "name", "note", "_source_file", "_rescued_data")
+    result.rows.columns.toSeq shouldBe Seq("id", "name", "note") ++ OfTheRead
     rows(result.rows.select("id", "name", "note", "_source_file")) shouldBe Seq(
       Row("1", "ann", null, "shop/orders/a.csv"),
       Row("2", "bea", "late", "shop/orders/b.csv"),
@@ -665,7 +753,7 @@ final class FileSourceConnectorSpec
     drop(root, "a.csv", "")
 
     val result = ingest(root, source("csv"))
-    result.rows.columns.toSeq shouldBe Seq("_source_file", "_rescued_data")
+    result.rows.columns.toSeq shouldBe OfTheRead
     result.rows.count() shouldBe 0
   }
 
@@ -706,8 +794,7 @@ final class FileSourceConnectorSpec
     val csv = landingZone()
     drop(csv, "a.csv", "id,_Source_File\n1,theirs.txt\n")
     val ofCsv = ingest(csv, source("csv", schema = renamed))
-    ofCsv.rows.columns.toSeq shouldBe
-      Seq("id", "file_of_the_source", "_source_file", "_rescued_data")
+    ofCsv.rows.columns.toSeq shouldBe Seq("id", "file_of_the_source") ++ OfTheRead
     rows(ofCsv.rows.select("id", "file_of_the_source", "_source_file")) shouldBe
       Seq(Row("1", "theirs.txt", "shop/orders/a.csv"))
 
@@ -766,7 +853,7 @@ final class FileSourceConnectorSpec
     val root = landingZone()
     drop(root, "a.csv", "id,_RUN_ID,unit price\n1,x,2.50\n")
     ingest(root, source("csv")).rows.columns.toSeq shouldBe
-      Seq("id", "_RUN_ID", "unit price", "_source_file", "_rescued_data")
+      Seq("id", "_RUN_ID", "unit price") ++ OfTheRead
 
     val other = landingZone()
     drop(other, "a.csv", "id,_Lakehouse_Unparsed\n1,x\n")
@@ -794,8 +881,8 @@ final class FileSourceConnectorSpec
 
     // In the order in which the records first have the fields (ADR-0025 §6).
     result.rows.columns.toSeq shouldBe
-      Seq("id", "amount", "tags", "customer", "vip", "_source_file", "_rescued_data")
-    rows(result.rows.drop("_source_file", "_rescued_data")) shouldBe Seq(
+      Seq("id", "amount", "tags", "customer", "vip") ++ OfTheRead
+    rows(result.rows.drop(OfTheRead: _*)) shouldBe Seq(
       Row("1", "10.50", """["x","y"]""", null, null),
       Row("2", null, null, """{"name":"Bea"}""", "true")
     )
@@ -811,7 +898,7 @@ final class FileSourceConnectorSpec
 
     val result = ingest(root, source("json"))
 
-    result.rows.columns.toSeq shouldBe Seq("_source_file", "_rescued_data")
+    result.rows.columns.toSeq shouldBe OfTheRead
     result.rows.count() shouldBe 0
     rows(result.unparsed.value.select(ReadResult.Record)) shouldBe Seq(
       Row("not json"),
@@ -883,7 +970,7 @@ final class FileSourceConnectorSpec
     drop(files, "a.json", """{"id":"1"}""" + "\n")
     drop(files, "b.json", """{"ID":"2"}""" + "\n")
     val two = ingest(files, source("json"))
-    two.rows.columns.toSeq shouldBe Seq("id", "_source_file", "_rescued_data")
+    two.rows.columns.toSeq shouldBe Seq("id") ++ OfTheRead
     rows(two.rows.select("id")) shouldBe Seq(Row("1"), Row("2"))
     two.parts shouldBe Vector(
       Part.Sparse("the file shop/orders/a.json", StructType(Seq(StructField("id", StringType)))),
@@ -899,7 +986,7 @@ final class FileSourceConnectorSpec
       """{"id":"1","amount":"5"}""" + "\n" + """{"AMOUNT":"7","Id":"2","note":"n"}""" + "\n"
     )
     val one = ingest(records, source("json"))
-    one.rows.columns.toSeq shouldBe Seq("id", "amount", "note", "_source_file", "_rescued_data")
+    one.rows.columns.toSeq shouldBe Seq("id", "amount", "note") ++ OfTheRead
     rows(one.rows.select("id", "amount", "note")) shouldBe
       Seq(Row("1", "5", null), Row("2", "7", "n"))
 
@@ -1012,7 +1099,7 @@ final class FileSourceConnectorSpec
     val file = drop(root, "a.json", written.mkString("", "\n", "\n"))
 
     val result = ingest(root, source("json"))
-    val columns = result.rows.columns.toSeq.filterNot(Set("_source_file", "_rescued_data"))
+    val columns = result.rows.columns.toSeq.filterNot(OfTheRead.toSet)
     // Spark's own reader of files, given the same columns as text.
     val spark = this.spark.read
       .option("mode", "PERMISSIVE")

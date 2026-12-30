@@ -190,6 +190,55 @@ final class BronzeWriterSpec
     entry(target.uri, 0).runId shouldBe Some(first.run.uuid)
   }
 
+  test("the file of a row, its size and its time are written as a read of files gives them") {
+    val target = table("bronze/shop/of-its-files")
+    val session = spark
+    import session.implicits._
+    val at = Timestamp.from(Instant.parse("2026-12-30T08:00:00.123Z"))
+    val read = Seq(
+      ("1", "landing/returns/a.csv", 12L, at, None: Option[String]),
+      ("2", "landing/returns/b.csv", 7L, at, None: Option[String])
+    ).toDF("id", "_source_file", "_source_file_size", "_source_file_modified_at", "_rescued_data")
+
+    write(target, batch(returns, 1), read) shouldBe Written(0, conflicts = 0, rows = Some(2))
+
+    val written = this.read(target)
+    written.columns.toSeq shouldBe Seq(
+      "id",
+      "_source_file",
+      "_source_file_size",
+      "_source_file_modified_at",
+      "_rescued_data",
+      "_run_id",
+      "_batch_seq",
+      "_ingested_at",
+      "_source_id"
+    )
+    written.schema("_source_file_size").dataType shouldBe LongType
+    written.schema("_source_file_modified_at").dataType shouldBe TimestampType
+    written
+      .select("id", "_source_file", "_source_file_size", "_source_file_modified_at")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", "landing/returns/a.csv", 12L, at),
+      Row("2", "landing/returns/b.csv", 7L, at)
+    )
+    // They are the engine's, and no column of the source: the policy is not asked about them,
+    // and a batch of the same files and one column more adds that column alone.
+    val more = Seq(("3", "x", "landing/returns/c.csv", 3L, at, None: Option[String]))
+      .toDF(
+        "id",
+        "note",
+        "_source_file",
+        "_source_file_size",
+        "_source_file_modified_at",
+        "_rescued_data"
+      )
+    val added = write(target, batch(returns, 2), more).asInstanceOf[Written].change
+    added.added.map(_.name) shouldBe Vector("note")
+  }
+
   test("the file of a row is written as the read gives it, and what it has in _rescued_data not") {
     val target = table("bronze/shop/from-a-read")
     val session = spark
@@ -2148,6 +2197,44 @@ final class BronzeWriterSpec
     says(target, 2) should not include "schema"
     filesIn(target).map(_.get(1)) shouldBe
       Seq(null, "landing/returns/a.csv", "landing/returns/a.csv", null)
+  }
+
+  test("a table that a source with no file made gains the file of a row, its size and its time") {
+    val target = table("bronze/shop/of-a-table-then-of-its-files")
+    val session = spark
+    import session.implicits._
+    val at = Timestamp.from(Instant.parse("2026-12-30T08:00:00.123Z"))
+    write(target, batch(orders, 1), rows("1" -> "10")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+
+    val ofAFile = Seq(("2", "20", "landing/returns/a.csv", 5L, at, None: Option[String]))
+      .toDF(
+        "id",
+        "amount",
+        "_source_file",
+        "_source_file_size",
+        "_source_file_modified_at",
+        "_rescued_data"
+      )
+    val ofARead =
+      Seq("_source_file", "_source_file_size", "_source_file_modified_at", "_rescued_data")
+    write(target, batch(returns, 1), ofAFile, policy(onNewColumn = OnNewColumn.Fail)) shouldBe
+      Written(
+        1,
+        conflicts = 0,
+        rows = Some(1),
+        change = SchemaChange.Unchanged.copy(ofTheRead = ofARead.toVector)
+      )
+
+    gainedBy(target) shouldBe ofARead
+    read(target)
+      .select("id", "_source_file", "_source_file_size", "_source_file_modified_at")
+      .orderBy("id")
+      .collect()
+      .toSeq shouldBe Seq(
+      Row("1", null, null, null),
+      Row("2", "landing/returns/a.csv", 5L, at)
+    )
   }
 
   test("a table that a source of files made takes the rows of a source with no file") {

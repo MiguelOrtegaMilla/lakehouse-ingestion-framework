@@ -2,6 +2,7 @@ package lakehouse.ingestion.engine.files
 
 import java.net.URI
 import java.nio.file.{Path, Paths}
+import java.sql.Timestamp
 import java.util.Locale
 
 import scala.annotation.tailrec
@@ -94,7 +95,8 @@ import org.slf4j.LoggerFactory
  *    that value, which is then kept as it was read, for Silver and its checks to see.
  *  - Every row says the file that it was read from (`_source_file`), as `<directory>/<name>`
  *    under the landing root: where the source left it, which is how `processed_file` records
- *    it.
+ *    it. And its size and when it was last changed, as its plan has them
+ *    (`_source_file_size`, `_source_file_modified_at`).
  *
  * '''A plan says how its files are read''' (ADR-0024 §3): their format and, for CSV, the
  * dialect of the source when it was planned (`ReadAs`). Every read of the plan reads so, the reads
@@ -518,12 +520,41 @@ final class FileSourceConnector(
     val sourceFileOf = each.map { case (file, path) =>
       path.toString -> s"${directory.value}/${file.name.value}"
     }.toMap
-    if (as.format == FileConnectorConfig.Format.Json) {
-      val locations = paths.map(path => s"file:$path")
-      linesWithin(spark, each, locations)
-      val inOrder = each.map { case (file, _) => s"${directory.value}/${file.name.value}" }
-      jsonOf(spark, locations, sourceFileOf, inOrder, renames, copies)
-    } else readable(spark, config, as, paths, sourceFileOf, renames, copies)
+    val reading =
+      if (as.format == FileConnectorConfig.Format.Json) {
+        val locations = paths.map(path => s"file:$path")
+        linesWithin(spark, each, locations)
+        val inOrder = each.map { case (file, _) => s"${directory.value}/${file.name.value}" }
+        jsonOf(spark, locations, sourceFileOf, inOrder, renames, copies)
+      } else readable(spark, config, as, paths, sourceFileOf, renames, copies)
+    reading.copy(rows = withItsFile(reading.rows, directory, each.map(_._1)))
+  }
+
+  /**
+   * The rows of a read with the size of the file of each and when it was last changed, after
+   * its `_source_file`: as the plan of the batch has them, which is what the files were held
+   * to before they were read and after (`confirmed`), and not as the file system has them by
+   * now. With its name they are what tells a file from one written again under that name
+   * (`LandedFile`), so a row says which file it is of, and not only where it was (ADR-0037 §1).
+   * No column of the source has one of the two names: a read gives it another (`ReadNames`).
+   */
+  private def withItsFile(
+      rows: DataFrame,
+      directory: RelativePath,
+      files: Vector[LandedFile]
+  ): DataFrame = {
+    def planned(what: LandedFile => Long): Map[String, Long] =
+      files.map(file => s"${directory.value}/${file.name.value}" -> what(file)).toMap
+    rows.select(rows.columns.toSeq.flatMap {
+      case SourceFile =>
+        Seq(
+          col(SourceFile),
+          sizeOf(planned(_.size))(col(SourceFile)).as(EngineColumns.SourceFileSize),
+          modifiedAtOf(planned(_.modifiedAt.toEpochMilli))(col(SourceFile))
+            .as(EngineColumns.SourceFileModifiedAt)
+        )
+      case name => Seq(col(quoted(name)))
+    }: _*)
   }
 
   /**
@@ -1423,6 +1454,23 @@ object FileSourceConnector {
         path,
         throw new IllegalStateException("a file that is not of the plan was read")
       )
+  }
+
+  /** What the plan of a batch has of a file, by the `_source_file` of a row of it. */
+  private def ofThePlan(planned: Map[String, Long], file: String): Long =
+    planned.getOrElse(
+      file,
+      throw new IllegalStateException("a row of a file that is not of the plan was read")
+    )
+
+  /** The size of the file of a row, as its plan has it. */
+  private def sizeOf(planned: Map[String, Long]): UserDefinedFunction = udf { (file: String) =>
+    Long.box(ofThePlan(planned, file))
+  }
+
+  /** When the file of a row was last changed, as its plan has it: to the millisecond. */
+  private def modifiedAtOf(planned: Map[String, Long]): UserDefinedFunction = udf {
+    (file: String) => new Timestamp(ofThePlan(planned, file))
   }
 
   /**

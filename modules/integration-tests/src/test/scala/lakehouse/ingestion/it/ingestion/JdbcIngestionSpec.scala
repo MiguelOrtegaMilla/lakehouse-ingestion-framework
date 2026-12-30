@@ -1410,7 +1410,9 @@ final class JdbcIngestionSpec
       execute(c, "INSERT INTO notes_after VALUES ('t1', '10')")
     }
     val strict = Some("on_new_column: fail, on_missing_column: fail")
-    val gained = SchemaChange.Unchanged.copy(ofTheRead = Vector("_source_file", "_rescued_data"))
+    val ofARead =
+      Seq("_source_file", "_source_file_size", "_source_file_modified_at", "_rescued_data")
+    val gained = SchemaChange.Unchanged.copy(ofTheRead = ofARead.toVector)
     def filesOf(of: Source): Seq[(String, String, String)] =
       spark.read
         .format("delta")
@@ -1427,10 +1429,10 @@ final class JdbcIngestionSpec
     val ofATable = tableSource("public.notes_first", schema = strict)
     val ofFiles = fileSource(table = Some(ofATable.targets.bronze.table.value), schema = strict)
     ingested(launch(ofATable, reading())).changed.schema shouldBe SchemaChange.Unchanged
-    columnsOf(ofATable) should contain noneOf ("_source_file", "_rescued_data")
+    columnsOf(ofATable).intersect(ofARead) shouldBe empty
     drop(ofFiles, "a.csv", "id,amount\nf1,5\n")
     ingested(launch(ofFiles)).changed.schema shouldBe gained
-    columnsOf(ofATable).takeRight(2) shouldBe Seq("_source_file", "_rescued_data")
+    columnsOf(ofATable).takeRight(4) shouldBe ofARead
     // Each goes on, and nothing more is said of the table.
     asOwner(execute(_, "INSERT INTO notes_first VALUES ('t2', '20')"))
     ingested(launch(ofATable, reading())).changed.schema shouldBe SchemaChange.Unchanged

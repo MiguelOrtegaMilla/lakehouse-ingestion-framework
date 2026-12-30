@@ -31,6 +31,8 @@ final class StatisticsColumnsSpec extends AnyFunSuite with Matchers with EitherV
     "_batch_seq",
     "_ingested_at",
     "_source_file",
+    "_source_file_size",
+    "_source_file_modified_at",
     "_source_id",
     "_source_order",
     "_bronze_version",

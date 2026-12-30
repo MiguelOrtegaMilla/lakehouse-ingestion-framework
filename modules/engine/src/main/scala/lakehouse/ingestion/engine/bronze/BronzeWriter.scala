@@ -118,7 +118,7 @@ final class BronzeWriter(
 
   /**
    * @param rows what was read for the batch: the columns of the source, and those of the
-   *   engine that a read gives (`_source_file`, `_rescued_data`) if it has them. It is computed
+   *   engine that a read gives (`ReadNames.OfTheRead`) if it has them. It is computed
    *   by the write, and again if the write is tried again
    * @param policy the schema policy of the source, of the configuration of the run that writes
    *   the batch (ADR-0025 §9)
@@ -239,7 +239,8 @@ object BronzeWriter {
     Map(KernelSequenceStates.FeatureProperty -> "supported")
 
   /**
-   * The columns of the engine that a read gives. `_source_file` is written as it comes.
+   * The columns of the engine that a read gives. The file of a row, its size and its time are
+   * written as they come.
    * `_rescued_data` is given by a read of text, with nothing in it, so that its table has it from
    * its first batch (ADR-0008); what is in it is the policy's alone (ADR-0025 §2), and what the
    * read has in it is not written.
@@ -274,8 +275,8 @@ object BronzeWriter {
 
   /**
    * The columns of the engine that a read gave the rows, and that the table does not have: the
-   * file of a row, where the table was made by a source that has none, a table of a database
-   * among them; and `_rescued_data`, which a read of text gives with nothing in it, where the
+   * file of a row, with its size and its time, where the table was made by a source that has
+   * none, a table of a database among them; and `_rescued_data`, which a read of text gives with nothing in it, where the
    * table was made by a read of types (ADR-0008, ADR-0025 §2). They are the engine's and not
    * the source's, so the policy of the source says nothing of them, `on_new_column: fail`
    * neither: the table gains them in the commit of the rows, which says them, as it gains the
@@ -301,14 +302,14 @@ object BronzeWriter {
     }
 
   /**
-   * The rows as the table is to take them, with the file of a row after them, and what was
-   * rescued of it where the read gives `_rescued_data` or the policy rescues a column.
+   * The rows as the table is to take them, with the file of a row, its size and its time after
+   * them where the read gives them, and what was rescued of it where the read gives
+   * `_rescued_data` or the policy rescues a column.
    */
   private def adjusted(rows: DataFrame, adjustment: SchemaDecision.Adjustment): DataFrame = {
     val ofTheRows = rows.schema.fields.map(f => keyOf(f.name) -> f.dataType).toMap
     val columns = adjustment.columns.map(column => valueOf(column, ofTheRows).as(column.name))
-    val file =
-      rows.columns.toSeq.filter(_ == EngineColumns.SourceFile).map(name => col(quoted(name)))
+    val file = EngineColumns.OfTheFile.filter(rows.columns.contains).map(name => col(quoted(name)))
     val ofTheTable = adjustment.columns.map(c => keyOf(c.name)).toSet
     val rescued = Option.when(
       adjustment.rescued.nonEmpty || rows.columns.contains(EngineColumns.RescuedData)
