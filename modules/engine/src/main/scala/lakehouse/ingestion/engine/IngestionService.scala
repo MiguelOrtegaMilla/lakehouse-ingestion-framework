@@ -1425,8 +1425,9 @@ final class IngestionService(
      * Another control plane over the lake, or a copy of this one that was restored while the
      * original went on, plans the same numbers, and its batch is not this one's: the same
      * number is other rows. A copy has the runs that the original had when it was taken, so
-     * the run is also to be the one that planned the batch or one that started after its plan,
-     * and the state that the commit says, the one that the plan of the batch gives.
+     * the run is also to be the one that planned the batch or one of its sequence that took the
+     * lease after it, by its epoch, and the state that the commit says, the one that the plan
+     * of the batch gives.
      *
      * A commit that the log of the table no longer keeps says nothing. For the table of the
      * rows, the state of the sequence that was saved in the table says whose the batch is, if
@@ -1488,19 +1489,33 @@ final class IngestionService(
             database.run(Runs.find(_, run)) match {
               case None =>
                 notTaken(s"it is of the run $run, which this control plane does not have")
+              case Some(writer) if writer.start.id == batch.plannedBy => ()
+              // A batch is written by a run of its sequence that plans batches: the epoch of
+              // any other run is that of another lease, and says nothing here.
+              case Some(writer) if writer.txnAppId != batch.id.app || !writer.start.kind.plans =>
+                notTaken(
+                  s"it is of the run $run, which is no run that writes the batches of " +
+                    s"${batch.id.app}: a ${writer.start.kind} run of ${writer.txnAppId}"
+                )
               // A copy of a control plane has the runs that the original had when it was
               // taken, and each of the two plans its own batch under the next number. A batch is
-              // written by the run that planned it or by one that found it planned: by no run
-              // that started before its plan and did not make it.
-              case Some(writer)
-                  if writer.start.id != batch.plannedBy &&
-                    writer.startedAt.isBefore(batch.plannedAt) =>
-                notTaken(
-                  s"it is of the run $run, which started before the run ${batch.plannedBy} " +
-                    "planned the batch, and did not plan it: what it wrote under this number " +
-                    "is a batch of another plan"
-                )
-              case Some(_) => ()
+              // written by the run that planned it or by one that found it planned, and so took
+              // the lease of the sequence after the one that planned: by no run of an epoch
+              // before. Each taking of a lease counts one epoch more, and an epoch is never
+              // lowered (ADR-0036), so the order is that of the takings, whatever a clock said
+              // of when a run started or a batch was planned: a clock steps back.
+              case Some(writer) =>
+                val planner = database.run(Runs.find(_, batch.plannedBy)).flatMap(_.epoch)
+                val after =
+                  for (its <- writer.epoch; planned <- planner) yield its.value > planned.value
+                if (!after.contains(true))
+                  notTaken(
+                    s"it is of the run $run, which did not plan the batch and did not take the " +
+                      s"lease of its sequence after the run ${batch.plannedBy}, which planned " +
+                      s"it (the epochs ${writer.epoch.fold("none")(_.toString)} and " +
+                      s"${planner.fold("none")(_.toString)}): what it wrote under this number " +
+                      "is a batch of another plan"
+                  )
             }
         }
         // And of which plan, where the commit says it: the state after the batch is of its plan
