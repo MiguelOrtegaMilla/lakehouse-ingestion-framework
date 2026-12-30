@@ -43,6 +43,40 @@ final class CommitSaidSpec extends AnyFunSuite with Matchers {
     CommitSaid.lacks(Some(inAParameter), State) shouldBe does
   }
 
+  test("what a commit says of itself is read whatever its length") {
+    // A commit says what its rows change of the schema of its table by names and types, beside
+    // the state of its sequence: tens of thousands of characters, for a batch that adds some
+    // hundreds of columns, and every quote of them after a backslash. It is read with no stack
+    // that grows with it.
+    val added = (1 to 1000)
+      .map(n => s"""{"name":"a_column_that_the_source_added_$n","type":"STRING"}""")
+      .mkString(",")
+    val long = s"""{"run_id":"r","schema":{"added":[$added]},$State}"""
+    long.length should be > 60000
+    CommitSaid.lacks(Some(info(written(long))), State) shouldBe None
+    CommitSaid.lacks(Some(info(written(long.replace("2026-11-19", "2026-11-20")))), State) shouldBe
+      Some("what its commitInfo says of the commit (userMetadata) does not have it")
+    // And one far longer than any that the engine writes.
+    val longer = s"""{"run_id":"r","padding":"${"\\\"x" * (1 << 20)}",$State}"""
+    CommitSaid.lacks(Some(info(written(longer))), State) shouldBe None
+  }
+
+  test("a text that does not end, or that ends after a backslash, is no text of the commit") {
+    val nothing = Some("its commitInfo says nothing of the commit (no userMetadata)")
+    CommitSaid.lacks(Some(s"""{"commitInfo":{"userMetadata":"${written(State)}"""), State) shouldBe
+      nothing
+    CommitSaid.lacks(Some("""{"commitInfo":{"userMetadata":"x\"""), "x") shouldBe nothing
+    // A quote after a backslash does not end it, and one after two does.
+    CommitSaid.lacks(Some("""{"commitInfo":{"userMetadata":"a\"b"}}"""), "b") shouldBe None
+    CommitSaid.lacks(Some("""{"commitInfo":{"userMetadata":"a\\"b"}}"""), "b") shouldBe
+      Some("what its commitInfo says of the commit (userMetadata) does not have it")
+    // The name after a quote that does not end the text is of the text, and names nothing.
+    CommitSaid.lacks(
+      Some("""{"commitInfo":{"userMetadata":"a\","userMetadata":"b"}}"""),
+      "b"
+    ) shouldBe Some("what its commitInfo says of the commit (userMetadata) does not have it")
+  }
+
   test("a line that is not as Delta writes what a commit says of itself says nothing") {
     CommitSaid.lacks(None, State) shouldBe Some("the commit has no line")
     CommitSaid.lacks(Some("""{"add":{"path":"p"}}"""), State) shouldBe

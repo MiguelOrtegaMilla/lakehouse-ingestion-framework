@@ -558,9 +558,19 @@ final class BronzeWriterSpec
       Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
     delta.lastVersion(target, second.id.app) shouldBe Some(1L)
 
-    // Fewer of them at once are added, and their commit says its state, which is read back.
-    val fewer = Seq("2").toDF("id").select(col("id") +: names.take(100).map(lit("x").as(_)): _*)
-    write(target, second, fewer).asInstanceOf[Written].version shouldBe 1L
+    // Fewer of them at once are added, and their commit says its state, which is read back:
+    // by the engine, and by the LogStore that holds the commit to it, however long the commit
+    // is within the limit.
+    val fewer = Seq("2").toDF("id").select(col("id") +: names.take(950).map(lit("x").as(_)): _*)
+    new BronzeWriter(
+      lake,
+      delta,
+      CommitContext.forRun(second.run.uuid),
+      held = BatchWrite.Held(None, state = Some(second.state))
+    ).write(target, second, fewer, SchemaPolicy.Default, Map.empty, Vector.empty)
+      .asInstanceOf[Written]
+      .version shouldBe 1L
+    says(target, 1).length should be > 60000
     CommitMetadata.stateOf(says(target, 1)) shouldBe Some(second.state)
   }
 
