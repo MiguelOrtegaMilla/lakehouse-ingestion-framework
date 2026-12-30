@@ -9,8 +9,9 @@ import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SqlIdentifi
 /**
  * The names under which a read gives the columns of its source (ADR-0025, as built P9.8).
  *
- * A read gives a row the columns of its source and two of the engine's, `_source_file` and
- * `_rescued_data` (`ReadResult.rows`), which the writer of Bronze knows by their names. A column
+ * A read gives a row the columns of its source and some of the engine's: the file of the row,
+ * with its size and its time (`EngineColumns.OfTheFile`), and `_rescued_data`
+ * (`ReadResult.rows`), which the writer of Bronze knows by their names. A column
  * of the source under one of those names, case aside, would be taken for the engine's, or would
  * be a second column of one name in the rows of the read. So it is read under its name in Bronze,
  * by its rename (`schema.renames`), matched as the decision matches it (`SchemaPolicy.renameOf`),
@@ -21,7 +22,7 @@ import lakehouse.ingestion.core.config.{EngineColumns, SchemaPolicy, SqlIdentifi
 object ReadNames {
 
   /** The columns of the engine that a read gives a row, under these names. */
-  val OfTheRead: Seq[String] = Seq(EngineColumns.SourceFile, EngineColumns.RescuedData)
+  val OfTheRead: Seq[String] = EngineColumns.OfTheFile :+ EngineColumns.RescuedData
 
   /**
    * @param columns the columns of the source, as it writes them

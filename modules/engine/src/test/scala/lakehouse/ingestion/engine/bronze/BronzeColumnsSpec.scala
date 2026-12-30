@@ -36,8 +36,13 @@ final class BronzeColumnsSpec extends AnyFunSuite with Matchers {
     sourceOf("id", "amount", "_id", "run_id", "_source", "_rescued") shouldBe
       Seq("id", "amount", "_id", "run_id", "_source", "_rescued")
     sourceOf("id", "_source_file", "_rescued_data") shouldBe Seq("id")
+    // The file of a row, with its size and its time, as a read of files gives them.
+    val ofAFile =
+      Seq("id", "_source_file", "_source_file_size", "_source_file_modified_at", "_rescued_data")
+    sourceOf(ofAFile: _*) shouldBe Seq("id")
     refused("id", "amount", "_id", "run_id", "_source", "_rescued") shouldBe empty
     refused("id", "_source_file", "_rescued_data") shouldBe empty
+    refused(ofAFile: _*) shouldBe empty
   }
 
   test("a column under a name that the writer adds is refused, however it is cased") {
@@ -83,7 +88,11 @@ final class BronzeColumnsSpec extends AnyFunSuite with Matchers {
   test("every name of the engine is either added by the writer or given by a read") {
     // A column that is added to the list of the engine's is refused until the writer is told
     // what to do with it.
-    EngineColumns.All.filter(name => refused(name).isEmpty) shouldBe
-      Seq(EngineColumns.SourceFile, EngineColumns.RescuedData)
+    EngineColumns.All.filter(name => refused(name).isEmpty) shouldBe Seq(
+      EngineColumns.SourceFile,
+      EngineColumns.SourceFileSize,
+      EngineColumns.SourceFileModifiedAt,
+      EngineColumns.RescuedData
+    )
   }
 }

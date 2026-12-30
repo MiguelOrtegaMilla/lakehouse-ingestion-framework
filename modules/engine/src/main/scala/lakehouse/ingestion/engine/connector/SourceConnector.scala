@@ -428,7 +428,8 @@ sealed trait ReadResult {
 
   /**
    * The rows as the source gave them, with the columns that are a read's to add
-   * (`_source_file`, `_rescued_data`: `EngineColumns`). The columns of the engine are the
+   * (`_source_file` with the size and the time of the file, and `_rescued_data`:
+   * `ReadNames.OfTheRead`). The other columns of the engine are the
    * writer's to add, and a read never has them. A read of text gives `_rescued_data` with
    * nothing in it, so that its table has the column from its first batch: what is in it is the
    * schema policy's alone (ADR-0025, as built P9.6), and the writer does not write what a read

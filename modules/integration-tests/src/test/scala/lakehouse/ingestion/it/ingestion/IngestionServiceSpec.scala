@@ -95,6 +95,8 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       "id",
       "amount",
       "_source_file",
+      "_source_file_size",
+      "_source_file_modified_at",
       "_rescued_data",
       "_run_id",
       "_batch_seq",
@@ -102,6 +104,28 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
       "_source_id"
     )
     rowsOf(orders) shouldBe Seq(("1", 1L, "a.csv"), ("2", 1L, "a.csv"), ("3", 1L, "b.csv"))
+    // Each row names its file as the plan of its batch has it: by its size and its time too,
+    // which is what the files that the table has read are told by (ADR-0037 §9).
+    written
+      .select("_source_file", "_source_file_size", "_source_file_modified_at")
+      .distinct()
+      .collect()
+      .map(row => (row.getString(0).split('/').last, row.getLong(1), row.getTimestamp(2).toInstant))
+      .toSet shouldBe FilePlan
+      .fromJson(batchOf(first).plan)
+      .value
+      .files
+      .map(file => (file.name.value, file.size, file.modifiedAt))
+      .toSet
+    written
+      .select("_source_file_size", "_source_file_modified_at")
+      .distinct()
+      .collect()
+      .map(row => (row.getLong(0), row.getTimestamp(1).toInstant))
+      .toSet shouldBe Set(
+      (Files.size(a), anHourAgo),
+      (Files.size(b), anHourAgo.plusSeconds(60))
+    )
     written
       .select("_run_id", "_ingested_at", "_source_id")
       .distinct()
