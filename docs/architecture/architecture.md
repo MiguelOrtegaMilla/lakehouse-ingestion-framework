@@ -138,7 +138,7 @@ The same claim is where the engine holds a commit to more than a version, by wha
 | `control` (PostgreSQL) | Runs and the configuration each ran with; batches, with their plans; the state of each sequence (watermark, cursor, files taken); leases; backfills; what an erasure, a compaction and a vacuum did. Rows are added and ended, and not rewritten | The engine, as one role with no DDL |
 | `delta_coordination` (PostgreSQL) | One entry for each commit of each table; the tables that the LogStore knows, and those it refuses; the epoch in force of each lease; the log of what an operator mended | The LogStore, as another role; what an operator mends (`maintain-table`), as a third |
 | `observability` (PostgreSQL) | Views of the two above, read by a role that reads nothing else: `runs`, `batches`, `table_versions`, `files`, `commits`, `freshness`, `runs_in_flight`, `compactions`, `paused_sources`, `vacuums`, `deletions` | Nobody: they are views |
-| Bronze tables | The rows of a source as sent, with `_run_id`, `_batch_seq`, `_ingested_at`, `_source_id`, `_source_file` for files, and `_rescued_data` for what of a record did not fit its columns | A run, by append |
+| Bronze tables | The rows of a source as sent, with `_run_id`, `_batch_seq`, `_ingested_at`, `_source_id`, the file of a row with its size and its time for files (`_source_file`, `_source_file_size`, `_source_file_modified_at`), and `_rescued_data` for what of a record did not fit its columns | A run, by append |
 | Silver tables | One row for each key, with `_source_order`, `_bronze_version`, `_is_deleted`, `_deleted_at`, and the run and batch that last wrote it | A run, by `MERGE` |
 | Quarantines | What a batch set apart, whole, with why; kept for as long as its source says | A run |
 
