@@ -231,12 +231,9 @@ object BronzeWriter {
 
   /**
    * What a table of Bronze is made with by the write that makes it, which is that of the rows
-   * of its first batch: the feature of Delta that a domain needs, for the state of the
-   * sequences that write the table to be saved in (ADR-0037 §2, §5). Given as the table is
-   * made, a domain said to it later is a commit that changes nothing of what the table is.
+   * of its first batch: the feature of Delta that a domain needs (ADR-0037 §5).
    */
-  private[engine] val OfItsTable: Map[String, String] =
-    Map(KernelSequenceStates.FeatureProperty -> "supported")
+  private val OfItsTable: Map[String, String] = KernelSequenceStates.OfItsTable
 
   /**
    * The columns of the engine that a read gives. The file of a row, its size and its time are

@@ -135,6 +135,9 @@ import org.slf4j.LoggerFactory
  *   is to look at in its table: a table that asks to be compacted after each write (ADR-0033 §4)
  * @param ofQuarantines whether the tables written to are quarantines, which the command that
  *   compacts a table is told of (ADR-0033 §5): what a warning of one names the command with
+ * @param inParts the way on for a batch whose commit would say more than is read back of one
+ *   (ADR-0037 §3), which the layer of the writer knows: how its table is given in parts what
+ *   the batch changes of it at once. With nothing in it that ends a line
  */
 final class BatchWrite(
     lake: Lake,
@@ -143,7 +146,8 @@ final class BatchWrite(
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
     warnings: TableWarnings = TableWarnings.InTheLogAlone,
-    ofQuarantines: Boolean = false
+    ofQuarantines: Boolean = false,
+    inParts: String = BatchWrite.InPartsByItsSource
 ) {
   import BatchWrite._
 
@@ -229,6 +233,7 @@ final class BatchWrite(
    * @param partitionBy the columns that the table is to be partitioned by
    * @param refusal what the write is refused with where the table has a row of another source:
    *   why, and the way on, with nothing in it that ends a line
+   * @param properties as for `append`: of the table that this write makes, and of no other
    * @param shape as for `inPlaceOfItsSource`
    * @throws RunFailedException as `appendShaped`, and a permanent failure for a table that has a
    *   row of another source
@@ -237,12 +242,13 @@ final class BatchWrite(
       table: TableLocation,
       batch: Batch,
       partitionBy: Seq[String],
-      refusal: String
+      refusal: String,
+      properties: Map[String, String] = Map.empty
   )(shape: Option[TableShape] => Shaped): Result =
     writeOf(
       table,
       batch,
-      Map.empty,
+      properties,
       shapedAgainstTheTable = true,
       Way.Whole(partitionBy, refusal)
     )(shape)
@@ -386,6 +392,10 @@ final class BatchWrite(
           s"the rows of ${batch.id} give the table at ${table.uri} another schema, and they are " +
             "not written in place of every row of it"
         )
+      // Before anything is changed of the table for the batch, the commits that a write makes
+      // before that of its rows among them: a batch whose commit would not be read back is
+      // refused with the table as it was (ADR-0037 §3).
+      readBack(table, batch, saidBy(batch, shaped, way))
       afterShape()
       // A column of the rows under a name that change data takes, which the table does not have,
       // case aside. A table that keeps change data has one only under another case, as an
@@ -996,6 +1006,35 @@ final class BatchWrite(
   }
 
   /**
+   * What the commit that holds the transaction of a batch says of itself: its run, its source
+   * and its batch, what its rows change of the schema of the table, and the state of the
+   * sequence after the batch, where the batch has one (ADR-0037 §1). And what each way of
+   * writing says beside: the plan that the rows were made of, or how many of them came late.
+   */
+  private def saidBy(batch: Batch, shaped: Shaped, way: Way): String = way match {
+    case _: Way.ByMerge =>
+      CommitMetadata(
+        batch.run,
+        batch.source,
+        batch.id,
+        shaped.change,
+        shaped.sourceClock,
+        late = shaped.notAfter.map(_.late),
+        state = batch.state
+      ).text
+    case _: Way.ByWriter =>
+      CommitMetadata(
+        batch.run,
+        batch.source,
+        batch.id,
+        shaped.change,
+        shaped.sourceClock,
+        shaped.plan,
+        state = batch.state
+      ).text
+  }
+
+  /**
    * Refuses a commit that would say the state of its sequence in a way that nothing reads back
    * (ADR-0037 §3), before anything is written: a commit that holds the transaction of a batch and
    * says no state that can be read is a table that every run is refused. What a commit says of
@@ -1013,9 +1052,7 @@ final class BatchWrite(
             s"${says.length} characters, with what its rows change of the schema of the table, " +
             "and that is more than is read back of a commit, or a state that is not read as it " +
             "was said: the table would have a batch whose state nothing can read. Nothing was " +
-            "written, and the batch stays planned. Where its rows add, widen or lack very many " +
-            "columns at once, the table is given them in parts: by batches that bring fewer of " +
-            "them each, or by a schema policy that rescues the new ones (on_new_column: rescue)"
+            s"written, and the batch stays planned. $inParts"
         )
     }
 
@@ -1045,17 +1082,9 @@ final class BatchWrite(
               case whole: Way.Whole if against.nonEmpty => guarded(table, batch, shaped, whole)
               case _ => shaped.rows
             }
-            val says = CommitMetadata(
-              batch.run,
-              batch.source,
-              batch.id,
-              shaped.change,
-              shaped.sourceClock,
-              shaped.plan,
-              // In the commit that holds the transaction of the batch, and in no other of the
-              // write (ADR-0037 §1).
-              state = batch.state
-            ).text
+            // In the commit that holds the transaction of the batch, and in no other of the
+            // write (ADR-0037 §1).
+            val says = saidBy(batch, shaped, way)
             readBack(table, batch, says)
             val told = writer
               .of(rows.write.format("delta"), batch.source)
@@ -1186,18 +1215,14 @@ final class BatchWrite(
     val adds = shaped.change.added.nonEmpty || shaped.change.within.added.nonEmpty
     val statement = if (adds) clauses.withSchemaEvolution() else clauses
 
+    // The one commit of a `MERGE` holds the transaction of the batch (`DeltaMergeContractSpec`),
+    // and says the state of its sequence as the commit of a writer does (ADR-0037 §1).
+    val says = saidBy(batch, shaped, Way.ByMerge(how))
+    readBack(table, batch, says)
     val settings = Seq(
       TransactionApp -> batch.id.app.value,
       TransactionVersion -> batch.id.seq.value.toString,
-      SaidByCommits ->
-        CommitMetadata(
-          batch.run,
-          batch.source,
-          batch.id,
-          shaped.change,
-          shaped.sourceClock,
-          late = shaped.notAfter.map(_.late)
-        ).text
+      SaidByCommits -> says
     )
     inTheSession(session, settings, s"${batch.id} is merged in") {
       // What the session set, and not Delta's default, which `getOption` gives where nothing is.
@@ -1213,6 +1238,15 @@ final class BatchWrite(
 }
 
 object BatchWrite {
+
+  /**
+   * The way on for a batch that changes more of its table than its commit can say (ADR-0037
+   * §3), where the batches of the table are what a source gives: those of Bronze.
+   */
+  val InPartsByItsSource: String =
+    "Where its rows add, widen or lack very many columns at once, the table is given them in " +
+      "parts: by batches that bring fewer of them each, or by a schema policy that rescues the " +
+      "new ones (on_new_column: rescue)"
 
   private val log = LoggerFactory.getLogger(classOf[BatchWrite])
 
@@ -1573,7 +1607,7 @@ object BatchWrite {
    * The state is given here by the run, apart from the batch that the write says in its commit
    * (`Batch.state`): the commit is held to it as Delta wrote the commit, whatever the write
    * told Delta to say, and by whatever way of writing. A write that is held to one and says none
-   * in its commit, as a `MERGE` would, writes nothing.
+   * in its commit, or another, writes nothing.
    *
    * @param state what the commit that holds the transaction of the batch is to say of its
    *   sequence; none, where the commit of the write is held to none: what is no table of the

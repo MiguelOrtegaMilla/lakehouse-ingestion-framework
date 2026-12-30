@@ -241,6 +241,16 @@ object KernelSequenceStates {
    */
   val FeatureProperty = "delta.feature.domainMetadata"
 
+  /**
+   * What the table of a sequence is made with, by the write that makes it, which is that of the
+   * rows of its first batch: the feature, for the state of the sequences that write the table
+   * to be saved in (ADR-0037 §2, §5). Given as the table is made, a domain said to it later is
+   * a commit that changes nothing of what the table is. Told to a write of a table that is
+   * there, it gives the table nothing, whether it has the feature or not
+   * (`DeltaDomainMetadataContractSpec`).
+   */
+  val OfItsTable: Map[String, String] = Map(FeatureProperty -> "supported")
+
   /** What a commit of Kernel says made it. */
   private val EngineInfo = "lakehouse-ingestion"
 

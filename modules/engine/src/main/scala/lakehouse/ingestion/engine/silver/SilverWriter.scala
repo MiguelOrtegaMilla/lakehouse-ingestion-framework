@@ -10,7 +10,9 @@ import lakehouse.ingestion.core.control.{BatchId, RunId}
 import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
+  CommitMetadata,
   DeltaTableTransactions,
+  KernelSequenceStates,
   Lake,
   TableShape,
   TableWarnings
@@ -28,8 +30,21 @@ import org.slf4j.LoggerFactory
  * @param run the attempt that writes it, which need not be the run that planned it
  * @param writtenAt when the run made the changes of the batch, by the clock of its instance:
  *   the moment that a row which the batch marks deleted is marked at
+ * @param state the state of the sequence once the batch is committed, which the commit that
+ *   holds its transaction says (ADR-0037 §1): the version of Bronze that the sequence has read
+ *   to, and the fingerprint of the key of its masks
  */
-final case class SilverBatch(run: RunId, source: SourceId, id: BatchId, writtenAt: Instant)
+final case class SilverBatch(
+    run: RunId,
+    source: SourceId,
+    id: BatchId,
+    writtenAt: Instant,
+    state: CommitMetadata.State
+) {
+
+  /** The batch as a write to the table of its sequence is of it: with its state. */
+  private[silver] def ofItsWrite: BatchWrite.Batch = BatchWrite.Batch(run, source, id, Some(state))
+}
 
 /**
  * Writes the changes of a batch to a table of Silver, once (ADR-0005 §3, step 5; ADR-0028 §4,
@@ -93,7 +108,8 @@ final class SilverWriter(
 ) {
   import SilverWriter._
 
-  private val writes = new BatchWrite(lake, tables, context, afterShape, held, warnings)
+  private val writes =
+    new BatchWrite(lake, tables, context, afterShape, held, warnings, inParts = MadeAnew)
 
   /**
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns
@@ -132,7 +148,7 @@ final class SilverWriter(
     )
     lake.confine(table)
     val rows = withEngineColumns(changes, batch)
-    val written = BatchWrite.Batch(batch.run, batch.source, batch.id)
+    val written = batch.ofItsWrite
     val shape: Option[TableShape] => BatchWrite.Shaped = {
       // A table that is not there has no row that anything marked.
       case None =>
@@ -152,9 +168,12 @@ final class SilverWriter(
           )
         else heldTo(there.schema, table, batch, kept, shared = others)
     }
+    // A table of Silver is made by a rebuild, and by nothing else: with the feature that the
+    // saved state of its sequences needs (ADR-0037 §5), as a table of Bronze is.
+    val made = KernelSequenceStates.OfItsTable
     if (others.isEmpty)
-      writes.inPlaceOfTheTable(table, written, partitionBy, ofAnother(table, batch))(shape)
-    else writes.inPlaceOfItsSource(table, written, partitionBy)(shape)
+      writes.inPlaceOfTheTable(table, written, partitionBy, ofAnother(table, batch), made)(shape)
+    else writes.inPlaceOfItsSource(table, written, partitionBy, made)(shape)
   }
 
   /**
@@ -289,7 +308,7 @@ final class SilverWriter(
     // of its two reads (`DeltaMergeContractSpec`).
     writes.merged(
       table,
-      BatchWrite.Batch(batch.run, batch.source, batch.id),
+      batch.ofItsWrite,
       BatchWrite.Merge(
         keys,
         After,
@@ -403,11 +422,7 @@ final class SilverWriter(
     require(absent.isEmpty, s"the keys of ${batch.id} say nothing of ${absent.mkString(", ")}")
     lake.confine(table)
     val before = asOf.minusNanos(margin.toNanos)
-    writes.merged(
-      table,
-      BatchWrite.Batch(batch.run, batch.source, batch.id),
-      BatchWrite.Merge(names, SaysTheContrary)
-    ) {
+    writes.merged(table, batch.ofItsWrite, BatchWrite.Merge(names, SaysTheContrary)) {
       case None =>
         throw RunFailedException.permanent(
           s"the table at ${table.uri} is not there, and ${batch.id} holds the rows that it has " +
@@ -540,6 +555,24 @@ final class SilverWriter(
 }
 
 object SilverWriter {
+
+  /**
+   * The way on for a batch that changes more of its table than its commit can say (ADR-0037
+   * §3). A batch of Silver takes at once what its range of Bronze brings, and nothing gives it
+   * less of it; a rebuild into the table that is there changes as much; and a column of the
+   * table that the rows of the source lack, as those of another source of the table, is said
+   * by every batch. A table that a rebuild makes says no change, as its rows are what it is:
+   * so the source is given another, of its own, where every column is one of its rows.
+   */
+  private[silver] val MadeAnew: String =
+    "A batch of Silver says at once every column that its range of Bronze adds or widens, " +
+      "and every column of its table that its rows lack, as those of another source of the " +
+      "table are, and a table says no change as it is made: the way on is a table of Silver " +
+      "made anew, of this source alone. Give up the batch (abandon-batch --layer silver, " +
+      "with its number), name a table of its own in targets.silver.table, reset the state of " +
+      "the source in Silver (reset-state --layer silver) and run it again: its rows are made " +
+      "from Bronze into the new table, and the old one is left as it was, with the rows that " +
+      "it had of the source"
 
   private val log = LoggerFactory.getLogger(classOf[SilverWriter])
 

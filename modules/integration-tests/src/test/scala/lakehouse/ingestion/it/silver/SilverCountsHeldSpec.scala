@@ -216,7 +216,13 @@ final class SilverCountsHeldSpec
         CommitContext.forRun(other.uuid)
       ).merge(
         silver(source),
-        SilverBatch(other, source.id, batch.id, Instant.parse("2026-12-16T10:00:00Z")),
+        SilverBatch(
+          other,
+          source.id,
+          batch.id,
+          Instant.parse("2026-12-16T10:00:00Z"),
+          saidAfterSilver(source, batch.id.seq.value)
+        ),
         change(3, 3, 31, on(1, 19))
           .union(change(6, 6, 61, on(1, 19)))
           .union(change(4, 4, 40, on(1, 21)))
