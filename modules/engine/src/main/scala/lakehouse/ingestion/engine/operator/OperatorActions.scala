@@ -178,8 +178,10 @@ final class OperatorActions(
               leased,
               s"the batch ${planned.id} is in ${table.uri}, which it was planned for: its " +
                 "rows are written, and a batch whose rows are written is committed, never " +
-                s"given up. Nothing was changed: $next commits it, with nothing read " +
-                "(ADR-0005)",
+                s"given up. Nothing was changed: $next commits it, with nothing read, " +
+                "where the commit that has it is of this control plane; the batch of " +
+                "another is not taken, and that run says what an operator does about it " +
+                "(ADR-0005, ADR-0037 §8)",
               retried
             )
           case Found.Unknown(why) =>
