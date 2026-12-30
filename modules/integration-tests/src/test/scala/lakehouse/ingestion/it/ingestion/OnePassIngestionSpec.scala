@@ -189,7 +189,14 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     // The table is made, with the columns of the source, and has the batch: it is not written
     // again, and the next batch is appended to it.
     written(source) shouldBe empty
-    delta.commit(bronze(source), done.batch) shouldBe Some(BatchCommit(rowsAt(source, 1), Some(0)))
+    delta.commit(bronze(source), done.batch) shouldBe Some(
+      BatchCommit(
+        rowsAt(source, 1),
+        Some(0),
+        run = Some(done.run),
+        state = Some(saidAfter(source, done.batch))
+      )
+    )
     ingested(launch(source, numbers())).outputs shouldBe
       Seq(inBronze(source, 2))
     written(source) shouldBe (5L until 10L).map(_ -> 2L)
@@ -242,9 +249,11 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     // the batch that it commits, as its commit says them, which the guard held to what the
     // writer of the commit read.
     val source = numbersSource()
-    val other = RunId.generate()
-    // A run that lost its lease and went on writes the batch, between the first row and the
-    // rows of this one.
+    // The run that planned the batch, which lost its lease and went on: a run that the control
+    // plane has, as a batch is taken from no other (ADR-0037 §8).
+    dies(source, FaultPoint.AfterPlan)
+    val other = batchOf(batchId(source, 1)).plannedBy
+    // It writes the batch between the first row and the rows of this one.
     val overtaken = numbers(hookAt(FaultPoint.AfterCounts) { batch =>
       new BronzeWriter(
         new Lake(lakeRoot, spark.sessionState.newHadoopConf()),
@@ -299,7 +308,7 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     // A plan that is whole, of a batch that another writer of its sequence wrote under this
     // run: what the table has is not what this run read.
     val overtaken = leftBy(FaultPoint.AfterPlan)
-    val other = RunId.generate()
+    val other = batchOf(batchId(overtaken, 1)).plannedBy
     val under = numbers(
       hookAt(FaultPoint.AfterCounts) { batch =>
         new BronzeWriter(

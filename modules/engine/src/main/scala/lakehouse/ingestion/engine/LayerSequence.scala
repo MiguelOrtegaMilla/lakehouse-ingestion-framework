@@ -57,6 +57,14 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
   final def cannotFollow(change: ConfigVersion.BreakingChange): Boolean =
     SourceLayer.cannotFollow(change, layer)
 
+  /**
+   * Whether a batch that a table has already is the sequence's only where the commit that holds
+   * it says so (ADR-0037 §8): a run that its control plane has, and, in the table of the rows,
+   * the state of the sequence with this control plane. Of a layer whose commits say the state of
+   * their sequence: Bronze, and Silver from the step that has its commits say it.
+   */
+  def ownedByItsCommit: Boolean = false
+
   /** The field of the configuration of a source that names the table, as a message says it. */
   final def tableField: String = s"targets.${layer.name}.table"
 
@@ -319,6 +327,8 @@ object LayerSequence {
         rows.given,
         Some(rows.state)
       )
+
+    override val ownedByItsCommit: Boolean = true
 
     override val setApartAs: String =
       "as records that could " +

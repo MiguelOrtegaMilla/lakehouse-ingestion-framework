@@ -511,7 +511,8 @@ trait LedgerFacts {
         IngestionLedger.Commit(
           commit.version,
           commit.txns.filter(_.appId == app.value).map(_.version),
-          commit.said.flatMap(CommitMetadata.stateOf)
+          commit.said.flatMap(CommitMetadata.stateOf),
+          commit.said.flatMap(CommitMetadata.runOf)
         )
       ),
       log.versions.minOption,

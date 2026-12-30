@@ -41,6 +41,7 @@ import lakehouse.ingestion.engine.control.{
   LeasedRun,
   LeaseLostException,
   ProcessedFiles,
+  Runs,
   SourceStates
 }
 import lakehouse.ingestion.engine.delta.{
@@ -48,8 +49,10 @@ import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
   DeltaTableTransactions,
+  KernelSequenceStates,
   Lake,
   SchemaChange,
+  SequenceStates,
   TableWarnings
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
@@ -265,6 +268,9 @@ final class IngestionService(
   // Whose the state is that a commit of a batch says (ADR-0037 §10): asked once, by the first
   // batch that is written.
   private lazy val controlPlane = database.run(ControlSchema.identity)
+  // What a table has of the state of a sequence that was saved in it (ADR-0037 §2): asked only
+  // for a batch that its table has in a commit that its log no longer keeps.
+  private lazy val states: SequenceStates = new KernelSequenceStates(spark, tables)
 
   /**
    * Runs `source` once.
@@ -1069,6 +1075,9 @@ final class IngestionService(
             s"the run ${start.id} found ${left.id}, which the run ${left.plannedBy} planned, " +
               s"not written to ${table.uri}: its plan is run again as it was written"
           )
+          // What the quarantine has under its number is the batch's, whether this run sets
+          // records apart or not: whose it is, before anything is read (ADR-0037 §8).
+          if (has(quarantine, left)) heldToItsWriter(quarantine, left)
           ingest(left)
       }
     }
@@ -1301,6 +1310,10 @@ final class IngestionService(
      * written: what that run did not get to say is said.
      */
     private def rollForward(batch: PlannedBatch): Outcome = {
+      // Before anything of it is taken: the batch is in its table, and whose it is there is
+      // asked of each table that has it.
+      heldToItsWriter(table, batch)
+      if (has(quarantine, batch)) heldToItsWriter(quarantine, batch)
       // From the plan alone: what the batch read is not there to be read again, and need not be.
       val progress = bound.progress(batch.plan)
       // The quarantine is written before the data, so a batch whose data is written has its
@@ -1401,6 +1414,107 @@ final class IngestionService(
 
     private def has(in: TableLocation, batch: PlannedBatch): Boolean =
       tables.lastVersion(in, batch.id.app).exists(_ >= batch.id.seq.value)
+
+    /**
+     * Looks at whose the commit is that has `batch` in a table, before the run takes the batch
+     * for its sequence's (ADR-0037 §8, §10). Delta skips a write under a number that a table
+     * has, and the run commits such a batch in the control plane with nothing written: a batch
+     * that a run before it wrote and did not finish, or that a writer of its sequence that lost
+     * its lease wrote. It is that only where its commit says a run that this control plane
+     * has, and, in the table of the rows, the state of the sequence with this control plane.
+     * Another control plane over the lake, or a copy of this one that was restored while the
+     * original went on, plans the same numbers, and its batch is not this one's: the same
+     * number is other rows. A copy has the runs that the original had when it was taken, so
+     * the run is also to be the one that planned the batch or one that started after its plan,
+     * and the state that the commit says, the one that the plan of the batch gives.
+     *
+     * A commit that the log of the table no longer keeps says nothing. For the table of the
+     * rows, the state of the sequence that was saved in the table says whose the batch is, if
+     * it names the batch (ADR-0037 §2); for a quarantine nothing does. With neither, the run is
+     * refused: it is the one commit that cannot be told from another's.
+     *
+     * Asked where the run learns that its number is there: of a batch that it finds written
+     * (`rollForward`), and of a write that Delta skipped (`written`), in the table of the rows
+     * and in the quarantine alike.
+     *
+     * @throws RunFailedException a permanent failure. Nothing was taken, and the batch stays
+     *   planned
+     */
+    private def heldToItsWriter(in: TableLocation, batch: PlannedBatch): Unit =
+      if (sequence.ownedByItsCommit) {
+        def notTaken(why: String): Nothing = throw RunFailedException.permanent(
+          s"the table at ${in.uri} has ${batch.id} already, and $why. The run does not take " +
+            "the batch for its own: nothing was committed for it in the control plane, " +
+            "nothing was written after it was found, and the batch stays planned. A table has " +
+            "the batch of another where two control planes write one lake, which is not " +
+            "supported: one made anew over the lake, or a copy of this one that was restored " +
+            "while the original went on. Where this control plane is the one that goes on " +
+            "with the table, and the other is stopped for good, an operator takes the table " +
+            s"over with recover-state, for ${source.id}$ofItsSequence and with a reason, and " +
+            "the run after it goes on from what the table has (ADR-0037 §8)" +
+            // A quarantine is of records set apart alone: a batch that has nothing in the table
+            // of its rows can be given up, and read again under another number.
+            (if (in == table) ""
+             else
+               ". Or, where what the quarantine has under that number is not to be this " +
+                 s"source's, the batch is given up (${givingUp(batch)}) and the source is run " +
+                 s"again ($again): its next batch reads the same under another number")
+        )
+        val held = tables.commit(in, batch.id)
+        val whose = held match {
+          case Some(commit) =>
+            val at = s"its commit, at version ${commit.version},"
+            val run = commit.run.getOrElse(notTaken(s"$at does not say the run that wrote it"))
+            if (in == table && commit.state.isEmpty)
+              notTaken(s"$at says no state of its sequence that can be read")
+            (commit.state.map(_.controlPlane), run)
+          case None if in == table =>
+            states.read(in, batch.id.app) match {
+              case SequenceStates.Read.After(saved) if saved.batch == batch.id.seq =>
+                (Some(saved.controlPlane), saved.run)
+              case _ =>
+                notTaken(
+                  "no commit that its log still keeps holds it, nor does a state of the " +
+                    "sequence that was saved in the table name it: nothing says whose it is"
+                )
+            }
+          case None =>
+            notTaken("no commit that its log still keeps holds it: nothing says whose it is")
+        }
+        whose match {
+          case (Some(another), _) if another != controlPlane =>
+            notTaken(s"it is of the control plane $another, and this one is $controlPlane")
+          case (_, run) =>
+            database.run(Runs.find(_, run)) match {
+              case None =>
+                notTaken(s"it is of the run $run, which this control plane does not have")
+              // A copy of a control plane has the runs that the original had when it was
+              // taken, and each of the two plans its own batch under the next number. A batch is
+              // written by the run that planned it or by one that found it planned: by no run
+              // that started before its plan and did not make it.
+              case Some(writer)
+                  if writer.start.id != batch.plannedBy &&
+                    writer.startedAt.isBefore(batch.plannedAt) =>
+                notTaken(
+                  s"it is of the run $run, which started before the run ${batch.plannedBy} " +
+                    "planned the batch, and did not plan it: what it wrote under this number " +
+                    "is a batch of another plan"
+                )
+              case Some(_) => ()
+            }
+        }
+        // And of which plan, where the commit says it: the state after the batch is of its plan
+        // alone, and a batch of another plan under this number says another. The control plane
+        // would record one state for the batch, and its table say another.
+        for {
+          commit <- held if in == table
+          said <- commit.state if said != stateAfter(batch)
+        } notTaken(
+          s"its commit, at version ${commit.version}, says another state of its sequence than " +
+            "the plan of the batch gives: what was written under this number is a batch of " +
+            "another plan"
+        )
+      }
 
     /** Where a batch is in a table that has it; none, if its log no longer keeps the commit. */
     private def versionOf(in: TableLocation, batch: PlannedBatch): Option[Long] = {
@@ -1925,6 +2039,8 @@ final class IngestionService(
         // A run before this one wrote it, or another writer of its sequence did: what its commit
         // counts is the batch's (ADR-0032 §5).
         case BatchWrite.AlreadyThere(version) =>
+          // Whose it is, before it is taken (ADR-0037 §8).
+          heldToItsWriter(to, batch)
           if (version.isEmpty)
             log.warn(
               s"the table at ${to.uri} has ${batch.id}, and no commit that its log still keeps " +

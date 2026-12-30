@@ -193,6 +193,35 @@ final class DeltaTableTransactionsSpec
     (1L to 10L).map(seq => delta.committedAt(table, batch(returns, seq)).value) shouldBe versions
   }
 
+  /** A commit by where it is and what it counts, as the tests of before ADR-0037 compare it. */
+  private def counts(commit: BatchCommit): BatchCommit = commit.copy(run = None, state = None)
+
+  test("the commit of a batch says the run that wrote it, and the state that it says") {
+    val table = newTable("whose")
+    val run = RunId.generate()
+    val state = CommitMetadata.State(java.util.UUID.randomUUID(), None)
+    append(
+      table,
+      batch(returns, 1),
+      Seq("a"),
+      Some(CommitMetadata(run, returns, batch(returns, 1), state = Some(state)).text)
+    ) shouldBe 0
+    append(
+      table,
+      batch(returns, 2),
+      Seq("b"),
+      Some(CommitMetadata(run, returns, batch(returns, 2)).text)
+    ) shouldBe 1
+    append(table, batch(returns, 3), Seq("c"), None) shouldBe 2
+
+    delta.commit(table, batch(returns, 1)) shouldBe
+      Some(BatchCommit(0, Some(1), run = Some(run), state = Some(state)))
+    // A commit that says its run and no state, as that of a quarantine; and one that says
+    // nothing of itself, which is of nobody that can be told.
+    delta.commit(table, batch(returns, 2)) shouldBe Some(BatchCommit(1, Some(1), run = Some(run)))
+    delta.commit(table, batch(returns, 3)) shouldBe Some(BatchCommit(2, Some(1)))
+  }
+
   test("the commit of a batch says how many rows it wrote, wherever in the log it is") {
     val table = newTable("counted")
     val one = new DeltaTableTransactions(spark, firstPage = 1)
@@ -204,9 +233,9 @@ final class DeltaTableTransactionsSpec
 
     // The last page, and the pages before it.
     Seq(delta, one).foreach { asked =>
-      asked.commit(table, batch(returns, 1)) shouldBe Some(BatchCommit(0, Some(3)))
-      asked.commit(table, batch(returns, 2)) shouldBe Some(BatchCommit(1, Some(0)))
-      asked.commit(table, batch(returns, 3)) shouldBe Some(BatchCommit(2, Some(1)))
+      asked.commit(table, batch(returns, 1)).map(counts) shouldBe Some(BatchCommit(0, Some(3)))
+      asked.commit(table, batch(returns, 2)).map(counts) shouldBe Some(BatchCommit(1, Some(0)))
+      asked.commit(table, batch(returns, 3)).map(counts) shouldBe Some(BatchCommit(2, Some(1)))
       // A batch that the table does not have has no commit, as it has no version.
       asked.commit(table, batch(returns, 4)) shouldBe None
       asked.commit(table, batch(orders, 1)) shouldBe None
@@ -251,7 +280,7 @@ final class DeltaTableTransactionsSpec
     versionOf(table.uri) shouldBe 1
     rowsOf(table) shouldBe empty
 
-    delta.commit(table, batch(returns, 2)) shouldBe Some(BatchCommit(1, Some(0)))
+    delta.commit(table, batch(returns, 2)).map(counts) shouldBe Some(BatchCommit(1, Some(0)))
   }
 
   test("a commit of a session that records no metrics has its version, and no count") {
@@ -262,9 +291,9 @@ final class DeltaTableTransactionsSpec
     finally spark.conf.unset(metrics)
     write(table, returns, batch(returns, 2), Seq("c")).value shouldBe 1
 
-    delta.commit(table, batch(returns, 1)) shouldBe Some(BatchCommit(0, None))
+    delta.commit(table, batch(returns, 1)).map(counts) shouldBe Some(BatchCommit(0, None))
     delta.committedAt(table, batch(returns, 1)) shouldBe Some(0)
-    delta.commit(table, batch(returns, 2)) shouldBe Some(BatchCommit(1, Some(1)))
+    delta.commit(table, batch(returns, 2)).map(counts) shouldBe Some(BatchCommit(1, Some(1)))
   }
 
   test("a log that ends on the edge of a page is read to its beginning, and no further") {

@@ -165,11 +165,14 @@ object IngestionLedger {
    *
    * @param state the state of the sequence that the commit says, as the engine reads it
    *   (`CommitMetadata.stateOf`, ADR-0037 §1); none, for a commit that says none that can be read
+   * @param run the run that the commit says wrote it (`CommitMetadata.runOf`); none, for a commit
+   *   that says none that can be read
    */
   final case class Commit(
       version: Long,
       txns: Seq[Long],
-      state: Option[CommitMetadata.State] = None
+      state: Option[CommitMetadata.State] = None,
+      run: Option[RunId] = None
   )
 
   /** The rows of the sequence that a table has under one run and one batch number. */
@@ -290,6 +293,7 @@ object IngestionLedger {
     case object CommitWithoutItsState extends Rule("CommitWithoutItsState")
     case object StateOfAnotherControlPlane extends Rule("StateOfAnotherControlPlane")
     case object StateNotOfItsBatch extends Rule("StateNotOfItsBatch")
+    case object CommitOfNoRun extends Rule("CommitOfNoRun")
   }
 
   final case class Violation(rule: Rule, message: String) {
@@ -743,7 +747,22 @@ object IngestionLedger {
    */
   private def said(facts: Facts): Seq[Violation] = facts.controlPlane.toSeq.flatMap { plane =>
     val batches = facts.batches.map(batch => batch.seq -> batch).toMap
-    for {
+    // Whose a commit is (ADR-0037 §8, §10): the commit that holds the transaction of a batch,
+    // in the table of the rows and in the quarantine alike, says a run that the control plane
+    // has for the source. A run takes no other for a batch of its sequence.
+    val known = facts.runs.map(_.id).toSet
+    val ofNoRun = for {
+      table <- facts.data :+ facts.quarantine
+      commit <- table.commits
+      seq <- commit.txns
+      if !commit.run.exists(known)
+    } yield Violation(
+      Rule.CommitOfNoRun,
+      s"the commit of batch $seq at version ${commit.version} of ${table.uri} says " +
+        commit.run
+          .fold("no run that can be read")(run => s"the run $run, which the source does not have")
+    )
+    ofNoRun ++ (for {
       table <- facts.data
       commit <- table.commits
       seq <- commit.txns
@@ -788,7 +807,7 @@ object IngestionLedger {
           }
           ofAnother.toSeq ++ notOfItsBatch
       }
-    } yield violation
+    } yield violation)
   }
 
   // -----------------------------------------------------------------------------------------------
