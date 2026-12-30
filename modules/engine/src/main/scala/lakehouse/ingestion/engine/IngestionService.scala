@@ -794,6 +794,14 @@ final class IngestionService(
       // Before a batch is looked for: one that is rolled forward moves the state of its
       // sequence under the configuration of this run.
       val holding = held
+      // What the commits of the batches of the run say of their sequence is asked of the control
+      // plane here, once, before a batch is looked for (ADR-0037 §1): whose the state is, and
+      // what the backfill of the sequence is. Asked as a batch is read or written, a control
+      // plane that does not answer would be taken for the source that the run was reading, and
+      // a run that is cut off from its control plane and fails for a reason of its own would
+      // not get to say that reason.
+      controlPlane: Unit
+      itsBackfill: Unit
       // Before a table is asked anything: what it then says of a batch is not changed behind
       // this run by one that held the lease before.
       announce().getOrElse(next(holding))
@@ -1369,6 +1377,7 @@ final class IngestionService(
 
     // The backfill whose sequence the run is of, for what the commits of its chunks say of it:
     // its range and its chunk, which the control plane holds as they were when it was created.
+    // Asked before the run looks for a batch (`prepared`), and of nothing after.
     private lazy val itsBackfill: Option[BackfillRecord] = start.backfill.map { id =>
       database.run(Backfills.find(_, source.id, start.layer, id)).getOrElse {
         throw new IllegalStateException(s"the backfill ${start.txnAppId} is not there")
@@ -1410,10 +1419,6 @@ final class IngestionService(
       val progress = bound.progress(batch.plan)
       // Nor is anything read by a run that has lost its lease.
       leased.verify()
-      // What the commit of the batch is to say of its sequence asks the control plane whose it
-      // is, and what its backfill is, once for the run: here, and not as the rows are written,
-      // where a failure is taken for one of the source that they are read from.
-      stateAfter(batch): Unit
       // A read that starts jobs beyond those of its plan asks the lease before each, and waits
       // within the budget of the run, while the run may go on.
       val context = ReadContext(
