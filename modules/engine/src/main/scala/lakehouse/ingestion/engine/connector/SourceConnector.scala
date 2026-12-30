@@ -6,7 +6,13 @@ import scala.concurrent.duration.FiniteDuration
 import scala.reflect.ClassTag
 
 import io.circe.Json
-import lakehouse.ingestion.core.config.{ConnectorConfig, ConnectorKind, RelativePath, Source}
+import lakehouse.ingestion.core.config.{
+  ConnectorConfig,
+  ConnectorKind,
+  RelativePath,
+  Source,
+  TableLocation
+}
 import lakehouse.ingestion.core.control.{BatchId, Quarantine, RunId}
 import lakehouse.ingestion.core.files.{FilePlan, LandedFile}
 import lakehouse.ingestion.core.watermark.BackfillRange
@@ -412,8 +418,17 @@ object ReadContext {
    *
    * @param run the attempt that reads it, which need not be the run that planned it
    * @param commits the context of that run, in which it commits to a table
+   * @param heldToItsWriter what a read asks of a table of the lake in which it finds its batch
+   *   written by another run, before it takes anything of what is there for the batch's: whose
+   *   the commit is (ADR-0037 §8). It throws for a commit that is not of the sequence of the
+   *   batch in this control plane, and nothing is taken
    */
-  final case class Batch(run: RunId, id: BatchId, commits: CommitContext)
+  final case class Batch(
+      run: RunId,
+      id: BatchId,
+      commits: CommitContext,
+      heldToItsWriter: TableLocation => Unit
+  )
 }
 
 /**

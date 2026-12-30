@@ -698,7 +698,7 @@ final class BronzeRangesSpec
     def batch(seq: Long): ReadContext.Batch = {
       val run = RunId.generate()
       val id = BatchId(TxnAppId.of(source.id, Layer.Silver), BatchSeq.of(seq).value)
-      ReadContext.Batch(run, id, CommitContext.forRun(run.uuid))
+      ReadContext.Batch(run, id, CommitContext.forRun(run.uuid), _ => ())
     }
     val (written, another) = (batch(2), batch(3))
     val reads = reader(source)

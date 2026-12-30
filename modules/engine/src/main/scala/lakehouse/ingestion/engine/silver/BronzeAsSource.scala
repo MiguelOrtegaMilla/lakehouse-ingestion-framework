@@ -467,6 +467,13 @@ final class BronzeAsSource(
             // said as it is where they are written (`failure`).
             case NonFatal(e) => throw failure(e).getOrElse(e)
           }
+        // Rows that another run staged under the number of the batch are the batch's only where
+        // that run is one of its sequence in this control plane (ADR-0037 §8): another control
+        // plane over the lake plans the same number, and stages other rows under it. Asked
+        // before any of them is taken, by the read of an attempt, which every attempt starts
+        // with; where its rows are asked for again, by its write, they are those of the commit
+        // that this read asked of: a table has one commit for a batch.
+        if (anew && !staged.byThisRun) read.heldToItsWriter(where.table)
         // Said by the read of an attempt, and not where its rows are asked for again, as for
         // the keys of the last snapshot of a full load (`lastSnapshot`).
         if (anew && !staged.byThisRun)

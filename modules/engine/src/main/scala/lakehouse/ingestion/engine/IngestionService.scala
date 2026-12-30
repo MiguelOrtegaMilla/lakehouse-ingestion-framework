@@ -1207,6 +1207,16 @@ final class IngestionService(
       }
 
     /**
+     * The command by which the source makes the rows of its next batch, where a message says
+     * that a batch which was given up is read again under another number: that of this run, but
+     * for a reconciliation, whose next batch is one more of its own and reads no row.
+     */
+    private def readAgain: String = start.kind match {
+      case RunKind.Reconcile => s"run --source ${source.id}$ofItsSequence"
+      case _ => again
+    }
+
+    /**
      * Why no batch is planned: a table of the sequence has batches that the control plane does
      * not know, and what to do about each such table.
      *
@@ -1436,30 +1446,45 @@ final class IngestionService(
      *
      * Asked where the run learns that its number is there: of a batch that it finds written
      * (`rollForward`), and of a write that Delta skipped (`written`), in the table of the rows
-     * and in the quarantine alike.
+     * and in the quarantine alike; and of rows that a read finds kept for the batch by another
+     * run, where a sequence keeps them in a table while the batch is written (`ReadContext.Batch`),
+     * which is held as a quarantine is: by the run of its commit.
      *
      * @throws RunFailedException a permanent failure. Nothing was taken, and the batch stays
      *   planned
      */
     private def heldToItsWriter(in: TableLocation, batch: PlannedBatch): Unit =
       if (sequence.ownedByItsCommit) {
+        // Where a batch keeps its rows while it is written, which is no table of the source.
+        val keptThere = sequence.keepsItsRowsIn.map(locator.locate).contains(in)
         def notTaken(why: String): Nothing = throw RunFailedException.permanent(
           s"the table at ${in.uri} has ${batch.id} already, and $why. The run does not take " +
             "the batch for its own: nothing was committed for it in the control plane, " +
             "nothing was written after it was found, and the batch stays planned. A table has " +
             "the batch of another where two control planes write one lake, which is not " +
             "supported: one made anew over the lake, or a copy of this one that was restored " +
-            "while the original went on. Where this control plane is the one that goes on " +
-            "with the table, and the other is stopped for good, an operator takes the table " +
-            s"over with recover-state, for ${source.id}$ofItsSequence and with a reason, and " +
-            "the run after it goes on from what the table has (ADR-0037 §8)" +
-            // A quarantine is of records set apart alone: a batch that has nothing in the table
-            // of its rows can be given up, and read again under another number.
-            (if (in == table) ""
+            "while the original went on. " +
+            (if (keptThere)
+               // Rows that are kept for a batch while it is written are no table of the source:
+               // nothing is taken over, and the batch that is given up has them deleted.
+               "That table is where a batch keeps its rows while it is written, and what it " +
+                 "has under that number is not taken for this source's: the batch is given " +
+                 s"up (${givingUp(batch)}), which has what is kept there deleted before the " +
+                 s"next batch is planned, and the source is run again ($readAgain): its next " +
+                 "batch makes its rows again under another number (ADR-0037 §8)"
              else
-               ". Or, where what the quarantine has under that number is not to be this " +
-                 s"source's, the batch is given up (${givingUp(batch)}) and the source is run " +
-                 s"again ($again): its next batch reads the same under another number")
+               "Where this control plane is the one that goes on " +
+                 "with the table, and the other is stopped for good, an operator takes the " +
+                 s"table over with recover-state, for ${source.id}$ofItsSequence and with a " +
+                 "reason, and the run after it goes on from what the table has (ADR-0037 §8)" +
+                 // A quarantine is of records set apart alone: a batch that has nothing in the
+                 // table of its rows can be given up, and read again under another number.
+                 (if (in == table) ""
+                  else
+                    ". Or, where what the quarantine has under that number is not to be this " +
+                      s"source's, the batch is given up (${givingUp(batch)}) and the source " +
+                      s"is run again ($readAgain): its next batch reads the same under " +
+                      "another number"))
         )
         val held = tables.commit(in, batch.id)
         val whose = held match {
@@ -1554,7 +1579,7 @@ final class IngestionService(
         spark,
         verify = () => leased.verify(),
         pause = wait => retried.pause(wait, leased.lost.isEmpty && !leased.ending): Unit,
-        batch = Some(ReadContext.Batch(start.id, batch.id, commits))
+        batch = Some(ReadContext.Batch(start.id, batch.id, commits, heldToItsWriter(_, batch)))
       )
       val read =
         try Right(bound.read(batch.plan, context))

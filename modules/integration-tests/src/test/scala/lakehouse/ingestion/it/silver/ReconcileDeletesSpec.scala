@@ -8,27 +8,34 @@ import scala.util.Using
 import io.circe.{Json, JsonObject}
 import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Secret, Source}
 import lakehouse.ingestion.core.control.{
+  BatchId,
+  BatchSeq,
   BatchStatus,
   FailureClass,
   Layer,
   LeaseKey,
   OperatorRequest,
+  RunId,
   RunKind,
   RunStatus
 }
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.Leases
+import lakehouse.ingestion.engine.delta.Lake
 import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Range, Rebuild, Reconcile, Unreadable}
 import lakehouse.ingestion.engine.silver.{BronzeAsSource, MaskKey, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.JdbcIngestionSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CapturedLogs, Died}
+import lakehouse.ingestion.logstore.CommitContext
 import org.apache.logging.log4j.Level
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.functions.col
+import org.scalatest.exceptions.TestFailedException
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -690,5 +697,49 @@ final class ReconcileDeletesSpec
     reconciled.next shouldBe Outcome.Next.Ends
     silverOf(source) shouldBe Seq((1, "a", false), (2, "b", true), (3, "c", false))
     cursorOf(source).value.bronzeVersion shouldBe head
+  }
+
+  test(
+    "a reconciliation does not finish a batch whose number another control plane has in the " +
+      "quarantine of Silver, and says the command that reads its rows again"
+  ) {
+    val source = read("rec_whose", (1, "a"), (2, "b"))(changing("rec_whose"))
+    written("rec_whose", 3, "c")
+    ingested(toBronze(source))
+    dies(source, FaultPoint.AfterPlan)
+    // Another control plane over the lake planned the same number, and set a record apart.
+    val stranger = RunId.generate()
+    val second = BatchId(app(source), BatchSeq.of(2).value)
+    val session = spark
+    import session.implicits._
+    new QuarantineWriter(
+      new Lake(lakeRoot, spark.sessionState.newHadoopConf()),
+      delta,
+      CommitContext.forRun(stranger.uuid)
+    ).write(
+      silverQuarantine(source),
+      QuarantineBatch(stranger, source.id, second, Now),
+      Seq(("rec_whose", "{\"id\":8}", 2L)).toDF("_source_file", "_record", "_bronze_version")
+    )
+    val left = versionAt(silver(source))
+
+    // The range of the run that died is finished by a reconciliation as by a run of the
+    // source (ADR-0028 §8), and asked whose it is the same (ADR-0037 §8).
+    val refused = failed(reconcile(source))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.message should include(s"${silverQuarantine(source).uri} has $second already")
+    refused.message should include(s"the run $stranger, which this control plane does not have")
+    // The next batch of a reconciliation is one more of its own, which reads no row: the rows
+    // of the batch that is given up come with a run of the source.
+    refused.message should include(s"is run again (run --source ${source.id} --layer silver)")
+    refused.message should not include s"is run again (reconcile-deletes"
+    batch(source, 2).status shouldBe BatchStatus.Planned
+    versionAt(silver(source)) shouldBe left
+    // What the other writer left is what the ledger of the source says of its quarantine.
+    val said = intercept[TestFailedException](assertSilverLedger(source)).getMessage
+    said should include(s"CommitOfNoRun: the commit of batch 2 at version 0 of")
+    said should include(s"says the run $stranger, which the source does not have")
+    leftWithAnothers(source)
   }
 }
