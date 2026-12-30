@@ -8,7 +8,7 @@ import lakehouse.ingestion.core.config.{ConnectorKind, EngineColumns, Profile, S
 import lakehouse.ingestion.core.control.{Layer, OperatorRequest, Staging, TxnAppId}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.silver.SilverPlan.Rebuild
-import lakehouse.ingestion.it.ingestion.IngestionLedger.{Reads, Rule}
+import lakehouse.ingestion.it.ingestion.IngestionLedger.{Commit, Reads, Rule}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.functions.{col, lit}
@@ -91,8 +91,10 @@ final class SilverLedgerSpec
 
     // The rows of another source in the table are none of its own, with its keys or not.
     byHand(source)(_.withColumn(EngineColumns.SourceId, lit("shop.another")))
+    // The commit by hand is built whole: it says no run and no state, whatever those of the
+    // batches before it say.
     ledgersOf(source).last._2.data.loneElement shouldBe table.copy(
-      commits = table.commits :+ table.commits.last.copy(version = 2, txns = Nil)
+      commits = table.commits :+ Commit(2, Nil)
     )
     assertLedger(source)
   }
