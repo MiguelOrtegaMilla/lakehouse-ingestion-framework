@@ -278,7 +278,14 @@ final class AbandonBatchSpec extends AnyFunSuite with Matchers with JdbcIngestio
 
     val refused = abandon(orders, 1)
 
-    failed(refused, FailureClass.Permanent) should include("its rows are written")
+    // The run that follows commits it only where the commit is its control plane's
+    // (ADR-0037 §8), and the message does not promise more than that.
+    failed(refused, FailureClass.Permanent) should include(
+      "its rows are written, and a batch whose rows are written is committed, never given " +
+        "up. Nothing was changed: the next run of the source commits it, with nothing read, " +
+        "where the commit that has it is of this control plane; the batch of another is not " +
+        "taken, and that run says what an operator does about it (ADR-0005, ADR-0037 §8)"
+    )
     batchOf(batchId(orders, 1)).status shouldBe BatchStatus.Planned
     runOf(refused.run).status shouldBe RunStatus.Failed
     holderOf(orders) shouldBe None
