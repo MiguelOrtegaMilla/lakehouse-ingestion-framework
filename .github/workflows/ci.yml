@@ -275,6 +275,12 @@ jobs:
       # code of the engine, some 60 and 100 seconds on the machine that wrote them: both go to
       # the twelfth, whose step took 497 seconds in the build of aa99ed2b, where the
       # thirteenth took 465 and the eighth 1,270.
+      #
+      # The state in the commit of Silver, and whose a commit of Silver is (E12), some three
+      # minutes each on the machine that wrote them: left out of every list they would be the
+      # eighth's, whose step took 1,473 seconds in the build of da1f069b with the first of
+      # them, of the 1,800 that a job has. Both go to the eleventh, the shortest step of that
+      # build, at 462.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -377,6 +383,8 @@ jobs:
         lakehouse.ingestion.it.erasure.ErasureSpec
         lakehouse.ingestion.it.erasure.DeletionViewsSpec
         lakehouse.ingestion.it.cli.EraseCommandSpec
+        lakehouse.ingestion.it.silver.SilverStateInItsCommitSpec
+        lakehouse.ingestion.it.silver.SilverWhoseCommitSpec
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
