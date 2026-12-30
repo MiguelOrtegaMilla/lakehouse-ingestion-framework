@@ -51,6 +51,13 @@ trait SilverRunsSuite
   /** Whether every test of the suite asks the ledger of its sources, or breaks it by hand. */
   protected def asksTheLedgerItself: Boolean = false
 
+  /**
+   * A source whose tables the test that is running left with what a writer that is no run of
+   * its control plane wrote: its ledger does not hold, as the test showed, and is not asked
+   * again once the test is over.
+   */
+  protected def leftWithAnothers(of: Source): Unit = ranIntoSilver.remove(of.id): Unit
+
   abstract override def withFixture(test: NoArgTest): org.scalatest.Outcome = {
     ranIntoSilver.clear()
     val outcome = super.withFixture(test)

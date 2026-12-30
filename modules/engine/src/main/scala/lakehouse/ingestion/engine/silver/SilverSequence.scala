@@ -106,6 +106,13 @@ final class SilverSequence private (
   override def afterItsRows(by: LayerSequence.Run, batch: PlannedBatch): Unit =
     bronze.letGo(batch.plan, by.run, by.spark, by.commits, by.verify)
 
+  /**
+   * A batch of Silver that its table has is the sequence's only where its commit says so
+   * (ADR-0037 §8, §10): in the table of Silver, in the quarantine of Silver of the source, and
+   * in its staging.
+   */
+  override val ownedByItsCommit: Boolean = true
+
   /** The staging of the source, which a batch is staged in under its number (ADR-0029). */
   override def keepsItsRowsIn: Option[RelativePath] =
     Some(Staging.table(source.id, Layer.Silver))
@@ -119,9 +126,26 @@ final class SilverSequence private (
       )
     }
 
-  /** The batch that is written, as its read was given it: its rows are those that it staged. */
+  /**
+   * The batch that is written, as its read was given it: its rows are those that it staged.
+   * Whose the rows of a staging are was asked by the read of this attempt, before any of them
+   * was taken (`BronzeAsSource.rowsOf`). The rows that are written are those of that read, at
+   * the version of the commit that it asked of, and a table has one commit for a batch: so a
+   * write asks it of nothing, and one that did would be a mistake of the engine.
+   */
   private def ofTheBatch(rows: LayerSequence.Rows): Option[ReadContext.Batch] =
-    Some(ReadContext.Batch(rows.run, rows.batch.id, rows.commits))
+    Some(
+      ReadContext.Batch(
+        rows.run,
+        rows.batch.id,
+        rows.commits,
+        asked =>
+          throw new IllegalStateException(
+            s"the write of ${rows.batch.id} asks whose the commit of ${asked.uri} is, which " +
+              "its read asked before it took a row of it"
+          )
+      )
+    )
 
   /**
    * What the commit of the rows of a batch of Silver says of them is what the run counted of

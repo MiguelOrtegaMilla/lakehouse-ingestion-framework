@@ -61,7 +61,7 @@ abstract class LayerSequence private[engine] (val layer: Layer, val reads: Bound
    * Whether a batch that a table has already is the sequence's only where the commit that holds
    * it says so (ADR-0037 §8): a run that its control plane has, and, in the table of the rows,
    * the state of the sequence with this control plane. Of a layer whose commits say the state of
-   * their sequence: Bronze, and Silver from the step that has its commits say it.
+   * their sequence: Bronze and Silver.
    */
   def ownedByItsCommit: Boolean = false
 
