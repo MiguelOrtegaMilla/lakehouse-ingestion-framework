@@ -10,6 +10,7 @@ import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
+import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.logstore.CommitContext
 import org.scalatest.OptionValues
@@ -138,19 +139,44 @@ final class WhoseCommitSpec
     another2.message should include("says another state of its sequence than the plan of the batch")
     batchOf(batchId(moved, 1)).status shouldBe BatchStatus.Planned
 
-    // Nor one of a run that it has, which started before the batch was planned and did not
-    // plan it: a copy has the runs that the original had when it was taken.
+    // Nor one of a run that it has, which took the lease of the sequence before the run that
+    // planned the batch and did not plan it: a copy has the runs that the original had when
+    // it was taken.
     val copied = fileSource()
     drop(copied, "a.csv", "id\n1\n", anHourAgo)
     val earlier = ingested(launch(copied)).run
     drop(copied, "b.csv", "id\n2\n", anHourAgo.plusSeconds(60))
-    diesPlanned(copied)
+    val later = diesPlanned(copied)
     val second = batchId(copied, 2)
     writes(copied, second, earlier, saidAfter(copied, second))("7")
     val tooEarly = refused(launch(copied))
     tooEarly.failure shouldBe FailureClass.Permanent
-    tooEarly.message should include(s"the run $earlier, which started before the run")
+    tooEarly.message should include(
+      s"the run $earlier, which did not plan the batch and did not take the lease of its " +
+        s"sequence after the run $later, which planned it (the epochs 1 and 2)"
+    )
     batchOf(second).status shouldBe BatchStatus.Planned
+
+    // Nor one of a run that it has, of another sequence: its epoch is of another lease, and
+    // is not compared, however great it is.
+    val theirs = fileSource()
+    drop(theirs, "a.csv", "id\n1\n", anHourAgo)
+    ingested(launch(theirs))
+    drop(theirs, "b.csv", "id\n2\n", anHourAgo.plusSeconds(60))
+    ingested(launch(theirs))
+    drop(theirs, "c.csv", "id\n3\n", anHourAgo.plusSeconds(120))
+    val ofAnother = ingested(launch(theirs)).run
+    val ours = fileSource()
+    drop(ours, "a.csv", "id\n1\n")
+    val ourPlanner = diesPlanned(ours)
+    runOf(ofAnother).epoch.value.value should be > runOf(ourPlanner).epoch.value.value
+    writes(ours, batchId(ours, 1), ofAnother, saidAfter(ours, batchId(ours, 1)))("7")
+    val notOfIt = refused(launch(ours))
+    notOfIt.failure shouldBe FailureClass.Permanent
+    notOfIt.message should include(
+      s"the run $ofAnother, which is no run that writes the batches of ${batchId(ours, 1).app}"
+    )
+    batchOf(batchId(ours, 1)).status shouldBe BatchStatus.Planned
 
     // And one of the run that planned it, of this control plane, is rolled forward as ever.
     val returns = fileSource()
@@ -159,6 +185,43 @@ final class WhoseCommitSpec
     writes(returns, batchId(returns, 1), planned, saidAfter(returns, batchId(returns, 1)))("1")
     launch(returns) shouldBe a[Outcome.RolledForward]
     batchOf(batchId(returns, 1)).status shouldBe BatchStatus.Committed
+  }
+
+  test(
+    "a batch that the run which took the lease of its planner wrote is the sequence's, " +
+      "whatever the clock said when that run started"
+  ) {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    val first = batchId(orders, 1)
+    val planner = diesPlanned(orders)
+    // The run after it takes the lease, finds the batch planned, writes its rows, and dies
+    // before the control plane has them.
+    val dies = service(hookAt(FaultPoint.AfterBronzeCommit)(_ => throw new Died))
+    intercept[Died](launch(orders, dies))
+    val writer = holderOf(orders).value
+    expire(orders)
+    writer should not be planner
+    // The clock that a control plane stamps its rows with can step back: the run that wrote
+    // the batch reads as started before the batch was planned. Its epoch is what says that it
+    // took the lease after the run that planned.
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.ingestion_run SET started_at = started_at - interval '1 hour' " +
+          "WHERE run_id = ?",
+        writer.uuid
+      ) shouldBe 1: Unit
+    }
+    runOf(writer).startedAt.isBefore(batchOf(first).plannedAt) shouldBe true
+    runOf(writer).epoch.value.value should be > runOf(planner).epoch.value.value
+
+    launch(orders) shouldBe a[Outcome.RolledForward]
+
+    batchOf(first).status shouldBe BatchStatus.Committed
+    idsOf(orders) shouldBe Seq(("1", 1L))
+    tableVersion(orders) shouldBe 0L
+    assertLedger(orders)
   }
 
   test("nor is one in a commit that says no run, or no state of its sequence") {
