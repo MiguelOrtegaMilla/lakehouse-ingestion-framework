@@ -74,12 +74,18 @@ object MultiInstanceVerifier {
    * @param operation the operation of its `commitInfo`
    * @param changesData whether it adds or removes a file as a change of data: it does not where
    *   it writes the same rows again, as a compaction does, or changes the table and no row of it
+   * @param batches the sequences whose transaction the commit holds, by the id of each (`txn`):
+   *   the commit of a batch holds that of its sequence, and no other commit holds any
+   * @param controlPlane the control plane that the state of a sequence which the commit says is
+   *   of (`CommitMetadata.State`, ADR-0037 §1); none, for a commit that says no state
    */
   final case class Commit(
       version: Long,
       run: Option[RunId],
       operation: Option[String],
-      changesData: Boolean
+      changesData: Boolean,
+      batches: Seq[String] = Nil,
+      controlPlane: Option[String] = None
   )
 
   /** An entry of the registry of the LogStore, read with plain SQL. */
@@ -104,6 +110,8 @@ object MultiInstanceVerifier {
    * @param unreadable why each commit file that does not read as a commit does not
    * @param notPublished why Delta could not read the table, where it could not: a reader of the
    *   table publishes a commit that a writer took and did not, and this one could not
+   * @param ofRows whether it is the table of the rows of a source in a layer, whose commits of a
+   *   batch say the state of its sequence; a quarantine and a staging say none
    */
   final case class Table(
       name: String,
@@ -114,7 +122,8 @@ object MultiInstanceVerifier {
       writers: Set[Writer],
       taint: Option[String] = None,
       unreadable: Map[Long, String] = Map.empty,
-      notPublished: Option[String] = None
+      notPublished: Option[String] = None,
+      ofRows: Boolean = false
   )
 
   /** What the view of the compactions says of the commit of one (`observability.compactions`). */
@@ -215,12 +224,14 @@ object MultiInstanceVerifier {
    * @param runs every run of the control plane
    * @param kept the rows on each side of each commit of a compaction
    * @param invocations every process that the demo started
+   * @param controlPlane the identity of the control plane of the demo (`control.control_plane`)
    */
   final case class Facts(
       tables: Seq[Table],
       runs: Seq[Run],
       kept: Seq[Kept],
-      invocations: Seq[Invocation]
+      invocations: Seq[Invocation],
+      controlPlane: String
   )
 
   sealed abstract class Rule(val name: String) {
@@ -239,6 +250,8 @@ object MultiInstanceVerifier {
     case object RunsDisagree extends Rule("RunsDisagree")
     case object NotAWriterOfTheTable extends Rule("NotAWriterOfTheTable")
     case object CommitNotOfItsKind extends Rule("CommitNotOfItsKind")
+    case object CommitWithoutItsState extends Rule("CommitWithoutItsState")
+    case object StateOfAnotherControlPlane extends Rule("StateOfAnotherControlPlane")
     case object CompactedTwice extends Rule("CompactedTwice")
     case object CompactionNotAsSaid extends Rule("CompactionNotAsSaid")
     case object CompactionUnknown extends Rule("CompactionUnknown")
@@ -292,8 +305,36 @@ object MultiInstanceVerifier {
   private def logs(facts: Facts): Seq[Violation] = {
     val runs = facts.runs.map(run => run.id -> run).toMap
     facts.tables.sortBy(_.name).flatMap { table =>
-      registry(table) ++ table.commits.sortBy(_.version).flatMap(commit(table, runs, _))
+      registry(table) ++ table.commits.sortBy(_.version).flatMap { written =>
+        commit(table, runs, written) ++ state(table, facts.controlPlane, written)
+      }
     }
+  }
+
+  /**
+   * The state that a commit says (ADR-0037 §1): the commit of a batch, in the table of the rows
+   * of its source, says the state of its sequence, and every state that a commit says is of the
+   * one control plane of the demo. Whether it is the state of its plan is asked by the ledger of
+   * each source.
+   */
+  private def state(table: Table, controlPlane: String, commit: Commit): Seq[Violation] = {
+    val at = s"version ${commit.version} of ${table.name}"
+    Option
+      .when(table.ofRows && commit.batches.nonEmpty && commit.controlPlane.isEmpty)(
+        Violation(
+          Rule.CommitWithoutItsState,
+          s"$at holds the batch of ${commit.batches.mkString(", ")}, and says no state of " +
+            "its sequence"
+        )
+      )
+      .toSeq ++
+      commit.controlPlane.filter(_ != controlPlane).map { another =>
+        Violation(
+          Rule.StateOfAnotherControlPlane,
+          s"$at says a state of the control plane $another, and that of the demo is " +
+            controlPlane
+        )
+      }
   }
 
   private def registry(table: Table): Seq[Violation] = {

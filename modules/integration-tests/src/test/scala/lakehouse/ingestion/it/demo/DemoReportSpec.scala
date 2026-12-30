@@ -110,7 +110,7 @@ final class DemoReportSpec extends AnyFunSuite with Matchers {
       ),
       shown,
       wrong,
-      Facts(Nil, runs, Nil, invocations),
+      Facts(Nil, runs, Nil, invocations, "0b7e3a52-5f0e-4c58-9a0b-6f1d2c3e4a5b"),
       None,
       Seq("demo.shop" -> 3),
       Some(KillPlan(7L, 5, 3.seconds, 60.seconds)),
