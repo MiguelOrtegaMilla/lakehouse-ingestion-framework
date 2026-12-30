@@ -1,6 +1,6 @@
 package lakehouse.ingestion.logstore
 
-import java.util.regex.Pattern
+import scala.annotation.tailrec
 
 /**
  * What a commit says of itself, as its first line has it (ADR-0037 §1): a commit that its writer
@@ -23,10 +23,8 @@ private[logstore] object CommitSaid {
 
   private val CommitInfo = "{\"commitInfo\":{"
 
-  // The name in quotes that are not escaped, a colon, and a text up to the next quote that is
-  // not escaped: a backslash takes the character after it with it.
-  private val UserMetadata =
-    Pattern.compile("(?<!\\\\)\"userMetadata\":\"((?:[^\"\\\\]|\\\\.)*)\"")
+  /** The name in quotes, a colon, and the quote that opens the text. */
+  private val UserMetadata = "\"userMetadata\":\""
 
   /**
    * Why the first line of a commit does not say `text` in what the commit says of itself; none,
@@ -40,9 +38,7 @@ private[logstore] object CommitSaid {
     case Some(line) if !line.startsWith(CommitInfo) =>
       Some("the first line of the commit is not its commitInfo")
     case Some(line) =>
-      val said = UserMetadata.matcher(line)
-      val texts = Iterator.continually(said.find()).takeWhile(identity).map(_ => said.group(1))
-      texts.toList match {
+      texts(line, from = 0, found = Nil) match {
         case Nil => Some("its commitInfo says nothing of the commit (no userMetadata)")
         case one :: Nil =>
           Option.when(!one.contains(escaped(text)))(
@@ -51,6 +47,42 @@ private[logstore] object CommitSaid {
         case _ => Some("its commitInfo says what the commit says of itself more than once")
       }
   }
+
+  /**
+   * The texts that the line has under the name, each as the line has it, escaped: the name in
+   * quotes that are not escaped, a colon, and a text up to the next quote that is not escaped,
+   * where a backslash takes the character after it with it. A text that does not end is none.
+   *
+   * By a loop over the characters of the line, and by no regular expression: what a commit says
+   * of itself is tens of thousands of characters where its rows change much of the schema of
+   * their table, every quote of them after a backslash, and an expression that takes one
+   * character or one escape at a time is matched by `java.util.regex` with a frame of the stack
+   * for each, which a long text overflows.
+   */
+  @tailrec
+  private def texts(line: String, from: Int, found: List[String]): List[String] =
+    line.indexOf(UserMetadata, from) match {
+      case -1 => found.reverse
+      case at if at > 0 && line.charAt(at - 1) == '\\' =>
+        texts(line, at + 1, found)
+      case at =>
+        val start = at + UserMetadata.length
+        closing(line, start) match {
+          case -1 => found.reverse
+          case end => texts(line, end + 1, line.substring(start, end) :: found)
+        }
+    }
+
+  /** Where the quote is that ends the text that starts at `at`; -1, where the text does not end. */
+  @tailrec
+  private def closing(line: String, at: Int): Int =
+    if (at >= line.length) -1
+    else
+      line.charAt(at) match {
+        case '"' => at
+        case '\\' => closing(line, at + 2)
+        case _ => closing(line, at + 1)
+      }
 
   /** A text as it is inside a text of JSON: its backslashes and its quotes, each after a backslash. */
   private def escaped(text: String): String =
