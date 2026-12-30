@@ -22,6 +22,7 @@ import lakehouse.ingestion.engine.delta.BatchWrite.Merged
 import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverChanges, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.it.support.CapturedLogs
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.logging.log4j.Level
@@ -78,7 +79,8 @@ final class SilverLateChangesSpec
       RunId.generate(),
       of,
       BatchId(TxnAppId.of(of, Layer.Silver), BatchSeq.of(seq).value),
-      at
+      at,
+      SaidByHand.NoWatermark
     )
 
   private def writerOf(batch: SilverBatch, afterShape: () => Unit = () => ()): SilverWriter =

@@ -17,6 +17,7 @@ import lakehouse.ingestion.engine.delta.BatchWrite.Merged
 import lakehouse.ingestion.engine.delta.{BatchWrite, DeltaTableTransactions, Lake}
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit, when}
@@ -59,7 +60,8 @@ final class SilverSameRowSpec
       RunId.generate(),
       orders,
       BatchId(TxnAppId.of(orders, Layer.Silver), BatchSeq.of(seq).value),
-      at
+      at,
+      SaidByHand.NoWatermark
     )
 
   private def writerOf(batch: SilverBatch): SilverWriter =

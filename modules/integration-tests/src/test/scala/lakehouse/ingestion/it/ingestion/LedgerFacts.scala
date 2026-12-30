@@ -345,7 +345,9 @@ trait LedgerFacts {
       apart,
       resetsOf(of, Layer.Silver),
       layer = Layer.Silver,
-      staging = Some(stagingOf(of, app))
+      staging = Some(stagingOf(of, app)),
+      // Whose the states are that the commits of the sequence say (ADR-0037 §10).
+      controlPlane = Some(database.run(ControlSchema.identity))
     )
   }
 

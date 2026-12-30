@@ -10,6 +10,7 @@ import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.Try
 
+import io.circe.Json
 import io.delta.exceptions.ConcurrentAppendException
 import lakehouse.ingestion.core.config.{
   EngineColumns,
@@ -32,8 +33,14 @@ import lakehouse.ingestion.engine.delta.{
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
+import lakehouse.ingestion.logstore.{
+  CommitContext,
+  EpochNotInForceException,
+  NotSaidException,
+  WriterEpochs
+}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{
   AddFile,
@@ -89,7 +96,13 @@ final class SilverMergeSpec
       run: RunId = RunId.generate(),
       at: Instant = mergedAt
   ): SilverBatch =
-    SilverBatch(run, source, BatchId(TxnAppId.of(source, Layer.Silver), BatchSeq.of(seq).value), at)
+    SilverBatch(
+      run,
+      source,
+      BatchId(TxnAppId.of(source, Layer.Silver), BatchSeq.of(seq).value),
+      at,
+      SaidByHand.NoWatermark
+    )
 
   private def writerOf(batch: SilverBatch): SilverWriter =
     new SilverWriter(lake, delta, CommitContext.forRun(batch.run.uuid))
@@ -244,7 +257,9 @@ final class SilverMergeSpec
     val commit = lastCommit(target)
     (commit.version, commit.operation) shouldBe ((1L, Some("MERGE")))
     commit.transactions shouldBe Seq(OrdersSilver -> 2L)
-    commit.userMetadata.value shouldBe CommitMetadata(second.run, orders, second.id).text
+    // And the state of the sequence after the batch, as the commit that holds it (ADR-0037 §1).
+    commit.userMetadata.value shouldBe
+      CommitMetadata(second.run, orders, second.id, state = Some(second.state)).text
     commit.changesMetadata shouldBe false
     delta.lastVersion(target, second.id.app) shouldBe Some(2L)
   }
@@ -419,7 +434,8 @@ final class SilverMergeSpec
     )
     val written = lastCommit(target)
     written.transactions shouldBe Seq(OrdersSilver -> 3L)
-    written.userMetadata.value shouldBe CommitMetadata(third.run, orders, third.id).text
+    written.userMetadata.value shouldBe
+      CommitMetadata(third.run, orders, third.id, state = Some(third.state)).text
     keptOf(target)(1L).amount shouldBe "13"
     setInTheSession shouldBe empty
   }
@@ -448,6 +464,82 @@ final class SilverMergeSpec
   // ---------------------------------------------------------------------------------------------
   // Several sources of one table
   // ---------------------------------------------------------------------------------------------
+
+  test("a merge held to a state that its commit does not say writes nothing, at no version") {
+    // The commit of a `MERGE` says the state of its sequence, and the LogStore looks for the
+    // one that the run holds it to in the commit as Delta wrote it (ADR-0037 §1): of a range,
+    // and of a reconciliation.
+    val target =
+      made("held-to-its-state", Change(1, "10", Some(At), 1), Change(2, "20", Some(At), 1))
+    val second = batch(orders, 2)
+    val moved = second.state.copy(watermark = Some(Json.obj("bronze_version" -> Json.fromInt(7))))
+    def heldTo(state: CommitMetadata.State, of: SilverBatch): SilverWriter = new SilverWriter(
+      lake,
+      delta,
+      CommitContext.forRun(of.run.uuid),
+      held = BatchWrite.Held(None, state = Some(state))
+    )
+    def notSaid(body: => Any): Option[String] =
+      causesOf(intercept[Exception](body)).collectFirst { case e: NotSaidException => e.expected }
+
+    notSaid(
+      heldTo(moved, second)
+        .merge(target, second, changes(orders, Change(1, "11", Some(At), 2)), Keys)
+    ) shouldBe Some(moved.said)
+    versionOf(target.uri) shouldBe 0L
+    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+    heldTo(second.state, second)
+      .merge(target, second, changes(orders, Change(1, "11", Some(At), 2)), Keys) shouldBe
+      a[Merged]
+    lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+
+    val third = batch(orders, 3)
+    notSaid(
+      heldTo(moved, third).reconcile(target, third, keysOf(1), Keys, SaidAt, Margin)
+    ) shouldBe Some(moved.said)
+    versionOf(target.uri) shouldBe 1L
+    delta.lastVersion(target, third.id.app) shouldBe Some(2L)
+    heldTo(third.state, third).reconcile(target, third, keysOf(1), Keys, SaidAt, Margin) shouldBe
+      a[Reconciled]
+    lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(third.state)
+    keptOf(target).view.mapValues(_.deleted).toMap shouldBe Map(1L -> false, 2L -> true)
+  }
+
+  test(
+    "a merge whose change of the table is more than a commit is read back for is refused, and " +
+      "nothing is written"
+  ) {
+    // A range of Bronze within which very many columns were added: its one commit would say
+    // them all, with the state of its sequence, in a line that is read within a limit
+    // (ADR-0037 §3).
+    val target = made("too-many-added", Change(1, "10", Some(At), 1))
+    val before = read(target).columns.toSeq
+    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
+    def wide(of: Seq[String]): DataFrame =
+      changes(orders, Change(1, "11", Some(At), 2)).select(col("*") +: of.map(lit("x").as(_)): _*)
+
+    val second = batch(orders, 2)
+    val refused = intercept[RunFailedException](merge(target, second, wide(names)))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
+    refused.getMessage should include("Nothing was written, and the batch stays planned")
+    refused.getMessage should include("the way on is a table of Silver made anew")
+    versionOf(target.uri) shouldBe 0L
+    read(target).columns.toSeq shouldBe before
+    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+
+    // Fewer of them at once are added, and their commit says its state, which is read back:
+    // by the engine, and by the LogStore that holds the commit to it, however long the commit
+    // is within the limit.
+    new SilverWriter(
+      lake,
+      delta,
+      CommitContext.forRun(second.run.uuid),
+      held = BatchWrite.Held(None, state = Some(second.state))
+    ).merge(target, second, wide(names.take(800)), Keys) shouldBe a[Merged]
+    lastCommit(target).userMetadata.value.length should be > 60000
+    lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+  }
 
   test("a merge looks at the rows of its source alone, whatever their keys") {
     Seq("by the source" -> BySource, "not partitioned" -> Nil).foreach { case (how, partitionBy) =>
@@ -686,7 +778,13 @@ final class SilverMergeSpec
     // It says what the source said the time was, with its run and its batch, and leaves nothing
     // of itself in its session.
     commit.userMetadata.value shouldBe
-      CommitMetadata(second.run, orders, second.id, sourceClock = Some(SaidAt)).text
+      CommitMetadata(
+        second.run,
+        orders,
+        second.id,
+        sourceClock = Some(SaidAt),
+        state = Some(second.state)
+      ).text
     commit.userMetadata.value should include(""""source_clock":"2026-12-02T12:00:00Z"""")
     setInTheSession shouldBe empty
 
@@ -858,7 +956,7 @@ final class SilverMergeSpec
     (commit.changesMetadata, commit.transactions) shouldBe ((true, Seq(OrdersSilver -> 2L)))
     // Which says what the rows changed of the table, with its batch.
     commit.userMetadata.value shouldBe
-      CommitMetadata(second.run, orders, second.id, added.change).text
+      CommitMetadata(second.run, orders, second.id, added.change, state = Some(second.state)).text
     added.change.isEmpty shouldBe false
     notesOf shouldBe Seq(1L -> None, 2L -> Some("n"))
 
@@ -986,7 +1084,7 @@ final class SilverMergeSpec
     val commit = lastCommit(target)
     (commit.changesMetadata, commit.transactions) shouldBe ((true, Seq(OrdersSilver -> 2L)))
     commit.userMetadata.value shouldBe
-      CommitMetadata(second.run, orders, second.id, added.change).text
+      CommitMetadata(second.run, orders, second.id, added.change, state = Some(second.state)).text
     commit.userMetadata.value should include(
       """"within":{"added":[{"name":"s","path":["b"],"type":"STRING"}"""
     )

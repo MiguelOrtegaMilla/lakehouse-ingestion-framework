@@ -128,8 +128,11 @@ final class SilverSequence private (
    * their changes (ADR-0032 §3): the rows that a rebuild writes, one for each key; and the rows
    * that a `MERGE` is given, exactly those changes, and the rows that the last snapshot of a
    * full load does not have where it is given them besides, counted before it (`marking`). A
-   * reconciliation is held to nothing: what it counts is keys, and what it writes is not of
+   * reconciliation is held to no count: what it counts is keys, and what it writes is not of
    * them.
+   *
+   * And every one of them says the state of the sequence after the batch (ADR-0037 §1), or it
+   * gets no version: the commit of a rebuild, of a merge and of a reconciliation alike.
    */
   private def heldTo(
       rows: LayerSequence.Rows,
@@ -140,7 +143,8 @@ final class SilverSequence private (
         case LayerSequence.Counted.Before(changes) => Some(count(changes))
         case _: LayerSequence.Counted.AsWritten => None
       },
-      rows.given
+      rows.given,
+      Some(rows.state)
     )
 
   private def writerHeldTo(rows: LayerSequence.Rows, held: BatchWrite.Held): SilverWriter =
@@ -156,16 +160,10 @@ final class SilverSequence private (
     )
 
   override def write(rows: LayerSequence.Rows): BatchWrite.Result = {
-    val writer = new SilverWriter(
-      rows.lake,
-      rows.tables,
-      rows.commits,
-      rows.afterShape,
-      warnings = rows.warnings,
-      statistics = StatisticsColumns.ofSilver(source),
-      noStatistics = StatisticsColumns.notOfSilver(source)
-    )
-    val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt)
+    // What is asked of the table before a batch is written, and the write of a reconciliation:
+    // held to no count, and to the state that its commit says.
+    val writer = writerHeldTo(rows, BatchWrite.Held(None, state = Some(rows.state)))
+    val batch = SilverBatch(rows.run, source.id, rows.batch.id, rows.readAt, rows.state)
     val session = rows.read.rows.sparkSession
     SilverPlan.of(rows.batch.plan) match {
       case Right(rebuild: SilverPlan.Rebuild) =>

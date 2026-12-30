@@ -13,7 +13,8 @@ import scala.util.Using
 import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.{Batches, Leases, SourceStates}
+import lakehouse.ingestion.engine.control.{Batches, ControlSchema, Leases, SourceStates}
+import lakehouse.ingestion.engine.delta.CommitMetadata
 import lakehouse.ingestion.engine.silver.SilverPlan.{Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
@@ -160,6 +161,15 @@ trait SilverRunsSuite
     database.run(Batches.find(_, BatchId(app(of), BatchSeq.of(seq).value))).value
 
   protected def planOf(of: Source, seq: Long): SilverPlan = SilverPlan.of(batch(of, seq).plan).value
+
+  /**
+   * The state of the sequence of a source into Silver once a batch of it is committed, as the
+   * commit of the batch says it (ADR-0037 §1): of this control plane, and the cursor that the
+   * plan of the batch leaves. It is what any writer of the sequence says that writes the batch
+   * from its plan, a test among them.
+   */
+  protected def saidAfterSilver(of: Source, seq: Long): CommitMetadata.State =
+    CommitMetadata.State(database.run(ControlSchema.identity), Some(planOf(of, seq).cursor.json))
 
   protected def statuses(of: Source): Seq[(Long, String)] = asSuperuser { c =>
     query(

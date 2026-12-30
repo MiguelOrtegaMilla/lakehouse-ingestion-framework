@@ -5,6 +5,7 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
 
+import io.circe.Json
 import lakehouse.ingestion.core.config.{
   EngineColumns,
   PathTableLocator,
@@ -35,8 +36,14 @@ import lakehouse.ingestion.engine.delta.{
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverBatch, SilverWriter}
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
-import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriterEpochs}
+import lakehouse.ingestion.logstore.{
+  CommitContext,
+  EpochNotInForceException,
+  NotSaidException,
+  WriterEpochs
+}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
@@ -77,7 +84,8 @@ final class SilverWriterSpec
       run,
       source,
       BatchId(TxnAppId.of(source, Layer.Silver), BatchSeq.of(seq).value),
-      writtenAt
+      writtenAt,
+      SaidByHand.NoWatermark
     )
 
   private def writerOf(batch: SilverBatch): SilverWriter =
@@ -218,8 +226,10 @@ final class SilverWriterSpec
 
     val commit = lastCommit(target)
     commit.transactions shouldBe Seq("shop.orders/silver" -> 3L)
-    // What every commit of the engine says of itself: its run, its source and its batch.
-    commit.userMetadata.value shouldBe CommitMetadata(first.run, orders, first.id).text
+    // What every commit of the engine says of itself: its run, its source and its batch. And
+    // the state of the sequence after the batch, as the commit that holds it (ADR-0037 §1).
+    commit.userMetadata.value shouldBe
+      CommitMetadata(first.run, orders, first.id, state = Some(first.state)).text
     commit.userMetadata.value should include(s""""run_id":"${first.run}"""")
     commit.userMetadata.value should include(""""txn_app_id":"shop.orders/silver","batch_seq":3""")
     delta.lastVersion(target, first.id.app) shouldBe Some(3L)
@@ -357,6 +367,162 @@ final class SilverWriterSpec
   // ---------------------------------------------------------------------------------------------
   // What is refused, with nothing written
   // ---------------------------------------------------------------------------------------------
+
+  test("a rebuild held to a state that its commit does not say writes nothing, at no version") {
+    // The run gives the state to the write twice: in the batch, which the commit says, and in
+    // what the commit is held to, which the LogStore looks for in the commit as Delta wrote it
+    // (ADR-0037 §1). By both ways of a rebuild: in place of the rows of its source, and of the
+    // table.
+    Seq("shared" -> None, "own" -> Some(Nil)).foreach { case (how, others) =>
+      withClue(s"a table that is $how: ") {
+        val target = table(s"silver/shop/held-to-its-state-$how")
+        rebuild(
+          target,
+          batch(orders, 1),
+          changes(orders, Change(1, "10", None, 1)),
+          others = others
+        )
+        val second = batch(orders, 2)
+        val moved =
+          second.state.copy(watermark = Some(Json.obj("bronze_version" -> Json.fromInt(7))))
+        def heldTo(state: CommitMetadata.State): BatchWrite.Result = new SilverWriter(
+          lake,
+          delta,
+          CommitContext.forRun(second.run.uuid),
+          held = BatchWrite.Held(None, state = Some(state))
+        ).rebuild(
+          target,
+          second,
+          changes(orders, Change(1, "11", None, 2)),
+          BySource,
+          others.getOrElse(sharing(orders))
+        )
+
+        val failure = intercept[Exception](heldTo(moved))
+        causesOf(failure).collectFirst { case e: NotSaidException => e.expected } shouldBe
+          Some(moved.said)
+        versionOf(target.uri) shouldBe 0L
+        rowsOf(target) shouldBe Seq(("shop.orders", 1L, "10", 1L))
+        delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+
+        // Held to the state that it says, it is written, and its commit says it.
+        heldTo(second.state).asInstanceOf[Written].version shouldBe 1L
+        lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+      }
+    }
+  }
+
+  test(
+    "a rebuild whose change of the table is more than a commit is read back for is refused, " +
+      "and nothing is written"
+  ) {
+    // The commit of a batch says the state of its sequence and what its rows change of the
+    // schema of the table in one line, which is read within a limit (ADR-0037 §3). A rebuild
+    // into a table that is there says what its rows add to it, as a batch of Bronze does.
+    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
+    def wide(of: Seq[String], amount: String): DataFrame =
+      changes(orders, Change(1, amount, None, 2)).select(col("*") +: of.map(lit("x").as(_)): _*)
+
+    Seq("shared" -> None, "own" -> Some(Nil)).foreach { case (how, others) =>
+      withClue(s"a table that is $how: ") {
+        val target = table(s"silver/shop/too-many-added-$how")
+        rebuild(
+          target,
+          batch(orders, 1),
+          changes(orders, Change(1, "10", None, 1)),
+          others = others
+        )
+        val before = read(target).columns.toSeq
+
+        val second = batch(orders, 2)
+        val refused = refusal(rebuild(target, second, wide(names, "11"), others = others))
+        refused.failure shouldBe FailureClass.Permanent
+        refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
+        refused.getMessage should include("Nothing was written, and the batch stays planned")
+        // The way on is that of Silver: a table made anew, by the commands that give it one.
+        refused.getMessage should include("the way on is a table of Silver made anew")
+        refused.getMessage should include("abandon-batch --layer silver")
+        refused.getMessage should include("reset-state --layer silver")
+        refused.getMessage should not include "on_new_column"
+        // Nothing of it is in the table: no commit, no column, no transaction.
+        versionOf(target.uri) shouldBe 0L
+        read(target).columns.toSeq shouldBe before
+        delta.lastVersion(target, second.id.app) shouldBe Some(1L)
+
+        // Fewer of them at once are added, and their commit says its state, which is read back:
+        // by the engine, and by the LogStore that holds the commit to it, however long the
+        // commit is within the limit.
+        new SilverWriter(
+          lake,
+          delta,
+          CommitContext.forRun(second.run.uuid),
+          held = BatchWrite.Held(None, state = Some(second.state))
+        ).rebuild(
+          target,
+          second,
+          wide(names.take(800), "11"),
+          BySource,
+          others.getOrElse(sharing(orders))
+        ).asInstanceOf[Written]
+          .version shouldBe 1L
+        lastCommit(target).userMetadata.value.length should be > 60000
+        lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+      }
+    }
+
+    // And a table that a rebuild makes says no change, whatever its rows have: the way on.
+    val anew = table("silver/shop/made-anew-with-all-of-them")
+    val first = batch(orders, 1)
+    rebuild(anew, first, wide(names, "11")).asInstanceOf[Written].version shouldBe 0L
+    lastCommit(anew).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(first.state)
+    read(anew).columns.toSeq should contain allElementsOf names
+
+    // A source that shares that table and has none of those columns says them all, as missing,
+    // in every batch of its own: refused as well, and written to a table of its own.
+    val narrow = batch(returns, 1)
+    val lacking = refusal(rebuild(anew, narrow, changes(returns, Change(5, "50", None, 1))))
+    lacking.failure shouldBe FailureClass.Permanent
+    lacking.getMessage should include("made anew, of this source alone")
+    versionOf(anew.uri) shouldBe 0L
+    rebuild(
+      table("silver/shop/of-the-narrow-source-alone"),
+      narrow,
+      changes(returns, Change(5, "50", None, 1)),
+      others = Some(Nil)
+    ).asInstanceOf[Written].version shouldBe 0L
+  }
+
+  test("a rebuild that is refused for what its commit would say changes nothing of its table") {
+    // A rebuild of a table of its source alone gives the table another partitioning, and says
+    // other statistics of it, in commits of their own before that of its rows. None is made
+    // for a batch whose commit would not be read back (ADR-0037 §3): the table is as it was.
+    val target = table("silver/shop/refused-before-anything")
+    rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)), others = Some(Nil))
+    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
+    val wide =
+      changes(orders, Change(1, "11", None, 2)).select(col("*") +: names.map(lit("x").as(_)): _*)
+    val second = batch(orders, 2)
+
+    val refused = refusal(rebuild(target, second, wide, partitionBy = Seq("order_id"), Some(Nil)))
+
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include("Nothing was written, and the batch stays planned")
+    versionOf(target.uri) shouldBe 0L
+    DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe BySource
+
+    // With fewer columns it is given its partitioning first, and then its rows.
+    rebuild(
+      target,
+      second,
+      wide.select(wide.columns.take(20).map(col): _*),
+      Seq("order_id"),
+      Some(Nil)
+    )
+      .asInstanceOf[Written]
+      .repartitioned shouldBe Some(BatchWrite.Repartitioned(BySource, Seq("order_id")))
+    DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe
+      Seq("order_id")
+  }
 
   test("a column of another type than the table has, which no widening gives, is refused") {
     val target = table("silver/shop/other-type")

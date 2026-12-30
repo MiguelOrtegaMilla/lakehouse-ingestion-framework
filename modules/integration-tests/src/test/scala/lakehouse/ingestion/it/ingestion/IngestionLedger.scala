@@ -236,9 +236,9 @@ object IngestionLedger {
    * @param backfill the backfill whose sequence it is; none, for the regular sequence
    * @param layer the layer that the sequence writes
    * @param staging the staging of the sequence, for one of Silver
-   * @param controlPlane the identity of the control plane that the facts are of, for a sequence
-   *   whose commits say its state (ADR-0037 §1): those of Bronze. None, for one whose commits
-   *   say none yet, which are then not asked for it
+   * @param controlPlane the identity of the control plane that the facts are of, which the
+   *   commits of the sequence say with its state (ADR-0037 §1). None, for facts that a test
+   *   makes of no control plane, whose commits are then not asked for it
    */
   final case class Facts(
       batches: Seq[Batch],
