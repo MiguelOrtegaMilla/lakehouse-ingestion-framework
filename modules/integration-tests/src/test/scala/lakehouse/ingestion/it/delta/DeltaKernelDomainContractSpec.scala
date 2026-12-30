@@ -15,6 +15,7 @@ import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.logstore._
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.hadoop.conf.Configuration
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -525,6 +526,121 @@ final class DeltaKernelDomainContractSpec
     info(s"MEASURE the protocol of a table with the three and a domain: ${protocolOf(path)}")
   }
 
+  // And a table as Silver has one (ADR-0028): made by the rebuild of a batch, an overwrite of
+  // the rows of its source that names its transaction, partitioned by the source of each row,
+  // and merged into from then on, in a session that names the transaction of each batch.
+
+  test("Kernel says a domain to a table as Silver has one, and its batches go on after it") {
+    val path = tablePath("as-silver")
+    // In one file, so that a MERGE that changes some of its rows leaves the file, with a vector.
+    def images(from: Long, until: Long, v: String): DataFrame =
+      spark
+        .range(from, until)
+        .selectExpr(s"'$Shop' AS _source_id", "id", s"'$v' AS v")
+        .coalesce(1)
+    def rebuilt(batch: Long, rows: DataFrame, options: (String, String)*): Unit =
+      rows.write
+        .format("delta")
+        .mode("overwrite")
+        .partitionBy("_source_id")
+        .option("replaceWhere", s"_source_id = '$Shop'")
+        .option("txnAppId", OrdersSilverBatches)
+        .option("txnVersion", batch)
+        .option("userMetadata", s"""{"batch":$batch}""")
+        .options(options.toMap)
+        .save(path)
+    def merged(batch: Long, rows: DataFrame): Unit = {
+      val session = spark.newSession()
+      session.conf.set("spark.databricks.delta.write.txnAppId", OrdersSilverBatches)
+      session.conf.set("spark.databricks.delta.write.txnVersion", batch.toString)
+      session.conf.set("spark.databricks.delta.commitInfo.userMetadata", s"""{"batch":$batch}""")
+      DeltaTable
+        .forPath(session, path)
+        .as("t")
+        .merge(rows.as("s"), s"t._source_id = '$Shop' AND t.id = s.id")
+        .whenMatched()
+        .updateAll()
+        .whenNotMatched()
+        .insertAll()
+        .execute(): Unit
+    }
+    def valuesOf: Map[String, Long] =
+      spark.read
+        .format("delta")
+        .load(path)
+        .groupBy("v")
+        .count()
+        .collect()
+        .map(row => row.getString(0) -> row.getLong(1))
+        .toMap
+
+    rebuilt(
+      1L,
+      images(0L, 10L, "a"),
+      Feature -> "supported",
+      "delta.enableChangeDataFeed" -> "true",
+      "delta.enableDeletionVectors" -> "true"
+    ) // 0
+    merged(2L, images(5L, 15L, "b")) // 1: five rows changed, by a deletion vector, and five added
+    linesOf(path, 1).exists(_.contains(""""deletionVector":{""")) shouldBe true
+    val before = protocolOf(path)
+    before._4 should contain allOf ("domainMetadata", "changeDataFeed", "deletionVectors")
+
+    say(path, OrdersSilver, """{"batch":2}""") shouldBe 2L
+
+    actionsOf(path, 2).toSet shouldBe Set("commitInfo", "domainMetadata")
+    entry(path, 2).complete shouldBe true
+    protocolOf(path) shouldBe before
+    domainsBySpark(path) shouldBe Map(OrdersSilver -> """{"batch":2}""")
+    domainByKernel(path, OrdersSilver) shouldBe Some("""{"batch":2}""")
+    transactionsBySpark(path) shouldBe Map(OrdersSilverBatches -> 2L)
+    valuesOf shouldBe Map("a" -> 5L, "b" -> 10L)
+
+    // A MERGE of the next batch, one of no row, and a rebuild in place of the rows of the
+    // source: each commits its transaction after the commit of Kernel, and leaves the domain.
+    merged(3L, images(0L, 3L, "c")) // 3
+    merged(4L, images(0L, 0L, "none")) // 4
+    rebuilt(5L, images(0L, 4L, "d")) // 5
+    versionOf(path) shouldBe 5L
+    transactionsBySpark(path) shouldBe Map(OrdersSilverBatches -> 5L)
+    domainsBySpark(path) shouldBe Map(OrdersSilver -> """{"batch":2}""")
+    protocolOf(path) shouldBe before
+    valuesOf shouldBe Map("d" -> 4L)
+    // The changes of the table are read across the commit of Kernel, which has none.
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 0L)
+      .load(path)
+    changes.filter("_commit_version = 2").count() shouldBe 0L
+    changes.filter("_commit_version = 3 AND _change_type = 'update_postimage'").count() shouldBe 3L
+
+    // The rebuild of a table that its source alone writes: an overwrite of the whole table,
+    // with the schema of its rows and another partitioning. The domain and the feature stay.
+    images(0L, 6L, "e")
+      .selectExpr("_source_id", "CAST(id AS STRING) AS id", "v")
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("partitionOverwriteMode", "static")
+      .partitionBy("v")
+      .option("overwriteSchema", "true")
+      .option("txnAppId", OrdersSilverBatches)
+      .option("txnVersion", 6L)
+      .save(path) // 6
+    versionOf(path) shouldBe 6L
+    protocolOf(path) shouldBe before
+    domainsBySpark(path) shouldBe Map(OrdersSilver -> """{"batch":2}""")
+    transactionsBySpark(path) shouldBe Map(OrdersSilverBatches -> 6L)
+
+    // And Kernel says the domain again, to the table as those left it.
+    say(path, OrdersSilver, """{"batch":6}""") shouldBe 7L
+    actionsOf(path, 7).toSet shouldBe Set("commitInfo", "domainMetadata")
+    domainByKernel(path, OrdersSilver) shouldBe Some("""{"batch":6}""")
+    valuesOf shouldBe Map("e" -> 6L)
+    info(s"MEASURE the protocol of a table as Silver has one, with a domain: ${protocolOf(path)}")
+  }
+
   test("a transaction of Kernel says several domains in one commit, or none of them") {
     val path = madeWith("several-at-once")
     val Refunds = "lakehouse.ingestion/shop.refunds/bronze"
@@ -596,6 +712,11 @@ object DeltaKernelDomainContractSpec {
   /** Two domains, named as the engine names the sequences of two sources. */
   private val Orders = "lakehouse.ingestion/shop.orders/bronze"
   private val Returns = "lakehouse.ingestion/shop.returns/bronze"
+
+  /** A source, the domain of its sequence in Silver, and the name of its transactions there. */
+  private val Shop = "shop.orders"
+  private val OrdersSilver = "lakehouse.ingestion/shop.orders/silver"
+  private val OrdersSilverBatches = "shop.orders/silver"
 
   private def option[A](value: Optional[A]): Option[A] =
     if (value.isPresent) Some(value.get) else None
