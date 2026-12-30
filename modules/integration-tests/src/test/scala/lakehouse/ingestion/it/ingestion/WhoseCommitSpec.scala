@@ -2,6 +2,11 @@ package lakehouse.ingestion.it.ingestion
 
 import java.util.UUID
 
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration._
+import scala.concurrent.{Await, Future}
+import scala.jdk.CollectionConverters._
+
 import io.circe.Json
 import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
@@ -12,7 +17,14 @@ import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.Died
-import lakehouse.ingestion.logstore.CommitContext
+import lakehouse.ingestion.logstore.{
+  CommitContext,
+  FaultPoint => LogPoint,
+  HookedLogStore,
+  PostgresLogStore
+}
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.actions.SetTransaction
 import org.scalatest.OptionValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -32,6 +44,11 @@ final class WhoseCommitSpec
     with Matchers
     with OptionValues
     with IngestionSuite {
+
+  // The LogStore of the engine, with a commit that a test can hold at the moment it takes its
+  // version: while nothing is armed, it is the LogStore of the engine.
+  override protected def sparkConf: Map[String, String] =
+    super.sparkConf.updated("spark.delta.logStore.file.impl", classOf[HookedLogStore].getName)
 
   private def lake = new Lake(lakeRoot, spark.sessionState.newHadoopConf())
 
@@ -389,5 +406,143 @@ final class WhoseCommitSpec
       .map(_.getString(0))
       .toSeq shouldBe Seq(planner.toString)
     one.batch shouldBe batchId(orders, 1)
+  }
+
+  /** The transaction of a batch alone, with no row, committed to the table of a source by a run. */
+  private def writesNoRows(of: Source, batch: BatchId, as: RunId): BatchWrite.Result =
+    new BronzeWriter(lake, delta, CommitContext.forRun(as.uuid))
+      .transactionAlone(
+        bronze(of),
+        BronzeBatch(as, of.id, batch, Now, saidAfter(of, batch)),
+        spark
+      )
+      .value
+
+  test("the commit of a batch with no rows is asked whose it is, as that of one with rows is") {
+    // A source with a batch in its table, and a second to come, of a file with no rows: its
+    // commit is that of its transaction alone (ADR-0037 §4).
+    def withAnEmptyFile(): (Source, BatchId) = {
+      val of = fileSource()
+      drop(of, "a.csv", "id\n1\n", anHourAgo)
+      ingested(launch(of))
+      drop(of, "empty.csv", "", anHourAgo.plusSeconds(60))
+      (of, batchId(of, 2))
+    }
+    val stranger = RunId.generate()
+
+    // Found written, with no row, by a run that the control plane does not have: it is not
+    // rolled forward.
+    val (found, second) = withAnEmptyFile()
+    diesPlanned(found)
+    writesNoRows(found, second, stranger) shouldBe a[BatchWrite.Written]
+    val head = tableVersion(found)
+    val notForward = refused(launch(found))
+    notForward.failure shouldBe FailureClass.Permanent
+    notForward.message should include(s"${bronze(found).uri} has $second already")
+    notForward.message should include(
+      s"the run $stranger, which this control plane does not have"
+    )
+    batchOf(second).status shouldBe BatchStatus.Planned
+    tableVersion(found) shouldBe head
+    takenOf(found).map(_._1) shouldBe Seq("a.csv")
+
+    // Met at the commit of its transaction alone, which Delta skips as it skips a write of
+    // rows: it is not taken.
+    val (met, theirs) = withAnEmptyFile()
+    val overtaken = service(hookAt(FaultPoint.AfterCounts) { batch =>
+      writesNoRows(met, batch.id, stranger) shouldBe a[BatchWrite.Written]
+      ()
+    })
+    val notTaken = refused(launch(met, overtaken))
+    notTaken.failure shouldBe FailureClass.Permanent
+    notTaken.message should include(s"${bronze(met).uri} has $theirs already")
+    notTaken.message should include(s"the run $stranger, which this control plane does not have")
+    batchOf(theirs).status shouldBe BatchStatus.Planned
+    takenOf(met).map(_._1) shouldBe Seq("a.csv")
+
+    // And met there in a commit of the run that planned the batch, which lost its lease and
+    // went on: the batch is the sequence's, and is committed with that commit and no other.
+    val (ours, own) = withAnEmptyFile()
+    val planner = diesPlanned(ours)
+    val gone = service(hookAt(FaultPoint.AfterCounts) { batch =>
+      writesNoRows(ours, batch.id, planner): Unit
+    })
+    val before = tableVersion(ours)
+    val done = ingested(launch(ours, gone))
+    done.batch shouldBe own
+    done.outputs shouldBe Seq(inBronze(ours, 2))
+    batchOf(own).status shouldBe BatchStatus.Committed
+    tableVersion(ours) shouldBe before + 1
+    delta.commit(bronze(ours), own).value.run shouldBe Some(planner)
+    takenOf(ours).map(_._1) shouldBe Seq("a.csv", "empty.csv")
+    assertLedger(ours)
+  }
+
+  /** Whether a file is of the log of the table of Bronze of a source. */
+  private def inTheLogOf(of: Source)(file: Path): Boolean =
+    file.toUri.getPath.startsWith(new Path(bronze(of).uri).toUri.getPath + "/_delta_log/")
+
+  test(
+    "a write that finds a transaction of its sequence committed under it, by another control " +
+      "plane, is not this run's: the batch is not committed for the commit of the other"
+  ) {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n", anHourAgo)
+    ingested(launch(orders))
+    drop(orders, "b.csv", "id\n2\n", anHourAgo.plusSeconds(60))
+    val second = batchId(orders, 2)
+    val stranger = RunId.generate()
+    // The write has asked its table for the batch, and Delta has read the transaction of the
+    // sequence, when the other writer takes the version that the write was about to take, with
+    // the batch under its number. Delta finds a transaction of the sequence between what the
+    // write read and its version, and fails the write (`ConcurrentTransactionException`): it
+    // is never tried again, and the table has the batch. The other writer is a LogStore of
+    // its own, in a thread of its own, as another process would be: it does not ask Delta for
+    // the table, whose log the write holds a lock of this JVM on while it commits.
+    def committedByAnother(version: Path): Unit = Await.result(
+      Future {
+        val said =
+          CommitMetadata(stranger, orders.id, second, state = Some(saidAfter(orders, second)))
+        val hadoopConf = spark.sessionState.newHadoopConf()
+        new PostgresLogStore(hadoopConf).write(
+          version,
+          Iterator(
+            Json
+              .obj(
+                "commitInfo" -> Json.obj(
+                  "timestamp" -> Json.fromLong(Now.toEpochMilli),
+                  "operation" -> Json.fromString("WRITE"),
+                  "operationParameters" -> Json.obj(),
+                  "userMetadata" -> Json.fromString(said.text)
+                )
+              )
+              .noSpaces,
+            SetTransaction(second.app.value, second.seq.value, Some(Now.toEpochMilli)).json
+          ).asJava,
+          false,
+          hadoopConf
+        )
+      },
+      1.minute
+    )
+    val head = tableVersion(orders)
+    HookedLogStore.runAt(LogPoint.BeforeInsert, times = 1)(inTheLogOf(orders))(committedByAnother)
+
+    val failed =
+      try refused(launch(orders))
+      finally HookedLogStore.disarm()
+
+    failed.failure shouldBe FailureClass.Permanent
+    failed.message should include(s"${bronze(orders).uri} has $second already")
+    failed.message should include(s"the run $stranger, which this control plane does not have")
+    failed.message should include("recover-state")
+    batchOf(second).status shouldBe BatchStatus.Planned
+    // The version that the write was to take is the other writer's, and nothing came after it:
+    // no row of this run is in the table.
+    tableVersion(orders) shouldBe head + 1
+    delta.commit(bronze(orders), second).value.run shouldBe Some(stranger)
+    idsOf(orders) shouldBe Seq(("1", 1L))
+    takenOf(orders).map(_._1) shouldBe Seq("a.csv")
+    holderOf(orders) shouldBe None
   }
 }
