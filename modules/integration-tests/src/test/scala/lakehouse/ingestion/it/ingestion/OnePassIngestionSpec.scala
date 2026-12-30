@@ -286,6 +286,128 @@ final class OnePassIngestionSpec extends AnyFunSuite with Matchers with Ingestio
     givenAsRows(source) shouldBe 0L
   }
 
+  /** The rows of a batch of numbers, written to the table of a source by a run, by hand. */
+  private def writes(of: Source, batch: BatchId, as: RunId): BatchWrite.Result =
+    new BronzeWriter(
+      new Lake(lakeRoot, spark.sessionState.newHadoopConf()),
+      delta,
+      CommitContext.forRun(as.uuid)
+    ).write(
+      bronze(of),
+      BronzeBatch(as, of.id, batch, Now, saidAfter(of, batch)),
+      spark.range(0, 5).toDF("id"),
+      of.schema,
+      of.columns,
+      Vector.empty
+    )
+
+  /** The run that the rows of each batch of the table of a source say wrote them. */
+  private def writersOf(of: Source): Seq[(Long, String)] =
+    spark.read
+      .format("delta")
+      .load(bronze(of).uri)
+      .select("_batch_seq", "_run_id")
+      .distinct()
+      .collect()
+      .map(row => row.getLong(0) -> row.getString(1))
+      .sorted
+      .toSeq
+
+  /** What a run that ended for good says, of a batch that it did not take. */
+  private def notTaken(outcome: Outcome): String = outcome match {
+    case Outcome.Failed(_, FailureClass.Permanent, message) => message
+    case other => fail(s"the run was not refused for good: $other")
+  }
+
+  test(
+    "a batch that a run which the control plane does not have wrote is not taken, found " +
+      "written or met at the write, and its rows are not gone over"
+  ) {
+    // Whose a commit is, where the rows of a batch are read as they are written (ADR-0037 §8).
+    val stranger = RunId.generate()
+
+    // Found written by the run after the one that planned it: it is not rolled forward.
+    val found = numbersSource()
+    dies(found, FaultPoint.AfterPlan)
+    val first = batchId(found, 1)
+    writes(found, first, stranger) shouldBe BatchWrite.Written(0, conflicts = 0, rows = Some(5))
+    val notForward = notTaken(launch(found, numbers()))
+    notForward should include(s"${bronze(found).uri} has $first already")
+    notForward should include(s"the run $stranger, which this control plane does not have")
+    notForward should include("recover-state")
+    batchOf(first).status shouldBe BatchStatus.Planned
+    stateOf(found) shouldBe None
+    holderOf(found) shouldBe None
+    givenAsRows(found) shouldBe 0L
+    tableVersion(found) shouldBe 0L
+
+    // Met at the write, between the first row of the batch and its rows: Delta skips the
+    // write, and the source is not asked for the rows.
+    val met = numbersSource()
+    val overtaken = numbers(hookAt(FaultPoint.AfterCounts) { batch =>
+      writes(met, batch.id, stranger) shouldBe a[BatchWrite.Written]
+      ()
+    })
+    val skipped = notTaken(launch(met, overtaken))
+    skipped should include(s"${bronze(met).uri} has ${batchId(met, 1)} already")
+    skipped should include(s"the run $stranger, which this control plane does not have")
+    batchOf(batchId(met, 1)).status shouldBe BatchStatus.Planned
+    stateOf(met) shouldBe None
+    holderOf(met) shouldBe None
+    givenAsRows(met) shouldBe 0L
+    writersOf(met) shouldBe Seq(1L -> stranger.toString)
+    tableVersion(met) shouldBe 0L
+  }
+
+  test(
+    "a batch that this run planned and the run that took its lease wrote is the sequence's: " +
+      "neither is refused for the other"
+  ) {
+    // The run that took the lease ran the plan and finished the batch. The run that planned
+    // it goes on, finds the batch in the table at its write, and goes over no row: the commit
+    // is of a run of its sequence that took the lease after it, and is asked nothing more. It
+    // is told that its lease is lost when it commits the state.
+    val source = numbersSource()
+    var successor = Option.empty[Outcome]
+    val zombie = numbers(hookAt(FaultPoint.AfterCounts) { _ =>
+      expire(source)
+      successor = Some(launch(source, numbers()))
+    })
+
+    val outcome = launch(source, zombie)
+
+    val winner = ingested(successor.getOrElse(fail("no run took the lease")))
+    winner.batch shouldBe batchId(source, 1)
+    batchOf(winner.batch).plannedBy shouldBe outcome.run
+    batchOf(winner.batch).committedBy shouldBe Some(winner.run)
+    outcome match {
+      case Outcome.Failed(_, FailureClass.Transient, message) =>
+        message should include(s"lost the lease of ${LeaseKey.of(source.id, Layer.Bronze)}")
+      case other => fail(s"the run did not lose its lease: $other")
+    }
+    written(source) shouldBe (0L until 5L).map(_ -> 1L)
+    writersOf(source) shouldBe Seq(1L -> winner.run.toString)
+    givenAsRows(source) shouldBe 5L
+    assertLedger(source)
+
+    // The run that took the lease wrote the batch and died: the run after it rolls forward a
+    // batch that one run planned and another wrote, and asks its source nothing.
+    val left = numbersSource()
+    dies(left, FaultPoint.AfterPlan)
+    val planner = batchOf(batchId(left, 1)).plannedBy
+    dies(left, FaultPoint.AfterBronzeCommit)
+    writersOf(left).map(_._2) should not contain planner.toString
+    val (rows, probes) = (givenAsRows(left), givenToProbes(left))
+
+    launch(left, numbers()) shouldBe a[Outcome.RolledForward]
+
+    batchOf(batchId(left, 1)).status shouldBe BatchStatus.Committed
+    written(left) shouldBe (0L until 5L).map(_ -> 1L)
+    givenAsRows(left) shouldBe rows
+    givenToProbes(left) shouldBe probes
+    assertLedger(left)
+  }
+
   test("a batch of another invocation that this run read ends the chain, if its plan is whole") {
     def leftBy(dead: FaultPoint): Source = {
       val source = numbersSource()

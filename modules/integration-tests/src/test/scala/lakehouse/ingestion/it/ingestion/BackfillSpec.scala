@@ -1,5 +1,6 @@
 package lakehouse.ingestion.it.ingestion
 
+import java.sql.Timestamp
 import java.time.{Clock, Instant, OffsetDateTime, ZoneOffset}
 
 import scala.collection.mutable.ArrayBuffer
@@ -14,7 +15,8 @@ import lakehouse.ingestion.core.watermark.{BackfillRange, WatermarkHorizon, Wate
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector._
 import lakehouse.ingestion.engine.control.{Backfills, Leases}
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
@@ -22,6 +24,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.it.ingestion.BackfillSpec.Rejecting
 import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
+import lakehouse.ingestion.logstore.CommitContext
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -499,6 +502,91 @@ final class BackfillSpec extends AnyFunSuite with Matchers with JdbcIngestionSui
     copiesOf(orders) shouldBe Seq((1, 1L, replayed.run.toString), (2, 2L, second.toString))
     stateOf(orders) shouldBe None
     assertLedger(orders)
+  }
+
+  test(
+    "a chunk whose number is in its table in a commit of a run that is not of its backfill, " +
+      "or of another range, is not taken: it stays planned"
+  ) {
+    // Whose a commit is, for the sequence of a backfill (ADR-0037 §8): its commit says the
+    // range and the chunk of its backfill with its state, and its run is one of that sequence.
+    def planned(): (Source, RunId, BatchId) = {
+      val of = changes()
+      stamped(of, 1 -> day(1).plusSeconds(60), 2 -> day(2).plusSeconds(60))
+      val dies = reading(hookAt(FaultPoint.AfterPlan)(_ => throw new Died))
+      intercept[Died](backfill(of, "h", day(1), day(3), by = dies))
+      val planner = holderOfBackfill(of, "h").value
+      expireBackfill(of, "h")
+      (of, planner, chunkOf(of, "h", 1))
+    }
+    def saidOf(of: Source, chunk: BatchId, to: Instant = day(3)): CommitMetadata.State =
+      saidAfter(of, chunk).copy(backfill =
+        Some(CommitMetadata.State.Backfill(day(1), to, 1.day, complete = false))
+      )
+    // The chunk, written to the table of a source by a run, as a writer of Bronze.
+    def writes(of: Source, chunk: BatchId, as: RunId, state: CommitMetadata.State): Unit = {
+      val session = spark
+      import session.implicits._
+      val at = Timestamp.from(day(1).plusSeconds(60))
+      val written = new BronzeWriter(
+        new Lake(lakeRoot, spark.sessionState.newHadoopConf()),
+        delta,
+        CommitContext.forRun(as.uuid)
+      ).write(
+        bronze(of),
+        BronzeBatch(as, of.id, chunk, Now, state),
+        Seq((7, at, at)).toDF("id", "updated_at", "created_at"),
+        of.schema,
+        of.columns,
+        Vector.empty
+      )
+      written shouldBe a[BatchWrite.Written]
+      ()
+    }
+    def notTaken(of: Source, chunk: BatchId): String =
+      backfill(of, "h", day(1), day(3)) match {
+        case Outcome.Failed(_, FailureClass.Permanent, message) =>
+          message should include(s"${bronze(of).uri} has $chunk already")
+          message should include("recover-state")
+          batchOf(chunk).status shouldBe BatchStatus.Planned
+          recordOf(of, "h").value.progress shouldBe None
+          holderOfBackfill(of, "h") shouldBe None
+          copiesOf(of).map(_._1) shouldBe Seq(7)
+          message
+        case other => fail(s"the chunk was taken: $other")
+      }
+
+    // Of a run that the control plane does not have.
+    val (orders, _, first) = planned()
+    val stranger = RunId.generate()
+    writes(orders, first, stranger, saidOf(orders, first))
+    notTaken(orders, first) should include(
+      s"the run $stranger, which this control plane does not have"
+    )
+
+    // Of a run that it has, of another sequence of the source: another backfill of it, whose
+    // epoch is of another lease.
+    val (returns, _, theirs) = planned()
+    val ofAnother = ingested(backfill(returns, "g", day(5), day(6))).run
+    writes(returns, theirs, ofAnother, saidOf(returns, theirs))
+    notTaken(returns, theirs) should include(
+      s"the run $ofAnother, which is no run that writes the batches of ${theirs.app}"
+    )
+
+    // Of the run that planned it, with the range of another backfill: the same number, of a
+    // backfill created otherwise by a control plane and by a copy of it.
+    val (moved, planner, own) = planned()
+    writes(moved, own, planner, saidOf(moved, own, to = day(4)))
+    notTaken(moved, own) should include(
+      "says another state of its sequence than the plan of the batch gives"
+    )
+
+    // And of the run that planned it, as the plan gives it: the chunk is the backfill's.
+    val (kept, wrote, chunk) = planned()
+    writes(kept, chunk, wrote, saidOf(kept, chunk))
+    backfill(kept, "h", day(1), day(3)) shouldBe a[Outcome.RolledForward]
+    batchOf(chunk).status shouldBe BatchStatus.Committed
+    recordOf(kept, "h").value.progress.map(_.lastCommitted.value) shouldBe Some(1L)
   }
 
   test("a run of a backfill whose lease is taken commits nothing, and the run that took it does") {
