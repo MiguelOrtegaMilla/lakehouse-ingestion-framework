@@ -534,15 +534,22 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
       of: UUID = plane
   ): Option[CommitMetadata.State] = Some(CommitMetadata.State(of, watermark, backfill))
 
+  /** The same, with each commit of its tables that says no run said by a run of the source. */
+  private def byARun(facts: Facts): Facts = {
+    def said(of: Table) =
+      of.copy(commits = of.commits.map(c => c.copy(run = c.run.orElse(Some(r1)))))
+    quarantine(table(facts)(said))(said)
+  }
+
   private def commit(facts: Facts, version: Long)(change: Commit => Commit): Facts =
     table(facts)(t =>
       t.copy(commits = t.commits.map(c => if (c.version == version) change(c) else c))
     )
 
   /** The source, with commits that say its state: that of a source of files, which has no watermark. */
-  private val saying = table(clean.copy(controlPlane = Some(plane))) { t =>
+  private val saying = byARun(table(clean.copy(controlPlane = Some(plane))) { t =>
     t.copy(commits = t.commits.map(_.copy(state = says(None))))
-  }
+  })
 
   /** The backfill, with chunk 4 in its table, and commits that say what the backfill is. */
   private def ofTheBackfill(complete: Boolean) =
@@ -553,9 +560,9 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
       Table(
         T,
         Seq(
-          Commit(3, Seq(1), says(reached(day(2)), ofTheBackfill(complete = false))),
-          Commit(5, Seq(3), says(reached(day(3)), ofTheBackfill(complete = false))),
-          Commit(6, Seq(4), says(reached(day(4)), ofTheBackfill(complete = true)))
+          Commit(3, Seq(1), says(reached(day(2)), ofTheBackfill(complete = false)), Some(b1)),
+          Commit(5, Seq(3), says(reached(day(3)), ofTheBackfill(complete = false)), Some(b3)),
+          Commit(6, Seq(4), says(reached(day(4)), ofTheBackfill(complete = true)), Some(b4))
         ),
         keptFrom = Some(0),
         lastTxn = Some(4),
@@ -585,6 +592,25 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
     rules(table(saying)(t => t.copy(commits = t.commits :+ Commit(3, Nil)))) shouldBe empty
   }
 
+  test("a commit that holds the transaction of a batch under a run that the source does not have") {
+    val stranger = RunId.generate()
+    val anothers = commit(saying, 1)(_.copy(run = Some(stranger)))
+    rules(anothers) shouldBe Set(Rule.CommitOfNoRun)
+    IngestionLedger.check(anothers).map(_.message) shouldBe Seq(
+      s"the commit of batch 2 at version 1 of $T says the run $stranger, which the source does " +
+        "not have"
+    )
+    rules(commit(saying, 1)(_.copy(run = None))) shouldBe Set(Rule.CommitOfNoRun)
+    // In the quarantine of the source alike, which says a run and no state.
+    val held = saying.quarantine.commits.filter(_.txns.nonEmpty)
+    held should not be empty
+    rules(
+      quarantine(saying)(q => q.copy(commits = q.commits.map(_.copy(run = Some(stranger)))))
+    ) shouldBe Set(Rule.CommitOfNoRun)
+    // A commit that holds no transaction of the sequence is of whoever made it.
+    rules(table(saying)(t => t.copy(commits = t.commits :+ Commit(3, Nil)))) shouldBe empty
+  }
+
   test("a commit that says the state of another control plane") {
     val anothers = commit(saying, 2)(_.copy(state = says(None, of = another)))
     rules(anothers) shouldBe Set(Rule.StateOfAnotherControlPlane)
@@ -608,13 +634,14 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
         lastTxn = Some(6)
       )
     }
-    rules(written) shouldBe empty
-    rules(commit(written, 3)(_.copy(state = says(Some(at))))) shouldBe Set(Rule.StateNotOfItsBatch)
+    rules(byARun(written)) shouldBe empty
+    rules(byARun(commit(written, 3)(_.copy(state = says(Some(at)))))) shouldBe
+      Set(Rule.StateNotOfItsBatch)
     // The state of the sequence after a reset is not that of its last commit, which says what
     // its batch left (ADR-0037 §9): what an operator sets is said to the table by its action.
-    rules(table(reset.copy(controlPlane = Some(plane))) { t =>
+    rules(byARun(table(reset.copy(controlPlane = Some(plane))) { t =>
       t.copy(commits = t.commits.map(_.copy(state = says(None))))
-    }) shouldBe empty
+    })) shouldBe empty
   }
 
   test(

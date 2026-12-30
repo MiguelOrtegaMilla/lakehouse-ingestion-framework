@@ -618,7 +618,9 @@ final class DeltaTableTransactions(
                 rowsGiven(actions),
                 sourceClock(actions),
                 // Counted before the commit, or it is of no table that the commit changed.
-                late(actions).filter(_.asOfVersion < version)
+                late(actions).filter(_.asOfVersion < version),
+                saidOfItself(actions).flatMap(CommitMetadata.runOf),
+                saidOfItself(actions).flatMap(CommitMetadata.stateOf)
               )
             )
           )
@@ -867,11 +869,18 @@ object DeltaTableTransactions {
  *   counted them before it, against a version of the table before this one; none, for that of any
  *   other write, and of an engine of before P12.0. It is what was counted: whether it is true of
  *   the table that the merge read is `BatchWrite.stillSo`'s to say
+ * @param run the run that the commit says wrote it; none, for a commit that says none that can
+ *   be read: whose the batch is, with `state` (ADR-0037 §8)
+ * @param state the state of the sequence that the commit says, with the control plane that it
+ *   is of; none, for a commit that says none that can be read, as that of a table that is not
+ *   of the rows of a sequence
  */
 final case class BatchCommit(
     version: Long,
     rows: Option[Long],
     rowsGiven: Option[Long] = None,
     sourceClock: Option[Instant] = None,
-    late: Option[CommitMetadata.Late] = None
+    late: Option[CommitMetadata.Late] = None,
+    run: Option[RunId] = None,
+    state: Option[CommitMetadata.State] = None
 )

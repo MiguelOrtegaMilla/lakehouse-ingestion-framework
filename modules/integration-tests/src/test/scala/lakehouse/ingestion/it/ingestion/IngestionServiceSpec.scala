@@ -22,7 +22,14 @@ import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  CommitMetadata,
+  KernelSequenceStates,
+  Lake,
+  SequenceState,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
@@ -860,11 +867,12 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     assertLedger(orders)
   }
 
-  test("a batch whose commit the log no longer keeps is rolled forward at a version not known") {
+  test("a batch whose commit the log no longer keeps is not taken until a saved state names it") {
+    // And then it is rolled forward at a version that is not known, and not made up (P5.10).
     val orders = fileSource()
     val a = drop(orders, "a.csv", "id\n1\n")
     val first = batchId(orders, 1)
-    dies(orders, FaultPoint.AfterBronzeCommit)
+    val dead = dies(orders, FaultPoint.AfterBronzeCommit)
     // The source is not run for forty days, in which its table is written by others: an
     // operator, here. Delta keeps a commit for thirty, and cleans its log up when it writes a
     // checkpoint.
@@ -887,10 +895,59 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // A run that starts remembers nothing of the table: its state comes from the checkpoint.
     DeltaLog.clearCache()
 
+    // The table knows the batch, since its transactions are in the checkpoint, and nothing in
+    // it says whose the batch is any more: it is the one commit that cannot be told from
+    // another's, and the run does not take it (ADR-0037 §8, decided 2026-12-29). In 1.0.0 it
+    // was rolled forward here.
+    val untold = launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case ended => fail(s"the run was not refused: $ended")
+    }
+    untold should include(s"${bronze(orders).uri} has $first already")
+    untold should include("no commit that its log still keeps holds it")
+    untold should include("recover-state")
+    batchOf(first).status shouldBe BatchStatus.Planned
+    stateOf(orders) shouldBe None
+
+    // A state of the sequence saved in the table that names the batch, of a run that the
+    // control plane does not have: another control plane saved it, and the batch is its own.
+    val states = new KernelSequenceStates(spark, delta)
+    def savedBy(run: RunId) = SequenceState(
+      database.run(ControlSchema.identity),
+      run,
+      first.seq,
+      before = Json.Null,
+      after = Json.obj("watermark" -> Json.Null)
+    )
+    val stranger = RunId.generate()
+    states
+      .say(bronze(orders), first.app, savedBy(stranger), None, CommitContext.forRun(dead.uuid))
+      .isInstanceOf[SequenceStates.Answer.Said] shouldBe true
+    DeltaLog.clearCache()
+    val anothers = launch(orders) match {
+      case Outcome.Failed(_, FailureClass.Permanent, message) => message
+      case ended => fail(s"the run was not refused: $ended")
+    }
+    anothers should include(s"the run $stranger, which this control plane does not have")
+    batchOf(first).status shouldBe BatchStatus.Planned
+
+    // The state of the sequence saved in the table, as what saves it does before the commit
+    // leaves the log (ADR-0037 §2): it names the batch, its control plane and its run.
+    states
+      .say(
+        bronze(orders),
+        first.app,
+        savedBy(dead),
+        Some(savedBy(stranger)),
+        CommitContext.forRun(dead.uuid)
+      )
+      .isInstanceOf[SequenceStates.Answer.Said] shouldBe true
+    DeltaLog.clearCache()
+
     val outcome = launch(orders)
 
-    // The table knows the batch, since its transactions are in the checkpoint, and no longer
-    // at which version: that is said, and no version is made up.
+    // The batch is the sequence's, and at which version is no longer known: that is said, and
+    // no version is made up.
     val unknown = Seq(BatchOutput(orders.targets.bronze.table, None))
     outcome shouldBe Outcome.RolledForward(
       outcome.run,

@@ -17,7 +17,6 @@ lakehouse.ingestion.logstore.CommitContext#contentionAtInsert  The versions that
 lakehouse.ingestion.logstore.FaultHooks#waitsAt  That the wait a run asked for was in the path of the commits it measured.
 
 # Built a part before what calls it, within one phase.
-lakehouse.ingestion.engine.delta.SequenceStates#say  How the state of a sequence is saved in a domain of its table (ADR-0037 §2, §6): built with its contract before what saves a state, which is the step of E12 that keeps the copy.
-lakehouse.ingestion.engine.delta.SequenceStates#commitAlone  As SequenceStates#say, above (E12).
-lakehouse.ingestion.engine.delta.SequenceStates#sequencesIn  As SequenceStates#say, above (E12).
+lakehouse.ingestion.engine.delta.SequenceStates#commitAlone  How the state of a sequence is saved in a domain of its table (ADR-0037 §2, §6): built with its contract before what saves a state, which is the step of E12 that keeps the copy. Its `say` is the same, and is not in this list: a run reads the saved state of a sequence from here on (`IngestionService.heldToItsWriter`), and the check takes the interface for reached by its other methods of that name.
+lakehouse.ingestion.engine.delta.SequenceStates#sequencesIn  As SequenceStates#commitAlone, above (E12).
 lakehouse.ingestion.core.control.Deleted#firstVersion  As above: what the run that finds the commits of another asks of them, to say from where it read the log (P12.4 e).

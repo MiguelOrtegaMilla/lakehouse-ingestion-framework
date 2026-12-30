@@ -524,29 +524,41 @@ final class BatchWrite(
                   s"${batch.id} was written to ${table.uri}, and no commit of its log holds it"
                 )
               }
-              way match {
-                case _: Way.ByMerge =>
-                  Merged(
-                    commit.version,
-                    conflicts,
-                    commit.rows,
-                    shaped.change,
-                    commit.rowsGiven,
-                    shaped.notAfter.filter(counted =>
-                      stillSo(tables, table, batch.id, batch.source, counted.late, commit)
+              // Delta skips a write under a number that its table has, without a word: where
+              // another writer committed the batch after this write asked the table for it, the
+              // commit that holds the batch is the other's, and says so. The batch is there,
+              // and this write did not put it there: whoever asked looks at whose it is before
+              // taking it (ADR-0037 §8). A commit that says no run that is read is taken for
+              // the write's, as it was, but where the write says the state of its sequence: its
+              // commit was read back before it was made, and says its run.
+              val anothers =
+                if (batch.state.nonEmpty) !commit.run.contains(batch.run)
+                else commit.run.exists(_ != batch.run)
+              if (anothers) AlreadyThere(Some(commit.version))
+              else
+                way match {
+                  case _: Way.ByMerge =>
+                    Merged(
+                      commit.version,
+                      conflicts,
+                      commit.rows,
+                      shaped.change,
+                      commit.rowsGiven,
+                      shaped.notAfter.filter(counted =>
+                        stillSo(tables, table, batch.id, batch.source, counted.late, commit)
+                      )
                     )
-                  )
-                case _: Way.ByWriter =>
-                  Written(
-                    commit.version,
-                    conflicts,
-                    commit.rows,
-                    shaped.change,
-                    turned.typeWidening,
-                    turned.changeData,
-                    turned.repartitioned
-                  )
-              }
+                  case _: Way.ByWriter =>
+                    Written(
+                      commit.version,
+                      conflicts,
+                      commit.rows,
+                      shaped.change,
+                      turned.typeWidening,
+                      turned.changeData,
+                      turned.repartitioned
+                    )
+                }
 
             // Another writer committed under the name of this sequence while the batch was
             // written: a run that lost its lease and went on, or this one, if it is the one that
