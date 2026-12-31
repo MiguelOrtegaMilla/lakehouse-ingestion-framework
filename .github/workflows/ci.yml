@@ -432,6 +432,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.GeneratedFilesSpec
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
         lakehouse.ingestion.it.ingestion.StateBeforeAPlanSpec
+        lakehouse.ingestion.it.silver.TablesThatForgetSpec
       PART_14: >-
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
