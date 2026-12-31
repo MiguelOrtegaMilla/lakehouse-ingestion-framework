@@ -194,13 +194,13 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
   |---|---|---|
   | `saved` | The table has the state under that batch saved in it, which lasts as long as the table does | Nothing |
   | `in its commit` | No run has looked since the batch: its commit says the state, and is younger than half the time that its table keeps its log for | Nothing |
-  | `due` | The commit is older than that half (`due_at`) | `to_save` has the command. `save-state --due` saves it, and so does a vacuum of its table |
+  | `due` | The commit is older than that half (`due_at`), or no run has looked at its table yet and nothing says for how long it keeps its log (`keeps_log` is null) | `to_save` has the command: `save-state --due` saves it, whether or not the configuration has its source, and so does a vacuum of its table |
   | `past its log` | The commit is older than the table keeps its log for (`leaves_log_at`), and no run has looked: it is out of the log at the first checkpoint since | `to_save` has the command, which saves it or says that it is too late. **Alert on this state**: it is what a daily `save-state --due` prevents |
   | `control plane only` | A run looked, and the commit was out of the log: the state is in the control plane and nowhere else | Nothing: the next batch of the sequence says its state in its commit. A control plane that is lost meanwhile has lost it |
   | `lost` | A run looked, the commit was out of the log, and the control plane did not have that batch as the last (`looked_at_batch` is the one that the table has) | The next run of the sequence says what it finds, with the command for it |
   | `unreadable` | What the table has saved, or the commit, is not what this version of the engine reads | The log of the run that looked (`looked_by_run`) has what it found |
 
-  `keeps_log` is for how long the tables of the batch are taken to keep their logs: what the last run that looked at each found, and thirty days where none has. `looked_at`, `looked_by_run`, `table_path`, `said_at_version` and `taken_from` say the last look at the sequence under that batch.
+  `table_path` is the table that the batch wrote its rows to, where its commit is. `keeps_log` is for how long that table keeps its log, as the last run that looked at it found, and null where none has: its sequences are then due at once, with `due_at` the time of the batch and no `leaves_log_at`. `looked_at`, `looked_by_run`, `said_at_version` and `taken_from` say the last look at the sequence under that batch.
 
   ```sql
   -- The states that are to be saved, the most pressing first, and the command for each.
@@ -873,10 +873,17 @@ The run 01a2… looked at the table at file:/…/lake/bronze/sales/returns. The 
 ```
 
 - **`--source <id>`, by hand: every sequence of one source**, its Bronze, its Silver and its backfills. Run it **before a source is stopped or disabled for longer than its tables keep their logs**. It saves the state of a source that is disabled.
-- **`--due`, every day: every sequence of the control plane that is due**, of whichever source: one whose last batch was committed longer ago than **half** the time that its table keeps its log for, and that no run has looked at since. **Start it once a day from whatever starts the runs, beside the vacuum of each table.** The list is read from the control plane, with no table opened and no session of Spark: a day with nothing due ends in 0 at once.
+- **`--due`, every day: every sequence of the control plane that is due**, of whichever source: one that no run has looked at since its last batch, and whose last batch was committed longer ago than **half** the time that its table keeps its log for, or to a table that no run has looked at yet. **Start it once a day from whatever starts the runs, beside the vacuum of each table.** The list is read from the control plane, with no table opened and no session of Spark: a day with nothing due ends in 0 at once.
 
   ```text
-  No sequence of the control plane is due: none has a last batch that was committed longer ago than half the time that its table keeps its log for and that no run has looked at since. No table was opened.
+  No sequence of the control plane is due: none has a last batch that no run has looked at, and that was committed longer ago than half the time that its table keeps its log for, or to a table that no run has looked at yet. No table was opened.
+  ```
+
+- **A table that no run has looked at is due at once.** Nothing in the control plane says for how long such a table keeps its log, and the thirty days of Delta are no bound for a table that says seven: by half of thirty its commit is out of the log. So the first `--due` after a table has its first batch looks at it, saves the state of its sequence, and writes down what the table keeps its log for; from then on its sequences are due by half of that. The first `--due` of a lake that is there already looks at every table once.
+- **`--due` saves each sequence in the table that its last batch was committed to, as the control plane has it**: the commit of that batch is what says the state, and it is there whatever the configuration says of the source now. **A source that the configuration no longer has is saved as any other**, and so is one that was pointed at another table and has written nothing there yet: its run is recorded with the configuration that its last batch was committed with, and the command says that the source is not in the configuration.
+
+  ```text
+  There is no source sales.returns in conf/sources: what is due of it is saved in the table that its last batch was committed to, as the control plane has it.
   ```
 
 - **A run of its own for each sequence, under the lease of the sequence** (`save`), so that the state that it saves is the last. **A sequence whose lease a run holds is skipped, and said, and the others are saved all the same**: the batch that the run commits says its state anew.
@@ -888,8 +895,8 @@ The run 01a2… looked at the table at file:/…/lake/bronze/sales/returns. The 
   | `was NOT saved, and is lost` | The commit is out of the log and this control plane does not have that batch as the last of the sequence either: the table lost batches or was put back from a copy, or it is of another control plane | The run of the sequence says what it finds before it plans, with the command for it ([above](#a-table-that-is-not-as-its-control-plane-left-it)). The command ends in 4 |
   | `was NOT saved: … is no state that this version of the engine reads` | What the table has saved, or the commit of the batch, was written by another version | The log of the run has what it found. The command ends in 4 |
 
-- **For how long a table keeps its log is what the last run that looked at it found**, thirty days where none has: `--due` opens no table to ask. A table that is set to keep its log for a shorter time is looked at by its next vacuum, which writes down what it finds: **run `vacuum` before the property is lowered, and after**.
-- **A sequence that is due and whose source the configuration no longer has** cannot be saved, since the run that saves is recorded with the configuration of its source: it is said as an error, with the command, and `--due` ends in 4 until the source is back, disabled if it is not to run, and `save-state --source` has saved it. Save the state of a source before taking it out.
+- **For how long a table keeps its log is what the last run that looked at it found**: `--due` opens no table to ask. **After the time that a table keeps its log for is made shorter (`delta.logRetentionDuration`), run `save-state --source` for each source that writes it**: it looks at the table, and writes down what it keeps its log for now. Until a run looks, `--due` goes by the time before, and may come late. A run of a source that finds nothing new is not late for that: it has its table at hand, and goes by what the table says then.
+- **A run that finds nothing new saves the state of its own sequence** once the commit of its last batch is older than half the time that its table keeps its log for, and makes no commit in the other runs. (A table that no run has looked at is not due at once for it, as it is for `--due`: the run reads what its table says.) **If it cannot save, the run ends well all the same**, with a warning in its log: it found nothing new, which is what it was started for. The state is as due as it was, `--due` and the view go on listing it, and the next run, a vacuum of the table or `save-state` saves it. It is tried once, and within a third of the time to live of the lease (`leases.ttl`; 40 s under the two minutes that a profile has unless it says otherwise): past that, what reads the table for it is stopped and no commit is begun, so that the run has time left to say its end. The run that completes a backfill saves the state of the backfill the same way, and is complete whether or not it could.
 - **A signal** between two sources of `--due` lets the source in course finish, and starts no other.
 
 | Code | Meaning |

@@ -16,7 +16,7 @@ Three things that it is built for, each with its number and with what anyone can
 | **A command killed with `kill -9` at any point is finished by the next** | **114 cells**: the real commands (`run` into Bronze and into Silver, `reconcile-deletes`, `abandon-batch`, `compact`, `vacuum`, `erase`, `expire-quarantine`), each killed at one point of its protocol or inside one of its commits, and then run again and held to what the tables and the control plane are to have | [`KilledRunSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/ingestion/KilledRunSpec.scala) and five more like it. All 114 run in [a workflow of their own](.github/workflows/kill-every-point.yml) every week, and 14 of them on every pull request; the same points in one JVM, in [the matrices of faults](docs/testing/tests-and-ci.md) |
 | **A person who is erased is in no file of the lake**, once no table keeps the files and the log of before | After `erase`, a vacuum of each table once it has not had a file for the time that it keeps one (a week unless the table says another; seconds in the test), and one more once its log is older than the time that it keeps it for (thirty days unless the table says another; a day in the test, which ages the log), every file under the lake is searched, in its bytes and in the rows of each file of Parquet read back, for the key of the person, a value and the mask of the value: **none of the three is found**, where the same search finds them before in the files of Bronze, of Silver and of what Silver set apart, and in the logs of the first two. What Bronze rejected is text that no key tells: it goes by its age (`expire-quarantine`), and the test has none | [`ErasedBytesSpec`](modules/integration-tests/src/test/scala/lakehouse/ingestion/it/erasure/ErasedBytesSpec.scala); [ADR-0035](docs/adr/0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md) |
 
-[Everything else that it guarantees](docs/architecture/guarantees.md), each with the test that fails if it does not, and [the 325 decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) with the code that enforces each: CI fails when a row names something that is no longer there.
+[Everything else that it guarantees](docs/architecture/guarantees.md), each with the test that fails if it does not, and [the 329 decisions](docs/architecture/00-architecture-discovery.md#22-decisions-that-the-code-enforces-where-and-what-shows-it) with the code that enforces each: CI fails when a row names something that is no longer there.
 
 ## How it works
 
@@ -120,10 +120,10 @@ $ target/demo/bin/sales-orders --verify --lake target/demo/sales/lake --url jdbc
   The lake holds to the source: one row of Silver for each key, with the values of the source and no email in clear, the keys that the source no longer has marked deleted, the image of every row in Bronze.
   ✓ Silver and Bronze hold to the table of the source
 …
-The demo held: 50 checks in 11 steps, in 666 s.
+The demo held: 50 checks in 11 steps, in 699 s.
 ```
 
-That run was with the project built; from a clean clone, its first build takes two minutes more. [What each step does, with the report of a run](docs/demo.md); [a workflow](.github/workflows/demo.yml) runs it every week.
+That run was with the project built; from a clean clone, its first build takes two minutes more. [What each step does, with the report of a run](docs/demo.md); every pull request runs it, as a job of its build, and [a workflow](.github/workflows/demo.yml) runs it in `main` every week.
 
 **Several processes at once, and `kill -9`.** The other demo is two sources and a compactor, each the command line in processes of its own, on a table of Bronze and one of Silver that they share, with a process killed now and then as a seed has it, until they have shown how they meet; then a verifier holds the tables to what was delivered. [What it does and how it is read](docs/testing/tests-and-ci.md#the-demo-of-several-processes); [a workflow](.github/workflows/demo-engine.yml) runs it every week.
 
