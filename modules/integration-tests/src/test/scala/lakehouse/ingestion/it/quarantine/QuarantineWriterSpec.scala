@@ -195,6 +195,48 @@ final class QuarantineWriterSpec
     versionOf(quarantineOf(source).uri) shouldBe 0L
   }
 
+  test(
+    "records that a commit that says no run holds under the number of a batch, made while " +
+      "the batch is written, are not taken for the write's"
+  ) {
+    // Delta skips a write under a number that its table has, without a word. Every commit that
+    // the engine makes under the number of a batch says its run, so one that says none is of
+    // no run of the engine, and is another's as much as one that says another run: whoever
+    // asked for the write looks at whose it is before it takes the batch (ADR-0037 §8).
+    val source = newSource()
+    val table = quarantineOf(source)
+    write(batch(source, 1), unparsed("returns/a.csv" -> "1")) shouldBe
+      Written(0, conflicts = 0, rows = Some(1))
+    val second = batch(source, 2)
+
+    // Between the question that the write asks its table and its commit, where Delta finds
+    // the number there: a writer that goes around the engine, with the transaction of the
+    // batch and a commit that says nothing of itself.
+    val late = new QuarantineWriter(
+      lake,
+      delta,
+      CommitContext.forRun(second.run.uuid),
+      held = BatchWrite.Held(
+        None,
+        given = { records =>
+          read(table).write
+            .format("delta")
+            .mode("append")
+            .option("txnAppId", second.id.app.value)
+            .option("txnVersion", second.id.seq.value)
+            .save(table.uri)
+          records
+        }
+      )
+    ).write(table, second, unparsed("returns/b.csv" -> "2"))
+
+    late shouldBe AlreadyThere(Some(1))
+    // What the table has under the number is what the other wrote, and nothing of the write.
+    read(table).select("source_file").collect().toSeq shouldBe
+      Seq(Row("returns/a.csv"), Row("returns/a.csv"))
+    versionOf(table.uri) shouldBe 1L
+  }
+
   test("the records of a batch are held to as many as its run set apart (ADR-0032)") {
     val source = newSource()
     val first = batch(source, 1)

@@ -534,12 +534,11 @@ final class BatchWrite(
               // another writer committed the batch after this write asked the table for it, the
               // commit that holds the batch is the other's, and says so. The batch is there,
               // and this write did not put it there: whoever asked looks at whose it is before
-              // taking it (ADR-0037 §8). A commit that says no run that is read is taken for
-              // the write's, as it was, but where the write says the state of its sequence: its
-              // commit was read back before it was made, and says its run.
-              val anothers =
-                if (batch.state.nonEmpty) !commit.run.contains(batch.run)
-                else commit.run.exists(_ != batch.run)
+              // taking it (ADR-0037 §8). A commit that says no run that is read is another's
+              // as well, in the table of the rows, a quarantine and where a batch keeps its
+              // rows alike: the commit of a write says its run, and is read back for it before
+              // it is made (`readBack`).
+              val anothers = !commit.run.contains(batch.run)
               if (anothers) AlreadyThere(Some(commit.version))
               else
                 way match {
@@ -1044,9 +1043,13 @@ final class BatchWrite(
    * thousands of characters or nested deeper than a commit is read to, which no connector of
    * the engine has.
    *
+   * A commit that would not say its run is refused too, whatever the write: nothing of the
+   * engine makes one, and a write that found it under its number would take it for another's.
+   *
    * @throws RunFailedException a permanent failure. Nothing was written
+   * @throws IllegalStateException for a commit that would not say its run
    */
-  private def readBack(table: TableLocation, batch: Batch, says: String): Unit =
+  private def readBack(table: TableLocation, batch: Batch, says: String): Unit = {
     batch.state.foreach { state =>
       if (!CommitMetadata.stateOf(says).contains(state))
         throw RunFailedException.permanent(
@@ -1059,6 +1062,14 @@ final class BatchWrite(
             "batch stays planned"
         )
     }
+    // Whose a commit is goes by the run that it says (`attempts`): the commit of a write is
+    // its own only if its run is read of it, with a state or with none.
+    if (!CommitMetadata.runOf(says).contains(batch.run))
+      throw new IllegalStateException(
+        s"the commit of ${batch.id} to ${table.uri} would not say its run, ${batch.run}, in " +
+          s"what is read back of it (${says.length} characters): nothing was written"
+      )
+  }
 
   /**
    * One write of the batch.
