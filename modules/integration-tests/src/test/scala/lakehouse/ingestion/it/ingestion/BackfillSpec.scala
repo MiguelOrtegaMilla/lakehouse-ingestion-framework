@@ -14,9 +14,16 @@ import lakehouse.ingestion.core.state.StoredWatermark
 import lakehouse.ingestion.core.watermark.{BackfillRange, WatermarkHorizon, WatermarkPlan}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector._
-import lakehouse.ingestion.engine.control.{Backfills, Leases}
+import lakehouse.ingestion.engine.control.{Backfills, ControlSchema, Leases}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  CommitMetadata,
+  KernelSequenceStates,
+  Lake,
+  SequenceState,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.quarantine.QuarantineReader
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
@@ -25,6 +32,7 @@ import lakehouse.ingestion.it.ingestion.BackfillSpec.Rejecting
 import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.logstore.CommitContext
+import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -274,6 +282,86 @@ final class BackfillSpec extends AnyFunSuite with Matchers with JdbcIngestionSui
     after shouldBe Outcome.NothingNew(after.run)
     runOf(after.run).status shouldBe RunStatus.Succeeded
     sequencesOf(orders).map(_._2) shouldBe Seq(1L, 2L, 3L)
+    assertLedger(orders)
+  }
+
+  /** What the control plane has that the looks at the sequence of a backfill found. */
+  private def foundOfBackfill(of: Source, id: String): Seq[(String, String, String, String)] =
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT batch_seq::text, outcome, coalesce(taken_from, '-'), run_id::text " +
+          "FROM control.saved_state WHERE txn_app_id = ? ORDER BY saved_state_id",
+        TxnAppId.backfill(of.id, Layer.Bronze, backfillId(id)).value
+      ).map(row => (row.head, row(1), row(2), row(3)))
+    }
+
+  /** What the table of Bronze of a source has saved of the sequence of a backfill, if any. */
+  private def savedOfBackfill(of: Source, id: String): Option[SequenceState] =
+    new KernelSequenceStates(spark, delta)
+      .read(bronze(of), TxnAppId.backfill(of.id, Layer.Bronze, backfillId(id))) match {
+      case SequenceStates.Read.Saved(said) => Some(said)
+      case _ => None
+    }
+
+  test(
+    "the run that completes a backfill saves the state of its sequence in the table, and so " +
+      "does the one that rolls its last chunk forward"
+  ) {
+    val orders = changes()
+    stamped(orders, 1 -> day(1).plusSeconds(60), 2 -> day(2).plusSeconds(60))
+
+    // No batch of the sequence comes after its last chunk: the commit of that chunk is the
+    // last thing that says its state, and it leaves the log in time (ADR-0037 §2).
+    val first = ingested(backfill(orders, "kept", day(1), day(3)))
+    first.next should not be Outcome.Next.Ends
+    savedOfBackfill(orders, "kept") shouldBe None
+    foundOfBackfill(orders, "kept") shouldBe empty
+
+    val last = ingested(backfill(orders, "kept", day(1), day(3)))
+
+    last.next shouldBe Outcome.Next.Ends
+    recordOf(orders, "kept").value.completedAt should not be empty
+    val saved = savedOfBackfill(orders, "kept").value
+    (saved.batch.map(_.value), saved.from) shouldBe ((Some(2L), SequenceState.From.Commit))
+    saved.state.controlPlane shouldBe database.run(ControlSchema.identity)
+    saved.run shouldBe last.run
+    saved.savedBy.map(_.run) shouldBe Some(last.run)
+    foundOfBackfill(orders, "kept") shouldBe Seq(("2", "saved", "commit", last.run.toString))
+    assertLedger(orders)
+    // Run again, the backfill is complete, and nothing more is said to the table.
+    val version = DeltaLog.forTable(spark, bronze(orders).uri).update().version
+    backfill(orders, "kept", day(1), day(3)) shouldBe a[Outcome.NothingNew]
+    DeltaLog.forTable(spark, bronze(orders).uri).update().version shouldBe version
+
+    // One that dies with its last chunk written: the run that rolls it forward saves.
+    ingested(backfill(orders, "rolled", day(1), day(3)))
+    intercept[Died](
+      backfill(
+        orders,
+        "rolled",
+        day(1),
+        day(3),
+        by = reading(hookAt(FaultPoint.AfterBronzeCommit) { _ =>
+          throw new Died
+        })
+      )
+    )
+    val dead = holderOfBackfill(orders, "rolled").value
+    savedOfBackfill(orders, "rolled") shouldBe None
+    expireBackfill(orders, "rolled")
+
+    val rolled = backfill(orders, "rolled", day(1), day(3))
+
+    rolled shouldBe a[Outcome.RolledForward]
+    val after = savedOfBackfill(orders, "rolled").value
+    // The state is that of the commit, which the run that died made; who saved it is the one
+    // that rolled it forward.
+    (after.batch.map(_.value), after.run, after.savedBy.map(_.run)) shouldBe
+      ((Some(2L), dead, Some(rolled.run)))
+    foundOfBackfill(orders, "rolled") shouldBe
+      Seq(("2", "saved", "commit", rolled.run.toString))
+    recordOf(orders, "rolled").value.completedAt should not be empty
     assertLedger(orders)
   }
 

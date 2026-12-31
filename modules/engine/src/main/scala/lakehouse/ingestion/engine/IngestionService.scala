@@ -278,7 +278,8 @@ final class IngestionService(
   // for a batch that its table has in a commit that its log no longer keeps.
   private lazy val states: SequenceStates = statesOf(spark, tables)
   // What saves the state of a sequence in its table, from the commit of its last batch
-  // (ADR-0037 §2): for a run that has no batch and whose last one is old.
+  // (ADR-0037 §2): for a run that has no batch and whose last one is old, and for the one that
+  // completes a backfill.
   private lazy val saver = new StateSaver(database, tables, states)
 
   /**
@@ -1702,6 +1703,7 @@ final class IngestionService(
 
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
+      if (last) savedAtItsEnd()
       // The counts with the retries, for each time the commit is made, and once it is: what the
       // run says is what its row has.
       if (
@@ -1730,6 +1732,20 @@ final class IngestionService(
      */
     private def completes(batch: PlannedBatch): Boolean =
       start.backfill.nonEmpty && bound.more(batch.plan).isEmpty
+
+    /**
+     * Saves in its table the state of a backfill that the batch at hand completes (ADR-0037
+     * §2, decided 2026-12-29): no batch of its sequence comes after, so the commit of this
+     * one is the last thing that says its state, and it leaves the log in time. What says
+     * that a range was read, and with which configuration, then lasts as long as the table.
+     *
+     * '''Before the control plane has the batch as committed.''' The table has the batch, and
+     * its commit says the state, which is all that is saved; and the run is still the one that
+     * is running, which is what writes down what it saved. A run that dies between the two
+     * leaves the batch planned, and the one that rolls it forward comes by here again and
+     * finds the state saved.
+     */
+    private def savedAtItsEnd(): Unit = saved()
 
     private def completed(last: Boolean): String =
       if (last) s", and the backfill ${start.txnAppId} is complete" else ""
@@ -2045,6 +2061,7 @@ final class IngestionService(
       val changed = tableChangesOf(batch, outputs)
       hooks.at(FaultPoint.BeforeStateCommit, batch)
       val last = completes(batch)
+      if (last) savedAtItsEnd()
       // As in `rollForward`: the counts are made for each time the commit is, and once it is.
       if (
         leased.commit(
