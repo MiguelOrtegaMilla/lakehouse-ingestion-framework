@@ -42,6 +42,7 @@ import lakehouse.ingestion.engine.control.{
   LeaseLostException,
   ProcessedFiles,
   Runs,
+  SavedStates,
   SourceStates,
   StateChanges
 }
@@ -55,6 +56,7 @@ import lakehouse.ingestion.engine.delta.{
   SchemaChange,
   SequenceState,
   SequenceStates,
+  StateSaver,
   TableWarnings
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
@@ -275,6 +277,9 @@ final class IngestionService(
   // What a table has of the state of a sequence that was saved in it (ADR-0037 §2): asked only
   // for a batch that its table has in a commit that its log no longer keeps.
   private lazy val states: SequenceStates = statesOf(spark, tables)
+  // What saves the state of a sequence in its table, from the commit of its last batch
+  // (ADR-0037 §2): for a run that has no batch and whose last one is old.
+  private lazy val saver = new StateSaver(database, tables, states)
 
   /**
    * Runs `source` once.
@@ -1302,6 +1307,36 @@ final class IngestionService(
         }
       }
 
+    /**
+     * Saves the state of the sequence in its table, if it is due (ADR-0037 §2, decided
+     * 2026-12-29): the run has no batch, so the commit of the last one is the only thing that
+     * says the state, and it leaves the log of its table once it is older than the table keeps
+     * its log for. A source that is run day after day and has nothing new would lose it there
+     * with every run ending well.
+     *
+     * '''Not in every run.''' The control plane is asked, in one statement and with no table
+     * opened, whether the last batch was committed longer ago than half that time and no run
+     * has looked at the sequence since (`SavedStates.due`). The look writes down what it
+     * finds, saved or not, so the runs after it ask and do nothing more: one commit, which
+     * says the state and changes nothing else of the table, for each batch that grows old.
+     *
+     * @throws java.lang.Exception what a commit to the table fails with: the run fails by it,
+     *   and the next one asks again
+     */
+    private def savedIfDue(): Unit =
+      if (database.run(SavedStates.due(_, Some(start.txnAppId))).nonEmpty) saved()
+
+    /** Saves the state of the sequence in its table, from the commit of its last batch. */
+    private def saved(): Unit = {
+      val found = saver.save(start.id, sequence.table, table, commits, Some(Set(start.txnAppId)))
+      // What is told starts with the stop of the sentence before it.
+      val told = StateSaver.told(found)
+      if (found.exists(_.outcome != SavedStates.Outcome.Saved))
+        log.warn(s"the run ${start.id} looked at the table at ${table.uri}$told")
+      else if (told.nonEmpty)
+        log.info(s"the run ${start.id} looked at the table at ${table.uri}$told")
+    }
+
     /** Plans the next batch of the source, and ingests it. */
     private def planNext(): Outcome = {
       // No batch is planned: nothing that one kept of its rows is of a batch any more.
@@ -1312,6 +1347,7 @@ final class IngestionService(
         // What the plan saw is recorded with the run: why it has no batch (P11.3).
         case Planned.NothingNew(saw) =>
           log.info(s"the run ${start.id} found nothing new in ${source.id}, and has no batch")
+          savedIfDue()
           if (leased.finish(RunEnd.Succeeded(retried.into(Idle), Some(saw))))
             Outcome.NothingNew(start.id)
           else fenced(start, "another run ended it")

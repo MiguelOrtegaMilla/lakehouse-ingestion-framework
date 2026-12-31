@@ -454,6 +454,7 @@ jobs:
         lakehouse.ingestion.it.vacuum.KilledVacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
         lakehouse.ingestion.it.cli.VacuumCommandSpec
+        lakehouse.ingestion.it.vacuum.StatesSavedByARunSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
