@@ -1097,6 +1097,46 @@ final class BronzeWriterSpec
     )
   }
 
+  test("under rescue, a struct of very many fields that its table does not have is rescued") {
+    // Found in E12, a fault of 1.0.0: whether a struct has a leaf to rescue was asked of its
+    // fields one after the other, a condition as deep as they are many, which Spark walks by a
+    // call for each level (`Conditions`).
+    val target = table("bronze/shop/rescued-wide")
+    write(target, batch(orders, 1), spark.sql("SELECT '1' AS id, named_struct('a', 'A1') AS s"))
+    val fields = (1 to ManyFields).map(n => f"x_$n%05d")
+    // Rows as a read gives them, each value under its field: a struct written out in a
+    // statement is copied by Spark into each place that asks it for a field.
+    val ofTheRead = DataType.fromDDL(
+      s"id STRING, s STRUCT<a: STRING, ${fields.map(field => s"$field: STRING").mkString(", ")}>"
+    )
+    def row(id: Int, last: String): Row =
+      Row(id.toString, Row.fromSeq(s"A$id" +: fields.init.map(_ => null) :+ last))
+
+    val result = write(
+      target,
+      batch(orders, 2),
+      spark
+        .createDataFrame(Seq(row(2, "p"), row(3, null)).asJava, ofTheRead.asInstanceOf[StructType]),
+      Rescue
+    )
+
+    result match {
+      case done: Written =>
+        done.rows shouldBe Some(2L)
+        done.change.within.rescued.map(_.column).distinct shouldBe Vector("s")
+        done.change.within.rescued should have size ManyFields.toLong
+      case other => fail(s"the batch was not written by this write: $other")
+    }
+    read(target).schema("s").dataType shouldBe DataType.fromDDL("STRUCT<a: STRING>")
+    // The one leaf that has something, of the last field asked; and a row with none has nothing.
+    read(target).selectExpr("id", "s.a", "_rescued_data").orderBy("id").collect().toSeq shouldBe
+      Seq(
+        Row("1", "A1", null),
+        Row("2", "A2", s"""{"s":{"${fields.last}":"p"}}"""),
+        Row("3", "A3", null)
+      )
+  }
+
   test(
     "a field widened within a struct of fields in another order, and a key of a map, are widened"
   ) {
@@ -2361,6 +2401,9 @@ final class BronzeWriterSpec
 }
 
 object BronzeWriterSpec {
+
+  /** As many fields as a wide struct of a source has: more than Spark analysed, joined in a row. */
+  private val ManyFields = 600
 
   /**
    * A reader of JSON that takes only what RFC 8259 has: no `NaN` nor `Infinity`, no quote but the

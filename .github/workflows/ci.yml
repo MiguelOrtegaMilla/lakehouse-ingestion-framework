@@ -298,6 +298,15 @@ jobs:
       # eighth, some 30 to 47 seconds each on its slowest runner and 400 together, are listed
       # in the eleventh, the twelfth and the thirteenth. By those times the seventh has the
       # most, some 950 seconds of suites, and the eighth some 780.
+      #
+      # Shared once more after the first build in fourteen (243f4c1b), whose tenth and second
+      # parts met a slow runner: 1,234 and 1,190 seconds of step, of 1,086 and 1,044 of suites.
+      # The command that reconciles deletes (116) goes from the tenth to the thirteenth, and a
+      # change that is its row (38, and a table of twelve hundred columns with it) to the
+      # twelfth; what the command `run` logs (97) and the views of the vacuum (38), from the
+      # second to the fourth. A source of twelve hundred columns taken to Silver by command,
+      # four processes that start cold and some 140 seconds on the machine that wrote it, is
+      # in the fourteenth.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -320,7 +329,6 @@ jobs:
       PART_2: >-
         lakehouse.ingestion.it.ingestion.FaultMatrixSpec
         lakehouse.ingestion.it.cli.QuarantineCommandSpec
-        lakehouse.ingestion.it.cli.RunCommandLogsSpec
         lakehouse.ingestion.it.ingestion.LeaseLossSpec
         lakehouse.ingestion.it.ingestion.JdbcIngestionSpec
         lakehouse.ingestion.it.ingestion.ChangedAfterShapeSpec
@@ -331,7 +339,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRebuildSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFilesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
-        lakehouse.ingestion.it.vacuum.VacuumViewsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
       PART_4: >-
@@ -342,6 +349,8 @@ jobs:
         lakehouse.ingestion.it.compaction.CompactionViewsSpec
         lakehouse.ingestion.it.silver.SilverCountsHeldSpec
         lakehouse.ingestion.it.silver.SilverLateChangesSpec
+        lakehouse.ingestion.it.cli.RunCommandLogsSpec
+        lakehouse.ingestion.it.vacuum.VacuumViewsSpec
       PART_5: >-
         lakehouse.ingestion.it.silver.ReconcileDeletesSpec
         lakehouse.ingestion.it.cli.SilverRunCommandSpec
@@ -380,9 +389,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.FanInSpec
         lakehouse.ingestion.it.compaction.CompactionFaultMatrixSpec
         lakehouse.ingestion.it.ingestion.KilledRunSpec
-        lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
         lakehouse.ingestion.it.delta.DeltaStagingContractSpec
-        lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverWriterSpec
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
@@ -409,6 +416,7 @@ jobs:
         lakehouse.ingestion.it.control.LeasesSpec
         lakehouse.ingestion.it.ingestion.FailureClassesSpec
         lakehouse.ingestion.it.delta.DeltaCommitMetricsContractSpec
+        lakehouse.ingestion.it.silver.SilverSameRowSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
@@ -421,6 +429,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.ListeningOfARunSpec
         lakehouse.ingestion.it.silver.BronzeAsSourceSpec
         lakehouse.ingestion.it.ingestion.GeneratedFilesSpec
+        lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
       PART_14: >-
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
@@ -429,6 +438,7 @@ jobs:
         lakehouse.ingestion.it.vacuum.KilledVacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
         lakehouse.ingestion.it.cli.VacuumCommandSpec
+        lakehouse.ingestion.it.silver.WideTableByCommandSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

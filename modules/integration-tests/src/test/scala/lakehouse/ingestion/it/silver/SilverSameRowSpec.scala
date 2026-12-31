@@ -3,6 +3,8 @@ package lakehouse.ingestion.it.silver
 import java.nio.file.{Files, Path => LocalPath}
 import java.sql.Timestamp
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import lakehouse.ingestion.core.config.{
   EngineColumns,
@@ -20,7 +22,11 @@ import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
 import lakehouse.ingestion.it.support.SaidByHand
 import lakehouse.ingestion.logstore.CommitContext
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{And, Expression, Or}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.functions.{col, lit, when}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.scalatest.EitherValues
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -345,11 +351,127 @@ final class SilverSameRowSpec
     done.change.within.added should have size 1
     writtenBy(target, 2) shouldBe Seq(0L)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // A table of very many columns
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * How many conditions the plans of a body have joined one within another, at most: by `AND`
+   * as they are given, and by `OR` once Spark has turned the negation of those of a merge into
+   * the negations of each. Every plan that the session runs meanwhile, as it was analysed and
+   * as it was optimized: a rule of Spark that split a condition and joined its parts again one
+   * after the other would have them as deep as they are many.
+   */
+  private def joinedWithin(body: => Unit): Int = {
+    def ofAPlan(plan: LogicalPlan): Int = {
+      // Of an expression: the deepest anywhere in it, and how deep it is itself joined.
+      def of(expression: Expression): (Int, Int) = {
+        val within = expression.children.map(of)
+        val itself = expression match {
+          case _: And | _: Or => 1 + within.map(_._2).max
+          case _ => 0
+        }
+        (within.map(_._1).foldLeft(itself)(math.max), itself)
+      }
+      var deepest = 0
+      plan.foreach(_.expressions.foreach(e => deepest = math.max(deepest, of(e)._1)))
+      deepest
+    }
+    val deepest = new AtomicInteger(0)
+    val ended = new CountDownLatch(1)
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, execution: QueryExecution, nanos: Long): Unit = {
+        Seq(execution.analyzed, execution.optimizedPlan).foreach { plan =>
+          deepest.accumulateAndGet(ofAPlan(plan), (a: Int, b: Int) => math.max(a, b)): Unit
+        }
+        if (execution.analyzed.output.exists(_.name == LastOfTheBody)) ended.countDown()
+      }
+      override def onFailure(name: String, execution: QueryExecution, error: Exception): Unit = ()
+    }
+    spark.listenerManager.register(listener)
+    try {
+      body
+      // The session tells its listeners of a query after it has ended, in their order: one
+      // more, which this waits to be told of.
+      spark.range(1).select(col("id").as(LastOfTheBody)).collect(): Unit
+      withClue("the listener was not told of the last query: ") {
+        ended.await(2, TimeUnit.MINUTES) shouldBe true
+      }
+    } finally spark.listenerManager.unregister(listener)
+    deepest.get()
+  }
+
+  test(
+    "a table of twelve hundred columns is merged, its changes compared column by column, by " +
+      "a condition that is nowhere as deep as its columns are many"
+  ) {
+    // Found in E12, a fault of 1.0.0: the comparisons were joined one after the other, and
+    // Spark walks a condition by a call for each level of it. Those of some hundreds of
+    // columns ended the analysis of the merge with a StackOverflowError, or took it minutes
+    // (`Conditions`; `WideTableByCommandSpec` has the merge in a process that has just started).
+    val names = (1 to ManyColumns).map(n => f"c_$n%05d")
+    def wide(rows: (Change, String)*): DataFrame = {
+      val ofTheLast = rows.map { case (change, last) => change.id -> last }.toMap
+      val last = rows.foldLeft(lit(null).cast("string")) { case (otherwise, (change, value)) =>
+        when(col("order_id") === change.id, lit(value)).otherwise(otherwise)
+      }
+      ofTheLast should have size rows.size.toLong
+      changes(rows.map(_._1): _*)
+        .select(col("*") +: (names.init.map(lit("x").as(_)) :+ last.as(names.last)): _*)
+    }
+    val target = made(
+      "wide",
+      wide(
+        Change(1, "10", None, 1) -> "x",
+        Change(2, "20", None, 1) -> "x",
+        Change(3, "30", None, 1) -> "x"
+      )
+    )
+
+    val second = batch(2)
+    var done = Option.empty[Merged]
+    val joined = joinedWithin {
+      // The first with every value of its row; the second with another in the first column of
+      // the source; the third with another in the last one, which is the last compared.
+      done = Some(
+        merge(
+          target,
+          second,
+          wide(
+            Change(1, "10", None, 2) -> "x",
+            Change(2, "21", None, 2) -> "x",
+            Change(3, "30", None, 2) -> "y"
+          )
+        )
+      )
+    }
+
+    done.map(merged => (merged.rows, merged.rowsGiven)) shouldBe Some((Some(2L), Some(3L)))
+    writtenBy(target, 2) shouldBe Seq(2L, 3L)
+    read(target)
+      .where(col(names.last) === "y")
+      .select("order_id")
+      .collect()
+      .map(_.getLong(0)) shouldBe
+      Array(3L)
+    // Twelve hundred comparisons joined two by two are eleven deep, and the condition of the
+    // merge has them under one more. Joined one after the other they were twelve hundred deep.
+    withClue("how deep the conditions of the plans of the merge were joined: ") {
+      joined should (be >= 11 and be <= 2 * 11)
+    }
+  }
 }
 
 object SilverSameRowSpec {
 
   private val Keys: Seq[String] = Seq("order_id")
+
+  /** As many columns as a wide table of a source has: more than Spark analysed, joined in a row. */
+  private val ManyColumns = 1200
+
+  /** The column of the query that ends what `joinedWithin` looks at. */
+  private val LastOfTheBody = "last_of_the_body"
 
   private val At = Timestamp.from(Instant.parse("2026-11-30T08:00:00Z"))
   private val Later = Timestamp.from(Instant.parse("2026-12-01T08:00:00Z"))
