@@ -11,61 +11,113 @@ import lakehouse.ingestion.engine.control.StoredJson
 import lakehouse.ingestion.logstore.CommitContext
 
 /**
- * What a sequence says of itself to the table that it writes (ADR-0037 §1): the batch that said
- * it, the state of the sequence before that batch and once it is committed, and whose it is.
+ * The state of a sequence as it is saved in the table that the sequence writes (ADR-0037 §2).
  *
- * @param controlPlane the identity of the control plane that said it (ADR-0037 §8)
- * @param run the run that said it: a control plane takes a state for its own only if it has
- *   that run
- * @param batch the batch that said it: the last one of the sequence that wrote anything to the
- *   lake
- * @param before the state of the sequence before that batch, as its layer writes it
- * @param after the state of the sequence once that batch is committed
- * @param backfill for the sequence of a backfill alone: its range and the length of its
- *   chunks, as they were fixed when it was created
+ * The state of a sequence is in the commit of the rows of its last batch (§1), which Delta
+ * cleans out of the log of its table in time. What is saved lasts as long as the table: the
+ * state that a commit said, before that commit leaves the log, or one that an action of an
+ * operator set (§9).
+ *
+ * '''It counts only for the batch that it names.''' A saved state of the batch 5 in a table
+ * whose last batch of the sequence is 7 says nothing of the sequence: it is a state of before.
+ * That is what keeps a state that was saved from ever being taken for a later one
+ * (`SequenceStates.reading`).
+ *
+ * @param batch the batch whose state it is: the last batch of the sequence that its table had
+ *   when this was said. None, for a sequence that had no batch there
+ * @param state the state of the sequence after that batch, with the control plane whose it is:
+ *   that of the commit of the batch, for a state that was saved; that of the action, for one
+ *   that an action set (§10)
+ * @param run the run whose it is, as the control plane is: a control plane takes a state for
+ *   its own only if it has that run
+ * @param from where it was taken from
+ * @param savedBy for a state that was saved, who said it to the table; none, for one that an
+ *   action set, which says its own
  */
 final case class SequenceState(
-    controlPlane: UUID,
+    batch: Option[BatchSeq],
+    state: CommitMetadata.State,
     run: RunId,
-    batch: BatchSeq,
-    before: Json,
-    after: Json,
-    backfill: Option[Json] = None
-)
+    from: SequenceState.From,
+    savedBy: Option[SequenceState.Saver] = None
+) {
+  require(
+    savedBy.nonEmpty == from.saved,
+    s"a state taken from ${from.name} " +
+      (if (from.saved) "says who saved it" else "is said by the action that set it")
+  )
+}
 
 object SequenceState {
 
   /** The version of the document: another is not read. */
   val Format = 1
 
+  /**
+   * Where a saved state was taken from (ADR-0037 §2).
+   *
+   * @param saved whether it is a state that was saved, and not one that an action set
+   */
+  sealed abstract class From(val name: String, val saved: Boolean)
+
+  object From {
+
+    /** What the commit of the batch says. */
+    case object Commit extends From("commit", saved = true)
+
+    /** The copy of the control plane, where that commit was out of the log. */
+    case object ControlPlane extends From("control plane", saved = true)
+
+    /** The state that a `reset-state` set. */
+    case object ResetState extends From("reset-state", saved = false)
+
+    /** The state that a `recover-state` took the table over with. */
+    case object RecoverState extends From("recover-state", saved = false)
+
+    val all: Seq[From] = Seq(Commit, ControlPlane, ResetState, RecoverState)
+
+    def parse(name: String): Option[From] = all.find(_.name == name)
+  }
+
+  /** Who said a state that was saved: a control plane, and a run of it. */
+  final case class Saver(controlPlane: UUID, run: RunId)
+
   private val FormatField = "format"
+  private val Batch = "batch"
+  private val State = "state"
+  private val Backfill = "backfill"
   private val ControlPlane = "control_plane"
   private val Run = "run"
-  private val Batch = "batch"
-  private val Before = "before"
-  private val After = "after"
-  private val Backfill = "backfill"
+  private val FromField = "from"
+  private val SavedBy = "saved_by"
 
   /** The document as it is said to a table: one line, its fields in one order. */
-  def render(state: SequenceState): String =
+  def render(saved: SequenceState): String =
     Json
       .fromJsonObject(
         JsonObject.fromIterable(
           Seq(
             FormatField -> Json.fromInt(Format),
-            ControlPlane -> Json.fromString(state.controlPlane.toString),
-            Run -> Json.fromString(state.run.toString),
-            Batch -> Json.fromLong(state.batch.value),
-            Before -> state.before,
-            After -> state.after
-          ) ++ state.backfill.map(Backfill -> _)
+            Batch -> saved.batch.fold(Json.Null)(number => Json.fromLong(number.value)),
+            State -> saved.state.after
+          ) ++ saved.state.ofItsBackfill.map(Backfill -> _) ++ Seq(
+            ControlPlane -> Json.fromString(saved.state.controlPlane.toString),
+            Run -> Json.fromString(saved.run.toString),
+            FromField -> Json.fromString(saved.from.name)
+          ) ++ saved.savedBy.map(by =>
+            SavedBy -> Json.obj(
+              ControlPlane -> Json.fromString(by.controlPlane.toString),
+              Run -> Json.fromString(by.run.toString)
+            )
+          )
         )
       )
       .noSpaces
 
   /**
    * @return the state that a document says, or why it says none: it is not of this format, or
-   *   lacks what a state has. The reason never repeats the document
+   *   lacks what a saved state has, or says it another way than `render` writes it. The reason
+   *   never repeats the document
    */
   def parse(text: String): Either[String, SequenceState] =
     for {
@@ -73,38 +125,67 @@ object SequenceState {
       fields <- document.asObject.toRight("it is not an object")
       format <- fields(FormatField).flatMap(_.asNumber).flatMap(_.toInt).toRight("it has no format")
       _ <- Either.cond(format == Format, (), s"its format is $format, and $Format is read")
-      controlPlane <- textOf(fields, ControlPlane).flatMap { id =>
-        Try(UUID.fromString(id)).toOption.toRight(s"its $ControlPlane is not an identity")
+      batch <- fields(Batch).toRight(s"it has no $Batch").flatMap {
+        case none if none.isNull => Right(None)
+        case number =>
+          number.asNumber
+            .flatMap(_.toLong)
+            .toRight(s"its $Batch is no number")
+            .flatMap(BatchSeq.of(_).left.map(_ => s"its $Batch is not the number of a batch"))
+            .map(Some(_))
       }
-      run <- textOf(fields, Run).flatMap(RunId.parse(_).left.map(_ => s"its $Run is not a run"))
-      batch <- fields(Batch)
-        .flatMap(_.asNumber)
-        .flatMap(_.toLong)
-        .toRight(s"it has no $Batch")
-        .flatMap(BatchSeq.of(_).left.map(_ => s"its $Batch is not the number of a batch"))
-      before <- fields(Before).toRight(s"it has no $Before")
-      after <- fields(After).toRight(s"it has no $After")
-    } yield SequenceState(controlPlane, run, batch, before, after, fields(Backfill))
+      root = document.hcursor
+      state <- CommitMetadata.State
+        .of(root.downField(ControlPlane), root.downField(State), root.downField(Backfill))
+        .toRight(s"it has no $State with its $ControlPlane that is read")
+      run <- runOf(fields, Run)
+      from <- textOf(fields, FromField).flatMap(name =>
+        From.parse(name).toRight(s"it is taken $FromField nothing that is known")
+      )
+      savedBy <- fields(SavedBy) match {
+        case None => Right(None)
+        case Some(by) =>
+          for {
+            who <- by.asObject.toRight(s"its $SavedBy is not an object")
+            plane <- textOf(who, ControlPlane).flatMap(identityOf)
+            saver <- runOf(who, Run)
+          } yield Some(Saver(plane, saver))
+      }
+      _ <- Either.cond(
+        savedBy.nonEmpty == from.saved,
+        (),
+        if (from.saved) s"it does not say who saved it ($SavedBy)"
+        else s"it says who saved it ($SavedBy), and is taken $FromField ${from.name}"
+      )
+    } yield SequenceState(batch, state, run, from, savedBy)
 
   private def textOf(fields: JsonObject, name: String): Either[String, String] =
     fields(name).flatMap(_.asString).toRight(s"it has no $name")
+
+  private def runOf(fields: JsonObject, name: String): Either[String, RunId] =
+    textOf(fields, name).flatMap(RunId.parse(_).left.map(_ => s"its $name is not a run"))
+
+  private def identityOf(text: String): Either[String, UUID] =
+    Try(UUID.fromString(text)).toOption
+      .filter(_.toString == text)
+      .toRight(s"its $ControlPlane is not an identity")
 }
 
 /**
- * Where the state of a sequence is kept in the table that it writes, and how it is said there
- * (ADR-0037 §5). Nothing of what keeps it is in this interface: a table of Delta has it in a
+ * Where the state of a sequence is saved in the table that it writes, and how it is said there
+ * (ADR-0037 §2, §6). Nothing of what keeps it is in this interface: a table of Delta has it in a
  * domain of its metadata, said by a commit of Delta Kernel (`KernelSequenceStates`), and a table
  * of state apart is what another implementation would be.
  *
+ * '''The state of a sequence is not here, but for what was saved.''' It is in the commit of the
+ * rows of its last batch (§1), which this does not read: what a table says of a sequence is
+ * what is saved here if it names the last batch of the sequence, and what that commit says if
+ * not (§3). Nothing here commits a batch.
+ *
  * '''A state is said in place of the one that was read, or not at all.''' Whoever says a state
  * names the one that it read of the sequence, or that it read none. If the table has another by
- * then, nothing is said, and the answer has what is there: two writers of one sequence, of two
- * control planes or of one and a copy of it, meet here before either has written anything else
- * (ADR-0037 §2, §8).
- *
- * '''The transaction of a batch is what commits it''', and it is in the commit of its rows,
- * which is not made here. But for a batch that writes nothing else to the lake, whose
- * transaction and state are one commit (`commitAlone`, ADR-0037 §3).
+ * then, nothing is said, and the answer has what is there: a state that is saved never takes the
+ * place of one that an action set meanwhile, nor one action that of another (§2).
  *
  * Every commit is made inside the context of the run that asks (`CommitContext`), so that the
  * LogStore of the engine holds it to the epoch of its lease as it holds a commit of rows.
@@ -112,10 +193,12 @@ object SequenceState {
 trait SequenceStates {
 
   /**
-   * The state of a sequence as its table has it (ADR-0037 §2), with nothing scanned.
+   * What a table has saved of a sequence, and whether it is the state of the sequence, by the
+   * last batch of the sequence that the table has (ADR-0037 §3). Nothing is scanned, and no
+   * commit is read.
    *
    * @throws lakehouse.ingestion.engine.failure.RunFailedException a permanent failure, for a
-   *   table that forgets its transactions (ADR-0037 §11)
+   *   table that forgets its transactions (ADR-0037 §13)
    */
   def read(table: TableLocation, sequence: TxnAppId): SequenceStates.Read
 
@@ -135,33 +218,14 @@ trait SequenceStates {
       inPlaceOf: Option[SequenceState],
       by: CommitContext
   ): SequenceStates.Answer
-
-  /**
-   * Commits the batch of `state` with nothing else: its transaction and its state in one commit,
-   * with no row, on the same condition as `say`. It is the whole of a batch that writes nothing
-   * else to the lake.
-   */
-  def commitAlone(
-      table: TableLocation,
-      sequence: TxnAppId,
-      state: SequenceState,
-      inPlaceOf: Option[SequenceState],
-      by: CommitContext
-  ): SequenceStates.Answer
-
-  /**
-   * The sequences that have a state in a table, in the order of their names: those of every
-   * source that writes it, and of each of their backfills. None, for a table that is not there.
-   */
-  def sequencesIn(table: TableLocation): Vector[TxnAppId]
 }
 
 object SequenceStates {
 
-  /** What a table has for a sequence: a state, or a document that is none (and why). */
+  /** What a table has saved for a sequence: a state, or a document that is none (and why). */
   type Found = Option[Either[String, SequenceState]]
 
-  /** The state of a sequence as its table has it (ADR-0037 §2). */
+  /** What a table has saved of a sequence, by the last batch of it that the table has. */
   sealed trait Read
 
   object Read {
@@ -169,17 +233,25 @@ object SequenceStates {
     /** There is no table. */
     case object NoTable extends Read
 
-    /** The table keeps the state of its sequences, and has none of this one: it wrote nothing. */
+    /**
+     * The table has no batch of the sequence, and nothing saved of it: the sequence wrote
+     * nothing there.
+     */
     case object Beginning extends Read
 
-    /** The batch that said the state is committed: the state of the sequence is its `after`. */
-    final case class After(said: SequenceState) extends Read
+    /**
+     * What is saved is the state of the sequence: it names the last batch of the sequence that
+     * the table has, or no batch where the table has none of it.
+     */
+    final case class Saved(said: SequenceState) extends Read
 
     /**
-     * The batch that said the state is not committed: its rows are not in the table, and the
-     * state of the sequence is its `before`.
+     * The table has the batch `last` of the sequence, and nothing saved that names it: the
+     * state of the sequence is what the commit of that batch says, while the log keeps it.
+     *
+     * @param before what is saved of a batch before, which says nothing of the sequence now
      */
-    final case class Before(said: SequenceState) extends Read
+    final case class InItsCommit(last: Long, before: Option[SequenceState]) extends Read
 
     /** The table has no state of the sequence that can be read, and why. */
     final case class Unreadable(why: String) extends Read
@@ -213,44 +285,42 @@ object SequenceStates {
      * @param refusal what the LogStore refused the commit with
      */
     final case class OutOfTurn(refusal: Throwable) extends Answer
-
-    /** The table has the transaction of the batch already (`commitAlone`): nothing was said. */
-    case object AlreadyCommitted extends Answer
   }
 
   /**
-   * The state of a sequence by what its table has (ADR-0037 §2), with no I/O.
+   * What a table has saved of a sequence by what it has (ADR-0037 §3), with no I/O.
    *
    * @param keeps whether the table keeps the state of its sequences
-   * @param found what the table has for the sequence
-   * @param transaction the last transaction of the sequence that the table has committed
+   * @param found what the table has saved for the sequence
+   * @param transaction the last batch of the sequence that the table has committed
    */
   def reading(keeps: Boolean, found: Found, transaction: Option[Long]): Read =
     (found, transaction) match {
-      case (None, None) =>
-        if (keeps) Read.Beginning
-        else Read.Unreadable("the table does not keep the state of the sequences that write it")
-      case (None, Some(last)) =>
-        Read.Unreadable(s"the table has the batch $last of the sequence, and no state of it")
+      case _ if !keeps =>
+        Read.Unreadable("the table does not keep the state of the sequences that write it")
+      case (None, None) => Read.Beginning
+      case (None, Some(last)) => Read.InItsCommit(last, before = None)
       case (Some(Left(why)), _) =>
-        Read.Unreadable(s"what the table has for the sequence is no state: $why")
-      case (Some(Right(said)), Some(last)) if last > said.batch.value =>
-        Read.Unreadable(
-          s"the table has the batch $last of the sequence, and its state is of the batch " +
-            s"${said.batch}"
-        )
-      case (Some(Right(said)), Some(last)) if last == said.batch.value => Read.After(said)
-      case (Some(Right(said)), _) => Read.Before(said)
+        Read.Unreadable(s"what the table has saved for the sequence is no state: $why")
+      case (Some(Right(said)), _) =>
+        val named = said.batch.map(_.value)
+        transaction match {
+          case last if named == last => Read.Saved(said)
+          case Some(last) if named.forall(_ < last) => Read.InItsCommit(last, before = Some(said))
+          // What is saved names a batch, and the table has none of the sequence, or an earlier.
+          case last =>
+            Read.Unreadable(
+              "the state that the table has saved for the sequence is of the batch " +
+                s"${named.fold("none")(_.toString)}, " +
+                last.fold("and the table has no batch of the sequence")(has =>
+                  s"and the last batch of the sequence that the table has is $has"
+                )
+            )
+        }
     }
 
   /** Under what name a sequence has its state in its table. */
   def nameOf(sequence: TxnAppId): String = Prefix + sequence.value
-
-  /** The sequence that has its state under a name, if the name is of one. */
-  def sequenceOf(name: String): Option[TxnAppId] =
-    Option
-      .when(name.startsWith(Prefix))(name.drop(Prefix.length))
-      .flatMap(TxnAppId.parse(_).toOption)
 
   private val Prefix = "lakehouse.ingestion/"
 }

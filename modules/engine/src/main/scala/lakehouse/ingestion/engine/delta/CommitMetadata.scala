@@ -156,16 +156,26 @@ object CommitMetadata {
       Seq(
         "format" -> Json.fromInt(State.Format),
         "control_plane" -> Json.fromString(controlPlane.toString),
-        "after" -> Json.fromFields(
-          Seq("watermark" -> watermark.getOrElse(Json.Null)) ++
-            backfill.map(of => "complete" -> Json.fromBoolean(of.complete))
-        )
-      ) ++ backfill.map(of =>
-        "backfill" -> Json.obj(
-          "from" -> Json.fromString(of.from.toString),
-          "to" -> Json.fromString(of.to.toString),
-          "chunk_ms" -> Json.fromLong(of.chunk.toMillis)
-        )
+        "after" -> after
+      ) ++ ofItsBackfill.map("backfill" -> _)
+    )
+
+    /**
+     * What the sequence keeps once the batch is committed: where its next batch starts from,
+     * and for a backfill whether it has read its range whole. As a commit says it under `after`,
+     * and as a state that was saved in its table says it (`SequenceState`).
+     */
+    def after: Json = Json.fromFields(
+      Seq("watermark" -> watermark.getOrElse(Json.Null)) ++
+        backfill.map(of => "complete" -> Json.fromBoolean(of.complete))
+    )
+
+    /** What the backfill of the sequence is, as a commit and a saved state say it. */
+    def ofItsBackfill: Option[Json] = backfill.map(of =>
+      Json.obj(
+        "from" -> Json.fromString(of.from.toString),
+        "to" -> Json.fromString(of.to.toString),
+        "chunk_ms" -> Json.fromLong(of.chunk.toMillis)
       )
     )
 
@@ -180,6 +190,41 @@ object CommitMetadata {
 
     /** The version of what a commit says under `state`, for the day that it changes. */
     val Format = 1
+
+    /**
+     * The state that three parts of a document say, where they say all of it as `after` and
+     * `ofItsBackfill` write it: nothing is made of a part, nor of a number or an identity
+     * written another way.
+     *
+     * @param plane where the document has the identity of a control plane
+     * @param after where it has what the sequence keeps
+     * @param backfill where it has the backfill of the sequence, if it has one
+     */
+    private[delta] def of(plane: ACursor, after: ACursor, backfill: ACursor): Option[State] = {
+      def instant(name: String): Option[Instant] =
+        backfill.get[String](name).toOption.flatMap(at => Try(Instant.parse(at)).toOption)
+      for {
+        said <- plane.focus.flatMap(_.asString)
+        controlPlane <- Try(UUID.fromString(said)).toOption if controlPlane.toString == said
+        watermark <- after.get[Json]("watermark").toOption
+        ofItsBackfill <-
+          // One that says no backfill says nothing of a range read whole either.
+          if (backfill.failed) Option.when(after.downField("complete").failed)(None)
+          else
+            for {
+              from <- instant("from")
+              to <- instant("to")
+              chunk <- number(backfill, "chunk_ms")
+              complete <- after.downField("complete").focus.flatMap(_.asBoolean)
+              // A length that is no length of time, or beyond what one holds, is no backfill.
+              range <- Try(Backfill(from, to, chunk.millis, complete)).toOption
+            } yield Some(range)
+      } yield State(controlPlane, Option.when(!watermark.isNull)(watermark), ofItsBackfill)
+    }
+
+    /** A number, as a number is written: a decoder would take one written in quotes. */
+    private[delta] def number(of: ACursor, name: String): Option[Long] =
+      of.downField(name).focus.flatMap(_.asNumber).flatMap(_.toLong)
 
     /**
      * What the commit of a chunk says of its backfill (ADR-0037 §9): its range and the length of
@@ -215,31 +260,16 @@ object CommitMetadata {
    */
   def stateOf(text: String): Option[State] =
     StoredJson.parse(text, Said).toOption.map(_.hcursor.downField("state")).flatMap { said =>
-      val after = said.downField("after")
-      val backfill = said.downField("backfill")
-      def instant(name: String): Option[Instant] =
-        backfill.get[String](name).toOption.flatMap(at => Try(Instant.parse(at)).toOption)
-      // A number, as a number is written: a decoder would take one written in quotes.
-      def number(of: ACursor, name: String): Option[Long] =
-        of.downField(name).focus.flatMap(_.asNumber).flatMap(_.toLong)
-      for {
-        format <- number(said, "format") if format == State.Format
-        plane <- said.get[String]("control_plane").toOption
-        controlPlane <- Try(UUID.fromString(plane)).toOption if controlPlane.toString == plane
-        watermark <- after.get[Json]("watermark").toOption
-        ofItsBackfill <-
-          // One that says no backfill says nothing of a range read whole either.
-          if (backfill.failed) Option.when(after.downField("complete").failed)(None)
-          else
-            for {
-              from <- instant("from")
-              to <- instant("to")
-              chunk <- number(backfill, "chunk_ms")
-              complete <- after.downField("complete").focus.flatMap(_.asBoolean)
-              // A length that is no length of time, or beyond what one holds, is no backfill.
-              range <- Try(State.Backfill(from, to, chunk.millis, complete)).toOption
-            } yield Some(range)
-      } yield State(controlPlane, Option.when(!watermark.isNull)(watermark), ofItsBackfill)
+      State
+        .number(said, "format")
+        .filter(_ == State.Format)
+        .flatMap(_ =>
+          State.of(
+            said.downField("control_plane"),
+            said.downField("after"),
+            said.downField("backfill")
+          )
+        )
     }
 
   /** The option of a write to Delta that sets the `userMetadata` of its commit, and of no other. */

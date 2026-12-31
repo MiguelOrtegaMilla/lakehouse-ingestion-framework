@@ -936,12 +936,13 @@ final class IngestionServiceSpec extends AnyFunSuite with Matchers with Ingestio
     // A state of the sequence saved in the table that names the batch, of a run that the
     // control plane does not have: another control plane saved it, and the batch is its own.
     val states = new KernelSequenceStates(spark, delta)
+    val plane = database.run(ControlSchema.identity)
     def savedBy(run: RunId) = SequenceState(
-      database.run(ControlSchema.identity),
+      Some(first.seq),
+      CommitMetadata.State(plane, watermark = None),
       run,
-      first.seq,
-      before = Json.Null,
-      after = Json.obj("watermark" -> Json.Null)
+      SequenceState.From.Commit,
+      Some(SequenceState.Saver(plane, dead))
     )
     val stranger = RunId.generate()
     states

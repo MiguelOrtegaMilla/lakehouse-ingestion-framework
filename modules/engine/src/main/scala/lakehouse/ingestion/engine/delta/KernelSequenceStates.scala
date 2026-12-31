@@ -8,10 +8,8 @@ import scala.util.control.NonFatal
 
 import io.delta.kernel.defaults.engine.DefaultEngine
 import io.delta.kernel.engine.Engine
-import io.delta.kernel.exceptions.ConcurrentTransactionException
 import io.delta.kernel.utils.CloseableIterable
 import io.delta.kernel.{Operation, Table}
-import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.TxnAppId
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriteRefusedException}
@@ -21,14 +19,13 @@ import org.apache.spark.sql.SparkSession
 import org.slf4j.LoggerFactory
 
 /**
- * The state of a sequence in a domain of the metadata of its table of Delta, said by a commit of
- * Delta Kernel (ADR-0037 §5). It is the one place of the engine that names Kernel.
+ * The saved state of a sequence in a domain of the metadata of its table of Delta, said by a
+ * commit of Delta Kernel (ADR-0037 §2, §6). It is the one place of the engine that names Kernel.
  *
  * '''What is used of Kernel is public''', and no more than this: `Table.forPath`,
- * `createTransactionBuilder`, `withDomainMetadataSupported`, `withTransactionId`,
- * `withMaxRetries` and `build`; `Transaction.getReadTableVersion`, `addDomainMetadata` and
- * `commit`; `Table.getLatestSnapshot` and `getSnapshotAsOfVersion`, `Snapshot.getDomainMetadata`;
- * and `DefaultEngine.create`. Its interfaces are marked as evolving: what is assumed of them is
+ * `createTransactionBuilder`, `withDomainMetadataSupported`, `withMaxRetries` and `build`;
+ * `Transaction.getReadTableVersion`, `addDomainMetadata` and `commit`; `Table.getLatestSnapshot`
+ * and `getSnapshotAsOfVersion`, `Snapshot.getDomainMetadata`; and `DefaultEngine.create`. Its interfaces are marked as evolving: what is assumed of them is
  * pinned with no code of the engine (`DeltaKernelDomainContractSpec`), and by the contract of
  * this class (`SequenceStatesContract`).
  *
@@ -52,11 +49,11 @@ import org.slf4j.LoggerFactory
  * run has lost its turn; any other refusal of the LogStore is thrown as the LogStore threw it,
  * for whatever classifies the failures of a run.
  *
- * '''What a table is asked that is not Kernel's.''' Its transactions, as every component of the
- * engine reads them (`DeltaTableTransactions`). Whether it keeps the state of its sequences, by
- * the public description of a table of delta-spark, and only for a sequence that has neither a
- * state nor a transaction there. And the names of its domains, for `sequencesIn` alone, by a
- * member of delta-spark that is not public (`DeltaTableTransactions.domainsOf`).
+ * '''What a table is asked that is not Kernel's.''' Its transactions, and whether it keeps the
+ * state of its sequences, as every component of the engine reads what a table is
+ * (`DeltaTableTransactions`): both are in the state of the table that a run has by then, and
+ * neither is a job. A table that does not keep them has no domain that Kernel reads, and is
+ * asked for none.
  *
  * @param spark the session of the run, whose configuration names the LogStore
  * @param tables what reads the transactions of a table
@@ -78,15 +75,17 @@ final class KernelSequenceStates(
 
   private val engines = new ConcurrentHashMap[String, Engine]
 
-  // The transaction first, and then the state: a state that is read later than the transaction
-  // is never behind it, and a batch that is committed between the two reads as not committed
-  // yet, which it was when the transaction was read.
+  // The transaction first, and then what is saved: a state that is read later than the
+  // transaction is never behind it. A batch that is committed between the two leaves what is
+  // saved naming a batch before the last, which says nothing; and an action that sets the state
+  // between the two is under the lease of the sequence, as a batch is.
   override def read(table: TableLocation, sequence: TxnAppId): Read =
-    if (tables.shapeOf(table).isEmpty) Read.NoTable
-    else {
-      val transaction = tables.lastVersion(table, sequence)
-      val found = foundAt(table, sequence, version = None)
-      reading(found.nonEmpty || transaction.nonEmpty || keepsStates(table), found, transaction)
+    tables.shapeOf(table) match {
+      case None => Read.NoTable
+      case Some(shape) if !shape.keepsStates => reading(keeps = false, None, None)
+      case Some(_) =>
+        val transaction = tables.lastVersion(table, sequence)
+        reading(keeps = true, foundAt(table, sequence, version = None), transaction)
     }
 
   override def say(
@@ -95,33 +94,10 @@ final class KernelSequenceStates(
       state: SequenceState,
       inPlaceOf: Option[SequenceState],
       by: CommitContext
-  ): Answer = said(table, sequence, state, inPlaceOf, by, alone = false)
-
-  override def commitAlone(
-      table: TableLocation,
-      sequence: TxnAppId,
-      state: SequenceState,
-      inPlaceOf: Option[SequenceState],
-      by: CommitContext
-  ): Answer = said(table, sequence, state, inPlaceOf, by, alone = true)
-
-  override def sequencesIn(table: TableLocation): Vector[TxnAppId] =
-    tables
-      .domainsOf(table)
-      .fold(Vector.empty[TxnAppId])(_.toVector.flatMap(sequenceOf).sortBy(_.value))
-
-  private def said(
-      table: TableLocation,
-      sequence: TxnAppId,
-      state: SequenceState,
-      inPlaceOf: Option[SequenceState],
-      by: CommitContext,
-      alone: Boolean
   ): Answer = {
     // A commit that says a domain to a table without the feature gives it the feature, and so
-    // changes what the table is under every other writer (ADR-0037 §5). A sequence that has a
-    // state there has a table with the feature.
-    if (inPlaceOf.isEmpty && !keepsStates(table))
+    // changes what the table is under every other writer (ADR-0037 §5).
+    if (!tables.shapeOf(table).exists(_.keepsStates))
       throw new IllegalStateException(
         s"the table at ${table.uri} does not keep the state of the sequences that write it, " +
           s"and the state of $sequence is not said to it"
@@ -138,9 +114,7 @@ final class KernelSequenceStates(
         .withMaxRetries(0)
       val outcome: Either[Answer, Throwable] =
         try {
-          val transaction =
-            (if (alone) builder.withTransactionId(kernel, sequence.value, state.batch.value)
-             else builder).build(kernel)
+          val transaction = builder.build(kernel)
           // What the table has for the sequence at the very version that the commit is asked
           // to come after: with no retries of Kernel's, nothing is committed between the two.
           val found = foundAt(table, sequence, Some(transaction.getReadTableVersion))
@@ -154,8 +128,6 @@ final class KernelSequenceStates(
             Left(Answer.Said(committed.getVersion, lost))
           }
         } catch {
-          // The table has the number of the batch, or a later one: Kernel does not take it twice.
-          case _: ConcurrentTransactionException if alone => Left(Answer.AlreadyCommitted)
           case NonFatal(failed) => Right(failed)
         }
       outcome match {
@@ -193,16 +165,6 @@ final class KernelSequenceStates(
     Option.when(said.isPresent)(SequenceState.parse(said.get))
   }
 
-  /** Whether a table has the feature of Delta by which it keeps a domain of its metadata. */
-  private def keepsStates(table: TableLocation): Boolean =
-    DeltaTable
-      .forPath(spark, table.uri)
-      .detail()
-      .select("tableFeatures")
-      .head()
-      .getSeq[String](0)
-      .contains(Feature)
-
   /** Kernel's engine for the scheme of a table, with the LogStore that the session names. */
   private def engineOf(table: TableLocation): Engine = {
     val scheme = Option(new Path(table.uri).toUri.getScheme).getOrElse {
@@ -233,7 +195,7 @@ object KernelSequenceStates {
   val DefaultAttempts = 20
 
   /** The feature of a table of Delta that keeps the domains of its metadata. */
-  val Feature = "domainMetadata"
+  val Feature: String = TableShape.KeepsStates
 
   /**
    * The property that gives a table the feature as it is made: delta-spark takes it from the

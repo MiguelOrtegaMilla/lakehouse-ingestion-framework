@@ -25,6 +25,10 @@ import org.apache.spark.sql.types.{
  * @param statistics the columns that the table says it keeps statistics of
  *   (`delta.dataSkippingStatsColumns`), each as the table writes it; none, for a table that does
  *   not say, which keeps them of its first columns, whatever they hold
+ * @param keepsStates whether the table keeps the state of the sequences that write it: whether
+ *   its protocol has the feature by which a table of Delta keeps a domain of its metadata
+ *   (ADR-0037 §5). A table of the engine is made with it; one without it was made by a version
+ *   of the engine before that, or by another writer
  */
 final case class TableShape(
     schema: StructType,
@@ -33,10 +37,14 @@ final case class TableShape(
     changeData: TableShape.Setting,
     partitionColumns: Seq[String],
     asksToBeCompacted: Boolean,
-    statistics: Option[Seq[String]] = None
+    statistics: Option[Seq[String]] = None,
+    keepsStates: Boolean = false
 )
 
 object TableShape {
+
+  /** The feature of a table of Delta by which it keeps the domains of its metadata. */
+  val KeepsStates = "domainMetadata"
 
   /** The base that a write names where there was no table: the version before the first. */
   val NoTable: Long = -1L
