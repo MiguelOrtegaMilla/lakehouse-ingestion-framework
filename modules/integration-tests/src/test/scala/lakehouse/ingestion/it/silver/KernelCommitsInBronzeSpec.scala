@@ -1,9 +1,8 @@
 package lakehouse.ingestion.it.silver
 
-import java.util.UUID
-
 import lakehouse.ingestion.core.config.Source
-import lakehouse.ingestion.core.control.{BatchSeq, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, BatchSeq, Layer, RunId, TxnAppId}
+import lakehouse.ingestion.engine.control.ControlSchema
 import lakehouse.ingestion.engine.delta.SequenceStates.Answer
 import lakehouse.ingestion.engine.delta.{CommitMetadata, KernelSequenceStates, SequenceState}
 import lakehouse.ingestion.engine.silver.SilverPlan
@@ -24,18 +23,25 @@ final class KernelCommitsInBronzeSpec extends AnyFunSuite with Matchers with Ful
 
   private lazy val states = new KernelSequenceStates(spark, delta)
 
-  private val controlPlane = UUID.randomUUID()
-
   private def ofBronze(of: Source): TxnAppId = TxnAppId.of(of.id, Layer.Bronze)
 
-  /** A state saved under the batch `seq`, as an action that sets one says it. */
-  private def state(seq: Long, by: CommitContext): SequenceState =
+  /**
+   * The state of the source as its control plane has it, saved under the batch `seq` by the run
+   * that planned it, as an action that sets one says it: a run holds its table to what is saved
+   * there before it plans (ADR-0037 §7), and goes on after this one.
+   */
+  private def state(of: Source, seq: Long): SequenceState = {
+    val under = BatchSeq.of(seq).value
     SequenceState(
-      Some(BatchSeq.of(seq).value),
-      CommitMetadata.State(controlPlane, None),
-      RunId.of(by.runId).value,
+      Some(under),
+      CommitMetadata.State(
+        database.run(ControlSchema.identity),
+        stateOf(of).flatMap(_.watermark)
+      ),
+      batchOf(BatchId(ofBronze(of), under)).plannedBy,
       SequenceState.From.ResetState
     )
+  }
 
   private def said(answer: Answer): Long = answer match {
     case Answer.Said(version, _) => version
@@ -52,7 +58,8 @@ final class KernelCommitsInBronzeSpec extends AnyFunSuite with Matchers with Ful
     // The state of the first batch is saved, in a commit of its own, and then the second batch
     // is written.
     sql("INSERT INTO whole_with_states (id, name) VALUES (3, 'c')")
-    val stated = said(states.say(bronze(source), ofBronze(source), state(1, by), None, by))
+    val saved = state(source, 1)
+    val stated = said(states.say(bronze(source), ofBronze(source), saved, None, by))
     val second = snapshot(source)
     second shouldBe stated + 1
 
@@ -70,7 +77,7 @@ final class KernelCommitsInBronzeSpec extends AnyFunSuite with Matchers with Ful
     // And so is the next: a key that the snapshot after it does not have is marked.
     sql("DELETE FROM whole_with_states WHERE id = 1")
     val later =
-      said(states.say(bronze(source), ofBronze(source), state(2, by), Some(state(1, by)), by))
+      said(states.say(bronze(source), ofBronze(source), state(source, 2), Some(saved), by))
     val third = snapshot(source)
     third shouldBe later + 1
     ingested(toSilver(source))
