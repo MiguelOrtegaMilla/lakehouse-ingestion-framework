@@ -579,6 +579,27 @@ The same refusal meets a batch left planned whose commit the log of its table no
 
 **In Silver it is the same**, for the table of Silver of a source and for its quarantine of Silver. And for one table more: a large batch of Silver keeps its rows in a staging while it is written, and a run that finds its batch staged by another run finishes it with those rows, with nothing read of Bronze. It does so only where the commit that staged them is of a run of its sequence that its control plane has. For a staging there is nothing to take over: the refusal says `That table is where a batch keeps its rows while it is written`, and the way on is to give the batch up (`abandon-batch --layer silver`), which has what is staged deleted before the next batch is planned, and to run the source again.
 
+### A table that is not as its control plane left it
+
+Before it plans a batch, or finishes one that was left planned, a run asks the table of its sequence for the last batch that it has of it, and for the state that is saved there, and holds both to what its control plane has ([ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md) §7). A `reprocess`, a `reconcile-deletes` and a backfill that is not complete do the same. Where they do not agree, nothing is planned, read or written, and the run ends in 4 with the command that goes on:
+
+| What the run finds | What it means | The way on, which the message has |
+|---|---|---|
+| The table is not there, has no batch of the source, or has an earlier one than the control plane wrote there | The table was lost, replaced, put back from a copy, or is another one after its target was changed | `reset-state` (with `--layer silver` for Silver), after `abandon-batch` where a batch was left planned. In Bronze what the table lost is not read again by it: choose the watermark, or give the source a table of its own. In Silver the run after it makes the rows again from all that Bronze has. A backfill is read again under another id |
+| The table has a batch after those of the control plane | Another control plane wrote it, or this one was restored from a copy earlier than the table | `recover-state`, **which is not built yet** (E12, its second part). Until then: the control plane that wrote the table, or tables of its own for the source |
+| The table has a state saved under its last batch that is not the one of the control plane | A `reset-state` did not end | The same `reset-state` asked again as it was |
+| That state is of another control plane, or of a run that this one does not have | The table was taken over | `recover-state`, as above |
+| What is saved there cannot be read | It is of a batch that the table does not have, or of another version of the engine | `reset-state` for the first, which says the state again as the table is; the version that wrote it for the second |
+| The table does not have the feature `domainMetadata`, or forgets its transactions | It was made by a version before this one, or by something else; or a property of it was set | A table that this version makes; or the property unset, which the message names |
+
+```text
+error: The run <run> of sales.orders failed (permanent): the table at file:///…/bronze/sales/orders has the batches of sales.orders/bronze up to #3, and the control plane of this run has #5 as the last batch of the sequence that was written there. What the control plane wrote there is gone: the table was lost, replaced, or put back from a copy that is earlier than its last batch. A run that went on would write the batches that follow to a table that does not have the ones before, under a state that says that it has. Nothing was planned, read or written, and a batch that a run left planned is as it was. To go on from the table as it is, an operator resets the state of the source (reset-state --source sales.orders --reason <text>, with --keep-watermark, --watermark or --forget-watermark), each with the --profile and the --sources of this command: the reset records what the table has, and later runs are held to that (ADR-0037 §7). What the table lost is not read again by it: a source is read from its start into a table of its own
+```
+
+In 1.0.0 a run made a table that was gone again, and went on in a table put back from a copy, with the state of after: the rows between were in no table, and no run said so.
+
+**A `RESTORE` of a table of the engine is refused by the LogStore**, whoever asks for it (§11): it would take back the rows of the table and neither its batches nor its saved states. The refusal names what does it: a `reset-state` with the watermark set back, or `reprocess`; or `maintain-table reset` of the table and a `reset-state` of each of its sources.
+
 ### When a source's schema policy stops it
 
 A batch whose rows its table does not take under the schema policy of its source (`schema`, [ADR-0025](../adr/0025-the-schema-policy-of-a-source.md)) is refused before anything of it is written. The run ends in 4, the batch stays planned, and every run after it is refused the same way until something changes. The error says each reason, with the column (or the field within one, by its path), the file or the table that has it, and the setting that refuses it, and then the ways on:
@@ -627,6 +648,8 @@ sbt "cli/run reset-state --profile conf/app/local.yaml --sources conf/sources --
 | `--forget-watermark` | None. The next run plans as a first run does, from `start` or the whole table | Reading everything again |
 | `--keep-watermark` | As it was. Only what later runs are compared with is reset | A table that was moved, a column that was renamed, a source of files |
 
+**A reset answers for the table of the source as it is** (since E12; [ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md) §7, §9). Under its lease it reads the last batch of the source that the table has, records it, and says the state that it sets in the table, in a commit with no rows, before it records it in the control plane: the runs after it are held to both. It is refused where that batch is not one that this control plane committed, or where the table has a state that another control plane saved, since a reset is not how a table is taken over. A reset that fails after the table has its state says so in place of `Nothing was changed`, every run of the source is refused until the control plane has it too, and the reset asked again as it was ends it with no commit more.
+
 The configuration of the reset is the one that later runs are compared with, and the change it let through is said with it. The numbers of the batches go on, since a table skips a number it has had, and the files that were taken stay taken. A reset is a run of its own under the lease of the source, with who asked and why, and writes the state before and after to `control.state_change_log` ([ADR-0021](../adr/0021-operator-actions-and-backfills.md)).
 
 `reset-state --layer silver` first deletes what the staging of the source holds of a batch that is no longer planned, so that a source that is reset and not run again keeps nothing there ([ADR-0029](../adr/0029-a-batch-of-silver-keeps-its-rows-while-it-is-written.md) §7). Where the staging has no table, as after a first write that was killed before its commit, it deletes only the files written longer ago than a lease, which a run that holds the lease now may be writing.
@@ -640,8 +663,8 @@ A watermark kept across a change has two risks, and the command warns of each on
 |---|---|
 | 0 | The state was reset, with a warning on standard error for each risk of a kept watermark |
 | 2 | A run holds the lease of the source: nothing was changed |
-| 3 | A database did not answer, or the action lost its lease |
-| 4 | Refused, with nothing changed: a batch is planned (it is the next run's, or `abandon-batch`'s), the source has no state, or it keeps no watermark of the kind asked for, or the moment cannot be one |
+| 3 | A database did not answer, or the action lost its lease. The message says whether the table has the state of the reset already: ask again as it was |
+| 4 | Refused, with nothing changed: a batch is planned (it is the next run's, or `abandon-batch`'s), the source has no state, or it keeps no watermark of the kind asked for, or the moment cannot be one; or the table has a batch that this control plane did not commit, a state that another saved, or no way to keep one |
 | 64 | The command line is not one: `--reason` and exactly one of the three options are required |
 | 70 | A mistake of the application, which nothing classified: the log has it whole. Alert |
 
