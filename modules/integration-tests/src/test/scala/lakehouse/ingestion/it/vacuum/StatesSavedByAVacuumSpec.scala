@@ -3,8 +3,6 @@ package lakehouse.ingestion.it.vacuum
 import java.nio.file.Files
 
 import scala.concurrent.duration._
-import scala.jdk.CollectionConverters._
-import scala.util.Using
 
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
@@ -53,40 +51,6 @@ final class StatesSavedByAVacuumSpec
     new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
 
   private val asked = OperatorRequest.of("ops.oncall", "the source was moved").toOption.get
-
-  private def sequence(of: Source, layer: Layer = Layer.Bronze): TxnAppId =
-    TxnAppId.of(of.id, layer)
-
-  /** What the table of a source has saved of its sequence. */
-  private def savedIn(of: Source, layer: Layer = Layer.Bronze): SequenceState = {
-    val table = if (layer == Layer.Bronze) bronze(of) else silver(of)
-    states.read(table, sequence(of, layer)) match {
-      case Read.Saved(said) => said
-      case other => fail(s"the table has no state saved of ${sequence(of, layer)}: $other")
-    }
-  }
-
-  /** What the control plane has that the looks at a sequence found, in their order. */
-  private def foundOf(of: Source, layer: Layer = Layer.Bronze): Seq[(String, String, String)] =
-    asSuperuser { c =>
-      query(
-        c,
-        "SELECT batch_seq::text, outcome, coalesce(taken_from, '-') FROM control.saved_state " +
-          "WHERE txn_app_id = ? ORDER BY saved_state_id",
-        sequence(of, layer).value
-      ).map(row => (row.head, row(1), row(2)))
-    }
-
-  /** The commits that say a state and nothing else, as Kernel names their operation. */
-  private def statesSaidIn(table: TableLocation): Seq[Long] =
-    commitsOf(table).filter(_._2 == "Manual Update").map(_._1)
-
-  private def checkpointsOf(table: TableLocation): Seq[String] =
-    Using.resource(Files.list(logOf(table))) {
-      _.iterator().asScala.map(_.getFileName.toString).filter(_.contains(".checkpoint")).toList
-    }
-
-  private def logOf(table: TableLocation) = directoryOf(table).resolve("_delta_log")
 
   /** A source of files with two batches in its table of Bronze. */
   private def twoBatches(table: Option[String] = None): Source = {
@@ -514,26 +478,7 @@ final class StatesSavedByAVacuumSpec
     val table = bronze(orders)
     oldEnough(table, 3)
     val files = dataFilesIn(table).size
-    // Other writers take every version that the commit of the state asks for.
-    def neverSaid(session: SparkSession, tables: DeltaTableTransactions): SequenceStates = {
-      val kernel = new KernelSequenceStates(session, tables)
-      new SequenceStates {
-        override def read(table: TableLocation, sequence: TxnAppId): Read =
-          kernel.read(table, sequence)
-        override def say(
-            table: TableLocation,
-            sequence: TxnAppId,
-            state: SequenceState,
-            inPlaceOf: Option[SequenceState],
-            by: CommitContext
-        ): Answer = Answer.VersionLost(5)
-        override def sayAll(
-            table: TableLocation,
-            saying: Seq[SequenceStates.Saying],
-            by: CommitContext
-        ): Answer = Answer.VersionLost(5)
-      }
-    }
+    // Other writers take every version that the commit of the state asks for (`neverSaid`).
 
     val failed = notVacuumed(
       vacuumsOn(statesOf = neverSaid, tries = Profile.Retries.Default.copy(budget = 1.second))

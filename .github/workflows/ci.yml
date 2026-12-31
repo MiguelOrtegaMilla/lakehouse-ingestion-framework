@@ -348,6 +348,7 @@ jobs:
         lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
+        lakehouse.ingestion.it.vacuum.StatesSavedByAVacuumSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -413,7 +414,6 @@ jobs:
         lakehouse.ingestion.it.silver.SilverOperatorActionsSpec
         lakehouse.ingestion.it.silver.SilverOneSourceSpec
         lakehouse.ingestion.it.delta.DeltaKernelFailuresContractSpec
-        lakehouse.ingestion.it.vacuum.StatesSavedByAVacuumSpec
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
@@ -443,6 +443,7 @@ jobs:
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
         lakehouse.ingestion.it.ingestion.StateBeforeAPlanSpec
         lakehouse.ingestion.it.silver.TablesThatForgetSpec
+        lakehouse.ingestion.it.erasure.StatesSavedByAnErasureSpec
       PART_14: >-
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec

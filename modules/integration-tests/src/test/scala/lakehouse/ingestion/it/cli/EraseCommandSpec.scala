@@ -123,7 +123,11 @@ final class EraseCommandSpec extends AnyFunSuite with Matchers with ControlPlane
       "staging of the source was swept \\(0 files\\)\\. The records that Bronze rejected of " +
       "the source are text that was not read as a row, which no key tells: they are deleted " +
       "once they are 7d old \\(quarantine\\.retention\\), by expire-quarantine --source " +
-      s"${of.id}\\."
+      // Before the checkpoint of each table, the state of its sequence (ADR-0037 §2).
+      s"${of.id}\\. The state of ${of.id}/silver under its batch #\\d+ was saved in the " +
+      "table, at its version \\d+, from the commit of that batch\\. The state of " +
+      s"${of.id}/bronze under its batch #\\d+ was saved in the table, at its version " +
+      "\\d+, from the commit of that batch\\."
     // Neither output has the key, of the dry run or of the erasure, and no line of the log.
     (dry.out + dry.err + erased.out + erased.err) should not include Anna
     heard.events should be > 0L

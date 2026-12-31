@@ -111,7 +111,10 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
     toBronze(ours, "a3.csv", s"id,amount\n$Bob,21\n", laterStill)
     ingested(toSilver(ours))
     rowsIn(ofSilver) shouldBe Seq(Bob -> "21", Carl -> "30")
-    // And one after it finds no row of the key, and commits nothing.
+    // And one after it finds no row of the key, and commits nothing: with the states of the
+    // batch that came since saved, which is the one commit that it would make
+    // (`StatesSavedByAnErasureSpec`).
+    Layer.All.foreach(stateSaved(ours, _))
     val versions = Seq(ofSilver, ofBronze, apart).map(versionAt)
     val again = erased(erase(ours, Seq(Anna)))
     again.erased.map(_.deleted) shouldBe Seq.fill(3)(Deleted.Nothing)
@@ -1164,6 +1167,9 @@ final class ErasureSpec extends AnyFunSuite with Matchers with LoneElement with 
           "SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
       ): Unit
     }
+    // With the states of the batch that came since saved, as those of the others are: the
+    // erasure commits what it deletes, and nothing else.
+    Layer.All.foreach(stateSaved(ours, _))
     val before = tables.map(versionAt)
 
     val done = erased(erase(ours, Seq(Anna)))

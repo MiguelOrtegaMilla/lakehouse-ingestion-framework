@@ -16,6 +16,7 @@ import lakehouse.ingestion.engine.control.{ControlDatabase, LeasedRun}
 import lakehouse.ingestion.engine.delta.{
   DeltaTableTransactions,
   KernelSequenceStates,
+  SequenceState,
   SequenceStates,
   StateSaver
 }
@@ -217,21 +218,112 @@ trait VacuumSuite extends CompactionSuite {
    * what Delta does between those two: the commit of Delta that follows one that says a state
    * runs a job of its own once it is published, which is not what such a case holds.
    */
-  protected def stateSaved(of: Source): Unit = {
+  protected def stateSaved(of: Source, layer: Layer = Layer.Bronze): Unit = {
     val run = LeasedRun
-      .open(database, starting(of, Layer.Bronze), versionOf(of), timing, TakenAtItsWord)
+      .open(database, starting(of, layer), versionOf(of), timing, TakenAtItsWord)
       .value
     val tables = new DeltaTableTransactions(spark)
-    val table = bronze(of)
+    val (name, table) = layer match {
+      case Layer.Bronze => (of.targets.bronze.table, bronze(of))
+      case Layer.Silver => (of.targets.silver.value.table, silver(of))
+    }
     new StateSaver(database, tables, new KernelSequenceStates(spark, tables)).save(
       run.start.id,
-      of.targets.bronze.table,
+      name,
       table,
       CommitContext.forRun(run.start.id.uuid)
     ) should not be empty
     run.finish(RunEnd.Succeeded(RunCounts.Nothing)) shouldBe true
     statesToSaveIn(table) shouldBe 0: Unit
   }
+
+  /**
+   * States that are read as they are and never said: other writers take every version that a
+   * commit of one asks for, as `sayAll` and `say` answer where they did.
+   */
+  protected def neverSaid(session: SparkSession, tables: DeltaTableTransactions): SequenceStates = {
+    val kernel = new KernelSequenceStates(session, tables)
+    new SequenceStates {
+      override def read(table: TableLocation, sequence: TxnAppId): SequenceStates.Read =
+        kernel.read(table, sequence)
+      override def say(
+          table: TableLocation,
+          sequence: TxnAppId,
+          state: SequenceState,
+          inPlaceOf: Option[SequenceState],
+          by: CommitContext
+      ): SequenceStates.Answer = SequenceStates.Answer.VersionLost(5)
+      override def sayAll(
+          table: TableLocation,
+          saying: Seq[SequenceStates.Saying],
+          by: CommitContext
+      ): SequenceStates.Answer = SequenceStates.Answer.VersionLost(5)
+    }
+  }
+
+  /**
+   * The last batch of a sequence was committed so long ago, by what the control plane has of
+   * it: `ago`, as PostgreSQL reads an interval. What is due to be saved goes by that time
+   * (`SavedStates.due`), and no test waits half the time that a table keeps its log for.
+   */
+  protected def lastBatchCommitted(of: TxnAppId, ago: String): Unit = asSuperuser { c =>
+    update(
+      c,
+      "ALTER TABLE control.ingestion_batch DISABLE TRIGGER ingestion_batch_ended_stays"
+    ): Unit
+    try
+      update(
+        c,
+        s"""UPDATE control.ingestion_batch SET committed_at = now() - interval '$ago'
+           | WHERE txn_app_id = ? AND batch_seq =
+           |       (SELECT max(batch_seq) FROM control.ingestion_batch WHERE txn_app_id = ?)""".stripMargin,
+        of.value,
+        of.value
+      ) shouldBe 1
+    finally
+      update(
+        c,
+        "ALTER TABLE control.ingestion_batch ENABLE TRIGGER ingestion_batch_ended_stays"
+      ): Unit
+  }: Unit
+
+  /** The regular sequence of a source in a layer. */
+  protected def sequence(of: Source, layer: Layer = Layer.Bronze): TxnAppId =
+    TxnAppId.of(of.id, layer)
+
+  /** What the table of a source in a layer has saved of the regular sequence of the source. */
+  protected def savedIn(of: Source, layer: Layer = Layer.Bronze): SequenceState = {
+    val table = if (layer == Layer.Bronze) bronze(of) else silver(of)
+    val tables = new DeltaTableTransactions(spark)
+    new KernelSequenceStates(spark, tables).read(table, sequence(of, layer)) match {
+      case SequenceStates.Read.Saved(said) => said
+      case other => fail(s"the table has no state saved of ${sequence(of, layer)}: $other")
+    }
+  }
+
+  /**
+   * What the control plane has that the looks at a sequence found, in their order: the batch,
+   * what was found of its state, and where a state that is saved was taken from.
+   */
+  protected def foundOf(of: Source, layer: Layer = Layer.Bronze): Seq[(String, String, String)] =
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT batch_seq::text, outcome, coalesce(taken_from, '-') FROM control.saved_state " +
+          "WHERE txn_app_id = ? ORDER BY saved_state_id",
+        sequence(of, layer).value
+      ).map(row => (row.head, row(1), row(2)))
+    }
+
+  /** The commits that say a state and nothing else, as Kernel names their operation. */
+  protected def statesSaidIn(table: TableLocation): Seq[Long] =
+    commitsOf(table).filter(_._2 == "Manual Update").map(_._1)
+
+  /** The files of the checkpoints that the log of a table has. */
+  protected def checkpointsOf(table: TableLocation): Seq[String] =
+    Using.resource(Files.list(directoryOf(table).resolve("_delta_log"))) {
+      _.iterator().asScala.map(_.getFileName.toString).filter(_.contains(".checkpoint")).toList
+    }
 
   /**
    * How many commits a vacuum of a table makes before those of its `VACUUM`: one, where the
