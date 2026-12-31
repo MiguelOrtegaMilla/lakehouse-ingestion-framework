@@ -187,8 +187,10 @@ run 0 create "$orders" --create --from "$from" "${sales[@]}"
 run 0 run-bronze "$ingest" run "${conf[@]}" --source sales.orders
 says "the invocation committed six batches, a run each" "made 6 runs and committed 6 batches"
 run 0 run-bronze-again "$ingest" run "${conf[@]}" --source sales.orders
-says "run again at once, its batch is the time since then: no rows, and no commit to the table" \
-  "0 rows read, 0 written, 0 rejected, into no table"
+# A batch with no rows is a commit all the same: it adds no file, and says the state of its
+# sequence, which is how far the source was read (ADR-0037).
+says "run again at once, its batch is the time since then: no rows, and a commit that says how far it read" \
+  "0 rows read, 0 written, 0 rejected, into bronze/sales/orders at version [0-9]+"
 
 # ---------------------------------------------------------------------------------------------
 title "Silver: one row for each key, typed and masked"
