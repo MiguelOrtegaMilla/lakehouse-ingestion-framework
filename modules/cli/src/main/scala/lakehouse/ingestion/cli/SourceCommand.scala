@@ -186,6 +186,82 @@ private[cli] object SourceCommand {
   }
 
   /**
+   * What a command that acts on several sources of the configuration asks first, once for all
+   * of them: the configuration read and valid, the root of the lake, and the control plane
+   * reached. Then `asked` says which sources it is for, from the control plane alone, with no
+   * session of Spark; and each of them has a session of its own, one after another, as a
+   * command of that source has it, with the control plane opened once.
+   *
+   * It reads no source, and goes on for one that is disabled, as an action of an operator
+   * does.
+   *
+   * @param asked the sources that the command acts on, each with what `body` is given for it;
+   *   or the code that the command ends in, where it cannot say, with what it said of it
+   * @param goesOn asked before each source after the first: whether the command goes on to it
+   * @return the code of each source that it acted on, in their order; or the code of what
+   *   kept it from acting on any
+   */
+  def several[A](
+      profilePath: Path,
+      sourcesPath: Path,
+      secrets: SecretResolver,
+      err: PrintStream,
+      done: String,
+      waits: RunSession.LogStoreWaits,
+      goesOn: () => Boolean
+  )(
+      asked: (Vector[Source], ControlDatabase) => Either[Int, Vector[(Source, A)]]
+  )(body: (Ready, A) => Int): Either[Int, Vector[Int]] = {
+    val nothing = s"Nothing was $done."
+    ConfigLoader.load(profilePath, sourcesPath) match {
+      case Left(errors) =>
+        errors.toChain.toVector.foreach(error => err.println(error.message))
+        err.println(s"The configuration is not valid, and nothing was $done.")
+        Left(Main.Exit.Permanent)
+
+      case Right(Loaded(configuration, warnings)) =>
+        warnings.foreach(warning => err.println(s"warning: ${warning.message}"))
+        val profile = configuration.profile
+        val refused = RunCommand.missingRoots(profile, landing = false) ++
+          LocalDirectories.refused() ++ RunSession.jvmToUtc().left.toSeq
+        if (refused.nonEmpty) {
+          refused.foreach(problem => err.println(s"error: $problem"))
+          err.println(nothing)
+          Left(Main.Exit.Permanent)
+        } else
+          ControlDatabase.open(profile.databases.control, secrets) match {
+            case Left(failure) =>
+              err.println(s"error: ${Text.printable(failure.message)}")
+              err.println(nothing)
+              Left(failure match {
+                case _: DatabaseFailure.Unreachable => Main.Exit.Transient
+                case _: DatabaseFailure.Refused => Main.Exit.Permanent
+              })
+            case Right(database) =>
+              try
+                asked(configuration.sources, database).map { each =>
+                  each.zipWithIndex.flatMap { case ((source, given), index) =>
+                    Option.when(index == 0 || goesOn()) {
+                      LogContext.ofSource(source.id) {
+                        withSession(
+                          profile,
+                          source,
+                          configuration.sources,
+                          database,
+                          err,
+                          nothing,
+                          waits
+                        )(body(_, given))
+                      }
+                    }
+                  }
+                }
+              finally database.close()
+          }
+    }
+  }
+
+  /**
    * The command, in a session of its own, which is stopped however it ends, and whose rows on
    * the local disks of the process are in directories of its own, open to its user alone and
    * deleted with it (`LocalDirectories`).

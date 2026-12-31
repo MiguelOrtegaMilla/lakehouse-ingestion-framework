@@ -428,6 +428,7 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaCommitMetricsContractSpec
         lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverStateBeforeAPlanSpec
+        lakehouse.ingestion.it.cli.SaveStateCommandSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec

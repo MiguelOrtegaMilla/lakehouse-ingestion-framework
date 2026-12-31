@@ -330,6 +330,14 @@ object StateSaver {
     if (news.isEmpty) "" else ". " + news.map(toldOf).mkString(". ")
   }
 
+  /**
+   * What a look found, for a person, as it follows what the run that looked says of itself,
+   * with the states that it found saved already: for the command that is asked to save, which
+   * says of each sequence that it is saved, whoever saved it.
+   */
+  def toldAll(found: Seq[SavedStates.Found]): String =
+    if (found.isEmpty) "" else ". " + found.map(toldOf).mkString(". ")
+
   /** What a look found of one sequence, for a person: a sentence, with no stop at its end. */
   def toldOf(found: SavedStates.Found): String = {
     import SavedStates.Outcome

@@ -49,6 +49,10 @@ import org.slf4j.LoggerFactory
  *  - `expire-quarantine` deletes from the quarantine of a source the records that it has kept
  *    for longer than the source says: a run of its own kind, under the lease of the compaction
  *    of the quarantine (ADR-0035; `ExpireQuarantineCommand`);
+ *  - `save-state` saves in the table that a sequence writes the state that the commit of its
+ *    last batch says, before Delta cleans that commit out of the log: the sequences of one
+ *    source, or those of the control plane that are due, each in a run of its own kind under
+ *    the lease of the sequence (ADR-0037 §2; `SaveStateCommand`);
  *  - `erase` deletes the rows of a person from the tables of a source, by the keys that a file
  *    has: a run of an operator, under the lease of every sequence that writes those tables and
  *    that of the compaction of each; or, with `--dry-run`, says how many rows it would delete
@@ -149,6 +153,8 @@ object Main {
        |                               [--layer <layer>] [--quarantine] [--dry-run]
        |       lakehouse-ingestion expire-quarantine --profile <file> --sources <directory>
        |                               --source <id> [--layer <layer>]
+       |       lakehouse-ingestion save-state --profile <file> --sources <directory>
+       |                               (--source <id> | --due)
        |       lakehouse-ingestion erase --profile <file> --sources <directory> --source <id>
        |                               --keys-file <file> (--reason <text> | --dry-run)
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
@@ -230,6 +236,17 @@ object Main {
        |              the files that the quarantine had until a vacuum of it
        |              (vacuum --quarantine) that comes after the time that the table keeps a
        |              file for. Started as run is, before that vacuum.
+       |  save-state  Saves in the table that a sequence writes the state that the commit of
+       |              its last batch says, before the table lets that commit go from its log
+       |              (delta.logRetentionDuration): what a vacuum of the table does first, and
+       |              nothing else. With --source, every sequence of a source: before it is
+       |              stopped for long. With --due, every sequence of the control plane, of
+       |              whichever source, whose last batch was committed longer ago than half
+       |              the time that its table keeps its log for and that no run has looked at
+       |              since: the list is read from the control plane, and with nothing due no
+       |              table is opened. Started every day, beside the vacuum of each table. A
+       |              run of its own for each sequence, under its lease: one that a run holds
+       |              is skipped, and the others are saved all the same.
        |  erase       Deletes the rows of a person from the tables of a source: from Silver,
        |              from Bronze and from what Silver set apart, by the keys of --keys-file.
        |              It is a run of its own that records who asked for it (the user of the
@@ -301,6 +318,8 @@ object Main {
        |              bronze unless said
        |  --quarantine  compact, vacuum: the quarantine of the source in the layer, and not
        |              its table
+       |  --due       save-state: the sequences of the control plane that are due, of
+       |              whichever source, and not those of one source
        |  --dry-run   vacuum: each path that a vacuum would delete now, on a line of the
        |              standard output, and nothing deleted. In a table that is partitioned
        |              they say values of its source. erase: how many rows of the keys each
@@ -370,11 +389,15 @@ object Main {
        |              vacuum would delete was shown, or the records that a quarantine had kept
        |              long enough were deleted, or it had none, or the rows of the keys of an
        |              erasure were deleted, or its tables had none, or how many they have was
-       |              shown;
+       |              shown, or the states of the sequences were saved, or were saved already,
+       |              or none was due, or the commit of one is out of the log of its table and
+       |              the control plane has its state;
        |            2 another run holds the lease of the source, or of the backfill, or an
        |              erasure holds a lease that the run asked for, or a compaction waits for
        |              it or holds it, or another compaction holds that of the table, or a
-       |              vacuum of it does, or an expiry of its records: nothing was done;
+       |              vacuum of it does, or an expiry of its records: nothing was done; or a
+       |              run holds the lease of a sequence whose state was to be saved, and the
+       |              others were saved;
        |            3 a database could not be reached, the run lost its lease, its batch was
        |              given up, a table could not be read, a table is being written while it
        |              is maintained, or a compaction did not come to hold the leases of the
@@ -403,7 +426,9 @@ object Main {
        |              run, or no such batch, or nothing was erased: the file of the keys is
        |              not one, a key is no value of its column, the configuration changed in
        |              a way that what was ingested cannot follow, or the key of the masks is
-       |              another;
+       |              another, or a state was not saved: no place has it, it is no state that
+       |              this version reads, or it is due and its source is not in the
+       |              configuration;
        |            5 more records were rejected than the source allows: nothing committed;
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
@@ -436,7 +461,7 @@ object Main {
    * `vacuum` asks before it starts, and one that has started goes on (ADR-0034), while its dry
    * run does not ask, and so does `expire-quarantine` (ADR-0035); `erase` asks before it
    * starts and while it waits for the leases of the sequences that write its tables, and its
-   * dry run does not ask; no other command asks.
+   * dry run does not ask; `save-state --due` asks between two sources; no other command asks.
    */
   def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
     case Some("run" | "backfill" | "reconcile-deletes") =>
@@ -452,6 +477,8 @@ object Main {
     case Some("erase") if !commandLine.contains("--dry-run") =>
       "an erasure that has not started, or that waits for the leases of the sequences that " +
         "write its tables, stops, and deletes nothing; one that deletes goes on to its end"
+    case Some("save-state") if commandLine.contains("--due") =>
+      "the states of the source in course are saved, and no other source is started"
     case _ => "the command goes on to its end"
   }
 
@@ -687,6 +714,46 @@ object Main {
             stop,
             waits,
             hooks
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "save-state" :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources"),
+          optional = Set("--source"),
+          flags = Set("--due")
+        )
+        source <- (found.get("--source"), found.contains("--due")) match {
+          case (Some(id), false) =>
+            SourceId.parse(id).left.map(reason => s"--source $reason").map(Some(_))
+          case (None, true) => Right(None)
+          case (Some(_), true) =>
+            Left("--source and --due are two ways to say which sequences: give one")
+          case (None, false) => Left("--source or --due must be given")
+        }
+      } yield (found("--profile"), found("--sources"), source)
+      asked match {
+        case Right((profile, sources, Some(source))) =>
+          SaveStateCommand.ofSource(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            SecretResolver(environment),
+            out,
+            err,
+            waits
+          )
+        case Right((profile, sources, None)) =>
+          SaveStateCommand.due(
+            Paths.get(profile),
+            Paths.get(sources),
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits
           )
         case Left(problem) => usage(problem, err)
       }

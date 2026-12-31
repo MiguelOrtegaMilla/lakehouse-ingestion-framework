@@ -54,6 +54,24 @@ object Backfills {
     }
 
   /**
+   * Every backfill of a source, complete or not, of whatever layer, in the order of their ids:
+   * the sequences of the source besides its regular ones, which is what `save-state` asks, to
+   * save the state of each (ADR-0037 §2).
+   */
+  @throws[SQLException]
+  def of(connection: Connection, source: SourceId): Vector[BackfillRecord] =
+    Using.resource(
+      connection.prepareStatement(
+        s"SELECT $Columns FROM control.backfill WHERE source_id = ? ORDER BY layer, backfill_id"
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      Using.resource(statement.executeQuery()) { rows =>
+        Iterator.continually(rows).takeWhile(_.next()).map(record).toVector
+      }
+    }
+
+  /**
    * The leases of the backfills of a source that a run is in flight for, by what the control
    * plane has of its runs: a run of a backfill holds the lease of its sequence from before the
    * backfill is created, and one that is new is in `open` only once its first run has created

@@ -29,6 +29,7 @@ import lakehouse.ingestion.engine.control.{
   LeasedRun,
   LeaseLostException,
   Runs,
+  SavedStates,
   SourceStates,
   StateChanges
 }
@@ -41,7 +42,8 @@ import lakehouse.ingestion.engine.delta.{
   KernelSequenceStates,
   Lake,
   SequenceState,
-  SequenceStates
+  SequenceStates,
+  StateSaver
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverCursor, SilverStaging}
@@ -95,6 +97,8 @@ final class OperatorActions(
   // What a table has saved of a sequence, and how a reset says the state that it sets.
   private val states: SequenceStates = statesOf(spark, tables)
   private lazy val controlPlane = database.run(ControlSchema.identity)
+  // What saves the state of a sequence in its table, for `save`.
+  private val saver = new StateSaver(database, tables, states)
 
   /**
    * Gives up the batch of a sequence of `source` that is planned, if it is `seq` and the table
@@ -651,6 +655,81 @@ final class OperatorActions(
     }
   }
 
+  /**
+   * Saves the state of every sequence of `source` in the table that it writes (ADR-0037 §2),
+   * as an operator asks before a source is stopped or disabled for longer than its tables
+   * keep their logs: its regular sequence in Bronze, that in Silver where it has a table
+   * there, and each backfill of it, complete or not.
+   *
+   * It is what a vacuum of the table does for those sequences, by the same code
+   * (`StateSaver`), and nothing else: nothing is deleted, and no checkpoint is written. Each
+   * sequence has a run of its own, of the kind `save`, under the lease of the sequence, so
+   * that the state that it saves is the last: no batch of it is committed meanwhile. Where a
+   * run holds that lease, the run of that sequence is recorded as skipped, and nothing of it
+   * is saved; the others are. Asked again, it finds what it saved, and says nothing to any
+   * table.
+   *
+   * It is no action of an operator: it changes nothing of what a sequence is, and says
+   * neither who asked for it nor why.
+   *
+   * @param only the sequences of the source to save, where it is not every one: those that
+   *   are due, for what saves them day by day (`SavedStates.due`)
+   * @return how the run of each sequence ended, with what it found saved and what it saved, in
+   *   the order Bronze, Silver, and the backfills by their ids
+   */
+  def save(
+      source: Source,
+      config: ConfigVersion,
+      only: Option[Set[TxnAppId]] = None
+  ): Vector[Saving] = {
+    val regular = Layer.All.flatMap { layer =>
+      SourceLayer.table(source, layer).map(table => (layer, Option.empty[BackfillId], table))
+    }
+    val backfills = database.run(Backfills.of(_, source.id)).flatMap { backfill =>
+      SourceLayer
+        .table(source, backfill.layer)
+        .map(table => (backfill.layer, Some(backfill.id), table))
+    }
+    val starts = (regular ++ backfills).toVector.map { case (layer, backfill, name) =>
+      RunStart(
+        RunId.generate(),
+        source.id,
+        layer,
+        RunKind.Save,
+        Application.instance,
+        Application.version,
+        config.hash,
+        backfill = backfill
+      ) -> name
+    }
+    starts.filter { case (start, _) => only.forall(_.contains(start.txnAppId)) }.map {
+      case (start, name) =>
+        val found = new AtomicReference(Vector.empty[SavedStates.Found])
+        val outcome = held(start, config, () => None) { (leased, retried) =>
+          val table = locator.locate(name)
+          confinement.confine(table)
+          val by = CommitContext.forRun(
+            start.id.uuid,
+            WriterEpoch(start.leaseKey.value, leased.epoch.value)
+          )
+          found.set(saver.save(start.id, name, table, by, only = Some(Set(start.txnAppId))))
+          if (leased.finish(RunEnd.Succeeded(retried.into(RunCounts.Nothing)))) {
+            val done =
+              if (found.get.isEmpty)
+                s"the run ${start.id} found nothing of ${start.txnAppId} to save in the table " +
+                  s"at ${table.uri}: no batch of the sequence is in a table there that keeps " +
+                  "the states of its sequences, or the sequence went on in another table"
+              else
+                s"the run ${start.id} looked at the table at ${table.uri}" +
+                  StateSaver.toldAll(found.get)
+            log.info(done)
+            Outcome.Done(start.id, done)
+          } else lost(start, LeaseLoss.TakenOver, None)
+        }
+        Saving(start.txnAppId, outcome, found.get)
+    }
+  }
+
   /** The watermark that a reset leaves, or why it cannot. */
   private def watermarkOf(
       source: Source,
@@ -1060,6 +1139,14 @@ object OperatorActions {
         "it is right for a column that was renamed at the source; for another, reset with " +
         "--watermark or --forget-watermark"
     }
+
+  /**
+   * How the saving of the state of one sequence of a source ended (`save`).
+   *
+   * @param found what its run found saved of the sequence in its table, and saved; nothing,
+   *   for a run that was skipped or that failed before it looked
+   */
+  final case class Saving(sequence: TxnAppId, outcome: Outcome, found: Vector[SavedStates.Found])
 
   /** How an operator's action ended. */
   sealed trait Outcome {

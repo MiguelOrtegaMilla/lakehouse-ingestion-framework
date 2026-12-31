@@ -241,6 +241,10 @@ final class MainSpec
       "a vacuum that has not started stops; one that has started goes on to its end"
     Main.onASignal(Seq("vacuum", "--source", "s.o", "--dry-run")) shouldBe
       "the command goes on to its end"
+    // What saves the states that are due asks between two sources (ADR-0037 §2).
+    Main.onASignal(Seq("save-state", "--due")) shouldBe
+      "the states of the source in course are saved, and no other source is started"
+    Main.onASignal(Seq("save-state", "--source", "s.o")) shouldBe "the command goes on to its end"
     // An expiry of a quarantine asks before it starts too (ADR-0035).
     Main.onASignal(Seq("expire-quarantine", "--source", "s.o")) shouldBe
       "an expiry that has not started stops; one that has started goes on to its end"
@@ -986,6 +990,51 @@ final class MainSpec
       ran.out shouldBe empty
     }
     SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test(
+    "save-state: the sequences of a source or those that are due, or the command line is not one"
+  ) {
+    def save(more: String*): Ran =
+      run(Seq("save-state", "--profile", "p.yaml", "--sources", "conf/sources") ++ more: _*)
+
+    save().errors.head shouldBe "error: --source or --due must be given"
+    save("--source", "sales.orders", "--due").errors.head shouldBe
+      "error: --source and --due are two ways to say which sequences: give one"
+    save("--source", "Sales Orders").errors.head should startWith("error: --source ")
+    // It saves the state of every sequence of its source, in whichever layer; it says neither
+    // who asked for it nor why; and what it would save is what the views show.
+    save("--source", "sales.orders", "--layer", "silver").errors.head shouldBe
+      "error: '--layer' is not an option of this command"
+    save("--due", "--reason", "x").errors.head shouldBe
+      "error: '--reason' is not an option of this command"
+    save("--due", "--dry-run").errors.head shouldBe
+      "error: '--dry-run' is not an option of this command"
+    Seq(save(), save("--source", "sales.orders", "--due"), save("--due", "--dry-run")).foreach {
+      ran =>
+        ran.exit shouldBe Main.Exit.Usage
+        ran.out shouldBe empty
+    }
+    // The command goes on to its profile, which is not there.
+    save("--source", "sales.orders").exit should not be Main.Exit.Usage
+    save("--due").exit should not be Main.Exit.Usage
+    usage should include(
+      "lakehouse-ingestion save-state --profile <file> --sources <directory> " +
+        "(--source <id> | --due)"
+    )
+    usage should include("or none was due, or the commit of one is out of the log of its table")
+    SparkSession.getDefaultSession shouldBe empty
+  }
+
+  test("save-state: the code of several sequences is that of the one that ended worst") {
+    import Main.Exit._
+    SaveStateCommand.worst(Nil) shouldBe Ok
+    SaveStateCommand.worst(Seq(Ok, Ok)) shouldBe Ok
+    // One that was skipped is said by the code, where no other failed.
+    SaveStateCommand.worst(Seq(Ok, SkippedLocked, Ok)) shouldBe SkippedLocked
+    SaveStateCommand.worst(Seq(SkippedLocked, Transient)) shouldBe Transient
+    SaveStateCommand.worst(Seq(Transient, Permanent, SkippedLocked)) shouldBe Permanent
+    SaveStateCommand.worst(Seq(Permanent, Internal, Transient)) shouldBe Internal
   }
 
   test("expire-quarantine: a source and its layer, or the command line is not one") {

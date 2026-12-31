@@ -133,6 +133,8 @@ CREATE TRIGGER saved_state_by_a_run_that_is_running
 -- What was last said of a batch of a sequence, which is what a run that saves asks for, what
 -- lists the sequences that are due to be saved, and what the views show.
 CREATE INDEX saved_state_by_batch ON control.saved_state (txn_app_id, batch_seq, saved_state_id);
+-- What was last said of the log of a table, for what lists the sequences that are due.
+CREATE INDEX saved_state_by_table ON control.saved_state (table_name, saved_state_id);
 
 UPDATE control.schema_version SET version = 22;
 
