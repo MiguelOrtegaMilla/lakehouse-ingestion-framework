@@ -74,7 +74,9 @@ object FaultHooks {
    * know.
    *
    * The first commits may pass each point with no wait, as many as the configuration says
-   * (`AfterKey`), counted by the hooks of one LogStore: a table has one in a process.
+   * (`AfterKey`), counted by the hooks of one LogStore: delta-spark has one of a table in a
+   * process, and a commit that another library makes to the table, as Delta Kernel does, goes
+   * through a LogStore of its own, which counts its own.
    *
    * The first wait at each point is said, as it begins, with the table of its commit: a test
    * that kills a writer in it knows from what the process printed that it is there. The waits

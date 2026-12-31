@@ -917,6 +917,11 @@ final class StateBeforeAPlanSpec
         }
         answer
       }
+      override def sayAll(
+          table: TableLocation,
+          saying: Seq[SequenceStates.Saying],
+          by: CommitContext
+      ): Answer = kernel.sayAll(table, saying, by)
     }
 
   private def resetsWith(

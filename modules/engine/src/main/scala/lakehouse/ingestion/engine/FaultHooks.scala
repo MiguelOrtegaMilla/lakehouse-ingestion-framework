@@ -154,6 +154,14 @@ object VacuumPoint {
   case object WithItsLease extends VacuumPoint("WithItsLease")
 
   /**
+   * The run has saved in its table the state of the sequences that write it, where one was
+   * not saved (ADR-0037 §2), and the control plane has what it found. It has looked for no run
+   * in flight, and deleted nothing. A run gets here each time that it is tried again, and not
+   * at all where its table is not there, or is the quarantine of a source.
+   */
+  case object AfterItsStates extends VacuumPoint("AfterItsStates")
+
+  /**
    * The run has looked for the runs in flight that write its table, found none that keeps it
    * from deleting, and written down the version that it looks at its table from: the control
    * plane has it as a vacuum that may have deleted. Its `VACUUM` has not started.
@@ -175,7 +183,8 @@ object VacuumPoint {
   case object AfterItsLog extends VacuumPoint("AfterItsLog")
 
   /** Those of a vacuum, in the order that it reaches them. */
-  val All: Seq[VacuumPoint] = Seq(WithItsLease, BeforeItsVacuum, AfterItsVacuum, AfterItsLog)
+  val All: Seq[VacuumPoint] =
+    Seq(WithItsLease, AfterItsStates, BeforeItsVacuum, AfterItsVacuum, AfterItsLog)
 }
 
 /** What a run does when it reaches a fault point. Outside tests: nothing. */

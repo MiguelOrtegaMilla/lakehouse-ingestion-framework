@@ -75,7 +75,8 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     val did = done.vacuum.value
     did.retentionMillis shouldBe Keeps.toMillis
     val (started, end) = (did.start.value, did.end.value)
-    (started.version, end.version) shouldBe ((before + 1, before + 2))
+    // After the commit that saves the state of the sequence of the table (ADR-0037 §2).
+    (started.version, end.version) shouldBe ((before + 2, before + 3))
     started.filesToDelete shouldBe 2
     started.bytesToDelete should be > 0L
     (end.filesDeleted, end.completed) shouldBe ((2L, true))
@@ -85,8 +86,8 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
 
     // ADR-0034: its two commits say its run and that they are of a vacuum, and name no batch.
     vacuumsIn(table) shouldBe Seq(
-      (before + 1, "VACUUM START", saidBy(done.run, ours, Layer.Silver)),
-      (before + 2, "VACUUM END", saidBy(done.run, ours, Layer.Silver))
+      (before + 2, "VACUUM START", saidBy(done.run, ours, Layer.Silver)),
+      (before + 3, "VACUUM END", saidBy(done.run, ours, Layer.Silver))
     )
     // And its run says them, with the version that it looked at its table from, and the moment
     // from which its table kept its files, by the clock of the control plane.
@@ -226,12 +227,13 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
 
     val did = done.vacuum.value
     val end = did.end.value.version
-    end shouldBe before + 2
+    // The commit that saves the state of the sequence of the table, and its two.
+    end shouldBe before + 3
     // A checkpoint of the version of its end; nothing of the log is old enough to go. The
     // copies of its commits, those of the vacuum among them, and the old file of no commit
     // are collected; the young one stays.
     did.log.value shouldBe
-      Vacuum.Log(checkpoint = end, firstCommit = 0, tempsRemoved = before + 4, tempsKept = 1)
+      Vacuum.Log(checkpoint = end, firstCommit = 0, tempsRemoved = before + 5, tempsKept = 1)
     tempsIn(table) shouldBe Seq(young.getFileName.toString)
     Files.exists(old) shouldBe false
     Files.exists(logOf(table).resolve(f"$end%020d.checkpoint.parquet")) shouldBe true
@@ -239,7 +241,7 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     runOf(done.run).vacuum shouldBe Some(did)
     done.message should include(
       s"Its log has a checkpoint of version $end and the commits from version 0 on, and " +
-        s"${before + 4} temporary files of its commits were collected (1 left)"
+        s"${before + 5} temporary files of its commits were collected (1 left)"
     )
     rowsOf(orders).map(_._1) shouldBe Seq("1", "2", "3")
 
@@ -794,7 +796,7 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     val did = done.vacuum.value
     (did.start.value.filesToDelete, did.end.value.filesDeleted) shouldBe ((3L, 3L))
     did.log.value shouldBe
-      Vacuum.Log(checkpoint = before + 2, firstCommit = 0, tempsRemoved = 0, tempsKept = 0)
+      Vacuum.Log(checkpoint = before + 3, firstCommit = 0, tempsRemoved = 0, tempsKept = 0)
     tempsIn(table) shouldBe empty
     val record = runOf(done.run)
     (record.status, record.vacuum, record.counts.retries) shouldBe
@@ -832,7 +834,7 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
     vacuumFoundOf(dead) shouldBe Some(next.run -> Some(FoundCommits(3, None, None)))
     logged.map(_.message).filter(_.contains(s"the run $dead, a vacuum of")).loneElement should (
       include("ended halfway and is marked ABANDONED") and
-        include(s"at version ${before + 1} it was to delete 3 files") and
+        include(s"at version ${before + 2} it was to delete 3 files") and
         include("How many of them it deleted is not known")
     )
     // And it deleted what that one was to delete, with two commits of its own.
@@ -895,7 +897,7 @@ final class VacuumSpec extends AnyFunSuite with Matchers with LoneElement with V
 
     // Its lease runs out as the commit of its start is about to take its version, and a
     // compaction of the table takes it, announces its epoch and compacts.
-    val (outcome, others) = underItsCommits(table) { _ =>
+    val (outcome, others) = underItsVacuum(table) { _ =>
       runsOut(leaseOf(table))
       compactElsewhere(orders, Layer.Bronze)
     }(vacuum(orders, Layer.Bronze))

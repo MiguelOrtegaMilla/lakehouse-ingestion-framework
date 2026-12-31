@@ -413,6 +413,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverOperatorActionsSpec
         lakehouse.ingestion.it.silver.SilverOneSourceSpec
         lakehouse.ingestion.it.delta.DeltaKernelFailuresContractSpec
+        lakehouse.ingestion.it.vacuum.StatesSavedByAVacuumSpec
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec

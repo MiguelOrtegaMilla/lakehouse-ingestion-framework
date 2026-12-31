@@ -11,7 +11,7 @@ import com.fasterxml.jackson.core.JsonProcessingException
 import io.delta.kernel.defaults.engine.DefaultEngine
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.utils.CloseableIterable
-import io.delta.kernel.{Operation, Table}
+import io.delta.kernel.{Operation, Snapshot, Table}
 import lakehouse.ingestion.core.config.TableLocation
 import lakehouse.ingestion.core.control.TxnAppId
 import lakehouse.ingestion.logstore.{CommitContext, EpochNotInForceException, WriteRefusedException}
@@ -110,17 +110,24 @@ final class KernelSequenceStates(
       state: SequenceState,
       inPlaceOf: Option[SequenceState],
       by: CommitContext
-  ): Answer = {
+  ): Answer = sayAll(table, Seq(Saying(sequence, state, inPlaceOf)), by)
+
+  override def sayAll(table: TableLocation, saying: Seq[Saying], by: CommitContext): Answer = {
+    require(saying.nonEmpty, "a commit of states says one at the least")
+    require(
+      saying.map(_.sequence).distinct.size == saying.size,
+      s"a commit says one state for a sequence, and not two: ${saying.map(_.sequence)}"
+    )
+    val sequences = saying.map(_.sequence).mkString(", ")
     // A commit that says a domain to a table without the feature gives it the feature, and so
     // changes what the table is under every other writer (ADR-0037 §5).
     if (!tables.shapeOf(table).exists(_.keepsStates))
       throw new IllegalStateException(
         s"the table at ${table.uri} does not keep the state of the sequences that write it, " +
-          s"and the state of $sequence is not said to it"
+          s"and the state of $sequences is not said to it"
       )
     val kernel = engineOf(table)
-    val name = nameOf(sequence)
-    val document = SequenceState.render(state)
+    val documents = saying.map(one => nameOf(one.sequence) -> SequenceState.render(one.state))
 
     @tailrec def attempt(lost: Int): Answer = {
       val there = Table.forPath(kernel, table.uri)
@@ -131,17 +138,24 @@ final class KernelSequenceStates(
       val outcome: Either[Answer, Throwable] =
         try {
           val transaction = builder.build(kernel)
-          // What the table has for the sequence at the very version that the commit is asked
+          // What the table has for each sequence at the very version that the commit is asked
           // to come after: with no retries of Kernel's, nothing is committed between the two.
-          val found = foundAt(table, sequence, Some(transaction.getReadTableVersion))
-          if (found != inPlaceOf.map(Right(_))) Left(Answer.Anothers(found))
-          else {
-            transaction.addDomainMetadata(name, document)
-            beforeItsCommit()
-            val committed = by.attribute(
-              transaction.commit(kernel, CloseableIterable.emptyIterable())
-            )
-            Left(Answer.Said(committed.getVersion, lost))
+          val read = there.getSnapshotAsOfVersion(kernel, transaction.getReadTableVersion)
+          saying.iterator
+            .map(one => foundIn(read, one.sequence) -> one)
+            .collectFirst {
+              case (found, one) if found != one.inPlaceOf.map(Right(_)) => found
+            } match {
+            case Some(anothers) => Left(Answer.Anothers(anothers))
+            case None =>
+              documents.foreach { case (name, document) =>
+                transaction.addDomainMetadata(name, document)
+              }
+              beforeItsCommit()
+              val committed = by.attribute(
+                transaction.commit(kernel, CloseableIterable.emptyIterable())
+              )
+              Left(Answer.Said(committed.getVersion, lost))
           }
         } catch {
           case NonFatal(failed) => Right(failed)
@@ -157,14 +171,14 @@ final class KernelSequenceStates(
               else {
                 log.info(
                   s"another writer took the version of ${table.uri} that the state of " +
-                    s"$sequence was to be said at: it is asked for again, from the table as it is"
+                    s"$sequences was to be said at: it is asked for again, from the table as it is"
                 )
                 attempt(lost + 1)
               }
             case None =>
               throw causes
                 .collectFirst { case refused: WriteRefusedException => refused }
-                .getOrElse(ofItsStorage(table, sequence, saying = true, failed))
+                .getOrElse(ofItsStorage(table, saying.head.sequence, saying = true, failed))
           }
       }
     }
@@ -175,8 +189,14 @@ final class KernelSequenceStates(
   private def foundAt(table: TableLocation, sequence: TxnAppId, version: Option[Long]): Found = {
     val kernel = engineOf(table)
     val there = Table.forPath(kernel, table.uri)
-    val snapshot =
-      version.fold(there.getLatestSnapshot(kernel))(there.getSnapshotAsOfVersion(kernel, _))
+    foundIn(
+      version.fold(there.getLatestSnapshot(kernel))(there.getSnapshotAsOfVersion(kernel, _)),
+      sequence
+    )
+  }
+
+  /** What a table had for a sequence, as one snapshot of it says. */
+  private def foundIn(snapshot: Snapshot, sequence: TxnAppId): Found = {
     val said = snapshot.getDomainMetadata(nameOf(sequence))
     Option.when(said.isPresent)(SequenceState.parse(said.get))
   }

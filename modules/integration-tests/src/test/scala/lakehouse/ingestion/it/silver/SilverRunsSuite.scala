@@ -231,17 +231,20 @@ trait SilverRunsSuite
    * thirty that Delta keeps a commit for, and a checkpoint is written, which is when it cleans a
    * log up: no version before the checkpoint can be made again.
    */
-  protected def logCleanedUp(of: Source): Unit = {
-    val log = Paths.get(URI.create(bronze(of).uri)).resolve("_delta_log")
+  protected def logCleanedUp(of: Source): Unit = logCleanedUp(bronze(of))
+
+  /** The same, of whichever table. */
+  protected def logCleanedUp(of: TableLocation): Unit = {
+    val log = Paths.get(URI.create(of.uri)).resolve("_delta_log")
     def commits: Seq[String] = Using.resource(Files.list(log)) {
       _.iterator().asScala.map(_.getFileName.toString).filter(_.matches("\\d{20}\\.json")).toList
     }
     val old = FileTime.from(Instant.now().minus(40, ChronoUnit.DAYS))
     commits.foreach(name => Files.setLastModifiedTime(log.resolve(name), old))
-    val table = DeltaLog.forTable(spark, bronze(of).uri)
+    val table = DeltaLog.forTable(spark, of.uri)
     table.checkpoint(table.update())
     DeltaLog.clearCache()
-    commits shouldBe Seq(f"${versionAt(bronze(of))}%020d.json"): Unit
+    commits shouldBe Seq(f"${versionAt(of)}%020d.json"): Unit
   }
 
   /**

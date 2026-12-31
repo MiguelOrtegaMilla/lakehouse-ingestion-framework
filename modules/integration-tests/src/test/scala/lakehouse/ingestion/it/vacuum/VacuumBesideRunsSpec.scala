@@ -13,7 +13,7 @@ import lakehouse.ingestion.engine.control.Leases
 import lakehouse.ingestion.engine.silver.SilverPlan
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.support.HeldTasks
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import lakehouse.ingestion.logstore.HookedLogStore
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -166,7 +166,7 @@ final class VacuumBesideRunsSpec
     val table = bronze(orders)
     oldEnough(table, files = 3)
 
-    val (done, loads) = underItsCommits(table) { _ =>
+    val (done, loads) = underItsVacuum(table) { _ =>
       ingested(bronzeElsewhere(orders, "f4.csv", "id,name\n4,d\n", laterStill.plusSeconds(60)))
     }(vacuumed(vacuum(orders, Layer.Bronze)))
 
@@ -194,7 +194,7 @@ final class VacuumBesideRunsSpec
 
     // The commit of the start of the vacuum is published: it has listed what it is to delete,
     // and has deleted nothing. The run writes its file and commits it there.
-    HookedLogStore.runAt(LogPoint.AfterPublish, 1)(inTheLogOf(table.uri)) { _ =>
+    onceItsStartIsPublished(table) {
       if (loaded.get == null)
         loaded.set(
           Try(

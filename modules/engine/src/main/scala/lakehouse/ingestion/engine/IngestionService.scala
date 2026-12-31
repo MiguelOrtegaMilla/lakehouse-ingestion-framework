@@ -1213,17 +1213,31 @@ final class IngestionService(
       val ofThePlan = left.filter(batch => saved.batch.contains(batch.id.seq)).map(stateAfter)
       if (saved.state != ofThePlan.getOrElse(stateNow)) {
         val which = if (ofThePlan.nonEmpty) "that batch, by its plan" else "the sequence"
+        val whose =
+          s"the run ${saved.run}, a ${said.start.kind} run that is ${said.status.name} " +
+            s"(${saved.from.name})"
         refused(
-          s"it is another state than the control plane has for $which. It was said there by " +
-            s"the run ${saved.run}, a ${said.start.kind} run that is ${said.status.name} " +
-            s"(${saved.from.name}): what sets the state of a sequence says it in its table " +
-            "first, and then in the control plane, and this did not get to the second " +
-            "(ADR-0037 §9)",
+          s"it is another state than the control plane has for $which. " +
+            (saved.from match {
+              // Saved as the commit of the batch said it (§2): the table is not what moved.
+              case SequenceState.From.Commit =>
+                s"It is what the commit of that batch said, by $whose, saved from it while " +
+                  "that commit was in the log of the table: the control plane has had another " +
+                  "state since, which nothing said to this table (ADR-0037 §2, §7)"
+              case _ =>
+                s"It was said there by $whose: what sets the state of a sequence says it in " +
+                  "its table first, and then in the control plane, and this did not get to " +
+                  "the second (ADR-0037 §9)"
+            }),
           (saved.from match {
             case SequenceState.From.ResetState if start.backfill.isEmpty =>
               s"The action is asked again as it was ($resetting, with the --profile and the " +
                 "--sources of this command): it finds what it said in the table, and ends in " +
                 "the control plane. Or the state is taken from the table: "
+            case SequenceState.From.Commit if start.backfill.isEmpty && ofThePlan.isEmpty =>
+              s"An operator says which state the sequence goes on from. From the one that the " +
+                s"control plane has, or from one that is given: $resetting, which says it in " +
+                "the table in place of the one that is there. Or from what the table has: "
             case _ => ""
           }) + takingOver
         )

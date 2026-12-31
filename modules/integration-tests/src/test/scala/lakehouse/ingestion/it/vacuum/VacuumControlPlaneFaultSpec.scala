@@ -13,7 +13,7 @@ import lakehouse.ingestion.it.ingestion.ProxiedIngestionSuite
 import lakehouse.ingestion.it.support.CapturedLogs.Logged
 import lakehouse.ingestion.it.support.{CapturedLogs, HeldTasks}
 import lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec.Left
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore}
+import lakehouse.ingestion.logstore.HookedLogStore
 import org.apache.logging.log4j.Level
 import org.scalatest.LoneElement
 import org.scalatest.funsuite.AnyFunSuite
@@ -63,11 +63,17 @@ final class VacuumControlPlaneFaultSpec
 
   private val VacuumsLog = classOf[Vacuums].getName
 
-  /** A table of Bronze with three files that it has no longer, old enough to be deleted. */
-  final private class Cell {
+  /**
+   * A table of Bronze with three files that it has no longer, old enough to be deleted.
+   *
+   * @param saved whether the table has the state of its sequence saved already, so that a
+   *   vacuum makes the two commits of its `VACUUM` and no other before them
+   */
+  final private class Cell(saved: Boolean = false) {
 
     val source: Source = compactedInBronze()
     val table: TableLocation = bronze(source)
+    if (saved) stateSaved(source)
     oldEnough(table, files = 3)
 
     /** The version that the table has when a vacuum looks at it. */
@@ -222,13 +228,14 @@ final class VacuumControlPlaneFaultSpec
       "lease, stops deleting and says that it lost it; the commit of its end says that it " +
       "failed, and the next deletes what it was to delete"
   ) {
-    val cell = new Cell
+    // With nothing to save: the job that waits after the commit of its start is its delete.
+    val cell = new Cell(saved = true)
     val hold = new AtomicReference[HeldTasks.Hold]
 
     // The commit of its start is published: from there on its control plane is cut, and every
     // task of a job of its run waits where it starts, those of its delete the first. Nothing
     // ends them but the run that loses its lease.
-    HookedLogStore.runAt(LogPoint.AfterPublish, 1)(inTheLogOf(cell.table.uri)) { _ =>
+    onceItsStartIsPublished(cell.table) {
       if (hold.compareAndSet(null, HeldTasks.hold(RunJobs.TagPrefix))) cut()
     }
     val (outcome, ends) =

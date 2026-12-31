@@ -53,15 +53,20 @@ ALTER TABLE control.ingestion_run
 --    the table names it;
 --  - outcome:
 --      'saved'      the table has the state of the sequence saved under that batch;
+--      'control plane only'
+--                   nothing was saved: the commit of the batch is out of the log of the table,
+--                   and this control plane has the batch as the last of the sequence. The
+--                   state is in this control plane and nowhere else, until the next batch of
+--                   the sequence says one in its commit;
 --      'lost'       nothing was saved: the commit of the batch is out of the log of the table,
---                   and this control plane does not have the batch as committed. The table
---                   has no state of the sequence, and this control plane has none either;
---      'disagree'   nothing was saved: the commit of the batch and this control plane do not
---                   say one state of it. One of the two is wrong, and nothing here says which;
---      'unreadable' nothing was saved: what the table has saved of the sequence is no state
---                   that this version reads, or is of a batch that the table does not have;
+--                   and this control plane does not have the batch as the last of the
+--                   sequence. The table has no state of the sequence, and this control plane
+--                   has none of that batch either;
+--      'unreadable' nothing was saved: what the table has saved of the sequence, or what the
+--                   commit of the batch says, is no state that this version reads;
 --  - taken_from: for a state that is saved, where it was taken from, as the table says it:
---    the commit of the batch, the copy of this control plane, or an action that set it;
+--    the commit of the batch, or an action that set it. Never the control plane: what is
+--    saved in a table is what a commit of that table said;
 --  - state_control_plane, state_run: whose the state is, as the table says it: those of the
 --    commit of the batch, or of the action. Of another control plane, for a sequence of one;
 --  - said_at_version: the version of the table that the commit of this run that saved it
@@ -84,9 +89,9 @@ CREATE TABLE control.saved_state (
     txn_app_id          text        NOT NULL CHECK (txn_app_id ~ '\S'),
     batch_seq           bigint      NOT NULL CHECK (batch_seq >= 1),
     outcome             text        NOT NULL
-        CHECK (outcome IN ('saved', 'lost', 'disagree', 'unreadable')),
+        CHECK (outcome IN ('saved', 'control plane only', 'lost', 'unreadable')),
     taken_from          text
-        CHECK (taken_from IN ('commit', 'control plane', 'reset-state', 'recover-state')),
+        CHECK (taken_from IN ('commit', 'reset-state', 'recover-state')),
     state_control_plane uuid,
     state_run           uuid,
     said_at_version     bigint      CHECK (said_at_version >= 0),
@@ -125,8 +130,8 @@ CREATE TRIGGER saved_state_by_a_run_that_is_running
     FOR EACH ROW
     EXECUTE FUNCTION control.refuse_a_saved_state_that_no_run_found();
 
--- What was last said of a batch of a sequence, which is what a run that saves asks for, and
--- what the views show.
+-- What was last said of a batch of a sequence, which is what a run that saves asks for, what
+-- lists the sequences that are due to be saved, and what the views show.
 CREATE INDEX saved_state_by_batch ON control.saved_state (txn_app_id, batch_seq, saved_state_id);
 
 UPDATE control.schema_version SET version = 22;

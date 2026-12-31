@@ -3076,12 +3076,12 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
       val vacuum = runOn(c, source, sequence, RunKind.Vacuum)()
       found(c, vacuum, sequence)()
       found(c, vacuum, "another.source/bronze/backfill/history-2024")()
-      found(c, vacuum, sequence)("taken_from" -> "'control plane'", "commit_version" -> "NULL")
+      found(c, vacuum, sequence)("commit_version" -> "NULL")
       // A state that it found saved already, by an action: no commit of its own says it.
       found(c, vacuum, sequence)("taken_from" -> "'reset-state'", "said_at_version" -> "NULL")
       found(c, vacuum, sequence)("taken_from" -> "'recover-state'", "written_at" -> "NULL")
       // And what it could not save, with why.
-      Seq("lost", "disagree", "unreadable").foreach { outcome =>
+      Seq("control plane only", "lost", "unreadable").foreach { outcome =>
         found(c, vacuum, sequence)(("outcome" -> text(outcome)) +: NotSaved: _*)
       }
       // By the run of a sequence, for its own: `save-state`, and a run that planned nothing.
@@ -3096,13 +3096,19 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         ("a batch below the first", Seq("batch_seq" -> "0"), "saved_state_batch_seq_check"),
         ("an outcome that is none", Seq("outcome" -> "'kept'"), "saved_state_outcome_check"),
         ("a place that is none", Seq("taken_from" -> "'memory'"), "saved_state_taken_from_check"),
+        // What is saved in a table is what a commit of it said, never what this schema has.
+        (
+          "saved from the control plane",
+          Seq("taken_from" -> "'control plane'"),
+          "saved_state_taken_from_check"
+        ),
         ("saved from nowhere", Seq("taken_from" -> "NULL"), whose),
         ("saved, of no control plane", Seq("state_control_plane" -> "NULL"), whose),
         ("saved, of no run", Seq("state_run" -> "NULL"), whose),
         ("lost, and taken from somewhere", ("outcome" -> "'lost'") +: NotSaved.drop(1), whose),
         (
           "not saved, and said by a commit",
-          ("outcome" -> "'disagree'") +: NotSaved.take(3),
+          ("outcome" -> "'control plane only'") +: NotSaved.take(3),
           "saved_state_said_only_where_saved"
         ),
         (

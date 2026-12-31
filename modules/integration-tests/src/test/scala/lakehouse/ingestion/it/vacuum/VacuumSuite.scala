@@ -7,16 +7,28 @@ import java.time.Instant
 
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
-import scala.util.Using
+import scala.util.{Try, Using}
 
 import lakehouse.ingestion.core.config._
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, VacuumPoint}
-import lakehouse.ingestion.engine.control.ControlDatabase
+import lakehouse.ingestion.engine.control.{ControlDatabase, LeasedRun}
+import lakehouse.ingestion.engine.delta.{
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates,
+  StateSaver
+}
 import lakehouse.ingestion.engine.vacuum.Vacuums
 import lakehouse.ingestion.it.compaction.CompactionSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.logstore.{FaultPoint => LogPoint, HookedLogStore, SimulatedCrash}
+import lakehouse.ingestion.it.support.TakenAtItsWord
+import lakehouse.ingestion.logstore.{
+  CommitContext,
+  FaultPoint => LogPoint,
+  HookedLogStore,
+  SimulatedCrash
+}
 import org.apache.spark.sql.SparkSession
 import org.scalatest.TestSuite
 import org.scalatest.matchers.should.Matchers
@@ -51,9 +63,11 @@ trait VacuumSuite extends CompactionSuite {
       hooks: FaultHooks = FaultHooks.Off,
       leases: LeaseTiming = timing,
       control: ControlDatabase = database,
-      tries: Profile.Retries = retries
+      tries: Profile.Retries = retries,
+      statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+        new KernelSequenceStates(_, _)
   ): Vacuums =
-    new Vacuums(control, session, lakeRoot, leases, tries, Profile.Vacuum(margin), hooks)
+    new Vacuums(control, session, lakeRoot, leases, tries, Profile.Vacuum(margin), hooks, statesOf)
 
   /** Hooks that do `action` when a vacuum reaches `where`, and nothing anywhere else. */
   protected def vacuumingAt(where: VacuumPoint)(action: RunStart => Unit): FaultHooks =
@@ -162,6 +176,81 @@ trait VacuumSuite extends CompactionSuite {
     file
   }
 
+  /**
+   * As `underItsCommits`, at the commits of the `VACUUM` of a vacuum of `table`: the commit
+   * that saves the states of the table, where one is not saved, comes before them (ADR-0037
+   * §2), and is let by.
+   */
+  protected def underItsVacuum[T, A](table: TableLocation)(another: Int => A)(
+      run: => T
+  ): (T, Seq[Try[A]]) = {
+    val before = statesToSaveIn(table)
+    val met = new java.util.concurrent.atomic.AtomicInteger
+    val others = scala.collection.mutable.ArrayBuffer.empty[Try[A]]
+    HookedLogStore.runAt(LogPoint.BeforeInsert, before + 1)(inTheLogOf(table.uri)) { _ =>
+      val n = met.incrementAndGet() - before
+      if (n >= 1) others.synchronized(others += Try(another(n))): Unit
+    }
+    val outcome =
+      try run
+      finally HookedLogStore.disarm()
+    (outcome, others.toSeq)
+  }
+
+  /**
+   * Has `action` done once the commit of the start of a vacuum of `table` is published: the
+   * second commit of the vacuum where it saves the states of the table first, and the first
+   * where it has none to save. Whoever arms it disarms it.
+   */
+  protected def onceItsStartIsPublished(table: TableLocation)(action: => Unit): Unit = {
+    val nth = 1 + statesToSaveIn(table)
+    val met = new java.util.concurrent.atomic.AtomicInteger
+    HookedLogStore.runAt(LogPoint.AfterPublish, nth)(inTheLogOf(table.uri)) { _ =>
+      if (met.incrementAndGet() == nth) action
+    }
+  }
+
+  /**
+   * The state of the sequence of a source in Bronze saved in its table, as a run of the source
+   * that found nothing to plan saves it (ADR-0037 §2): a vacuum of the table then has none to
+   * save, and makes the two commits of its `VACUUM` and no other. For a case that is about
+   * what Delta does between those two: the commit of Delta that follows one that says a state
+   * runs a job of its own once it is published, which is not what such a case holds.
+   */
+  protected def stateSaved(of: Source): Unit = {
+    val run = LeasedRun
+      .open(database, starting(of, Layer.Bronze), versionOf(of), timing, TakenAtItsWord)
+      .value
+    val tables = new DeltaTableTransactions(spark)
+    val table = bronze(of)
+    new StateSaver(database, tables, new KernelSequenceStates(spark, tables)).save(
+      run.start.id,
+      of.targets.bronze.table,
+      table,
+      CommitContext.forRun(run.start.id.uuid)
+    ) should not be empty
+    run.finish(RunEnd.Succeeded(RunCounts.Nothing)) shouldBe true
+    statesToSaveIn(table) shouldBe 0: Unit
+  }
+
+  /**
+   * How many commits a vacuum of a table makes before those of its `VACUUM`: one, where the
+   * table has a sequence whose state it has not saved under its last batch (ADR-0037 §2), and
+   * none where it has none, as the quarantine of a source.
+   */
+  protected def statesToSaveIn(table: TableLocation): Int = {
+    val tables = new DeltaTableTransactions(spark)
+    val states = new KernelSequenceStates(spark, tables)
+    val unsaved =
+      tables.written(table).filter(_.keepsStates).toSeq.flatMap(_.sequences).exists { last =>
+        states.read(table, last.sequence) match {
+          case _: SequenceStates.Read.InItsCommit => true
+          case _ => false
+        }
+      }
+    if (unsaved) 1 else 0
+  }
+
   /** The commits of the vacuums of a table: the version, the operation, what it says. */
   protected def vacuumsIn(table: TableLocation): Seq[(Long, String, Option[String])] =
     commitsOf(table).filter(_._2.startsWith("VACUUM"))
@@ -226,9 +315,12 @@ trait VacuumSuite extends CompactionSuite {
   protected def diesAtCommit(commit: Int, point: LogPoint, table: TableLocation)(
       vacuum: => Vacuums.Outcome
   ): RunId = {
+    // The commit that saves the states of the table, where one is not saved, comes before
+    // the two of its VACUUM (ADR-0037 §2), and is not one of them.
+    val nth = commit + statesToSaveIn(table)
     val met = new java.util.concurrent.atomic.AtomicInteger
-    HookedLogStore.runAt(point, commit)(inTheLogOf(table.uri)) { _ =>
-      if (met.incrementAndGet() == commit) throw new SimulatedCrash(point)
+    HookedLogStore.runAt(point, nth)(inTheLogOf(table.uri)) { _ =>
+      if (met.incrementAndGet() == nth) throw new SimulatedCrash(point)
     }
     try intercept[SimulatedCrash](vacuum).point shouldBe point
     finally HookedLogStore.disarm()

@@ -67,7 +67,7 @@ What a commit says of itself is gone when Delta cleans the commit out of the log
 | `state` | The state of the sequence after that batch |
 | `backfill` | As in §1 |
 | `control_plane`, `run` | Whose the state is: those of the commit of the batch, for a state that was saved; those of the action, for one that an action set (§9) |
-| `from` | Where it was taken from: `commit`, what the commit of the batch says; `control plane`, the copy of the control plane, where that commit was out of the log; `reset-state`; `recover-state` |
+| `from` | Where it was taken from: `commit`, what the commit of the batch says; `reset-state`; `recover-state`. Never the copy of the control plane (changed 2026-12-31, below) |
 | `saved_by` | For a state that was saved: the control plane and the run that said the domain |
 
 **A domain counts only for the batch that it names.** A domain of batch 5 in a table whose transaction is 7 says nothing of the state of the sequence: it is a state of before. This is what keeps a state that was saved from ever being taken for a later one (§3).
@@ -79,6 +79,7 @@ What a commit says of itself is gone when Delta cleans the commit out of the log
 | `vacuum` ([ADR-0034](0034-the-vacuum-of-the-tables-of-the-engine.md)) | Before it does anything else to the table, and so before its checkpoint, which is when Delta cleans. Also when its guard lets it delete nothing | Every sequence that has a transaction in the table and whose domain does not name it |
 | `erase` | Before the checkpoint that it writes of each table | The same |
 | `save-state --source <id>` | When an operator asks: before a source is stopped or disabled for long | Every sequence of the source: its Bronze, its Silver and its backfills |
+| `save-state --due` (decided 2026-12-31) | Every day, from whatever launches the runs | Every sequence of the control plane, of whichever source, whose last batch is not saved and was committed longer ago than half the time that its table keeps its log for |
 | `reset-state`, `recover-state` | Always: they set the state, and say it (§9) | Their own |
 | A run that plans nothing (decided 2026-12-29) | Once the transaction of its last batch is older than half the time that the table keeps its log for | Its own |
 | The run that completes a backfill (decided 2026-12-29) | With the last chunk committed | That of the backfill |
@@ -87,13 +88,17 @@ What a commit says of itself is gone when Delta cleans the commit out of the log
 
 `compact` and `expire-quarantine` write no checkpoint of their own, and save nothing. A quarantine and a staging have no sequence whose state is theirs, and nothing is saved there.
 
-**Where a saved state is taken from.** The saver looks, for each sequence, at the transaction that the table has, N:
+**Where a saved state is taken from** (changed 2026-12-31). The saver looks, for each sequence, at the transaction that the table has, N:
 
-1. **The commit of batch N, if it is in the log**: the state that it says, with its control plane and its run. With the control plane at hand the version of that commit is known, since the row of a committed batch has it; without, the log is read backwards from its end, as the engine does today to finish a batch that another run left.
-2. **The copy of the control plane, if that commit is out of the log** and the control plane has batch N as committed: the number of the last batch and the state are read in one statement, and the domain is said only if that number is N. The state is in PostgreSQL, and nothing is deduced.
-3. **Neither: nothing is saved, and it is said** (a warning, and in the row of the run): the table has no state of that sequence, and this control plane has none either.
+1. **The commit of batch N, if it is in the log**: the state that it says, with its control plane and its run, whichever control plane that is. The log is read backwards from its end, as the engine does to finish a batch that another run left, down to the first commit that the table keeps and at every look, before the commit is said to be out of it.
+2. **Out of the log: nothing is saved, and it is said** (in the output of the command, a warning, and the record of the save). Where the control plane has batch N as the last of the sequence, the state of the sequence is **only in the control plane**: nothing is lost, the command ends in 0, the source goes on, and its next batch says a state in its commit. Where it does not, the state after N is **lost**: the table has none, and this control plane has none of that batch. A sequence that the control plane has past N, with nothing written to this table since, went on in another table, and nothing is said of it here.
 
-**If the commit and the copy are both there and do not say one state of that batch, nothing is saved, and it is not left at a warning** (decided 2026-12-29): one of the two is wrong, and nothing in the engine can say which. The record of the save has the sequence, the batch and the reason, the view below shows it with that reason, and the command that was saving does not end in 0, whatever else it did. Which code it ends in is for the step that builds the saving, with the whole contract of the codes looked at first (discovery §14.1).
+**What is saved in a table is what a commit of that table said, and never what the control plane has** (decided 2026-12-31). Until that day this section had a second place to take a state from, the copy of the control plane where the commit was out of the log and the control plane had batch N as committed, and a rule that compared the two where both were there, saved nothing where they differed, and ended the command that was saving with a code that is not 0. Both are taken out, and the outcome of a save that said "the two disagree" with them.
+
+- **Why.** The review of the saver before its commit found a way for the copy to be saved as a state that it is not. What the control plane has is the state of the sequence now, and not the state after batch N in a given table: `reset-state` keeps the number of the last batch and changes the state, and where the table that the configuration names is not there it writes the control plane alone (§9). A source that leaves a table that it shares, and is reset where it goes, leaves the control plane with its number N and a state that was never the one after N in the table that it left. A vacuum of that table, asked for by the source that stays, would have saved that state there under N, with nothing said, once the commit of N was out of the log; and with the commit still in the log it would have found the two in disagreement at every vacuum, with no command on that table that mends it.
+- **What closing it would have taken.** A column in the batch that says which run wrote the copy and for which table, a rule that the copy counts only when the commit of batch N wrote it, and a remembered disagreement that outlives its commit. Three rules to make a copy safe, against one that needs none: a state is saved from the commit that said it.
+- **What it costs.** The state of a sequence whose last commit left the log before anything saved it stays in the control plane alone until the next batch of the sequence, where before a later vacuum would have copied it to the table. What keeps a sequence from getting there is that something saves within the time that the log is kept: the vacuum of the table, the run of a source that has nothing to read, and `save-state --due`, which is there for this.
+- **Where a commit and a control plane that differ are found.** By the run of the sequence, before it plans (§7), which holds the state that the table has saved to the one that the control plane has: once a save has copied what the commit said, the next run is refused, with the two ways on, `reset-state` to go on from what the control plane has and `recover-state` to go on from what the table has. A run reads no commit for this, so that before any save the run goes on with what the control plane has, as it does since §7 was built.
 
 **A saved state does not replace one that was set meanwhile.** The saver holds the lease of the table, and `reset-state` that of the sequence: the two can run at once. A domain is said in place of the one that the saver read, or not at all (§6): where a `reset-state` said its domain in between, the saver finds it, sees that it names the transaction of the table, and saves nothing. It has its test.
 
@@ -103,9 +108,12 @@ What a commit says of itself is gone when Delta cleans the commit out of the log
 
 **How often.** The commit of a batch is in the log for at least the time that the table keeps its log for, counted from the commit, and Delta goes by whole days. **A vacuum of each table within that time is enough**, and nothing more is asked of a table that takes batches all the time. **The guide recommends a margin: a vacuum at half the time that the table keeps its log for, or sooner** (decided 2026-12-29). A vacuum that runs exactly as often as the log is kept has no room for one that fails, is held by its guard or runs late. With what the guide gives a table that holds personal data, seven days for its files and for its log ([ADR-0035](0035-the-erasure-of-a-person-and-the-retention-of-a-quarantine.md)), a vacuum a week is what an erasure needs to be done with a person and is too tight for this: the guide gives such a table a vacuum every three days, which is under half of seven, or more often. A table whose log is kept for a shorter time than before loses at its next checkpoint the commits that the new time leaves out: the guide says to run `vacuum` before the property is lowered.
 
-**What is not saved is seen** (decided 2026-12-29). Each save is recorded in the control plane: the sequence, the batch, where the state was taken from, and what the table said of its log. A view of `observability` lists the sequences whose last batch is not saved, with the time of its commit and how long the table keeps its log, so that the ones that come near that time are there to be alerted on, and those that a save left unsaved with the reason that it gave: the commit and the copy that do not say one state, above all. And each command that saves says in its output what it saved and what it could not.
+**What is not saved is seen** (decided 2026-12-29). Each save is recorded in the control plane: the sequence, the batch, where the state was taken from, and what the table said of its log. A view of `observability` lists the sequences with what is known of the state of their last batch: saved; not saved yet, with the time of its commit and how long the table keeps its log, so that the ones that come near that time are there to be alerted on; only in the control plane; and lost. And each command that saves says in its output what it saved and what it could not.
 
-**`save-state --source <id>`** (decided 2026-12-29; the name may change in its step). It does what the vacuum does for the sequences of one source, by the same code, and nothing else: it deletes nothing and writes no checkpoint. It takes the lease of each sequence, so that the state that it saves is the last, and where a run of the source holds one it says so and saves nothing of that sequence. Run again, it finds the domains that it said and says nothing. It says what it saved, for which batch and from where. The guide recommends it before a source is stopped or disabled for longer than its tables keep their logs.
+**`save-state`** (decided 2026-12-29, and its two ways on 2026-12-31). It does what the vacuum does for the sequences that it is asked for, by the same code, and nothing else: it deletes nothing and writes no checkpoint. It takes the lease of each sequence, so that the state that it saves is the last, and where a run holds one it says so, saves nothing of that sequence and goes on with the others. Run again, it finds the domains that it said and says nothing. It says what it saved, for which batch and from where.
+
+- **`save-state --source <id>`**, by hand: every sequence of one source. The guide recommends it before a source is stopped or disabled for longer than its tables keep their logs.
+- **`save-state --due`**, every day, from whatever launches the runs: every sequence of the control plane whose last batch is not saved and was committed longer ago than half the time that its table keeps its log for, of whichever source. The list comes from the control plane, with no table opened: a day with nothing due ends in 0 within the time of a query. A sequence whose lease is held is skipped and said, and stops none of the others; the code of the command says whether any of them failed. The guide recommends it as a daily task, beside the vacuum of each table, and the demo runs it.
 
 ### 3. The order of a batch, and how the state is read
 
@@ -316,7 +324,7 @@ The matrices of faults of each step that builds this have a death **between each
 | A control plane made anew | `align-epochs`, the domain of `recover-state`, and its transaction in the control plane |
 | A backfill | The same as a batch, for a chunk, and its recovery half way |
 
-And the cases of a commit that is out of the log, with a log that is cleaned for the test: a run with its control plane sound, which goes on; a vacuum, which saves from the control plane; a `recover-state` with the state saved, and one with the state lost, which says so.
+And the cases of a commit that is out of the log, with a log that is cleaned for the test: a run with its control plane sound, which goes on; a vacuum, which saves nothing from the control plane and says that the state is only there; a `recover-state` with the state saved, and one with the state lost, which says so.
 
 ## Alternatives
 
@@ -378,7 +386,7 @@ The state in the commit of the rows was among the alternatives of this record un
 | A domain of an earlier batch, and the commit of the last out of the log | The domain does not count. With the control plane, the run goes on with what it has; without, `recover-state` says that the state is lost |
 | A save and a batch at once | The domain names a batch that is no longer the last, and counts for nothing: the commit of the new batch is there |
 | A save and a `reset-state` at once | The domain is said in place of the one that was read: the save finds the domain of the action, and says nothing (§2) |
-| A save from the control plane while a batch commits | The number and the state are read in one statement, and said only if that number is the transaction of the table |
+| A save that finds the commit of the last batch out of the log | Nothing is saved, and it is said: the state is in the control plane alone until the next batch of the sequence, which says one in its commit (§2, changed 2026-12-31: the copy of the control plane is not saved) |
 | A `reset-state` that died between the table and the control plane | Its domain names the transaction of the table: nothing is saved over it, and the run is refused before it plans (§7) |
 | Another control plane that took the table over | Its domain names the transaction of the table: the run of the first is refused before it plans (§7) |
 | A batch left planned, with its rows in the table, for longer than the log is kept | A vacuum in that time saves its state from its commit. Without one, the run is refused, with the command (§8) |
@@ -407,7 +415,7 @@ Measured as the median of twenty (`StateInTheTableMeasureSpec`). They were weigh
 - **The identity of the control plane in the `txnAppId`.** §10.
 - **Kernel with its own retries.** It retries a refusal that is the end of a run two hundred times.
 - **A commit of a batch that is out of the log, taken for the run's own with a warning.** §8.
-- **The saved state taken from the control plane always, where the control plane has it.** It reads no commit. But the table is what a state is read from, and the copy what it is compared with: the commit is taken where it is there, and the two are held to say one state.
+- **The saved state taken from the control plane always, where the control plane has it.** It reads no commit. But the table is what a state is read from, and the copy what it is compared with: the commit is taken where it is there. *And, since 2026-12-31, the copy is taken nowhere:* it is the state of the sequence now, which an action may have set since in another table or in none, and not the state after a batch in this table (§2).
 - **`compact` saves too.** It holds the lease of the table. It writes no checkpoint, so nothing is cleaned for its sake, and a commit more in every compaction would be a version more for the batch after it.
 - **A backfill that says its domain as it is created**, so that one with no chunk is in the table too. Not built (decided 2026-12-28; §9).
 - **A table made by a first batch that has no row**, so that every committed batch leaves its transaction with no exception. The table would have the schema of a read of nothing (§4).
@@ -427,7 +435,7 @@ Measured as the median of twenty (`StateInTheTableMeasureSpec`). They were weigh
 
 **Limits, accepted:**
 
-- **The state of a sequence that was stopped for longer than its table keeps its log, with no vacuum of the table nor `save-state` in that time, is in the control plane alone.** If the control plane is then lost, `recover-state` says that the state is lost, and an operator says one by hand (§9).
+- **The state of a sequence that was stopped for longer than its table keeps its log, with no vacuum of the table nor `save-state` in that time, is in the control plane alone**, and stays there until the next batch of the sequence: no later save copies it to the table (§2, changed 2026-12-31). If the control plane is lost before that batch, `recover-state` says that the state is lost, and an operator says one by hand (§9).
 - A batch that was left planned for that long, with no vacuum, and whose number is in a table, is refused until an operator answers for it (§8).
 - The loser of two writers of one sequence may leave its staging or its records set apart before it is stopped (§8).
 - The files that left no row in Bronze are read again after a recovery (§9).

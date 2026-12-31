@@ -94,8 +94,9 @@ final class VacuumViewsSpec
       name,
       orders.id.value,
       "bronze",
-      (before + 1).toString,
+      // After the commit that saves the state of the sequence of the table (ADR-0037 §2).
       (before + 2).toString,
+      (before + 3).toString,
       "true",
       done.vacuum.value.end.value.directories.toString,
       "00:00:03",

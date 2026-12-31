@@ -137,8 +137,16 @@ object LeaseKey {
 final class TxnAppId private (val value: String) extends AnyVal {
 
   /** The backfill whose sequence this is; none for the regular sequence of its source. */
-  def backfill: Option[BackfillId] =
-    Keys.sequence(value).fold(reason => throw new IllegalStateException(reason), _._3)
+  def backfill: Option[BackfillId] = parts._3
+
+  /** The source whose sequence this is. */
+  def source: SourceId = parts._1
+
+  /** The layer that the sequence is of. */
+  def layer: Layer = parts._2
+
+  private def parts: (SourceId, Layer, Option[BackfillId]) =
+    Keys.sequence(value).fold(reason => throw new IllegalStateException(reason), identity)
 
   override def toString: String = value
 }
