@@ -371,6 +371,7 @@ jobs:
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
         lakehouse.ingestion.it.expiry.ExpirationSpec
         lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
+        lakehouse.ingestion.it.vacuum.SavedStatesViewSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
