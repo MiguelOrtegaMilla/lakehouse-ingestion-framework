@@ -258,7 +258,9 @@ final class IngestionService(
     clock: Clock = Clock.systemUTC(),
     hooks: FaultHooks = FaultHooks.Off,
     draw: Long => Long = RunRetries.Uniform,
-    warnings: TableWarnings = TableWarnings.InTheLogAlone
+    warnings: TableWarnings = TableWarnings.InTheLogAlone,
+    statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+      new KernelSequenceStates(_, _)
 ) {
   import IngestionService._
 
@@ -272,7 +274,7 @@ final class IngestionService(
   private lazy val controlPlane = database.run(ControlSchema.identity)
   // What a table has of the state of a sequence that was saved in it (ADR-0037 §2): asked only
   // for a batch that its table has in a commit that its log no longer keeps.
-  private lazy val states: SequenceStates = new KernelSequenceStates(spark, tables)
+  private lazy val states: SequenceStates = statesOf(spark, tables)
 
   /**
    * Runs `source` once.

@@ -14,13 +14,19 @@ import lakehouse.ingestion.core.config.{EngineColumns, Profile, Source, SourceId
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.{Batches, ControlSchema, Leases, SourceStates}
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.silver.SilverPlan.{Rebuild, Unreadable}
 import lakehouse.ingestion.engine.silver.{MaskKey, SilverCursor, SilverPlan, SilverSequence}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.ingestion.IngestionSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.Died
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.{EitherValues, OptionValues, TestSuite, TestSuiteMixin}
@@ -123,10 +129,12 @@ trait SilverRunsSuite
       key: Option[MaskKey] = None,
       hooks: FaultHooks = FaultHooks.Off,
       others: Seq[SourceId] = Nil,
-      tries: Profile.Retries = retries
+      tries: Profile.Retries = retries,
+      statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+        new KernelSequenceStates(_, _)
   ): Outcome = {
     ranIntoSilver.update(of.id, of)
-    service(hooks, tries = tries).run(
+    service(hooks, tries = tries, statesOf = statesOf).run(
       SilverSequence.of(of, others, key, spark, lakeRoot, database, stagesFrom),
       versionOf(of),
       None
