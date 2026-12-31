@@ -61,7 +61,16 @@ The registry of the table at file:/…/lake/bronze/sales/returns was reset: a ta
 It is recorded in the maintenance log, as asked by <user>: the table was moved to bronze/returns/sales on 2026-12-23: nothing is at this path
 ```
 
-Then run the source again. After a `reset` alone, of a table that was deleted to be made again, the next run creates the table at its first version, with the batch that it had planned.
+Then run the source again.
+
+**Since E12 (2026-12-31) the state of the source answers for its table too** ([ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md) §7), and two things of this page changed with it:
+
+- **A table that was moved is adopted before the state of its source is reset.** `reset-state` reads the table that the source is given, through the LogStore, and records the last batch of the source that it has: the runs after it are held to that. A table that the registry does not know cannot be read, so the order is the configuration, `maintain-table adopt`, `reset-state --keep-watermark`, the run, and `maintain-table reset` of the path that it left.
+- **After a `reset` alone, of a table that was deleted to be made again, the next run is refused** (4): the control plane has batches as written to a table that is not there, and what the table lost is not read again without somebody saying so. The message names the command, `reset-state --source <id> --reason <text>` with the watermark that is wanted, after `abandon-batch` where a batch was left planned. The run after it makes the table again, with its next batch.
+
+  ```text
+  error: The run 01a2cb…  of sales.returns failed (permanent): the table at file:///…/lake/bronze/sales/returns is not there, and the control plane of this run has #1 as the last batch of the sequence that was written there. What the control plane wrote there is gone: the table was lost, replaced, or put back from a copy that is earlier than its last batch. … To go on from the table as it is, an operator resets the state of the source (reset-state --source sales.returns --reason <text>, with --keep-watermark, --watermark or --forget-watermark), …
+  ```
 
 Both end in 0 for an operation made and recorded, in 3 while the table is written or the coordination database does not answer, and in 4 for one that the log or the registry of the table does not bear out, with nothing changed. A table asked for twice is one of those: `is registered already. A registered table is adopted again. Nothing was changed`. So is one without the columns of the engine, or whose log does not say its columns in a way that the command reads: `is not adopted: its columns could not be looked at`.
 
@@ -90,5 +99,7 @@ Both end in 0 for an operation made and recorded, in 3 while the table is writte
 ## Run for real
 
 On 2026-12-23, at `131da08c`, with `sales.returns`. A table of Bronze moved to another path, with the configuration of the source: the run (4, its configuration changed), `reset-state --keep-watermark` (0), the run (4, the first refusal above), `maintain-table adopt` (0), the run (0, the next version), `maintain-table reset` of the path that it left (0), and `adopt` asked again (4). And a table deleted under its registry: the run (4, the second refusal above), `maintain-table reset` (0), and the run (0, the table made again with its planned batch). A table made by hand, without the columns of the engine, was adopted then (0), and the run after it refused (4): since P12.8 the adoption itself refuses such a table (4), and names the columns that it lacks, which `MaintainTableCommandSpec` runs.
+
+The two changes of E12 above were not run for real again: they are run by `MaintainTableCommandSpec` ("a table that is gone under its registry is reset by the command its run names") and `StateBeforeAPlanSpec`, and this page is gone over whole with the runbooks of E12.
 
 Held by tests: `MaintainTableCommandSpec` (the operations, what they say and record), `TableMaintenanceSpec` (what each refuses), `PostgresRegistryMaintenanceSpec`. The text of the three refusals of a run quoted above, with the command that each names, is held by `FailuresSpec` and, from the run to the command that it names and the run after it, by `MaintainTableCommandSpec` (since P12.8: until then the refusals named no command, and the two that were run on 2026-12-23 ended at `Nothing was committed to it` right after what the LogStore says).

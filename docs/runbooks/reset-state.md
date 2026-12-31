@@ -72,6 +72,8 @@ The state of sales.orders/silver was reset by the run 01a2a484-df0d-…, asked b
 warning: the deletes of sales.orders are found by its keys, and what a reconciliation marked is in Silver alone: the next run into Silver brings those rows back as they are in Bronze, until a reconciliation marks them again. Run reconcile-deletes after it.
 ```
 
+**Since E12 (2026-12-31) a reset says the state that it sets in the table of the source first, and then in the control plane** ([ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md) §9): one commit more in the table, with no rows, under its last batch. A reset that fails after that commit says so in its message (`The table at … says the state that the action sets for …, and the control plane does not have it`), every run of the source is refused until then, and **the reset asked again as it was ends it**: it finds what it said, and commits nothing more to the table.
+
 `reset-state` ends in 0 for a reset made, 2 while a run holds the lease of the source (wait, and ask again), and 4 for a reset refused with nothing changed ([the guide](../operations/running-a-source.md#when-a-sources-configuration-changed-reset-state) has every code).
 
 ## Verify
@@ -92,6 +94,7 @@ warning: the deletes of sales.orders are found by its keys, and what a reconcili
 - **Do not reset to get past a refusal that nobody has read.** The refusal is the engine saying that it would write rows that do not go with those it has. The reset records that somebody decided that they do.
 - **Do not keep the watermark across a column that is another column.** Nothing fails: the rows at or before the watermark are never read.
 - **Do not change `control.source_state` by hand.** A reset is a run under the lease of its source, and leaves who and why; an `UPDATE` leaves neither, and may be made under a run that is writing.
+- **Do not use it to take over a table that another control plane wrote.** It is refused (4) where the last batch that the table has of the source is not one that this control plane committed, and where the table has a state that another control plane saved: a reset goes on from a table that has less than was written to it, and no more.
 - **Do not use it for a run that died**, or for a source that is merely behind: [a run that died](recover-run.md) needs no reset.
 
 ## More
