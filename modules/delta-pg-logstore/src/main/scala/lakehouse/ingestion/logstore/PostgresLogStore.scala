@@ -117,6 +117,11 @@ final class PostgresLogStore private[logstore] (
           !expected.spent && isOf(expected.table, log, hadoopConf)
         }
         val lines = actions.asScala.buffered
+        // A RESTORE is no commit of a table that this LogStore coordinates (ADR-0037 §11),
+        // whoever makes it, and before anything is asked or written: it takes the files of the
+        // table back and leaves the batches that the table says are written.
+        if (CommitSaid.operation(lines.headOption).contains(PostgresLogStore.Restore))
+          throw new RestoreRefusedException(log.table, version)
         // And what the commit is to say of itself (ADR-0037 §1), held the same way, by the same
         // line: the state of the sequence of a batch, in the commit of its rows.
         val saying = CommitContext.currentSaying.filter { said =>
@@ -185,6 +190,9 @@ object PostgresLogStore {
   private val logger = LoggerFactory.getLogger(classOf[PostgresLogStore])
 
   private val CommitFileName = """(\d+)\.json""".r
+
+  /** The operation of a commit that restores a table, by a version or by a time. */
+  private val Restore = "RESTORE"
 
   /**
    * The version `file` is the commit of, if it is a commit: a file named `<digits>.json`

@@ -789,6 +789,56 @@ final class PostgresLogStoreWriteSpec extends AnyFunSuite with Matchers with Lak
     lake.entry(2).value.runId shouldBe Some(run.runId)
   }
 
+  test("a commit that is a RESTORE is refused whoever makes it, and leaves nothing") {
+    val lake = new Lake().withCommits(last = 1)
+    val (tempsBefore, callsBefore) = (lake.temps, lake.store.calls.size)
+
+    /** A commit of `operation`, with the files that an append adds. */
+    def of(version: Long, operation: String): Seq[String] =
+      LakeFixture
+        .append(version)
+        .prepended(
+          s"""{"commitInfo":{"timestamp":1763200000000,"operation":"$operation",""" +
+            """"operationParameters":{"version":0,"timestamp":null},"readVersion":1}}"""
+        )
+
+    val refused = the[RestoreRefusedException] thrownBy lake.commit(2)(of(2, "RESTORE"))
+
+    (refused.table, refused.version) shouldBe ((lake.table, 2L))
+    refused.getMessage should startWith(
+      s"version 2 of ${lake.table} was not committed: it is a RESTORE, which takes the rows of " +
+        "the table back to an earlier version and not the batches that the table says are written"
+    )
+    // The way to go, with the command for a table that is to start again.
+    refused.getMessage should include(
+      s"lakehouse-ingestion maintain-table reset --table ${lake.table} --reason <text>"
+    )
+    refused.getMessage should include("lakehouse-ingestion reset-state")
+    // Not the exception that Delta answers by trying the next version.
+    refused should not be a[FileAlreadyExistsException]
+    lake.store.calls.size shouldBe callsBefore
+    lake.temps shouldBe tempsBefore
+    Files.exists(lake.commitFile(2)) shouldBe false
+    lake.entry(2) shouldBe None
+
+    // Under a run, and held to say something that it does say, it is a RESTORE still.
+    val run = CommitContext.forRun(UUID.randomUUID())
+    a[RestoreRefusedException] should be thrownBy run.attribute(lake.commit(2)(of(2, "RESTORE")))
+    val said = saying(2, s"""{"batch_seq":1,$State}""")
+    val restoreThatSays = said.head.replace("\"WRITE\"", "\"RESTORE\"") +: said.tail
+    a[RestoreRefusedException] should be thrownBy
+      run.saying(lake.location, State)(lake.commit(2)(restoreThatSays))
+    lake.entry(2) shouldBe None
+
+    // Any other operation is written, and so is a commit that says the name in what its writer
+    // says of it.
+    lake.commit(2)(of(2, "WRITE"))
+    lake.committed(2) shouldBe of(2, "WRITE")
+    val spelt = saying(3, """{"operation":"RESTORE"}""")
+    lake.commit(3)(spelt)
+    lake.committed(3) shouldBe spelt
+  }
+
   test(
     "what a commit is to say is of its table, held by its first commit in the block, and not " +
       "by a lost version; beside a count and a base"

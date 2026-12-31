@@ -77,6 +77,58 @@ final class CommitSaidSpec extends AnyFunSuite with Matchers {
     ) shouldBe Some("what its commitInfo says of the commit (userMetadata) does not have it")
   }
 
+  test("the operation of a commit is the one that its commitInfo names, and no other text") {
+    // The first line of a RESTORE as Delta 4.4.1 writes it (`DeltaKernelDomainContractSpec`).
+    val restore =
+      """{"commitInfo":{"timestamp":1767000000000,"operation":"RESTORE","operationParameters":""" +
+        """{"version":1,"timestamp":null},"readVersion":3,"isolationLevel":"Serializable",""" +
+        """"isBlindAppend":false,"operationMetrics":{"numRestoredFiles":"0"},""" +
+        """"engineInfo":"Apache-Spark/4.1.4 Delta-Lake/4.4.1","txnId":"t"}}"""
+    CommitSaid.operation(Some(restore)) shouldBe Some("RESTORE")
+    CommitSaid.operation(Some(info("{}"))) shouldBe Some("WRITE")
+    // Wherever the name is in the commitInfo.
+    CommitSaid.operation(Some("""{"commitInfo":{"operation":"RESTORE"}}""")) shouldBe
+      Some("RESTORE")
+    CommitSaid.operation(
+      Some("""{"commitInfo":{"userMetadata":"{}","tags":{"a":["b"]},"operation":"MERGE"}}""")
+    ) shouldBe Some("MERGE")
+
+    // What a writer says of its commit may spell it, and so may a parameter of an operation:
+    // neither is the operation.
+    val spelt = written("""{"operation":"RESTORE"}""")
+    CommitSaid.operation(Some(info(spelt))) shouldBe Some("WRITE")
+    CommitSaid.operation(
+      Some(s"""{"commitInfo":{"userMetadata":"$spelt","operation":"WRITE"}}""")
+    ) shouldBe Some("WRITE")
+    CommitSaid.operation(
+      Some(
+        """{"commitInfo":{"operationParameters":{"operation":"RESTORE"},"operation":"WRITE"}}"""
+      )
+    ) shouldBe Some("WRITE")
+    CommitSaid.operation(
+      Some("""{"commitInfo":{"tags":["operation","RESTORE"],"note":"operation"}}""")
+    ) shouldBe None
+    // A name that only starts or ends as it does.
+    CommitSaid.operation(
+      Some("""{"commitInfo":{"operationX":"RESTORE","an operation":"RESTORE"}}""")
+    ) shouldBe None
+
+    // No commitInfo, no operation in it, one that is no text, or a line that does not end.
+    CommitSaid.operation(None) shouldBe None
+    CommitSaid.operation(Some("""{"add":{"path":"operation","operation":"RESTORE"}}""")) shouldBe
+      None
+    CommitSaid.operation(Some("""{"commitInfo":{"timestamp":1}}""")) shouldBe None
+    CommitSaid.operation(Some("""{"commitInfo":{"operation":7}}""")) shouldBe None
+    CommitSaid.operation(Some("""{"commitInfo":{"operation":"RESTO""")) shouldBe None
+    CommitSaid.operation(Some("""{"commitInfo":{"userMetadata":"x""")) shouldBe None
+    // After the commitInfo ends, nothing is of it.
+    CommitSaid.operation(Some("""{"commitInfo":{"timestamp":1}},"operation":"RESTORE"}""")) shouldBe
+      None
+    // Read whatever the length of what the commit says of itself.
+    val long = s"""{"commitInfo":{"userMetadata":"${"\\\"x" * (1 << 20)}","operation":"RESTORE"}}"""
+    CommitSaid.operation(Some(long)) shouldBe Some("RESTORE")
+  }
+
   test("a line that is not as Delta writes what a commit says of itself says nothing") {
     CommitSaid.lacks(None, State) shouldBe Some("the commit has no line")
     CommitSaid.lacks(Some("""{"add":{"path":"p"}}"""), State) shouldBe
