@@ -8,6 +8,7 @@ import io.delta.kernel.defaults.engine.DefaultEngine
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.utils.CloseableIterable
 import io.delta.kernel.{Operation, Table}
+import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{PathTableLocator, RelativePath, RootUri, TableLocation}
 import lakehouse.ingestion.core.control.{BatchId, RunId, TxnAppId}
 import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
@@ -18,6 +19,7 @@ import lakehouse.ingestion.engine.delta.{
   SequenceStates
 }
 import lakehouse.ingestion.it.logstore.CoordinatedDeltaSuite
+import lakehouse.ingestion.it.support.JobsRun
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import lakehouse.ingestion.logstore.{CommitContext, PostgresLogStore, WriterEpochs}
 import org.apache.spark.sql.delta.DeltaLog
@@ -109,24 +111,38 @@ final class KernelSequenceStatesSpec extends SequenceStatesContract with Coordin
     val table = newTable("registered")
     val by = run()
 
-    states().say(table, orders, state(1, by), None, by) shouldBe Answer.Said(1L, 0)
+    states().say(table, orders, before(1, by), None, by) shouldBe Answer.Said(1L, 0)
 
     // Two lines: for the LogStore it changes nothing that a writer shaped its rows against.
     actionsOf(table, 1L).toSet shouldBe Set("commitInfo", "domainMetadata")
     entry(table.uri, 1L).complete shouldBe true
     entry(table.uri, 1L).runId shouldBe Some(by.runId)
-    // And the commit of a batch that writes nothing else has its transaction too, and no file.
-    states().commitAlone(table, orders, state(1, by), Some(state(1, by)), by) shouldBe
-      Answer.Said(2L, 0)
-    actionsOf(table, 2L).toSet shouldBe Set("commitInfo", "txn", "domainMetadata")
-    entry(table.uri, 2L).runId shouldBe Some(by.runId)
-    DeltaLog.forTable(spark, table.uri).update().transactions shouldBe Map(orders.value -> 1L)
+    // It is no batch: the table has no transaction for it.
+    DeltaLog.forTable(spark, table.uri).update().transactions shouldBe Map.empty
+  }
+
+  test("whether a table keeps the state of its sequences is read from its protocol, with no job") {
+    val kept = newTable("kept")
+    val notKept = newTable("not-kept", keeps = false)
+    delta.shapeOf(kept).value.keepsStates shouldBe true
+    delta.shapeOf(notKept).value.keepsStates shouldBe false
+    delta.shapeOf(noTable("kept-none")) shouldBe None
+
+    // As the description of the table has it, which is the public way to the same.
+    def features(of: TableLocation): Seq[String] =
+      DeltaTable.forPath(spark, of.uri).detail().select("tableFeatures").head().getSeq[String](0)
+    features(kept) should contain(KernelSequenceStates.Feature)
+    features(notKept) should not contain KernelSequenceStates.Feature
+
+    // What a table that keeps none has saved for a sequence is asked of nothing: no job, and
+    // no look at its log by Kernel.
+    JobsRun.during(spark)(states().read(notKept, orders): Unit).jobs shouldBe 0
   }
 
   test("a state whose commit a writer took and died before it published is read, and said over") {
     val table = newTable("unpublished")
     val by = run()
-    val first = state(1, by)
+    val first = before(1, by)
     val document = SequenceState.render(first).replace("\\", "\\\\").replace("\"", "\\\"")
     dieAfterTaking(
       table.uri,
@@ -141,7 +157,7 @@ final class KernelSequenceStatesSpec extends SequenceStatesContract with Coordin
 
     // What reads the transactions of the table goes through the LogStore, which publishes the
     // commit; Kernel, which lists the log by the file system, reads after it.
-    states().read(table, orders) shouldBe Read.Before(first)
-    states().say(table, orders, state(2, by), Some(first), by) shouldBe Answer.Said(2L, 0)
+    states().read(table, orders) shouldBe Read.Saved(first)
+    states().say(table, orders, before(2, by), Some(first), by) shouldBe Answer.Said(2L, 0)
   }
 }

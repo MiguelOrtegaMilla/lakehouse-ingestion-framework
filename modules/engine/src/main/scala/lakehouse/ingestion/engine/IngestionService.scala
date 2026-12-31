@@ -1496,8 +1496,8 @@ final class IngestionService(
             (commit.state.map(_.controlPlane), run)
           case None if in == table =>
             states.read(in, batch.id.app) match {
-              case SequenceStates.Read.After(saved) if saved.batch == batch.id.seq =>
-                (Some(saved.controlPlane), saved.run)
+              case SequenceStates.Read.Saved(saved) if saved.batch.contains(batch.id.seq) =>
+                (Some(saved.state.controlPlane), saved.run)
               case _ =>
                 notTaken(
                   "no commit that its log still keeps holds it, nor does a state of the " +
