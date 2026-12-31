@@ -173,7 +173,7 @@ object CommitMetadata {
      * As the text of a commit that says it has it, name and all: what the LogStore holds the
      * commit of the batch to (`CommitContext.saying`).
      */
-    def said: String = s"\"state\":${json.noSpaces}"
+    def said: String = s"\"state\":${written(json)}"
   }
 
   object State {
@@ -382,15 +382,30 @@ object CommitMetadata {
       sequence: TxnAppId,
       seq: Option[BatchSeq],
       rest: Seq[(String, Json)]
-  ): String = Json
-    .fromFields(
+  ): String = written(
+    Json.fromFields(
       Seq(
         "run_id" -> Json.fromString(run.toString),
         "source_id" -> Json.fromString(source.value),
         "txn_app_id" -> Json.fromString(sequence.value)
       ) ++ seq.map(number => "batch_seq" -> Json.fromLong(number.value)) ++ rest
     )
-    .noSpaces
+  )
+
+  /**
+   * A document as a commit says it: one line, and every dollar of it by its number, as JSON
+   * writes any character (`\u0024`), which whoever reads the line reads as a dollar.
+   *
+   * What a commit says of itself is given to Delta by a setting of the session, for a `MERGE`
+   * and for a statement, which have no option for it. Spark reads a setting with the value of
+   * what it has as a reference put in its place, a dollar and a name in braces: that of
+   * another setting, of a property of the JVM or of a variable of the environment
+   * (`DeltaMergeContractSpec`). A commit that had one would say another text than it was given:
+   * the state of its sequence with a value that is not its own, which the LogStore would refuse,
+   * or a name that no column has. With no dollar in the line there is no reference in it,
+   * whatever a watermark holds or a column is named.
+   */
+  private def written(document: Json): String = document.noSpaces.replace("$", "\\u0024")
 
   private def changed(change: TableChange): (String, Json) =
     "table_change" -> Json.fromString(change.name)
