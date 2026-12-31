@@ -61,6 +61,9 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     val text = orders(id = typed.id.value, columns = "amount: { silver: { type: string } }")
     failed(toSilver(text)).failure shouldBe FailureClass.Permanent
     reset(text)
+    // The reset says the state that it sets in the table, in a commit of its own
+    // (ADR-0037 §9).
+    val said = versionAt(silver(text))
     val rebuilt = ingested(toSilver(text))
 
     rebuilt.changed.schema.retyped shouldBe
@@ -69,7 +72,7 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     silverOf(text).schema("amount").dataType shouldBe StringType
     silverRows(text) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
     // One commit, which overwrote the table.
-    versionAt(silver(text)) shouldBe 1L
+    versionAt(silver(text)) shouldBe said + 1
     toSilver(text) shouldBe a[Outcome.NothingNew]
   }
 
@@ -81,6 +84,7 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     val byKey = orders(id = source.id.value, partitionBy = "[id]")
     failed(toSilver(byKey)).failure shouldBe FailureClass.Permanent
     reset(byKey)
+    val said = versionAt(silver(byKey))
     val rebuilt = ingested(toSilver(byKey))
 
     // A commit that writes every row again with the partitioning of now, and then the rows of
@@ -89,13 +93,16 @@ final class SilverOneSourceSpec extends AnyFunSuite with Matchers with SilverRun
     // those of the column that it was partitioned by.
     DeltaLog.forTable(spark, silver(byKey).uri).update().metadata.partitionColumns shouldBe
       Seq("id")
-    operations(byKey) shouldBe
-      Seq("WRITE", "SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
+    // (Before them, the commit of the first batch, and the one in which the reset said the
+    // state that it set: ADR-0037 §9.)
+    operations(byKey).drop(said.toInt + 1) shouldBe
+      Seq("SET TBLPROPERTIES", "WRITE", "SET TBLPROPERTIES", "WRITE")
+    operations(byKey).take(said.toInt) shouldBe Seq("WRITE")
     // The run says it, with what the table was partitioned by before.
     rebuilt.changed.repartitioned shouldBe
       Some(BatchWrite.Repartitioned(Seq(EngineColumns.SourceId), Seq("id")))
     rebuilt.changed.schema.isEmpty shouldBe true
-    versionAt(silver(byKey)) shouldBe 4L
+    versionAt(silver(byKey)) shouldBe said + 4
     silverRows(byKey) shouldBe Seq(("1", "10", first, 2L), ("2", "20", first, 2L))
   }
 

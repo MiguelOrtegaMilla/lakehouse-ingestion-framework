@@ -140,14 +140,17 @@ final class SilverStateInItsCommitSpec extends AnyFunSuite with Matchers with Si
 
     ingested(toSilver(byKey))
 
-    // The commit of the first batch, and the four of the rebuild after the reset: what the
-    // table says of its statistics, twice, its partitioning, and the rows (ADR-0035). The
-    // transaction of the batch is in the last, and so is the state, and in no other.
+    // The commit of the first batch, the one in which the reset said the state that it set,
+    // which is saved and no commit of a batch (ADR-0037 §9), and the four of the rebuild after
+    // it: what the table says of its statistics, twice, its partitioning, and the rows
+    // (ADR-0035). The transaction of the batch is in the last, and so is the state, and in no
+    // other.
     val said = commitsOf(silver(byKey))
     said.map(_._2) shouldBe
-      Seq(Seq(app(source).value -> 1L), Nil, Nil, Nil, Seq(app(source).value -> 2L))
+      Seq(Seq(app(source).value -> 1L), Nil, Nil, Nil, Nil, Seq(app(source).value -> 2L))
     said.map(_._3.flatMap(CommitMetadata.stateOf).flatMap(_.watermark)) shouldBe Seq(
       Some(SilverCursor(first, None).json),
+      None,
       None,
       None,
       None,
@@ -155,7 +158,7 @@ final class SilverStateInItsCommitSpec extends AnyFunSuite with Matchers with Si
     )
     // Each of the three says the batch that it is made for, and that it changes the table.
     val second = BatchId(app(source), BatchSeq.of(2).value)
-    said.slice(1, 4).flatMap(_._3).flatMap(CommitMetadata.tableChangeOf(_, second)) should
+    said.slice(2, 5).flatMap(_._3).flatMap(CommitMetadata.tableChangeOf(_, second)) should
       have size 3
   }
 

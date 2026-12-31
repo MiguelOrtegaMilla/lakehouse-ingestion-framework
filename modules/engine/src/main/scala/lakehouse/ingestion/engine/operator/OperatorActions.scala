@@ -25,16 +25,35 @@ import lakehouse.ingestion.engine.control.{
   Batches,
   ConfigSnapshots,
   ControlDatabase,
+  ControlSchema,
   LeasedRun,
   LeaseLostException,
+  Runs,
   SourceStates,
   StateChanges
 }
 import lakehouse.ingestion.engine.delta.BatchLookup.Found
-import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
+import lakehouse.ingestion.engine.delta.{
+  BatchLookup,
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  Lake,
+  SequenceState,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{SilverCursor, SilverStaging}
-import lakehouse.ingestion.engine.{EpochAnnouncement, Failures, LogContext, RunEnded, RunRetries}
+import lakehouse.ingestion.engine.{
+  EpochAnnouncement,
+  Failures,
+  FaultHooks,
+  LogContext,
+  ResetPoint,
+  RunEnded,
+  RunRetries
+}
 import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.WriterEpoch
 import org.apache.spark.sql.SparkSession
@@ -60,7 +79,10 @@ final class OperatorActions(
     lake: RootUri,
     timing: LeaseTiming,
     retries: Profile.Retries,
-    kinds: Seq[ConnectorKind]
+    kinds: Seq[ConnectorKind],
+    hooks: FaultHooks = FaultHooks.Off,
+    statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+      new KernelSequenceStates(_, _)
 ) {
   import OperatorActions._
 
@@ -70,6 +92,9 @@ final class OperatorActions(
   private val tables = new DeltaTableTransactions(spark)
   private val lookup = new BatchLookup(tables, () => hadoop)
   private val confinement = new Lake(lake, hadoop)
+  // What a table has saved of a sequence, and how a reset says the state that it sets.
+  private val states: SequenceStates = statesOf(spark, tables)
+  private lazy val controlPlane = database.run(ControlSchema.identity)
 
   /**
    * Gives up the batch of a sequence of `source` that is planned, if it is `seq` and the table
@@ -117,7 +142,7 @@ final class OperatorActions(
     // What the action deleted before the transaction that gives the batch up, at any of its
     // attempts: said however it then fails, in place of that nothing was changed.
     val deleted = new AtomicReference[Option[Deleted]](None)
-    held(start, config, () => deleted.get) { (leased, retried) =>
+    held(start, config, () => deleted.get.map(_.changed)) { (leased, retried) =>
       // Its lines are of the batch that it is asked to give up.
       LogContext.batch(Some(seq), spark.sparkContext)
       val missing =
@@ -335,7 +360,26 @@ final class OperatorActions(
     // What the action deleted before the transaction that resets the state, at any of its
     // attempts: said however it then fails, in place of that nothing was changed.
     val deleted = new AtomicReference[Option[Deleted]](None)
-    held(start, config, () => deleted.get) { (leased, retried) =>
+    // And what it said to the table of the sequence before that transaction, or may have:
+    // said however it then fails, since every run of the source is refused until the control
+    // plane has it too (ADR-0037 §9).
+    val told = new AtomicReference[Option[String]](None)
+    def changed: Option[Changed] = {
+      val swept = deleted.get
+      told.get.fold(swept.map(_.changed)) { said =>
+        Some(
+          Changed(
+            notDone = s"$said, and the control plane does not have it: every run of the " +
+              "source is refused until the action is asked again as it was, which ends in " +
+              "the control plane" + swept.fold("")(". " + _.notDone),
+            beforeItsEnd = s"$said: where the control plane does not have it, every run of " +
+              "the source is refused until the action is asked again as it was" +
+              swept.fold("")(". " + _.beforeItsEnd)
+          )
+        )
+      }
+    }
+    held(start, config, () => changed) { (leased, retried) =>
       leased.planned() match {
         case Some(planned) =>
           refuse(
@@ -379,6 +423,10 @@ final class OperatorActions(
                   val table = locator.locate(tableOf(source, start.layer))
                   confinement.confine(table)
                   val seen = seenOf(start, table)
+                  val saved = savedIn(start, table)
+                  // Before anything is said anywhere: what the control plane would refuse
+                  // to store is not said to the table first.
+                  after.foreach(Batches.readable("watermark", _))
                   // No batch is planned: what the staging holds is of none, and is deleted
                   // while the action has the lease, which it gives up with the reset.
                   if (start.layer == Layer.Silver) {
@@ -400,6 +448,12 @@ final class OperatorActions(
                       )
                     }
                   }
+                  // The table first, and then the control plane (ADR-0037 §9): an action that
+                  // stops between the two leaves the table ahead of the control plane, which
+                  // every run refuses, and which the action asked again as it was finishes.
+                  hooks.resetting(ResetPoint.BeforeItsState, start)
+                  saved.foreach(sayToItsTable(leased, table, seen, _, after, told))
+                  hooks.resetting(ResetPoint.AfterItsState, start)
                   if (leased.reset(before, after, retried.into(RunCounts.Nothing), Some(seen))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
                       s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. " +
@@ -415,7 +469,7 @@ final class OperatorActions(
                     log.info(done)
                     warnings.foreach(warning => log.warn(warning))
                     Outcome.Done(start.id, done, warnings)
-                  } else lost(start, LeaseLoss.TakenOver, deleted.get.map(_.notDone))
+                  } else lost(start, LeaseLoss.TakenOver, changed.map(_.notDone))
               }
           }
       }
@@ -458,6 +512,143 @@ final class OperatorActions(
         )
     }
     StateChanges.TableSeen(table.uri, has)
+  }
+
+  /**
+   * What the table of the sequence of a reset has saved of it, which the reset says its state
+   * in place of: a state, or none. Nothing at all, where there is no table: the state is then
+   * set in the control plane alone (ADR-0037 §9).
+   *
+   * @throws RunFailedException a permanent failure, for a table that does not keep the state of
+   *   its sequences, and for one that has under the name of the sequence what this version
+   *   does not read: nothing is said over either. Nothing was changed
+   */
+  private def savedIn(start: RunStart, table: TableLocation): Option[Option[SequenceState]] =
+    states.read(table, start.txnAppId) match {
+      case Read.NoTable => None
+      case Read.Beginning => Some(None)
+      // The state of the sequence, as its table has it: of this control plane and of a run
+      // that it has, or the table was taken over, and a reset takes nothing back (§10).
+      case Read.Saved(said) =>
+        val under = said.batch.fold("before its first batch")(batch => s"under the batch #$batch")
+        def takenOver(why: String): Nothing = throw RunFailedException.permanent(
+          s"the table at ${table.uri} has a state of ${start.txnAppId} saved $under, and " +
+            s"$why (ADR-0037 §10). A reset says its state in place of one of this control " +
+            "plane, and takes over nothing that another said. Where this control plane is the " +
+            "one that goes on with the table, and the other is stopped for good, an operator " +
+            s"takes the table over with recover-state, for ${start.source} and with a reason. " +
+            "Nothing was changed"
+        )
+        if (said.state.controlPlane != controlPlane)
+          takenOver(
+            s"it is of the control plane ${said.state.controlPlane}, and this one is " +
+              s"$controlPlane: another control plane took the table over"
+          )
+        if (database.run(Runs.find(_, said.run)).isEmpty)
+          takenOver(
+            s"it is of the run ${said.run}, which this control plane does not have: a copy of " +
+              "this control plane, or the one that this is a copy of, took the table over"
+          )
+        Some(Some(said))
+      case Read.InItsCommit(_, before) => Some(before)
+      // A state, of a batch that the table does not have: the reset says its own in its place.
+      case Read.Unreadable(_, Some(saved)) => Some(Some(saved))
+      case Read.NotKept =>
+        throw RunFailedException.permanent(
+          s"the table at ${table.uri} does not keep the state of the sequences that write it: " +
+            s"it does not have the feature ${KernelSequenceStates.Feature} of Delta, which the " +
+            "engine gives a table with its first write (ADR-0037 §5). It was made by a version " +
+            "of the engine before this one, or by something else, and this version does not " +
+            "write it, nor say a state to it. Give the source a table that this version " +
+            "makes. Nothing was changed"
+        )
+      case Read.Unreadable(why, None) =>
+        throw RunFailedException.permanent(
+          s"the table at ${table.uri} has no state of ${start.txnAppId} that can be read: " +
+            s"$why. It was written by another version of the engine, or by something else, " +
+            "and a reset says no state over what it cannot read: the version that wrote it " +
+            "reads it. Nothing was changed"
+        )
+    }
+
+  /**
+   * Says to the table of the sequence the state that a reset sets, under the last batch of the
+   * sequence that the table has, in place of what the table had saved of it, and in a commit
+   * of the run under the epoch of its lease. From then on that is the state of the sequence in
+   * its table, over what the commit of that batch says, until the next batch commits
+   * (ADR-0037 §3).
+   *
+   * Nothing is said where the table says that state under that batch already: by this action
+   * at an attempt before, or by one that was asked before it and stopped before the control
+   * plane had it, which this one, asked as that one was, finishes.
+   *
+   * @param inPlaceOf what the action read as saved of the sequence
+   * @throws RunFailedException a transient failure, where the table has another state saved by
+   *   the time of the commit, or other writers took every version asked for: the action reads
+   *   the table again
+   */
+  private def sayToItsTable(
+      leased: LeasedRun,
+      table: TableLocation,
+      seen: StateChanges.TableSeen,
+      inPlaceOf: Option[SequenceState],
+      watermark: Option[Json],
+      told: AtomicReference[Option[String]]
+  ): Unit = {
+    val start = leased.start
+    val state = CommitMetadata.State(controlPlane, watermark)
+    val batch = seen.transaction.flatMap(BatchSeq.of(_).toOption)
+    val under =
+      batch.fold("before the first batch of the sequence there")(last => s"under the batch #$last")
+    // What a failure of the action says from here on, in place of that nothing was changed.
+    def tells(how: String): Unit = told.set(
+      Some(
+        s"The table at ${table.uri} $how the state that the action sets for " +
+          s"${start.txnAppId}, $under"
+      )
+    )
+    if (inPlaceOf.exists(there => there.batch == batch && there.state == state))
+      tells("says")
+    else {
+      val mine = SequenceState(batch, state, start.id, SequenceState.From.ResetState)
+      // What would not be read back as it is said is not said: nothing reads it after.
+      if (!SequenceState.parse(SequenceState.render(mine)).contains(mine))
+        throw new IllegalStateException(
+          s"the state that the run ${start.id} sets for ${start.txnAppId} is not read back as " +
+            "it is written, and is not said to its table"
+        )
+      val by = CommitContext.forRun(
+        start.id.uuid,
+        WriterEpoch(start.leaseKey.value, leased.epoch.value)
+      )
+      val answer =
+        try states.say(table, start.txnAppId, mine, inPlaceOf, by)
+        catch {
+          // A commit that failed may be in the table all the same, with its answer lost.
+          case NonFatal(failed) =>
+            tells("may say")
+            throw failed
+        }
+      answer match {
+        case Answer.Said(version, _) =>
+          tells("says")
+          log.info(
+            s"the run ${start.id} said the state that it sets for ${start.txnAppId} to the " +
+              s"table at ${table.uri}, at its version $version, $under"
+          )
+        case Answer.Anothers(_) =>
+          throw RunFailedException.transient(
+            s"the table at ${table.uri} has another state saved for ${start.txnAppId} than " +
+              s"the run ${start.id} read there: it was said meanwhile, and the table is read again"
+          )
+        case Answer.VersionLost(times) =>
+          throw RunFailedException.transient(
+            s"the state of ${start.txnAppId} was not said to the table at ${table.uri}: other " +
+              s"writers took the version that was asked for, $times times over"
+          )
+        case Answer.OutOfTurn(refusal) => throw refusal
+      }
+    }
   }
 
   /** The watermark that a reset leaves, or why it cannot. */
@@ -565,7 +756,7 @@ final class OperatorActions(
   private def held(
       start: RunStart,
       config: ConfigVersion,
-      deleted: () => Option[Deleted]
+      deleted: () => Option[Changed]
   )(
       body: (LeasedRun, RunRetries) => Outcome
   ): Outcome = LogContext.ofRun(start, spark.sparkContext) {
@@ -583,6 +774,15 @@ final class OperatorActions(
               }
             }
           catch {
+            // Before anything else: a commit of the action that was refused for its epoch
+            // says that its lease is another's (ADR-0019), whatever wraps it.
+            case refused: Throwable if Failures.outOfTurn(refused).nonEmpty =>
+              leased.close()
+              fenced(
+                start,
+                Failures.outOfTurn(refused).fold("")(_.getMessage),
+                deleted().map(_.notDone)
+              )
             case gone: LeaseLostException =>
               stopped(leased, gone.loss, retried, deleted().map(_.notDone))
             case NonFatal(_) if leased.lost.nonEmpty =>
@@ -760,6 +960,17 @@ final class OperatorActions(
   }
 
   /**
+   * Ends a run whose commit the LogStore refused for its epoch: its lease is another's, and
+   * the run that holds it ends this one.
+   */
+  private def fenced(start: RunStart, refusal: String, changed: Option[String]): Outcome = {
+    val message = s"the run ${start.id} lost the lease of ${start.leaseKey}: $refusal. " +
+      changed.getOrElse("Nothing was changed")
+    log.error(message)
+    Outcome.Failed(start.id, FailureClass.Transient, message)
+  }
+
+  /**
    * How a run that lost its lease ended: with nothing changed, or with what it changed before
    * the transaction that would have ended it.
    */
@@ -776,6 +987,14 @@ object OperatorActions {
   private val log = LoggerFactory.getLogger(classOf[OperatorActions])
 
   /**
+   * What an action changed before the transaction that ends it, said however it then fails.
+   *
+   * @param notDone where that transaction is known not to be committed, with the way on
+   * @param beforeItsEnd where it is not known whether it was
+   */
+  final private case class Changed(notDone: String, beforeItsEnd: String)
+
+  /**
    * What an action deleted before the transaction that ends it, said however it then fails
    * (ADR-0029 §7): by its lease lost, or by any other failure.
    *
@@ -784,6 +1003,9 @@ object OperatorActions {
    *   not to be committed
    */
   final private case class Deleted(what: String, undone: String) {
+
+    /** As what an action changed. */
+    def changed: Changed = Changed(notDone, beforeItsEnd)
 
     /** Where the transaction that ends the action was not committed. */
     def notDone: String = s"$what, and $undone"

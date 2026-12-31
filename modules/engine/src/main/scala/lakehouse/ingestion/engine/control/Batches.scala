@@ -426,7 +426,7 @@ object Batches {
     }
 
   /** Refuses a document that could not be read back, before it is written. */
-  private[control] def readable(what: String, document: Json): Unit =
+  private[engine] def readable(what: String, document: Json): Unit =
     StoredJson.readable(document).left.foreach { reason =>
       throw new IllegalArgumentException(
         s"the $what cannot be stored, since it could not be read back: $reason"
