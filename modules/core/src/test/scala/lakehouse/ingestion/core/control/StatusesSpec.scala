@@ -60,14 +60,24 @@ final class StatusesSpec extends AnyFunSuite with Matchers with EitherValues {
       "compact",
       "vacuum",
       "erase",
-      "expire"
+      "expire",
+      "save",
+      "recover"
     )
     RunKind.All.foreach(kind => RunKind.parse(kind.name).value shouldBe kind)
     // ADR-0021 §1: an operator asks for every kind but the regular one, a reconciliation
     // (ADR-0028 §8), a compaction (ADR-0031 §1), a vacuum (ADR-0034) and the expiry of a
     // quarantine (ADR-0035), which whoever schedules the source runs. An erasure is asked for.
-    RunKind.All.filter(_.operators) shouldBe
-      Seq(RunKind.Abandon, RunKind.Reset, RunKind.Reprocess, RunKind.Backfill, RunKind.Erase)
+    // The saving of a state changes nothing of what a sequence is, and says no reason
+    // (ADR-0037 §2); the taking of one from its table is an operator's (§9).
+    RunKind.All.filter(_.operators) shouldBe Seq(
+      RunKind.Abandon,
+      RunKind.Reset,
+      RunKind.Reprocess,
+      RunKind.Backfill,
+      RunKind.Erase,
+      RunKind.Recover
+    )
     // A batch is of a kind that plans one: a regular batch, the files of one read again, a
     // chunk of a backfill, or a reconciliation. A compaction plans none, and neither does a
     // vacuum, an erasure or an expiry.
@@ -75,7 +85,7 @@ final class StatusesSpec extends AnyFunSuite with Matchers with EitherValues {
       Seq(RunKind.Regular, RunKind.Reprocess, RunKind.Backfill, RunKind.Reconcile)
     RunKind.parse("replay").left.value shouldBe
       "must be one of regular, abandon, reset, reprocess, backfill, reconcile, compact, vacuum, " +
-      "erase, expire"
+      "erase, expire, save, recover"
   }
 
   test("a kind acts on the regular sequence of its source, on a backfill's, or on either") {
@@ -92,9 +102,14 @@ final class StatusesSpec extends AnyFunSuite with Matchers with EitherValues {
       RunKind.Compact,
       RunKind.Vacuum,
       RunKind.Erase,
-      RunKind.Expire
+      RunKind.Expire,
+      RunKind.Save,
+      RunKind.Recover
     )
-    RunKind.All.filter(_.ofBackfills) shouldBe Seq(RunKind.Abandon, RunKind.Backfill)
+    // The state of a backfill is saved, and taken from its table, under the lease of the
+    // backfill (ADR-0037 §2, §9).
+    RunKind.All.filter(_.ofBackfills) shouldBe
+      Seq(RunKind.Abandon, RunKind.Backfill, RunKind.Save, RunKind.Recover)
     // Each acts on one at least.
     RunKind.All.filterNot(kind => kind.ofRegular || kind.ofBackfills) shouldBe empty
   }
