@@ -290,6 +290,36 @@ object ErasurePoint {
     )
 }
 
+/**
+ * A point of a reset of the state of a sequence (ADR-0037 §9) at which a test may do something:
+ * its own. The action says the state to the table of the sequence, in a commit with the points
+ * of the LogStore inside it, and then to the control plane, in the transaction that ends it.
+ *
+ * @param name what a test names it by
+ */
+sealed abstract class ResetPoint(val name: String) {
+  override def toString: String = name
+}
+
+object ResetPoint {
+
+  /**
+   * The action holds the lease of the sequence, has announced its epoch, and has read what the
+   * table has of the sequence. Nothing is said to the table, and the control plane has the
+   * state as it was. An action gets here each time that it is tried again.
+   */
+  case object BeforeItsState extends ResetPoint("BeforeItsState")
+
+  /**
+   * The table says the state that the action sets, under the last batch of the sequence that
+   * it has, or said it already: the control plane has the state as it was.
+   */
+  case object AfterItsState extends ResetPoint("AfterItsState")
+
+  /** Those of a reset, in the order that it reaches them. */
+  val All: Seq[ResetPoint] = Seq(BeforeItsState, AfterItsState)
+}
+
 trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
@@ -337,6 +367,12 @@ trait FaultHooks {
    * erases.
    */
   def erasing(point: ErasurePoint, run: RunStart): Unit = ()
+
+  /**
+   * Called when a reset of the state of a sequence reaches a point of its own (`ResetPoint`),
+   * with the run that resets.
+   */
+  def resetting(point: ResetPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

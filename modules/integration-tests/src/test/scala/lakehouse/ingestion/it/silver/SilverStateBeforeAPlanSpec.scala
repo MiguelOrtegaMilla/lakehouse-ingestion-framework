@@ -7,13 +7,19 @@ import scala.util.Using
 
 import lakehouse.ingestion.core.config.{ConnectorKind, Source, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.FaultPoint
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, ResetPoint}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.control.ControlSchema
 import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
 import lakehouse.ingestion.engine.delta.{CommitMetadata, KernelSequenceStates, SequenceState}
 import lakehouse.ingestion.engine.operator.OperatorActions
-import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
+import lakehouse.ingestion.it.support.ControlPlaneSchema.update
+import lakehouse.ingestion.it.support.{
+  CoordinationSchema,
+  CoordinationStores,
+  Died,
+  LocalSparkSuite
+}
 import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
 import lakehouse.ingestion.logstore.{CommitContext, TableMaintenance}
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -208,6 +214,72 @@ final class SilverStateBeforeAPlanSpec extends AnyFunSuite with Matchers with Si
     done(actions.resetSilver(source, versionOf(source), asked))
     ingested(toSilver(source)).batch.seq.value shouldBe 3L
     idsOf(source) shouldBe Seq("1", "2")
+  }
+
+  test(
+    "a reset of the state in Silver says it in the table of Silver first: one that dies " +
+      "between the table and the control plane stops every run into Silver until it is asked " +
+      "again, and the table is then made again from Bronze"
+  ) {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n")
+    ingested(toSilver(source))
+    toBronze(source, "b.csv", "id,amount\n2,20\n", later)
+    val left = versionAt(silver(source))
+    val cursor = cursorOf(source)
+    cursor should not be empty
+    val dying = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def resetting(point: ResetPoint, run: RunStart): Unit =
+        if (point == ResetPoint.AfterItsState) throw new Died
+    }
+
+    intercept[Died](
+      new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn, dying)
+        .resetSilver(source, versionOf(source), asked)
+    )
+    val dead = holderOfSilver(source).value
+    asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        LeaseKey.of(source.id, Layer.Silver).value
+      ) shouldBe 1: Unit
+    }
+
+    // The table says a state with no cursor, under its last batch, and the control plane has
+    // the cursor still.
+    versionAt(silver(source)) shouldBe left + 1
+    val said = SequenceState(
+      Some(BatchSeq.First),
+      CommitMetadata.State(database.run(ControlSchema.identity), None),
+      dead,
+      SequenceState.From.ResetState
+    )
+    states.read(silver(source), app(source)) shouldBe Read.Saved(said)
+    cursorOf(source) shouldBe cursor
+
+    val message = unmoved(source)(refused(toSilver(source)))
+
+    message should include(
+      s"the table at ${silver(source).uri} has a state of ${app(source)} saved under the " +
+        "batch #1, and it is another state than the control plane has for the sequence"
+    )
+    message should include(
+      s"The action is asked again as it was (reset-state --source ${source.id} --layer silver " +
+        "--reason <text>"
+    )
+
+    // Asked again, it says nothing new to the table, and ends in the control plane.
+    done(actions.resetSilver(source, versionOf(source), asked))
+    versionAt(silver(source)) shouldBe left + 1
+    states.read(silver(source), app(source)) shouldBe Read.Saved(said)
+    cursorOf(source) shouldBe None
+    ingested(toSilver(source)).batch.seq.value shouldBe 2L
+    idsOf(source) shouldBe Seq("1", "2")
+    states.read(silver(source), app(source)) shouldBe Read.InItsCommit(2L, Some(said))
+    assertSilverLedger(source)
   }
 
   test(
