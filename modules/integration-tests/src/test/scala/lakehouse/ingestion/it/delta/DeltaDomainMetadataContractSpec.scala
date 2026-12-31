@@ -353,7 +353,37 @@ final class DeltaDomainMetadataContractSpec
       actionsOf(path, 1L) should not contain "protocol"
       intercept[Exception](bySpark(path, Orders, """{"batch":1}""")).getMessage should
         include("DELTA_DOMAIN_METADATA_NOT_SUPPORTED")
+      // And Kernel reads no domain of it, with no failure: a table that keeps none has none.
+      domainByKernel(path, Orders) shouldBe None
     }
+
+    // Nor does a write that takes the place of all that the table is: other columns, another
+    // partitioning, and the transaction of a batch, as a rebuild of Silver that makes its
+    // table again has them. It changes the metadata of the table, and not its protocol.
+    val path = made("told-late-another-schema")
+    val before = protocolOf(path)
+    spark
+      .range(0L, 4L)
+      .selectExpr(s"'$Shop' AS _source_id", "id AS key", "id % 2 AS part", "'b' AS text")
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("partitionOverwriteMode", "static")
+      .option("overwriteSchema", "true")
+      .partitionBy("part")
+      .option(Feature, "supported")
+      .option("txnAppId", OrdersSilver)
+      .option("txnVersion", 1L)
+      .save(path)
+    spark.read.format("delta").load(path).columns.toSeq shouldBe
+      Seq("_source_id", "key", "part", "text")
+    actionsOf(path, 1L) should contain("metaData")
+    actionsOf(path, 1L) should not contain "protocol"
+    protocolOf(path) shouldBe before
+    transactions(path) shouldBe Map(OrdersSilver -> 1L)
+    intercept[Exception](bySpark(path, Orders, """{"batch":1}""")).getMessage should
+      include("DELTA_DOMAIN_METADATA_NOT_SUPPORTED")
+    domainByKernel(path, Orders) shouldBe None
   }
 
   test("a table that Kernel gives the feature to has it as one that delta-spark gave it to") {
@@ -646,10 +676,35 @@ final class DeltaDomainMetadataContractSpec
     // What tells it is the commit: it says what it is.
     val restore = DeltaTable.forPath(spark, path).history(1).select("operation").head()
     restore.getString(0) shouldBe "RESTORE"
+    // And it says so in its first line, which is what a LogStore is given of a commit before
+    // the commit has a version (ADR-0037 §11).
+    def firstLineOf(version: Long): String = Files.readAllLines(commitFile(path, version)).get(0)
+    firstLineOf(6L) should startWith("{\"commitInfo\":{")
+    firstLineOf(6L) should include("\"operation\":\"RESTORE\"")
+    "\"operation\":".r.findAllIn(firstLineOf(6L)) should have size 1
+    // No other commit of the table says that operation: a write, or the commit of a domain.
+    (0L to 5L).map(firstLineOf).filter(_.contains("\"operation\":\"RESTORE\"")) shouldBe empty
     // A batch that is written again under its number is skipped, as one that the table has.
     batch(path, Orders, 2L)
     versionOf(path) shouldBe 6L
     countOf(path) shouldBe 20L
+
+    // A table is restored to a moment by the same operation, under the same name.
+    val moment = DeltaTable
+      .forPath(spark, path)
+      .history()
+      .where("version = 5")
+      .select("timestamp")
+      .head()
+      .getTimestamp(0)
+    spark.sql(s"RESTORE TABLE delta.`$path` TO TIMESTAMP AS OF '$moment'"): Unit
+    versionOf(path) shouldBe 7L
+    countOf(path) shouldBe 30L
+    firstLineOf(7L) should include("\"operation\":\"RESTORE\"")
+    // And by the method of a table, which is the statement by another way.
+    DeltaTable.forPath(spark, path).restoreToVersion(3L): Unit
+    versionOf(path) shouldBe 8L
+    firstLineOf(8L) should include("\"operation\":\"RESTORE\"")
   }
 
   test("a clone of a version of before has the rows of it and nothing of its state") {

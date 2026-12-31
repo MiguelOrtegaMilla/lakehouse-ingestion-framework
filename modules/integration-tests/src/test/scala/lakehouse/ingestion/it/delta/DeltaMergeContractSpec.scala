@@ -10,6 +10,7 @@ import io.delta.exceptions.{
   ConcurrentTransactionException,
   MetadataChangedException
 }
+import com.fasterxml.jackson.databind.ObjectMapper
 import io.delta.tables.{DeltaMergeBuilder, DeltaTable}
 import lakehouse.ingestion.it.logstore.{HeldCommit, RecordingLogStore}
 import lakehouse.ingestion.it.support.{JobsRun, LocalSparkSuite}
@@ -511,6 +512,59 @@ final class DeltaMergeContractSpec
     // No other commit of the table has a transaction, and the table has the last.
     commits(path).filter(_.transactions.nonEmpty).map(_.version) shouldBe Seq(1L, 2L, 3L, 4L)
     snapshot(path).transactions shouldBe Map(OrdersSilver -> 4L)
+  }
+
+  test("a reference in what a session says for its commits is said by its value, and no other") {
+    // What a MERGE says the state of its sequence by is a setting of its session (ADR-0037 §1),
+    // and Spark reads a setting with what it has as a reference put in its place: a text that had
+    // one would be said otherwise than it was given.
+    val path = made("says-a-reference", (Orders, 1, "a"))
+    var batch = 0L
+    def merged(text: String): String = {
+      batch += 1
+      val session = sessionOf(OrdersSilver -> batch)
+      session.conf.set(UserMetadata, text)
+      // The session has it as it was given: it is the commit that reads it otherwise.
+      session.conf.get(UserMetadata) shouldBe text
+      upsert(session, path, Seq((Orders, 1, s"a$batch")))
+      lastCommit(path).transactions shouldBe Seq(OrdersSilver -> batch)
+      lastCommit(path).userMetadata.getOrElse(fail("the commit says nothing of itself"))
+    }
+    def text(watermark: String): String = s"""{"state":{"after":{"watermark":"$watermark"}}}"""
+    // A reference, as a setting has one: a dollar and a name in braces.
+    def reference(to: String): String = "$" + "{" + to + "}"
+    val version = reference("system:java.version")
+
+    // A setting of the session, a property of the JVM and a variable of the environment.
+    merged(text(reference(TxnAppId))) shouldBe text(OrdersSilver)
+    merged(text(version)) shouldBe text(System.getProperty("java.version"))
+    sys.env.get("PATH").filter(_.nonEmpty).foreach { value =>
+      merged(text(reference("env:PATH"))) shouldBe text(value)
+    }
+    // What names nothing that Spark knows is said as it was given, as a dollar alone is.
+    val dollar = "$"
+    val alone =
+      Seq(reference("no.such.setting"), reference("nothing:at all")) ++
+        Seq(" {a}", "a", "", "}").map(dollar + _) :+ s"{$dollar}"
+    for (one <- alone) withClue(s"$one: ")(merged(text(one)) shouldBe text(one))
+    // A dollar written by its number, as a text of JSON may write any character, is no
+    // reference: the commit says it as it was given, and whoever reads the text reads a dollar.
+    val byItsNumber = text("\\u0024{system:java.version}")
+    byItsNumber should not include dollar
+    merged(byItsNumber) shouldBe byItsNumber
+    new ObjectMapper().readTree(byItsNumber).at("/state/after/watermark").asText shouldBe version
+
+    // The option of a writer is no setting: its commit says a reference as it was given.
+    val session = sessionOf(OrdersSilver -> (batch + 1))
+    import session.implicits._
+    Seq((Orders, 9, "z"))
+      .toDF(Columns: _*)
+      .write
+      .format("delta")
+      .mode("append")
+      .option("userMetadata", text(version))
+      .save(path)
+    lastCommit(path).userMetadata shouldBe Some(text(version))
   }
 
   // ---------------------------------------------------------------------------------------------
