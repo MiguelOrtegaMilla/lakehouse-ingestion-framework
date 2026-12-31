@@ -116,6 +116,32 @@ object Batches {
     }
 
   /**
+   * The last batch of the sequence that was committed with an output in `table`: the one whose
+   * transaction the table had when the control plane last knew what it wrote there (ADR-0037
+   * §7). A batch with no row whose table was not there has no output (§4), and one that was
+   * given up wrote nothing to its table. None, for a sequence that wrote nothing there.
+   */
+  @throws[SQLException]
+  def lastWrittenTo(connection: Connection, app: TxnAppId, table: RelativePath): Option[BatchSeq] =
+    Using.resource(
+      connection.prepareStatement(
+        // By the key of the table, from its last batch back: it is the last, or near it.
+        """SELECT batch_seq FROM control.ingestion_batch
+          | WHERE txn_app_id = ? AND status = 'COMMITTED' AND outputs @> ?::jsonb
+          | ORDER BY batch_seq DESC LIMIT 1""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, app.value)
+      statement.setString(
+        2,
+        Json.arr(Json.obj("table" -> Json.fromString(table.value))).noSpaces
+      )
+      Using.resource(statement.executeQuery()) { row =>
+        Option.when(row.next())(known("batch_seq", BatchSeq.of(row.getLong(1))))
+      }
+    }
+
+  /**
    * Writes a plan down, as the next batch of the sequence of `start`: the number after the
    * last one the sequence has, whatever became of that one. A number belongs to one plan.
    *

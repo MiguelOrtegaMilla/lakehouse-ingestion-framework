@@ -336,6 +336,76 @@ final class BatchesSpec extends AnyFunSuite with Matchers with ControlPlaneSuite
   }
 
   test(
+    "the batch that the table of a sequence is held to is the last committed with an output " +
+      "there, and what a reset of the state saw of the table is kept with it"
+  ) {
+    val orders = newSource()
+    val app = TxnAppId.of(orders.id, Layer.Bronze)
+    val table = orders.targets.bronze.table
+    def lastWritten = database.run(Batches.lastWrittenTo(_, app, table)).map(_.value)
+    def lastSeen = database.run(StateChanges.lastTable(_, orders.id, Layer.Bronze))
+    val watermark = Some(Json.obj("updated_at" -> Json.fromInt(10)))
+
+    /** The next batch of the source, committed with `outputs`. */
+    def committed(outputs: BatchOutput*): Unit = {
+      val leased = open(orders)
+      val planned = leased.plan(range(0, 10))
+      // One that is planned is not written, for all that the control plane knows.
+      database.run(Batches.lastWrittenTo(_, app, table)).map(_.value) should not be
+        Some(planned.id.seq.value)
+      leased.commit(planned.id, watermark, outputs) shouldBe true: Unit
+    }
+    lastWritten shouldBe None
+    lastSeen shouldBe None
+
+    // With rows in its table, at a version that is not known: it is there.
+    committed(BatchOutput(quarantineOf(orders), 0L), BatchOutput(table, None))
+    lastWritten shouldBe Some(1L)
+    // With no row, and no table to leave its number in (ADR-0037 §4).
+    committed()
+    lastWritten shouldBe Some(1L)
+    // With records set apart alone.
+    committed(BatchOutput(quarantineOf(orders), 1L))
+    lastWritten shouldBe Some(1L)
+    // Given up: it wrote nothing to its table.
+    val leased = open(orders)
+    val givenUp = leased.plan(range(0, 10))
+    leased.abandon(
+      givenUp.id,
+      "its files changed",
+      None,
+      RunEnd.Failed(FailureClass.Transient, "its files changed")
+    ) shouldBe true
+    lastWritten shouldBe Some(1L)
+    committed(BatchOutput(table, 7L))
+    lastWritten shouldBe Some(5L)
+    // Of its sequence and its table alone.
+    database.run(Batches.lastWrittenTo(_, TxnAppId.of(orders.id, Layer.Silver), table)) shouldBe
+      None
+    database.run(Batches.lastWrittenTo(_, app, quarantineOf(orders))).map(_.value) shouldBe
+      Some(3L)
+    database.run(
+      Batches.lastWrittenTo(_, TxnAppId.of(newSource().id, Layer.Bronze), table)
+    ) shouldBe
+      None
+
+    // A reset of the state says what the table had of the sequence: the last counts.
+    def reset(seen: Option[StateChanges.TableSeen]): Unit =
+      open(orders).reset(state(orders).value, None, table = seen) shouldBe true: Unit
+    val there = StateChanges.TableSeen(bronze(orders).uri, Some(5L))
+    reset(Some(there))
+    lastSeen shouldBe Some((there, BatchSeq.of(5).value))
+    val notThere = StateChanges.TableSeen(bronze(orders).uri, None)
+    reset(Some(notThere))
+    lastSeen shouldBe Some((notThere, BatchSeq.of(5).value))
+    // One that says nothing of its table holds it to nothing, as those of before this did.
+    reset(None)
+    lastSeen shouldBe None
+    database.run(StateChanges.lastTable(_, orders.id, Layer.Silver)) shouldBe None
+    an[IllegalArgumentException] shouldBe thrownBy(StateChanges.TableSeen("file:/t", Some(0L)))
+  }
+
+  test(
     "a run that died after it planned leaves a plan that the next run finds unchanged, and replays"
   ) {
     val orders = newSource()

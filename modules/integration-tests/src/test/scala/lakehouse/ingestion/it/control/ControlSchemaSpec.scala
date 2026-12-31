@@ -570,6 +570,29 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
         source
       ) shouldBe Seq(Seq(run.toString, "t"))
 
+      // What the table of the sequence had when the state was set (V21, ADR-0037 §7): where it
+      // was, and its last batch, or none; and nothing of a table, as a change of before says.
+      change("table_uri" -> "'file:/lake/bronze/orders'", "table_transaction" -> "7")
+      change("table_uri" -> "'file:/lake/bronze/orders'")
+      query(
+        c,
+        "SELECT coalesce(table_uri, '-'), coalesce(table_transaction::text, '-') " +
+          "FROM control.state_change_log WHERE source_id = ? ORDER BY change_id",
+        source
+      ) shouldBe Seq(
+        Seq("-", "-"),
+        Seq("file:/lake/bronze/orders", "7"),
+        Seq("file:/lake/bronze/orders", "-")
+      )
+      withClue("with a batch of no table: ")(
+        sqlState(change("table_transaction" -> "7")) shouldBe CheckViolation
+      )
+      withClue("with a batch that is none: ")(
+        sqlState(
+          change("table_uri" -> "'file:/lake/bronze/orders'", "table_transaction" -> "0")
+        ) shouldBe CheckViolation
+      )
+
       withClue("by a run that is not one: ")(
         sqlState(change("run_id" -> text(RunId.generate()))) shouldBe ForeignKeyViolation
       )

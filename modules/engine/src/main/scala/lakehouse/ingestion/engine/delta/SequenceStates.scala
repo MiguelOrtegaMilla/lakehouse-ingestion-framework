@@ -253,8 +253,21 @@ object SequenceStates {
      */
     final case class InItsCommit(last: Long, before: Option[SequenceState]) extends Read
 
-    /** The table has no state of the sequence that can be read, and why. */
-    final case class Unreadable(why: String) extends Read
+    /**
+     * The table does not keep the state of the sequences that write it (ADR-0037 §5): one that
+     * an earlier version of the engine made, or that the engine did not make. Nothing is asked
+     * of it, and nothing is said to it.
+     */
+    case object NotKept extends Read
+
+    /**
+     * The table has no state of the sequence that can be read, and why.
+     *
+     * @param saved the state that is saved, where it is one and cannot be that of the sequence:
+     *   it names a batch that the table does not have. An action that sets the state of the
+     *   sequence says its own in place of it; none, for what is no state at all
+     */
+    final case class Unreadable(why: String, saved: Option[SequenceState] = None) extends Read
   }
 
   /** What came of saying a state. */
@@ -296,8 +309,7 @@ object SequenceStates {
    */
   def reading(keeps: Boolean, found: Found, transaction: Option[Long]): Read =
     (found, transaction) match {
-      case _ if !keeps =>
-        Read.Unreadable("the table does not keep the state of the sequences that write it")
+      case _ if !keeps => Read.NotKept
       case (None, None) => Read.Beginning
       case (None, Some(last)) => Read.InItsCommit(last, before = None)
       case (Some(Left(why)), _) =>
@@ -314,7 +326,8 @@ object SequenceStates {
                 s"${named.fold("none")(_.toString)}, " +
                 last.fold("and the table has no batch of the sequence")(has =>
                   s"and the last batch of the sequence that the table has is $has"
-                )
+                ),
+              saved = Some(said)
             )
         }
     }

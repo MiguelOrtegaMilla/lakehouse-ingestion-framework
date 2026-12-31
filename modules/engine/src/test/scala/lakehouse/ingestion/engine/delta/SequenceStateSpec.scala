@@ -155,7 +155,7 @@ final class SequenceStateSpec
   }
 
   private def unreadable(read: Read): String = read match {
-    case Read.Unreadable(why) => why
+    case Read.Unreadable(why, _) => why
     case asAState => fail(s"it was read as $asAState")
   }
 
@@ -190,14 +190,21 @@ final class SequenceStateSpec
     unreadable(SequenceStates.reading(keeps = true, said, None)) shouldBe
       "the state that the table has saved for the sequence is of the batch 3, and the table " +
       "has no batch of the sequence"
-    // What is saved is no state.
-    unreadable(
-      SequenceStates.reading(keeps = true, Some(Left("it has no format")), Some(1L))
-    ) shouldBe "what the table has saved for the sequence is no state: it has no format"
-    // A table that keeps no state, whatever it has of the sequence.
+    // It is a state, which whoever sets the state of the sequence says its own in place of.
+    SequenceStates.reading(keeps = true, said, Some(2L)) should matchPattern {
+      case Read.Unreadable(_, Some(saved)) if saved == state(3) =>
+    }
+    // What is saved is no state, and nothing is said in place of it.
+    SequenceStates.reading(keeps = true, Some(Left("it has no format")), Some(1L)) shouldBe
+      Read.Unreadable(
+        "what the table has saved for the sequence is no state: it has no format",
+        saved = None
+      )
+  }
+
+  test("a table that does not keep the state of its sequences says so, whatever it has of one") {
     Seq(None, Some(3L)).foreach { transaction =>
-      unreadable(SequenceStates.reading(keeps = false, None, transaction)) shouldBe
-        "the table does not keep the state of the sequences that write it"
+      SequenceStates.reading(keeps = false, None, transaction) shouldBe Read.NotKept
     }
   }
 

@@ -652,6 +652,8 @@ final class LeasedRun private (
    * @param before the state that the reset is of, as it was read under this lease
    * @param counts what the run counted: the retries that it made before, if any. Made anew for
    *   each time the transaction is made, as those of `commit` are
+   * @param table what the table of the sequence had of it, asked under this lease: written with
+   *   the change, and what later runs hold the table to (`StateChanges.TableSeen`)
    * @return false if the lease is another run's: this process was a zombie, and nothing was
    *   changed
    * @throws java.lang.IllegalStateException if the lease is this run's and the state is not
@@ -665,7 +667,8 @@ final class LeasedRun private (
   def reset(
       before: SourceState,
       watermark: Option[Json],
-      counts: => RunCounts = RunCounts.Nothing
+      counts: => RunCounts = RunCounts.Nothing,
+      table: Option[StateChanges.TableSeen] = None
   ): Boolean = {
     require(
       before.source == start.source && before.layer == start.layer,
@@ -694,7 +697,8 @@ final class LeasedRun private (
               connection,
               start.id,
               before,
-              StateChanges.document(watermark, before.lastCommitted, start.id)
+              StateChanges.document(watermark, before.lastCommitted, start.id),
+              table
             )
             must(
               Runs.end(connection, start.id, RunEnd.Succeeded(counts)),

@@ -42,7 +42,8 @@ import lakehouse.ingestion.engine.control.{
   LeaseLostException,
   ProcessedFiles,
   Runs,
-  SourceStates
+  SourceStates,
+  StateChanges
 }
 import lakehouse.ingestion.engine.delta.{
   BatchCommit,
@@ -52,6 +53,7 @@ import lakehouse.ingestion.engine.delta.{
   KernelSequenceStates,
   Lake,
   SchemaChange,
+  SequenceState,
   SequenceStates,
   TableWarnings
 }
@@ -725,7 +727,7 @@ final class IngestionService(
 
     def run(): Outcome =
       prepared(heldToWhatWasIngested()) { _ =>
-        leased.planned() match {
+        leftPlanned() match {
           case Some(left) => recover(left)
           case None => planNext()
         }
@@ -734,7 +736,7 @@ final class IngestionService(
     /** Plans a batch that reads the files of the committed batch `of` again, and ingests it. */
     def reprocess(of: BatchSeq): Outcome =
       prepared(heldToWhatWasIngested()) { _ =>
-        leased.planned() match {
+        leftPlanned() match {
           // Planned by this run, which failed after and is tried again: it is finished.
           case Some(left) if left.plannedBy == start.id => recover(left)
           case Some(left) =>
@@ -779,9 +781,10 @@ final class IngestionService(
      */
     def backfill(request: BackfillRequest): Outcome =
       prepared(backfillOf(request)) { case (backfill, planner) =>
+        // One that is complete reads nothing more, and writes nothing: its table is not asked.
         if (backfill.completedAt.nonEmpty) complete(backfill)
         else
-          leased.planned() match {
+          leftPlanned() match {
             case Some(left) => recover(left)
             case None => nextChunk(backfill, planner)
           }
@@ -976,6 +979,272 @@ final class IngestionService(
           ingest(batch)
       }
     }
+
+    /**
+     * The batch that a run before this one left planned, if one did, once the table of the
+     * sequence is held to what the control plane has of it (`heldToItsTable`).
+     */
+    private def leftPlanned(): Option[PlannedBatch] = {
+      val left = leased.planned()
+      heldToItsTable(left)
+      left
+    }
+
+    /**
+     * Holds the table of the sequence to what the control plane has of it, under the lease and
+     * before a batch is planned or finished (ADR-0037 §7). The control plane is a copy of what
+     * the table says of the sequence, and a run goes on only where the two say the same.
+     *
+     * '''The numbers.''' The last batch of the sequence that the table has, by its transaction,
+     * is the last that the control plane wrote there: the last batch that it committed with an
+     * output in the table, or what the table had when an operator last reset the state of the
+     * source, if that came after (`StateChanges.TableSeen`); or it is the batch that is planned,
+     * which a run wrote and did not commit, and which is rolled forward. A table that has more
+     * was written under another control plane, or under a copy of this one. One that has less
+     * was lost, replaced or put back from a copy: a run that went on would write the batches
+     * that follow to a table that does not have the ones before, with a state that says that
+     * it has.
+     *
+     * '''The state.''' What the table has saved of the sequence, where it names that batch
+     * (`SequenceStates.Read.Saved`), is the state that the control plane has, of this control
+     * plane and of a run that it has: an action that sets the state says it in the table first
+     * (§9), and one that did not end, or another control plane that took the table over (§10),
+     * is found here. No commit is read: with the control plane sound, the commit of the last
+     * batch may be out of the log, and that stops nothing.
+     *
+     * The numbers of the quarantine of the source and of where a batch keeps its rows are asked
+     * as the plan is written (`planned`), as before.
+     *
+     * @param left the batch that is planned, if one is
+     * @throws RunFailedException a permanent failure, with the command that is the way on.
+     *   Nothing was planned, read or written
+     */
+    private def heldToItsTable(left: Option[PlannedBatch]): Unit =
+      // A batch that was planned for another table is refused for that, with its own ways on.
+      if (sequence.ownedByItsCommit && left.forall(_.target.forall(_ == table.uri))) {
+        val has = tables.lastVersion(table, start.txnAppId)
+        val (numbered, committed, reset) = database.run { connection =>
+          val committed = Batches.lastWrittenTo(connection, start.txnAppId, sequence.table)
+          // The state of the sequence of a backfill is its progress, which no action resets.
+          val reset =
+            if (start.backfill.nonEmpty) None
+            else
+              StateChanges.lastTable(connection, source.id, start.layer).collect {
+                case (seen, at) if seen.uri == table.uri && committed.forall(_.value <= at.value) =>
+                  seen.transaction
+              }
+          (Batches.last(connection, start.txnAppId), committed.map(_.value), reset)
+        }
+        val written = reset.getOrElse(committed)
+        val planned = left.map(_.id.seq.value)
+        if (has != written && !(has.nonEmpty && has == planned)) has match {
+          // More than the control plane ever numbered: said as where a batch is planned.
+          case Some(more) if more > numbered.fold(0L)(_.value) =>
+            throw notRemembered(numbered, beyond(numbered), cause = None)
+          case _ => throw notAsItWasLeft(has, written, sinceAReset = reset.nonEmpty, left)
+        }
+        states.read(table, start.txnAppId) match {
+          case SequenceStates.Read.NotKept => throw keepsNoState()
+          case SequenceStates.Read.Unreadable(why, saved) => throw saysNoState(why, saved, left)
+          case SequenceStates.Read.Saved(saved) => heldToWhatIsSaved(saved, left)
+          // Nothing saved, or saved of a batch before: the state is in the control plane.
+          case SequenceStates.Read.NoTable | SequenceStates.Read.Beginning |
+              _: SequenceStates.Read.InItsCommit =>
+            ()
+        }
+      }
+
+    /** The command that resets the state of the sequence of this run, but for its profile. */
+    private def resetting: String = start.layer match {
+      case Layer.Bronze =>
+        s"reset-state --source ${source.id} --reason <text>, with --keep-watermark, " +
+          "--watermark or --forget-watermark"
+      case Layer.Silver => s"reset-state --source ${source.id} --layer silver --reason <text>"
+    }
+
+    /** What an operator takes the table over with (ADR-0037 §9). */
+    private def takingOver: String =
+      "Where this control plane is the one that goes on with the table, and the other is " +
+        "stopped for good, an operator takes the table over with recover-state, for " +
+        s"${source.id}$ofItsSequence and with a reason, and the run after it goes on from what " +
+        "the table has"
+
+    private val NothingDone =
+      "Nothing was planned, read or written, and a batch that a run left planned is as it was"
+
+    /**
+     * Why no batch is planned or finished: the table of the sequence is not at the batch that
+     * the control plane left it at, within the numbers that the control plane has.
+     *
+     * @param has the last batch of the sequence that the table has
+     * @param written the last that the control plane has as written there
+     * @param sinceAReset whether `written` is what the table had when the state of the source
+     *   was last reset, and no batch was written there since
+     */
+    private def notAsItWasLeft(
+        has: Option[Long],
+        written: Option[Long],
+        sinceAReset: Boolean,
+        left: Option[PlannedBatch]
+    ): RunFailedException = {
+      val there = tables.shapeOf(table).nonEmpty
+      val found = has match {
+        case Some(last) => s"has the batches of ${start.txnAppId} up to #$last"
+        case None if there => s"has no batch of ${start.txnAppId}"
+        case None => "is not there"
+      }
+      val knows =
+        (if (sinceAReset)
+           written.fold(
+             "has that it had no batch of the sequence when the state of the source was last reset"
+           )(last =>
+             s"has #$last as the last batch of the sequence that it had when the state of the " +
+               "source was last reset"
+           )
+         else
+           written.fold("has no batch of the sequence as written there")(last =>
+             s"has #$last as the last batch of the sequence that was written there"
+           )) + left.fold("")(batch => s", and ${batch.id} as planned and not written")
+      val ahead = has.exists(last => written.forall(last > _))
+      val givenUp = left.fold("")(batch =>
+        s"gives up the batch that is planned (${givingUp(batch)}), which the table does " +
+          "not have, and then "
+      )
+      val resetsIt =
+        s"an operator ${givenUp}resets the state of the source ($resetting), each with the " +
+          "--profile and the --sources of this command: the reset records what the table " +
+          "has, and later runs are held to that (ADR-0037 §7)"
+      val wayOn =
+        if (ahead && sinceAReset)
+          // Within the numbers of this control plane, and more than the reset saw: a table
+          // that was put back after it, or whose files came after it.
+          "The table has more of the sequence than it had at that reset, and no batch was " +
+            s"written there since: it was put back, or given other files, after it. $NothingDone. " +
+            s"To go on from the table as it is, $resetsIt. The reset is refused for a batch " +
+            "that this control plane did not commit"
+        else if (ahead)
+          "The table has a batch of the sequence that this control plane did not write there, " +
+            "or gave up: it was written under another control plane, or under a copy of this " +
+            s"one, which two control planes over one lake are (ADR-0037 §10). $NothingDone. " +
+            takingOver
+        else
+          "What the control plane wrote there is gone: the table was lost, replaced, or put " +
+            "back from a copy that is earlier than its last batch. A run that went on would " +
+            "write the batches that follow to a table that does not have the ones before, " +
+            s"under a state that says that it has. $NothingDone. " +
+            ((start.backfill, start.layer) match {
+              case (Some(id), _) =>
+                s"A backfill has no state to reset: an operator ${givenUp}reads the range of " +
+                  s"$id again from its start, as a backfill of its own under another id: the " +
+                  "chunks that it had written were in what the table lost (ADR-0037 §7)"
+              case (None, Layer.Bronze) =>
+                s"To go on from the table as it is, $resetsIt. What the table lost is not " +
+                  "read again by it: a source is read from its start into a table of its own"
+              case (None, Layer.Silver) =>
+                s"To go on, $resetsIt. The run into Silver after it makes the rows of the " +
+                  "source again from all that Bronze has"
+            })
+      RunFailedException.permanent(
+        s"the table at ${table.uri} $found, and the control plane of this run $knows. $wayOn"
+      )
+    }
+
+    /** Why nothing is planned: the table keeps no state of the sequences that write it. */
+    private def keepsNoState(): RunFailedException =
+      RunFailedException.permanent(
+        s"the table at ${table.uri} does not keep the state of the sequences that write it: " +
+          s"it does not have the feature ${KernelSequenceStates.Feature} of Delta, which the " +
+          "engine gives a table with its first write (ADR-0037 §5). It was made by a version " +
+          "of the engine before this one, or by something else, and this version does not " +
+          s"write it. $NothingDone. Give the source a table that this version makes " +
+          s"(${sequence.tableField})"
+      )
+
+    /** Why nothing is planned: what the table has saved of the sequence is no state of it. */
+    private def saysNoState(
+        why: String,
+        saved: Option[SequenceState],
+        left: Option[PlannedBatch]
+    ): RunFailedException =
+      RunFailedException.permanent(
+        s"the table at ${table.uri} has no state of ${start.txnAppId} that can be read: $why. " +
+          "What a table says of a sequence is not deduced, and not taken from another batch " +
+          s"(ADR-0037 §3). $NothingDone. " +
+          (saved match {
+            // A state, of a batch that the table does not have: said again as the table is.
+            case Some(_) if start.backfill.isEmpty && left.isEmpty =>
+              s"An operator says the state of the sequence again as the table is ($resetting): " +
+                "it is said in place of the one that is there"
+            case Some(_) => takingOver
+            case None =>
+              "What is saved there was written by another version of the engine, or by " +
+                "something else: the version that wrote it reads it"
+          })
+      )
+
+    /**
+     * Holds a state that the table has saved under the last batch of the sequence to what the
+     * control plane has (ADR-0037 §7, §10): its control plane is this one, its run one that this
+     * one has, and its state the one that the control plane has for that batch, which is that of
+     * its plan where the batch is planned and that of the sequence where it is committed.
+     */
+    private def heldToWhatIsSaved(saved: SequenceState, left: Option[PlannedBatch]): Unit = {
+      val under = saved.batch.fold("before its first batch")(batch => s"under the batch #$batch")
+      def refused(why: String, wayOn: String): Nothing = throw RunFailedException.permanent(
+        s"the table at ${table.uri} has a state of ${start.txnAppId} saved $under, and $why. " +
+          s"$NothingDone. $wayOn"
+      )
+      if (saved.state.controlPlane != controlPlane)
+        refused(
+          s"it is of the control plane ${saved.state.controlPlane}, and this one is " +
+            s"$controlPlane: another control plane took the table over (ADR-0037 §10)",
+          takingOver
+        )
+      val said = database.run(Runs.find(_, saved.run)).getOrElse {
+        refused(
+          s"it is of the run ${saved.run}, which this control plane does not have: a copy of " +
+            "this control plane, or the one that this is a copy of, took the table over " +
+            "(ADR-0037 §10)",
+          takingOver
+        )
+      }
+      val ofThePlan = left.filter(batch => saved.batch.contains(batch.id.seq)).map(stateAfter)
+      if (saved.state != ofThePlan.getOrElse(stateNow)) {
+        val which = if (ofThePlan.nonEmpty) "that batch, by its plan" else "the sequence"
+        refused(
+          s"it is another state than the control plane has for $which. It was said there by " +
+            s"the run ${saved.run}, a ${said.start.kind} run that is ${said.status.name} " +
+            s"(${saved.from.name}): what sets the state of a sequence says it in its table " +
+            "first, and then in the control plane, and this did not get to the second " +
+            "(ADR-0037 §9)",
+          (saved.from match {
+            case SequenceState.From.ResetState if start.backfill.isEmpty =>
+              s"The action is asked again as it was ($resetting, with the --profile and the " +
+                "--sources of this command): it finds what it said in the table, and ends in " +
+                "the control plane. Or the state is taken from the table: "
+            case _ => ""
+          }) + takingOver
+        )
+      }
+    }
+
+    /** The state of the sequence as the control plane has it now (`stateAfter`, of no batch). */
+    private def stateNow: CommitMetadata.State =
+      itsBackfill match {
+        case Some(of) =>
+          CommitMetadata.State(
+            controlPlane,
+            of.progress.map(_.watermark),
+            Some(
+              CommitMetadata.State.Backfill(of.from, of.to, of.chunk, of.completedAt.nonEmpty)
+            )
+          )
+        case None =>
+          CommitMetadata.State(
+            controlPlane,
+            database.run(SourceStates.find(_, source.id, start.layer)).flatMap(_.watermark)
+          )
+      }
 
     /**
      * Refuses a configuration that changed in a way that what Bronze has of the source cannot
@@ -1185,11 +1454,24 @@ final class IngestionService(
           )
         catch {
           case unknown: BatchesNotRememberedException =>
-            throw notRemembered(unknown, has.filter(_._2 > unknown.known.fold(0L)(_.value)))
+            throw notRemembered(
+              unknown.known,
+              has.filter(_._2 > unknown.known.fold(0L)(_.value)),
+              Some(unknown)
+            )
         }
       LogContext.batch(Some(batch.id.seq), spark.sparkContext)
       batch
     }
+
+    /** The tables of `underItsBatches` that have a batch after `known`, each with its last. */
+    private def beyond(known: Option[BatchSeq]): Seq[(UnderItsBatches, Long)] =
+      underItsBatches.flatMap { written =>
+        tables
+          .lastVersion(written.at, start.txnAppId)
+          .filter(_ > known.fold(0L)(_.value))
+          .map(written -> _)
+      }
 
     /**
      * The tables that the sequence writes under the number of a batch (ADR-0005, As built
@@ -1220,14 +1502,17 @@ final class IngestionService(
      * Why no batch is planned: a table of the sequence has batches that the control plane does
      * not know, and what to do about each such table.
      *
-     * @param beyond the tables that have a batch after the last that the control plane knows,
-     *   each with the number of its last
+     * @param known the last batch of the sequence that the control plane has, whatever became
+     *   of it
+     * @param beyond the tables that have a batch after it, each with the number of its last
+     * @param cause what the control plane refused the plan with, where it was that
      */
     private def notRemembered(
-        unknown: BatchesNotRememberedException,
-        beyond: Seq[(UnderItsBatches, Long)]
+        known: Option[BatchSeq],
+        beyond: Seq[(UnderItsBatches, Long)],
+        cause: Option[Throwable]
     ): RunFailedException = {
-      val knows = unknown.known.fold("has none of them")(last => s"knows them up to #$last")
+      val knows = known.fold("has none of them")(last => s"knows them up to #$last")
       val restore = "Run the source with the control plane that wrote the table, restored " +
         "from a copy that is later than the last batch of the table"
       // What is of the source, and not of the table that it is given: it is there whatever
@@ -1252,8 +1537,7 @@ final class IngestionService(
             "be taken for written, so that what the source has that the table does not " +
             s"would be read by no run. Nothing was planned, read or written. $restore; or " +
             s"give the source a table of its own (${sequence.tableField}), which it is read " +
-            "into from its start. No command makes the state of a sequence again from its " +
-            "table" +
+            s"into from its start. $takingOver (ADR-0037 §9)" +
             others.map { case (written, has) =>
               s". The ${written.named} of the source, at ${written.at.uri}, has them up to " +
                 s"#$has as well, and a table of its own gives the source no other: " +
@@ -1261,7 +1545,7 @@ final class IngestionService(
             }.mkString
         case None =>
           val (first, last) = others.headOption.getOrElse {
-            throw new IllegalStateException(s"no table has a batch after ${unknown.known}")
+            throw new IllegalStateException(s"no table has a batch after $known")
           }
           s"the ${first.named} at ${first.at.uri} has the batches of ${start.txnAppId} up to " +
             s"#$last, and the control plane of this run $knows: they were written under " +
@@ -1279,7 +1563,7 @@ final class IngestionService(
               }
               .mkString
       }
-      RunFailedException.permanent(message, unknown)
+      RunFailedException.permanent(message, cause.orNull)
     }
 
     /**

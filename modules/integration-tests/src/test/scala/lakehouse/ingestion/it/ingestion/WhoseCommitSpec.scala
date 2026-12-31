@@ -12,7 +12,7 @@ import lakehouse.ingestion.core.config.Source
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
-import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, Lake}
+import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, KernelSequenceStates, Lake}
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -242,8 +242,9 @@ final class WhoseCommitSpec
   }
 
   test("nor is one in a commit that says no run, or no state of its sequence") {
-    // A commit under the number of the sequence that is not as the engine writes one: by a
-    // writer that goes around it, or of a table of before its commits said their state.
+    // A commit under the number of the sequence that is not as the engine writes one, by a
+    // writer that goes around it, in a table that keeps the state of its sequences: one that
+    // does not is refused before a batch is looked for (`StateBeforeAPlanSpec`).
     def appended(of: Source, said: Option[String]): Unit = {
       val session = spark
       import session.implicits._
@@ -255,6 +256,7 @@ final class WhoseCommitSpec
         .mode("append")
         .option("txnAppId", first.app.value)
         .option("txnVersion", first.seq.value)
+        .option(KernelSequenceStates.FeatureProperty, "supported")
       said.fold(writer)(writer.option(CommitMetadata.WriteOption, _)).save(bronze(of).uri)
     }
 
