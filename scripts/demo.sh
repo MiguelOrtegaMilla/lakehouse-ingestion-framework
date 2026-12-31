@@ -248,6 +248,14 @@ run 0 compact-silver "$ingest" compact "${conf[@]}" --source sales.orders --laye
 run 0 vacuum-bronze "$ingest" vacuum "${conf[@]}" --source sales.orders --layer bronze
 says "the vacuum deletes no file that its table still keeps, and collects what its log no longer needs" \
   "found nothing to delete in bronze/sales/orders.* Its log has a checkpoint of version"
+says "and, before anything else, it saves in the table the state of each sequence that writes it" \
+  "The state of sales.orders/bronze under its batch #[0-9]+ was saved in the table"
+run 0 save-state "$ingest" save-state "${conf[@]}" --source sales.orders
+says "the state of every sequence of the source is saved in its table: that of Silver, now" \
+  "The state of sales.orders/silver under its batch #[0-9]+ was saved in the table"
+run 0 save-state-due "$ingest" save-state "${conf[@]}" --due
+says "what is started every day finds nothing due, and opens no table" \
+  "^No sequence of the control plane is due"
 
 # ---------------------------------------------------------------------------------------------
 title "The lake against the source, row by row"

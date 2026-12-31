@@ -111,7 +111,7 @@ It needs Docker with compose, a JDK 17 and sbt ([the environment](docs/setup/dev
 scripts/demo.sh
 ```
 
-It makes a PostgreSQL and a directory of its own, and takes the two example sources from an empty lake to an erasure: six batches of a table of a database into Bronze and into Silver, the changes of the source and its deletes, two weeks read again by a backfill, a compaction and a vacuum, a file with records that cannot be parsed, and the rows of three keys erased. Each step is the command line in a process of its own, and the script stops at the first one that does not end in the code that it is to end in or does not say what it is to say. At the end it compares the tables of the lake with the table of the source, row by row:
+It makes a PostgreSQL and a directory of its own, and takes the two example sources from an empty lake to an erasure: six batches of a table of a database into Bronze and into Silver, the changes of the source and its deletes, two weeks read again by a backfill, a compaction and a vacuum, the state of each sequence saved in its table, a file with records that cannot be parsed, and the rows of three keys erased. Each step is the command line in a process of its own, and the script stops at the first one that does not end in the code that it is to end in or does not say what it is to say. At the end it compares the tables of the lake with the table of the source, row by row:
 
 ```text
 == 9. The lake against the source, row by row
@@ -120,10 +120,10 @@ $ target/demo/bin/sales-orders --verify --lake target/demo/sales/lake --url jdbc
   The lake holds to the source: one row of Silver for each key, with the values of the source and no email in clear, the keys that the source no longer has marked deleted, the image of every row in Bronze.
   ✓ Silver and Bronze hold to the table of the source
 …
-The demo held: 45 checks in 11 steps, in 772 s.
+The demo held: 50 checks in 11 steps, in 666 s.
 ```
 
-That run was from a clean clone, with its first build in it. About ten minutes after the first build. [What each step does, with the report of a run](docs/demo.md); [a workflow](.github/workflows/demo.yml) runs it every week.
+That run was with the project built; from a clean clone, its first build takes two minutes more. [What each step does, with the report of a run](docs/demo.md); [a workflow](.github/workflows/demo.yml) runs it every week.
 
 **Several processes at once, and `kill -9`.** The other demo is two sources and a compactor, each the command line in processes of its own, on a table of Bronze and one of Silver that they share, with a process killed now and then as a seed has it, until they have shown how they meet; then a verifier holds the tables to what was delivered. [What it does and how it is read](docs/testing/tests-and-ci.md#the-demo-of-several-processes); [a workflow](.github/workflows/demo-engine.yml) runs it every week.
 
