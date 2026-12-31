@@ -417,6 +417,7 @@ jobs:
         lakehouse.ingestion.it.ingestion.FailureClassesSpec
         lakehouse.ingestion.it.delta.DeltaCommitMetricsContractSpec
         lakehouse.ingestion.it.silver.SilverSameRowSpec
+        lakehouse.ingestion.it.silver.SilverStateBeforeAPlanSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
@@ -430,6 +431,7 @@ jobs:
         lakehouse.ingestion.it.silver.BronzeAsSourceSpec
         lakehouse.ingestion.it.ingestion.GeneratedFilesSpec
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
+        lakehouse.ingestion.it.ingestion.StateBeforeAPlanSpec
       PART_14: >-
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec

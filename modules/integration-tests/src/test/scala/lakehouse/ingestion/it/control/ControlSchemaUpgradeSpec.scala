@@ -590,4 +590,29 @@ final class ControlSchemaUpgradeSpec
       identity() shouldBe made
     } finally upgraded.stop()
   }
+
+  test("a control plane migrated from V20 has changes of state that may say what their table had") {
+    val upgraded = BootstrappedPostgres.start()
+    try {
+      ControlPlaneSchema.migrateUpTo(upgraded, "20") shouldBe 20
+      def columns(): Seq[Seq[String]] = {
+        val c = upgraded.connect(Engine, Database)
+        try
+          query(
+            c,
+            "SELECT column_name, is_nullable FROM information_schema.columns " +
+              "WHERE table_schema = 'control' AND table_name = 'state_change_log' " +
+              "AND column_name LIKE 'table\\_%' ORDER BY column_name"
+          )
+        finally c.close()
+      }
+      columns() shouldBe empty
+
+      val ran = ControlPlaneSchema.migrate(upgraded)
+      withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+      // Both may be null: a change that was there says nothing of its table, and holds it to
+      // nothing (ADR-0037 §7).
+      columns() shouldBe Seq(Seq("table_transaction", "YES"), Seq("table_uri", "YES"))
+    } finally upgraded.stop()
+  }
 }

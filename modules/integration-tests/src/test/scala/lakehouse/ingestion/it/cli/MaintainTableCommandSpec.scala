@@ -298,20 +298,59 @@ final class MaintainTableCommandSpec
       "adopted again as it stands, once its log has been looked at, with readopt in place of " +
       "reset. Nothing was committed to it"
 
-    /** The table of a source is deleted, its next run refused, and the command that it names run. */
-    def goneAndReset(orders: Source, said: String => String): Unit = {
+    /**
+     * The table of a source is deleted, and its next runs refused, each with the command that
+     * mends what it refuses for, until one makes the table again: the LogStore refuses a table
+     * that its registry knows more of than its log has, and the run a table that has less than
+     * the control plane wrote to it (ADR-0037 §7), whichever is met first.
+     *
+     * @param registryFirst whether the LogStore is the first to refuse: it is for a table whose
+     *   commits the registry has, which is asked for them when the table is read; and the
+     *   second for one that was adopted, which is refused where it is written
+     */
+    def goneAndReset(orders: Source, said: String => String, registryFirst: Boolean): Unit = {
       val bronze = bronzeOf(orders)
       val uri = keyOf(bronze)
       LocalSparkSuite.deleteRecursively(bronze)
       drop(orders, s"${java.util.UUID.randomUUID()}.csv", "id\n2\n")
-      val refused = run(orders)
-      refused.exit shouldBe Main.Exit.Permanent
-      this.said(refused).mkString("\n") should include(said(uri) + " " + reset.format(uri))
-      namedBy(refused, "reset") shouldBe uri
 
-      val mended = maintain("reset", uri, reason = "the table was deleted to be made again")
-      withClue(mended.err)(mended.exit shouldBe Main.Exit.Ok)
-      // The table is made again by the next run, with the batch that the refused one planned.
+      def registryIsReset(): Unit = {
+        val refused = run(orders)
+        refused.exit shouldBe Main.Exit.Permanent
+        this.said(refused).mkString("\n") should include(said(uri) + " " + reset.format(uri))
+        namedBy(refused, "reset") shouldBe uri
+        val mended = maintain("reset", uri, reason = "the table was deleted to be made again")
+        withClue(mended.err)(mended.exit shouldBe Main.Exit.Ok): Unit
+      }
+      // The table has less than the control plane wrote to it: the run plans nothing until an
+      // operator answers for the table as it is, with the command that the run names.
+      def stateIsReset(): Unit = {
+        val behind = run(orders)
+        behind.exit shouldBe Main.Exit.Permanent
+        val why = this.said(behind).mkString("\n")
+        why should include(
+          "is not there, and the control plane of this run has #1 as the last batch"
+        )
+        why should include(s"reset-state --source ${orders.id} --reason <text>")
+        Files.exists(bronze) shouldBe false
+        val answered = command(Map.empty)(
+          "reset-state",
+          "--profile",
+          validProfile.toString,
+          "--sources",
+          files.sources.toString,
+          "--source",
+          orders.id.value,
+          "--reason",
+          "the table was deleted to be made again",
+          "--keep-watermark"
+        )
+        withClue(answered.err)(answered.exit shouldBe Main.Exit.Ok): Unit
+      }
+      if (registryFirst) { registryIsReset(); stateIsReset() }
+      else { stateIsReset(); registryIsReset() }
+      // The table is then made again by the next run, with the file that the refused runs
+      // left unread.
       val again = run(orders)
       withClue(again.err)(again.exit shouldBe Main.Exit.Ok)
       Files.isDirectory(bronze.resolve("_delta_log")) shouldBe true: Unit
@@ -327,7 +366,8 @@ final class MaintainTableCommandSpec
       uri =>
         s"version $last of $uri is committed and acknowledged, and its file is not in the log: it " +
           "was deleted, or this is not the storage its writers use. If the table was dropped, " +
-          "reset its registry."
+          "reset its registry.",
+      registryFirst = true
     )
 
     // A table that was adopted: the registry has the version that it was adopted at.
@@ -346,7 +386,8 @@ final class MaintainTableCommandSpec
       uri =>
         s"$uri is being written from an earlier version than its registry knows: the table " +
           s"was adopted at version $adoptedAt. If the table was deleted and created again, reset its " +
-          "registry first."
+          "registry first.",
+      registryFirst = false
     )
   }
 

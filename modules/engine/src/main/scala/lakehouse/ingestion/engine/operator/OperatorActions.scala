@@ -22,11 +22,13 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.control.{
   Application,
   Backfills,
+  Batches,
   ConfigSnapshots,
   ControlDatabase,
   LeasedRun,
   LeaseLostException,
-  SourceStates
+  SourceStates,
+  StateChanges
 }
 import lakehouse.ingestion.engine.delta.BatchLookup.Found
 import lakehouse.ingestion.engine.delta.{BatchLookup, DeltaTableTransactions, Lake}
@@ -369,6 +371,14 @@ final class OperatorActions(
                     .flatMap(last => ConfigVersion.breakingChanges(last.content, config))
                     .filter(SourceLayer.cannotFollow(_, start.layer))
                   val (ofTheWatermark, warnings) = said(before, after, through)
+                  // What the table of the sequence has of it, asked under the lease and before
+                  // anything is changed: what later runs hold the table to (ADR-0037 §7). An
+                  // operator who resets the state of a source whose table was lost, replaced
+                  // or given anew answers for the table as it is, within what this control
+                  // plane wrote.
+                  val table = locator.locate(tableOf(source, start.layer))
+                  confinement.confine(table)
+                  val seen = seenOf(start, table)
                   // No batch is planned: what the staging holds is of none, and is deleted
                   // while the action has the lease, which it gives up with the reset.
                   if (start.layer == Layer.Silver) {
@@ -390,7 +400,7 @@ final class OperatorActions(
                       )
                     }
                   }
-                  if (leased.reset(before, after, retried.into(RunCounts.Nothing))) {
+                  if (leased.reset(before, after, retried.into(RunCounts.Nothing), Some(seen))) {
                     val done = s"the state of ${start.txnAppId} was reset by the run " +
                       s"${start.id}, asked by ${request.requestedBy}: ${request.reason}. " +
                       s"$ofTheWatermark is still ${before.lastCommitted}, and the next one is " +
@@ -410,6 +420,44 @@ final class OperatorActions(
           }
       }
     }
+  }
+
+  /**
+   * What the table of the sequence of a reset has of it: its last batch there, which is one
+   * that this control plane committed, or none.
+   *
+   * A reset is how an operator goes on from a table that has less than the control plane wrote
+   * to it, and never how one takes over a table that another wrote (ADR-0037 §7, §10): a table
+   * whose last batch of the sequence is one that this control plane gave up, has planned, or
+   * never numbered was written under another control plane, or under a copy of this one, and a
+   * reset that recorded it as seen would let the next run go on after rows that nobody of this
+   * control plane wrote.
+   *
+   * @throws RunFailedException a permanent failure, for a table with such a batch. Nothing was
+   *   changed
+   */
+  private def seenOf(start: RunStart, table: TableLocation): StateChanges.TableSeen = {
+    val has = tables.lastVersion(table, start.txnAppId)
+    has.foreach { last =>
+      val status = BatchSeq
+        .of(last)
+        .toOption
+        .flatMap(seq => database.run(Batches.find(_, BatchId(start.txnAppId, seq))))
+        .map(_.status)
+      if (!status.contains(BatchStatus.Committed))
+        throw RunFailedException.permanent(
+          s"the table at ${table.uri} has the batches of ${start.txnAppId} up to #$last, and " +
+            "this control plane " +
+            status.fold("has no batch of that number")(is => s"has that batch as ${is.name}") +
+            ": it was written there under another control plane, or under a copy of this " +
+            "one, which two control planes over one lake are (ADR-0037 §10). A reset goes on " +
+            "from a table that has what this control plane committed, or less, and takes over " +
+            "nothing that another wrote. Where this control plane is the one that goes on " +
+            "with the table, and the other is stopped for good, an operator takes the table " +
+            s"over with recover-state, for ${start.source} and with a reason. Nothing was changed"
+        )
+    }
+    StateChanges.TableSeen(table.uri, has)
   }
 
   /** The watermark that a reset leaves, or why it cannot. */

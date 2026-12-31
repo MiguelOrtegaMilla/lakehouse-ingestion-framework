@@ -211,15 +211,15 @@ abstract class SequenceStatesContract
   test("a table that has no state of a sequence that can be read says so, and why") {
     val by = run()
     def unreadable(read: Read): String = read match {
-      case Read.Unreadable(why) => why
+      case Read.Unreadable(why, _) => why
       case asAState => fail(s"it was read as $asAState")
     }
 
     // A table that does not keep the state of its sequences, with a batch of one or with none.
     val without = newTable("read-without", keeps = false)
-    unreadable(states().read(without, orders)) should include("does not keep the state")
+    states().read(without, orders) shouldBe Read.NotKept
     write(without, batch(orders, 1)) shouldBe true
-    unreadable(states().read(without, orders)) should include("does not keep the state")
+    states().read(without, orders) shouldBe Read.NotKept
     // And a state is not said to it: the commit would change what the table is.
     an[IllegalStateException] shouldBe thrownBy(
       states().say(without, orders, state(1, by), None, by)
@@ -237,6 +237,9 @@ abstract class SequenceStatesContract
       "is of the batch 2, and the last batch of the sequence that the table has is 1"
     )
     // It is said over by whoever read it: an action that sets the state as the table is.
+    states().read(beyond, orders) should matchPattern {
+      case Read.Unreadable(_, Some(saved)) if saved == state(2, by) =>
+    }
     states().say(beyond, orders, state(1, by), Some(state(2, by)), by) shouldBe a[Answer.Said]
     states().read(beyond, orders) shouldBe Read.Saved(state(1, by))
 
