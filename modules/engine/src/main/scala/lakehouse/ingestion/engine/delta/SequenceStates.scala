@@ -199,6 +199,7 @@ trait SequenceStates {
    *
    * @throws lakehouse.ingestion.engine.failure.RunFailedException a permanent failure, for a
    *   table that forgets its transactions (ADR-0037 §13)
+   * @throws SequenceStates.StorageFailedException the storage of the table failed
    */
   def read(table: TableLocation, sequence: TxnAppId): SequenceStates.Read
 
@@ -210,6 +211,8 @@ trait SequenceStates {
    * @param by the run that says it
    * @throws IllegalStateException for a table that does not keep the state of its sequences:
    *   whoever asks has read it, and the commit would change what the table is
+   * @throws SequenceStates.StorageFailedException the storage of the table failed: the state
+   *   may be said, or not
    */
   def say(
       table: TableLocation,
@@ -299,6 +302,29 @@ object SequenceStates {
      */
     final case class OutOfTurn(refusal: Throwable) extends Answer
   }
+
+  /**
+   * The storage of a table failed while what the table has saved of a sequence was read, or
+   * while a state was said to it: a failure of I/O that is neither a refusal of the LogStore
+   * nor a failure of its database, each of which says what it is by itself. It is what a file
+   * of the log that could not be read is, and not one that was read and is not right.
+   *
+   * It may pass (ADR-0022): the table is read again. '''A state that was being said may be in
+   * the table''', or not: a state is said in place of the one that was read, so that whoever
+   * asks again finds what is there (`SequenceStates.say`).
+   *
+   * @param saying whether a state was being said, and not only read
+   */
+  final class StorageFailedException(
+      val table: TableLocation,
+      val sequence: TxnAppId,
+      val saying: Boolean,
+      cause: Throwable
+  ) extends RuntimeException(
+        s"the storage of the table at ${table.uri} failed while the state of $sequence " +
+          (if (saying) "was said to it" else "that it has saved was read"),
+        cause
+      )
 
   /**
    * What a table has saved of a sequence by what it has (ADR-0037 §3), with no I/O.

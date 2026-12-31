@@ -13,7 +13,9 @@ import io.delta.exceptions.{
   MetadataChangedException,
   ProtocolChangedException
 }
-import lakehouse.ingestion.core.control.FailureClass
+import lakehouse.ingestion.core.config.{PathTableLocator, RelativePath, RootUri, SourceId}
+import lakehouse.ingestion.core.control.{FailureClass, Layer, TxnAppId}
+import lakehouse.ingestion.engine.delta.SequenceStates
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.coordination.CoordinationSchemaException.State.{
   Behind,
@@ -42,7 +44,7 @@ import lakehouse.ingestion.logstore.{
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.SparkException
-import org.scalatest.OptionValues
+import org.scalatest.{EitherValues, OptionValues}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -52,7 +54,7 @@ import org.scalatest.matchers.should.Matchers
  * them, wrapped as the LogStore and Spark wrap them. That a real table, a real Delta and a real
  * database give them so is held apart (`FailureClassesSpec`).
  */
-final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
+final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues with EitherValues {
 
   private val table: TableUri = {
     val directory = Files.createTempDirectory("failures-spec")
@@ -314,6 +316,51 @@ final class FailuresSpec extends AnyFunSuite with Matchers with OptionValues {
       FailureClass.Transient
     // And a failure that says its class keeps it.
     classOf(RunFailedException.permanent("said", gone)) shouldBe FailureClass.Permanent
+  }
+
+  test(
+    "the storage of a table that failed under a saved state passes, after the LogStore and " +
+      "its database, which the same read and the same commit go through"
+  ) {
+    val orders = TxnAppId.of(SourceId.parse("shop.orders").value, Layer.Bronze)
+    val at = new PathTableLocator(RootUri.parse("file:///lake").value)
+      .locate(RelativePath.parse("bronze/orders").value)
+    def under(saying: Boolean, cause: Throwable): Throwable =
+      new SequenceStates.StorageFailedException(at, orders, saying, cause)
+    // As Kernel gives a file of the log that it could not read: its own failure around it.
+    val notRead = new IllegalStateException("kernel", new FileNotFoundException("00001.json"))
+
+    val read = Failures.classify(under(saying = false, notRead)).value
+    read.failure shouldBe FailureClass.Transient
+    read.getMessage should startWith(
+      s"what the table at ${at.uri} has saved of the state of shop.orders/bronze could not be read"
+    )
+    read.getMessage should include("(java.io.FileNotFoundException)")
+    read.getMessage should not include "00001.json"
+    val said = Failures.classify(inAJob(under(saying = true, notRead))).value
+    said.failure shouldBe FailureClass.Transient
+    said.getMessage should include("the table may have the state, or not")
+
+    // What the LogStore refused, and what its database failed with, are what they are.
+    classOf(
+      under(saying = false, new RuntimeException(new CommitMissingException(table, 2L)))
+    ) shouldBe
+      FailureClass.Permanent
+    val denied = ofTheCoordinationStore(new SQLException("permission denied", "42501"))
+    classOf(under(saying = true, new RuntimeException(denied))) shouldBe FailureClass.Permanent
+    // As Kernel gives a failure of the database of the LogStore under a read of its log, and
+    // under its commit: each a failure of I/O around that of SQL, inside what Kernel throws.
+    val noAnswer = new SQLTransientConnectionException("the pool timed out", "08001")
+    Seq(
+      new java.io.UncheckedIOException("Failed to list", ofTheCoordinationStore(noAnswer)),
+      new RuntimeException("retries", new RuntimeException(ofTheCoordinationStore(noAnswer)))
+    ).foreach { kernel =>
+      val classed = Failures.classify(under(saying = false, kernel)).value
+      classed.failure shouldBe FailureClass.Transient
+      classed.getMessage should startWith(
+        "the LogStore could not have a commit of the run coordinated by its database"
+      )
+    }
   }
 
   test("what nothing knows has no class: a mistake, or a failure of I/O of its own") {

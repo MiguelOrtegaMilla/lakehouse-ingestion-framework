@@ -1,11 +1,13 @@
 package lakehouse.ingestion.engine.delta
 
+import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
+import com.fasterxml.jackson.core.JsonProcessingException
 import io.delta.kernel.defaults.engine.DefaultEngine
 import io.delta.kernel.engine.Engine
 import io.delta.kernel.utils.CloseableIterable
@@ -49,6 +51,15 @@ import org.slf4j.LoggerFactory
  * run has lost its turn; any other refusal of the LogStore is thrown as the LogStore threw it,
  * for whatever classifies the failures of a run.
  *
+ * '''What Kernel fails with keeps what made it fail''' among its causes
+ * (`DeltaKernelFailuresContractSpec`): a refusal of the LogStore, which Kernel lists the log of
+ * a table through as well as commits through, and a failure of its database, are thrown as
+ * Kernel threw them, and whatever classifies the failures of a run finds them there. A failure
+ * of I/O that is neither is of the storage of the table, and is thrown as one
+ * (`SequenceStates.StorageFailedException`): a file of the log that could not be read. What the
+ * parser of Kernel throws for a file that is cut short is a failure of I/O by its type alone,
+ * and is no failure of the storage: the log is not right, and reading it again does not mend it.
+ *
  * '''What a table is asked that is not Kernel's.''' Its transactions, and whether it keeps the
  * state of its sequences, as every component of the engine reads what a table is
  * (`DeltaTableTransactions`): both are in the state of the table that a run has by then, and
@@ -85,7 +96,12 @@ final class KernelSequenceStates(
       case Some(shape) if !shape.keepsStates => reading(keeps = false, None, None)
       case Some(_) =>
         val transaction = tables.lastVersion(table, sequence)
-        reading(keeps = true, foundAt(table, sequence, version = None), transaction)
+        val found =
+          try foundAt(table, sequence, version = None)
+          catch {
+            case NonFatal(failed) => throw ofItsStorage(table, sequence, saying = false, failed)
+          }
+        reading(keeps = true, found, transaction)
     }
 
   override def say(
@@ -148,7 +164,7 @@ final class KernelSequenceStates(
             case None =>
               throw causes
                 .collectFirst { case refused: WriteRefusedException => refused }
-                .getOrElse(failed)
+                .getOrElse(ofItsStorage(table, sequence, saying = true, failed))
           }
       }
     }
@@ -218,4 +234,23 @@ object KernelSequenceStates {
 
   private def causesOf(failed: Throwable): List[Throwable] =
     Iterator.iterate(failed)(_.getCause).takeWhile(_ != null).take(32).toList
+
+  /**
+   * What a read or a commit of Kernel failed with, as it is thrown on: a failure of the storage
+   * of the table, where a failure of I/O that is not the parser's is among its causes; as it
+   * is, where none is. A refusal of the LogStore and a failure of its database are failures of
+   * I/O too, and stay among the causes, where they are found before this is.
+   */
+  private def ofItsStorage(
+      table: TableLocation,
+      sequence: TxnAppId,
+      saying: Boolean,
+      failed: Throwable
+  ): Throwable =
+    if (
+      causesOf(failed).exists(cause =>
+        cause.isInstanceOf[IOException] && !cause.isInstanceOf[JsonProcessingException]
+      )
+    ) new SequenceStates.StorageFailedException(table, sequence, saying, failed)
+    else failed
 }

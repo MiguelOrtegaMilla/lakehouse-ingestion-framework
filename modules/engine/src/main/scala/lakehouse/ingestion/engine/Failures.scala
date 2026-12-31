@@ -16,6 +16,7 @@ import io.delta.exceptions.{
 }
 import lakehouse.ingestion.engine.connector.KeptRows
 import lakehouse.ingestion.engine.control.DatabaseFailure
+import lakehouse.ingestion.engine.delta.SequenceStates
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.logstore.{
   CommitMissingException,
@@ -56,7 +57,11 @@ import lakehouse.ingestion.logstore.coordination.{CoordinationSchemaException, T
  *  4. an error of a database, by its SQLState (`DatabaseFailure`). The LogStore gives every
  *     failure of its own database as a failure of I/O around it, so one that a failure of I/O
  *     wraps is the coordination database's, and one that nothing wraps is the control plane's;
- *  5. a copy of rows that Spark kept apart from what they were read of (`KeptRows`) and that a
+ *  5. the storage of a table that failed while what the table has saved of a sequence was
+ *     read, or a state said to it (`SequenceStates.StorageFailedException`): it passes, and the
+ *     table is read again. It is looked at after the LogStore and its database, which what
+ *     reads and says a saved state goes through, and which say what they are by themselves;
+ *  6. a copy of rows that Spark kept apart from what they were read of (`KeptRows`) and that a
  *     read found no longer there. One that the run did not let go was lost with the executor
  *     that had it, and passes: the batch is planned, and the attempt after reads its rows again
  *     of what they were read of. One that the run let go before it read it is a mistake of the
@@ -86,8 +91,38 @@ object Failures {
       .orElse(causes.iterator.map(ofTheLogStore(_, error)).collectFirst { case Some(c) => c })
       .orElse(causes.iterator.map(ofDelta(_, error)).collectFirst { case Some(c) => c })
       .orElse(ofADatabase(causes, error))
+      .orElse(ofASavedState(causes, error))
       .orElse(ofACopy(error))
   }
+
+  /**
+   * The storage of a table failed under a read of what the table has saved of a sequence, or
+   * under the commit that says a state to it. Of the failure itself only its type is said: its
+   * message was written for nobody in particular.
+   */
+  private def ofASavedState(
+      causes: Seq[Throwable],
+      error: Throwable
+  ): Option[RunFailedException] =
+    causes.collectFirst { case failed: SequenceStates.StorageFailedException =>
+      val storage = causes
+        .drop(causes.indexOf(failed) + 1)
+        .collectFirst { case io: IOException => io.getClass.getName }
+        .getOrElse(failed.getClass.getName)
+      RunFailedException.transient(
+        if (failed.saying)
+          s"the state of ${failed.sequence} could not be said to the table at " +
+            s"${failed.table.uri}, whose storage failed ($storage): the table may have the " +
+            "state, or not, and is read again when this is tried again. The log of the " +
+            "instance has the failure whole"
+        else
+          s"what the table at ${failed.table.uri} has saved of the state of " +
+            s"${failed.sequence} could not be read: the storage of the table failed " +
+            s"($storage). Nothing was written for it, and the table is read again when this " +
+            "is tried again. The log of the instance has the failure whole",
+        error
+      )
+    }
 
   /**
    * What a failure of an attempt at a batch is said as before the run lets go of what its read
