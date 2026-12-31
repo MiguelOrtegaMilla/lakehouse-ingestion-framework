@@ -24,6 +24,7 @@ import lakehouse.ingestion.core.control.{
   TableChange,
   TxnAppId
 }
+import lakehouse.ingestion.engine.control.StoredJson
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
@@ -413,46 +414,32 @@ final class SilverWriterSpec
   }
 
   test(
-    "a rebuild whose change of the table is more than a commit is read back for is refused, " +
-      "and nothing is written"
+    "a rebuild that changes more of its table than a commit says whole is written, and its " +
+      "commit says the state, and of the columns how many"
   ) {
     // The commit of a batch says the state of its sequence and what its rows change of the
-    // schema of the table in one line, which is read within a limit (ADR-0037 §3). A rebuild
-    // into a table that is there says what its rows add to it, as a batch of Bronze does.
-    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
+    // schema of the table in one line, which is read within a limit. A rebuild into a table
+    // that is there says what its rows add to it, by its counts where the names do not fit
+    // (ADR-0037 §1), through a writer that the LogStore holds to the state.
+    // Of long names, so that some hundreds of columns are more than a commit says whole.
+    val names = (1 to 400).map(n => f"a_column_${"of_a_name_as_long_as_a_source_gives_" * 5}$n%05d")
     def wide(of: Seq[String], amount: String): DataFrame =
       changes(orders, Change(1, amount, None, 2)).select(col("*") +: of.map(lit("x").as(_)): _*)
+    def ofTheSchema(target: TableLocation) =
+      StoredJson.parse(lastCommit(target).userMetadata.value).value.hcursor.downField("schema")
 
     Seq("shared" -> None, "own" -> Some(Nil)).foreach { case (how, others) =>
       withClue(s"a table that is $how: ") {
-        val target = table(s"silver/shop/too-many-added-$how")
+        val target = table(s"silver/shop/very-many-added-$how")
         rebuild(
           target,
           batch(orders, 1),
           changes(orders, Change(1, "10", None, 1)),
           others = others
         )
-        val before = read(target).columns.toSeq
 
         val second = batch(orders, 2)
-        val refused = refusal(rebuild(target, second, wide(names, "11"), others = others))
-        refused.failure shouldBe FailureClass.Permanent
-        refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
-        refused.getMessage should include("Nothing was written, and the batch stays planned")
-        // The way on is that of Silver: a table made anew, by the commands that give it one.
-        refused.getMessage should include("the way on is a table of Silver made anew")
-        refused.getMessage should include("abandon-batch --layer silver")
-        refused.getMessage should include("reset-state --layer silver")
-        refused.getMessage should not include "on_new_column"
-        // Nothing of it is in the table: no commit, no column, no transaction.
-        versionOf(target.uri) shouldBe 0L
-        read(target).columns.toSeq shouldBe before
-        delta.lastVersion(target, second.id.app) shouldBe Some(1L)
-
-        // Fewer of them at once are added, and their commit says its state, which is read back:
-        // by the engine, and by the LogStore that holds the commit to it, however long the
-        // commit is within the limit.
-        new SilverWriter(
+        val written = new SilverWriter(
           lake,
           delta,
           CommitContext.forRun(second.run.uuid),
@@ -460,64 +447,62 @@ final class SilverWriterSpec
         ).rebuild(
           target,
           second,
-          wide(names.take(800), "11"),
+          wide(names, "11"),
           BySource,
           others.getOrElse(sharing(orders))
         ).asInstanceOf[Written]
-          .version shouldBe 1L
-        lastCommit(target).userMetadata.value.length should be > 60000
+        written.version shouldBe 1L
+        written.change.trimmed shouldBe true
+        written.change.added.map(_.name) shouldBe names
+        read(target).columns.toSeq should contain allElementsOf names
+        delta.lastVersion(target, second.id.app) shouldBe Some(2L)
+        lastCommit(target).userMetadata.value.length should be < 2048
         lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+        ofTheSchema(target).get[Boolean]("trimmed").value shouldBe true
+        ofTheSchema(target).downField("counts").get[Int]("added").value shouldBe 400
+        ofTheSchema(target).downField("added").failed shouldBe true
       }
     }
 
-    // And a table that a rebuild makes says no change, whatever its rows have: the way on.
-    val anew = table("silver/shop/made-anew-with-all-of-them")
-    val first = batch(orders, 1)
-    rebuild(anew, first, wide(names, "11")).asInstanceOf[Written].version shouldBe 0L
-    lastCommit(anew).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(first.state)
-    read(anew).columns.toSeq should contain allElementsOf names
-
-    // A source that shares that table and has none of those columns says them all, as missing,
-    // in every batch of its own: refused as well, and written to a table of its own.
+    // A source that shares a table and has none of those columns says them all, as missing, in
+    // every batch of its own: by how many, and its batches are written like any other.
+    val shared = table("silver/shop/very-many-added-shared")
     val narrow = batch(returns, 1)
-    val lacking = refusal(rebuild(anew, narrow, changes(returns, Change(5, "50", None, 1))))
-    lacking.failure shouldBe FailureClass.Permanent
-    lacking.getMessage should include("made anew, of this source alone")
-    versionOf(anew.uri) shouldBe 0L
-    rebuild(
-      table("silver/shop/of-the-narrow-source-alone"),
-      narrow,
-      changes(returns, Change(5, "50", None, 1)),
-      others = Some(Nil)
-    ).asInstanceOf[Written].version shouldBe 0L
+    val lacking =
+      rebuild(shared, narrow, changes(returns, Change(5, "50", None, 1))).asInstanceOf[Written]
+    lacking.change.trimmed shouldBe true
+    lacking.change.missing should contain allElementsOf names
+    lastCommit(shared).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(narrow.state)
+    ofTheSchema(shared).downField("counts").get[Int]("missing").value should be >= 400
+    ofTheSchema(shared).downField("missing").failed shouldBe true
   }
 
-  test("a rebuild that is refused for what its commit would say changes nothing of its table") {
+  test(
+    "a rebuild that is refused for the state that its commit would say changes nothing of its table"
+  ) {
     // A rebuild of a table of its source alone gives the table another partitioning, and says
     // other statistics of it, in commits of their own before that of its rows. None is made
     // for a batch whose commit would not be read back (ADR-0037 §3): the table is as it was.
+    // What is not read back is a state beyond what is read of a commit, which is never
+    // trimmed, and which no sequence of the engine has.
     val target = table("silver/shop/refused-before-anything")
     rebuild(target, batch(orders, 1), changes(orders, Change(1, "10", None, 1)), others = Some(Nil))
-    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
-    val wide =
-      changes(orders, Change(1, "11", None, 2)).select(col("*") +: names.map(lit("x").as(_)): _*)
+    val rows = changes(orders, Change(1, "11", None, 2))
     val second = batch(orders, 2)
+    val long = second.copy(state =
+      second.state.copy(watermark = Some(Json.obj("value" -> Json.fromString("w" * 70000))))
+    )
 
-    val refused = refusal(rebuild(target, second, wide, partitionBy = Seq("order_id"), Some(Nil)))
+    val refused = refusal(rebuild(target, long, rows, partitionBy = Seq("order_id"), Some(Nil)))
 
     refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
     refused.getMessage should include("Nothing was written, and the batch stays planned")
     versionOf(target.uri) shouldBe 0L
     DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe BySource
 
-    // With fewer columns it is given its partitioning first, and then its rows.
-    rebuild(
-      target,
-      second,
-      wide.select(wide.columns.take(20).map(col): _*),
-      Seq("order_id"),
-      Some(Nil)
-    )
+    // With a state that is read back it is given its partitioning first, and then its rows.
+    rebuild(target, second, rows, Seq("order_id"), Some(Nil))
       .asInstanceOf[Written]
       .repartitioned shouldBe Some(BatchWrite.Repartitioned(BySource, Seq("order_id")))
     DeltaLog.forTable(spark, target.uri).update().metadata.partitionColumns shouldBe

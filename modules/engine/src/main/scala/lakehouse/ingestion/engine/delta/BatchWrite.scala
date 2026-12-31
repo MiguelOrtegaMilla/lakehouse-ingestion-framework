@@ -135,9 +135,6 @@ import org.slf4j.LoggerFactory
  *   is to look at in its table: a table that asks to be compacted after each write (ADR-0033 §4)
  * @param ofQuarantines whether the tables written to are quarantines, which the command that
  *   compacts a table is told of (ADR-0033 §5): what a warning of one names the command with
- * @param inParts the way on for a batch whose commit would say more than is read back of one
- *   (ADR-0037 §3), which the layer of the writer knows: how its table is given in parts what
- *   the batch changes of it at once. With nothing in it that ends a line
  */
 final class BatchWrite(
     lake: Lake,
@@ -146,8 +143,7 @@ final class BatchWrite(
     afterShape: () => Unit = () => (),
     held: BatchWrite.Held = BatchWrite.Held.Nothing,
     warnings: TableWarnings = TableWarnings.InTheLogAlone,
-    ofQuarantines: Boolean = false,
-    inParts: String = BatchWrite.InPartsByItsSource
+    ofQuarantines: Boolean = false
 ) {
   import BatchWrite._
 
@@ -395,7 +391,7 @@ final class BatchWrite(
       // Before anything is changed of the table for the batch, the commits that a write makes
       // before that of its rows among them: a batch whose commit would not be read back is
       // refused with the table as it was (ADR-0037 §3).
-      readBack(table, batch, saidBy(batch, shaped, way))
+      readBack(table, batch, saidBy(batch, shaped, way).text)
       afterShape()
       // A column of the rows under a name that change data takes, which the table does not have,
       // case aside. A table that keeps change data has one only under another case, as an
@@ -552,7 +548,7 @@ final class BatchWrite(
                       commit.version,
                       conflicts,
                       commit.rows,
-                      shaped.change,
+                      saidBy(batch, shaped, way).schema,
                       commit.rowsGiven,
                       shaped.notAfter.filter(counted =>
                         stillSo(tables, table, batch.id, batch.source, counted.late, commit)
@@ -563,7 +559,7 @@ final class BatchWrite(
                       commit.version,
                       conflicts,
                       commit.rows,
-                      shaped.change,
+                      saidBy(batch, shaped, way).schema,
                       turned.typeWidening,
                       turned.changeData,
                       turned.repartitioned
@@ -1010,8 +1006,12 @@ final class BatchWrite(
    * and its batch, what its rows change of the schema of the table, and the state of the
    * sequence after the batch, where the batch has one (ADR-0037 §1). And what each way of
    * writing says beside: the plan that the rows were made of, or how many of them came late.
+   *
+   * As it is said (`CommitMetadata.said`): a change of the schema that does not fit in what is
+   * read of a commit is said by its counts, and whoever is told what the write changed is told
+   * it so.
    */
-  private def saidBy(batch: Batch, shaped: Shaped, way: Way): String = way match {
+  private def saidBy(batch: Batch, shaped: Shaped, way: Way): CommitMetadata = (way match {
     case _: Way.ByMerge =>
       CommitMetadata(
         batch.run,
@@ -1021,7 +1021,7 @@ final class BatchWrite(
         shaped.sourceClock,
         late = shaped.notAfter.map(_.late),
         state = batch.state
-      ).text
+      )
     case _: Way.ByWriter =>
       CommitMetadata(
         batch.run,
@@ -1031,16 +1031,18 @@ final class BatchWrite(
         shaped.sourceClock,
         shaped.plan,
         state = batch.state
-      ).text
-  }
+      )
+  }).said
 
   /**
    * Refuses a commit that would say the state of its sequence in a way that nothing reads back
    * (ADR-0037 §3), before anything is written: a commit that holds the transaction of a batch and
    * says no state that can be read is a table that every run is refused. What a commit says of
-   * itself is read within a limit (`CommitMetadata.stateOf`), and it says in the same line what
-   * its rows change of the schema of the table, by names and types, which has none: a change of
-   * a thousand columns at once, or of a struct of as many fields, goes past it.
+   * itself is read within a limit (`CommitMetadata.stateOf`). What its rows change of the schema
+   * of the table gives way to its counts where it does not fit, and the state never does: what
+   * is refused here is a state that is itself beyond that limit, a watermark of tens of
+   * thousands of characters or nested deeper than a commit is read to, which no connector of
+   * the engine has.
    *
    * @throws RunFailedException a permanent failure. Nothing was written
    */
@@ -1049,10 +1051,12 @@ final class BatchWrite(
       if (!CommitMetadata.stateOf(says).contains(state))
         throw RunFailedException.permanent(
           s"the commit of ${batch.id} to ${table.uri} would say the state of its sequence in " +
-            s"${says.length} characters, with what its rows change of the schema of the table, " +
-            "and that is more than is read back of a commit, or a state that is not read as it " +
-            "was said: the table would have a batch whose state nothing can read. Nothing was " +
-            s"written, and the batch stays planned. $inParts"
+            s"${says.length} characters, and that is more than is read back of a commit, or a " +
+            "state that is not read as it was said: the table would have a batch whose state " +
+            "nothing can read. What the rows change of the schema of the table is said by its " +
+            "counts where it is long, and the state is said whole: it is the watermark of the " +
+            "sequence that is that long, or nested that deep. Nothing was written, and the " +
+            "batch stays planned"
         )
     }
 
@@ -1084,7 +1088,7 @@ final class BatchWrite(
             }
             // In the commit that holds the transaction of the batch, and in no other of the
             // write (ADR-0037 §1).
-            val says = saidBy(batch, shaped, way)
+            val says = saidBy(batch, shaped, way).text
             readBack(table, batch, says)
             val told = writer
               .of(rows.write.format("delta"), batch.source)
@@ -1217,7 +1221,7 @@ final class BatchWrite(
 
     // The one commit of a `MERGE` holds the transaction of the batch (`DeltaMergeContractSpec`),
     // and says the state of its sequence as the commit of a writer does (ADR-0037 §1).
-    val says = saidBy(batch, shaped, Way.ByMerge(how))
+    val says = saidBy(batch, shaped, Way.ByMerge(how)).text
     readBack(table, batch, says)
     val settings = Seq(
       TransactionApp -> batch.id.app.value,
@@ -1238,15 +1242,6 @@ final class BatchWrite(
 }
 
 object BatchWrite {
-
-  /**
-   * The way on for a batch that changes more of its table than its commit can say (ADR-0037
-   * §3), where the batches of the table are what a source gives: those of Bronze.
-   */
-  val InPartsByItsSource: String =
-    "Where its rows add, widen or lack very many columns at once, the table is given them in " +
-      "parts: by batches that bring fewer of them each, or by a schema policy that rescues the " +
-      "new ones (on_new_column: rescue)"
 
   private val log = LoggerFactory.getLogger(classOf[BatchWrite])
 

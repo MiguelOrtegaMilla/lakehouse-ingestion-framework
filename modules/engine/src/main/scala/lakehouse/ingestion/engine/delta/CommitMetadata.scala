@@ -60,7 +60,8 @@ import lakehouse.ingestion.engine.control.StoredJson
  * @param run the attempt that wrote the commit, which need not be the run that commits the
  *   batch in the control plane
  * @param schema what the rows change of the schema of the table; said only where there is
- *   something to say
+ *   something to say, and by its counts where the names do not fit in what is read of a commit
+ *   (`said`)
  * @param sourceClock what the source said the time was when it was asked for what the rows of
  *   the commit are made of, for the commit of a reconciliation (ADR-0028 §8): what it marks is
  *   true of the source at that moment. Said only by a commit that has one
@@ -85,8 +86,24 @@ final case class CommitMetadata(
     state: Option[CommitMetadata.State] = None
 ) {
 
-  /** As it is written in a commit: one line of JSON, with these names, in this order. */
-  def text: String =
+  /**
+   * The commit as it is said: itself, where all of it is read back of a commit; and where it is
+   * not, with what its rows change of the schema by its counts (`SchemaChange.byItsCounts`),
+   * which is the one thing in it that has no bound of its own. Nothing else gives way: the run,
+   * the batch, what was counted and the state are said whole whatever the change is, and a
+   * state that is not read back even so is the write's to refuse (`BatchWrite`).
+   */
+  def said: CommitMetadata =
+    if (schema.trimmed || schema.isEmpty || CommitMetadata.readWhole(written)) this
+    else copy(schema = schema.byItsCounts)
+
+  /**
+   * As it is written in a commit: one line of JSON, with these names, in this order, and what
+   * the rows change of the schema as `said` has it.
+   */
+  def text: String = said.written
+
+  private def written: String =
     CommitMetadata.said(
       run,
       source,
@@ -443,6 +460,9 @@ object CommitMetadata {
         change <- TableChange.parse(name).toOption
       } yield change
     }
+
+  /** Whether a text is within what is read of a commit, whatever it says. */
+  private def readWhole(text: String): Boolean = StoredJson.parse(text, Said).isRight
 
   // What a commit says of itself is a line of a few fields.
   private val Said = StoredJson.Limits.copy(maxCodePoints = 64 * 1024, maxDepth = 8)

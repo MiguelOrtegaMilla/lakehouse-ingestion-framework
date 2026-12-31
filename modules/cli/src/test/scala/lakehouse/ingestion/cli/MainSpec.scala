@@ -1879,6 +1879,21 @@ final class MainSpec
         typeWideningTurnedOn = false
       )
     ) shouldBe line + " What its source changed of the table: rescued extra; missing amount."
+    // A change whose names its commit does not say, for their length (`CommitMetadata.said`):
+    // how many, and that the names are not there. Never the line of a batch that changed nothing.
+    said(
+      Outcome.TableChanged(
+        SchemaChange.Unchanged
+          .copy(
+            added = Vector(StructField("note", StringType), StructField("more", StringType)),
+            missing = Vector("amount")
+          )
+          .byItsCounts,
+        typeWideningTurnedOn = false
+      )
+    ) shouldBe line + " What its source changed of the table: added 2; missing 1 (how many " +
+      "columns and fields within columns, and not which: the list of them is longer than a " +
+      "commit says whole, and its commit says the same)."
     // Change data, which a batch of a source with a table of Silver turns on for a table that
     // is there, is no change of its source's: it is said apart, after what is.
     said(

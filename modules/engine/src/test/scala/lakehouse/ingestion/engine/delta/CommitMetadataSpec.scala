@@ -620,27 +620,117 @@ final class CommitMetadataSpec
     }
   }
 
-  test("a commit that says more than is read of one says no state that is read") {
+  test(
+    "a change of the schema that does not fit in what is read of a commit is said by its " +
+      "counts, and the commit says that it is trimmed"
+  ) {
     // What a commit says of the schema that its rows change has no limit, and what is read of a
-    // commit has one: the write of a batch asks this before it commits (`BatchWrite`).
+    // commit has one. So a list that does not fit gives way to how many it has of each, and
+    // nothing else of the commit does: its run, its batch, what it counted and the state of its
+    // sequence are whole, and read back (ADR-0037 §1).
     val state = CommitMetadata.State(plane, Some(reached))
-    def adding(columns: Int) = CommitMetadata(
+    val asked = Instant.parse("2026-12-02T12:00:00.123456Z")
+    def changing(columns: Int) = CommitMetadata(
       run,
       source,
       batch,
-      SchemaChange.Unchanged.copy(
+      SchemaChange(
         added =
-          Vector.tabulate(columns)(n => StructField(f"a_column_of_the_source_$n%05d", StringType))
+          Vector.tabulate(columns)(n => StructField(f"a_column_of_the_source_$n%05d", StringType)),
+        widened = Vector(SchemaChange.Widening("qty", IntegerType, LongType)),
+        rescued = Vector("extra", "other"),
+        missing = Vector.tabulate(columns)(n => f"a_column_of_another_source_$n%05d"),
+        rescuedData = true,
+        within = SchemaChange.Within(
+          added = Vector(
+            SchemaChange.Within.Added(
+              SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("a"))),
+              StringType
+            )
+          ),
+          widened = Vector.empty,
+          rescued = Vector.empty,
+          missing = Vector(
+            SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("b"))),
+            SchemaChange.Inside("s", Vector(SchemaChange.Step.Field("c")))
+          )
+        ),
+        retyped = Vector(SchemaChange.Widening("code", StringType, IntegerType)),
+        ofTheRead = Vector("_source_file")
       ),
+      sourceClock = Some(asked),
+      plan = Some("0f" * 32),
+      late = Some(CommitMetadata.Late(rows = 7, asOfVersion = 3)),
       state = Some(state)
-    ).text
-    CommitMetadata.stateOf(adding(100)) shouldBe Some(state)
-    adding(1500).length should be > 64 * 1024
-    CommitMetadata.stateOf(adding(1500)) shouldBe None
-    // A watermark nested deeper than a commit is read to: no connector of the engine has one.
+    )
+
+    // One that fits is said whole, and says nothing of being trimmed.
+    val whole = changing(100)
+    whole.said shouldBe whole
+    whole.said.schema.trimmed shouldBe false
+    val listed = StoredJson.parse(whole.text).value.hcursor.downField("schema")
+    listed.downField("added").values.value should have size 100
+    listed.downField("trimmed").failed shouldBe true
+    listed.downField("counts").failed shouldBe true
+
+    // One that does not is said by its counts: no list, and a field that says so.
+    val long = changing(1000)
+    long.schema.json.noSpaces.length should be > 64 * 1024
+    long.said.schema shouldBe long.schema.byItsCounts
+    long.said.schema.trimmed shouldBe true
+    long.text.length should be < 2048
+    val read = StoredJson.parse(long.text).value.hcursor
+    read.downField("schema").focus.value.noSpaces shouldBe
+      """{"trimmed":true,"counts":{"added":1000,"widened":1,"rescued":2,"missing":1000,""" +
+      """"within":{"added":1,"widened":0,"rescued":0,"missing":2},"retyped":1,"of_the_read":1},""" +
+      """"rescued_data_added":true}"""
+    // Everything else, as a commit that fits says it, in its order.
+    long.text shouldBe whole.text.replace(
+      whole.schema.json.noSpaces,
+      long.schema.byItsCounts.json.noSpaces
+    )
+    read.get[String]("run_id").value shouldBe run.toString
+    read.get[String]("source_id").value shouldBe source.value
+    read.get[String]("txn_app_id").value shouldBe batch.app.value
+    read.get[Long]("batch_seq").value shouldBe 42L
+    CommitMetadata.runOf(long.text) shouldBe Some(run)
+    CommitMetadata.sourceClockOf(long.text) shouldBe Some(asked)
+    CommitMetadata.planOf(long.text) shouldBe Some("0f" * 32)
+    CommitMetadata.lateOf(long.text) shouldBe Some(CommitMetadata.Late(7, 3))
+    CommitMetadata.stateOf(long.text) shouldBe Some(state)
+    long.text should endWith(state.said + "}")
+
+    // A person is told the same as the commit says: how many, and that the names are not there,
+    // and never that nothing changed.
+    long.said.schema.summary shouldBe
+      "added 1001; widened 1; retyped 1; rescued 2; missing 1002; _rescued_data added; " +
+      "1 of the read added (how many columns and fields within columns, and not which: the " +
+      "list of them is longer than a commit says whole, and its commit says the same)"
+    long.said.schema.isEmpty shouldBe false
+
+    // Said by its counts already, it is said so whatever its length.
+    val short = changing(1).copy(schema = changing(1).schema.byItsCounts)
+    short.said shouldBe short
+    StoredJson
+      .parse(short.text)
+      .value
+      .hcursor
+      .downField("schema")
+      .get[Boolean]("trimmed")
+      .value shouldBe
+      true
+  }
+
+  test("a commit whose state is more than is read of one says no state that is read") {
+    // The state is never trimmed. One that is not read back as it was said is a commit that the
+    // write of a batch refuses before it commits (`BatchWrite`): a watermark nested deeper than
+    // a commit is read to, or longer than one is read for, which no connector of the engine has.
     val deep = (1 to 8).foldLeft(Json.fromInt(1))((inner, _) => Json.obj("in" -> inner))
     val nested = CommitMetadata.State(plane, Some(deep))
     CommitMetadata.stateOf(CommitMetadata(run, source, batch, state = Some(nested)).text) shouldBe
+      None
+    val long = CommitMetadata.State(plane, Some(Json.obj("value" -> Json.fromString("w" * 70000))))
+    CommitMetadata.stateOf(CommitMetadata(run, source, batch, state = Some(long)).text) shouldBe
       None
   }
 

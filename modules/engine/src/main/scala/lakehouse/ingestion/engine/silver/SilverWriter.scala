@@ -109,7 +109,7 @@ final class SilverWriter(
   import SilverWriter._
 
   private val writes =
-    new BatchWrite(lake, tables, context, afterShape, held, warnings, inParts = MadeAnew)
+    new BatchWrite(lake, tables, context, afterShape, held, warnings)
 
   /**
    * @param changes one change for each key of the source (`SilverChanges.changes`): the columns
@@ -555,24 +555,6 @@ final class SilverWriter(
 }
 
 object SilverWriter {
-
-  /**
-   * The way on for a batch that changes more of its table than its commit can say (ADR-0037
-   * §3). A batch of Silver takes at once what its range of Bronze brings, and nothing gives it
-   * less of it; a rebuild into the table that is there changes as much; and a column of the
-   * table that the rows of the source lack, as those of another source of the table, is said
-   * by every batch. A table that a rebuild makes says no change, as its rows are what it is:
-   * so the source is given another, of its own, where every column is one of its rows.
-   */
-  private[silver] val MadeAnew: String =
-    "A batch of Silver says at once every column that its range of Bronze adds or widens, " +
-      "and every column of its table that its rows lack, as those of another source of the " +
-      "table are, and a table says no change as it is made: the way on is a table of Silver " +
-      "made anew, of this source alone. Give up the batch (abandon-batch --layer silver, " +
-      "with its number), name a table of its own in targets.silver.table, reset the state of " +
-      "the source in Silver (reset-state --layer silver) and run it again: its rows are made " +
-      "from Bronze into the new table, and the old one is left as it was, with the rows that " +
-      "it had of the source"
 
   private val log = LoggerFactory.getLogger(classOf[SilverWriter])
 

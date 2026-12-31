@@ -160,15 +160,16 @@ final class SilverStateInItsCommitSpec extends AnyFunSuite with Matchers with Si
   }
 
   test(
-    "a batch that changes more of its table than its commit can say is refused with nothing " +
-      "written, and a table made anew takes it"
+    "a batch that changes more of its table than a commit says whole is written, and its " +
+      "commit says the state, and of the columns how many"
   ) {
-    // Bronze takes very many columns in two batches, each within what its commit says. The
-    // range of Silver that reads both would say them all at once, with its state, in a line
-    // that is read within a limit (ADR-0037 §3).
-    val half = 400
+    // Bronze takes very many columns in two batches. The range of Silver that reads both adds
+    // them all at once, and its one commit says so by their counts, with its state whole
+    // (ADR-0037 §1): what Bronze accepts, Silver follows.
+    // Of long names, so that some hundreds of columns are more than a commit says whole.
+    val half = 200
     val names =
-      (1 to 2 * half).map(n => f"a_column_that_the_source_of_the_orders_added_to_its_file_$n%04d")
+      (1 to 2 * half).map(n => f"a_column_${"of_a_name_as_long_as_a_source_gives_" * 5}$n%04d")
     def file(id: Int, columns: Seq[String]): String =
       s"id,amount,${columns.mkString(",")}\n$id,${id * 10},${columns.map(_ => "x").mkString(",")}\n"
     val source = orders()
@@ -177,39 +178,23 @@ final class SilverStateInItsCommitSpec extends AnyFunSuite with Matchers with Si
     val second = toBronze(source, "b.csv", file(2, names.take(half)), anHourAgo.plusSeconds(60))
     val last = toBronze(source, "c.csv", file(3, names), anHourAgo.plusSeconds(120))
 
-    val refused = failed(toSilver(source))
-    refused.failure shouldBe FailureClass.Permanent
-    refused.message should include("would say the state of its sequence")
-    refused.message should include("Nothing was written, and the batch stays planned")
-    refused.message should include("the way on is a table of Silver made anew")
-    // Nothing of it is in the table, and the batch waits.
-    versionAt(silver(source)) shouldBe 0L
-    delta.lastVersion(silver(source), app(source)) shouldBe Some(1L)
-    statuses(source) shouldBe Seq(1L -> "COMMITTED", 2L -> "PLANNED")
-    silverRows(source) shouldBe Seq(("1", "10", first, 1L))
+    ingested(toSilver(source))
 
-    // The way on that the message says: the batch given up, another table named, the state
-    // reset, and the source run again. The rebuild makes the table, which says no change.
-    actions.abandon(
-      source,
-      versionOf(source),
-      BatchSeq.of(2).value,
-      asked,
-      layer = Layer.Silver
-    ) shouldBe a[OperatorActions.Outcome.Done]
-    val anew = orders(id = source.id.value, silverTable = Some(s"silver/anew/${source.id.value}"))
-    actions.resetSilver(anew, versionOf(anew), asked) shouldBe a[OperatorActions.Outcome.Done]
-    ingested(toSilver(anew))
-
-    silverRows(anew) shouldBe Seq(
-      ("1", "10", first, 3L),
-      ("2", "20", second, 3L),
-      ("3", "30", last, 3L)
+    statuses(source) shouldBe Seq(1L -> "COMMITTED", 2L -> "COMMITTED")
+    silverRows(source) shouldBe Seq(
+      ("1", "10", first, 1L),
+      ("2", "20", second, 2L),
+      ("3", "30", last, 2L)
     )
-    spark.read.format("delta").load(silver(anew).uri).columns.toSeq should
+    spark.read.format("delta").load(silver(source).uri).columns.toSeq should
       contain allElementsOf names
-    stateOf(anew, 3) shouldBe Some(at(SilverCursor(last, None)))
-    // And the table of before is as it was.
-    versionAt(silver(source)) shouldBe 0L
+    // The commit of the batch: its transaction, its state, and of the schema how many.
+    stateOf(source, 2) shouldBe Some(at(SilverCursor(last, None)))
+    val said = commitsOf(silver(source)).last._3.value
+    said.length should be < 2048
+    val ofTheSchema = StoredJson.parse(said).value.hcursor.downField("schema")
+    ofTheSchema.get[Boolean]("trimmed").value shouldBe true
+    ofTheSchema.downField("counts").get[Int]("added").value shouldBe 2 * half
+    ofTheSchema.downField("added").failed shouldBe true
   }
 }

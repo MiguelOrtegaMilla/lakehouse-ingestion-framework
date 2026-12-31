@@ -40,6 +40,7 @@ import lakehouse.ingestion.core.control.{
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.connector.ReadResult.Part
+import lakehouse.ingestion.engine.control.StoredJson
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Written}
 import lakehouse.ingestion.engine.delta.{
@@ -534,44 +535,82 @@ final class BronzeWriterSpec
   }
 
   test(
-    "rows whose change of the table is more than a commit is read back for are refused, and " +
-      "nothing is written"
+    "rows that change more of their table than a commit says whole are written, and their " +
+      "commit says how many columns, and that it is trimmed"
   ) {
     // The commit of a batch says the state of its sequence and what its rows change of the
-    // schema of the table in one line, which is read within a limit: a commit past it would
-    // hold the transaction of the batch and say no state that anything reads (ADR-0037 §3).
-    val target = table("bronze/shop/too_many_added")
+    // schema of the table in one line, which is read within a limit. A change that does not fit
+    // is said by its counts, and the state whole (ADR-0037 §1): no batch that its policy takes
+    // is refused for the length of what it adds.
+    val target = table("bronze/shop/very_many_added")
     val session = spark
     import session.implicits._
     write(target, batch(returns, 1), rows("1" -> "10"))
 
-    val names = (1 to 1500).map(n => f"a_column_that_the_source_added_$n%05d")
+    // Of long names, so that some hundreds of columns are more than a commit says whole.
+    val names = (1 to 400).map(n => f"a_column_${"of_a_name_as_long_as_a_source_gives_" * 5}$n%05d")
     val wide = Seq("2").toDF("id").select(col("id") +: names.map(lit("x").as(_)): _*)
     val second = batch(returns, 2)
-    val refused = refusal(write(target, second, wide))
-    refused.failure shouldBe FailureClass.Permanent
-    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
-    refused.getMessage should include("Nothing was written, and the batch stays planned")
-    // Nothing of it is in the table: no commit, no column, no transaction.
-    DeltaLog.forTable(spark, target.uri).update().version shouldBe 0L
-    read(target).columns.toSeq shouldBe
-      Seq("id", "amount", "_run_id", "_batch_seq", "_ingested_at", "_source_id")
-    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
-
-    // Fewer of them at once are added, and their commit says its state, which is read back:
-    // by the engine, and by the LogStore that holds the commit to it, however long the commit
-    // is within the limit.
-    val fewer = Seq("2").toDF("id").select(col("id") +: names.take(950).map(lit("x").as(_)): _*)
-    new BronzeWriter(
+    // By a writer that the LogStore holds to the state of the batch, as that of a run is.
+    val written = new BronzeWriter(
       lake,
       delta,
       CommitContext.forRun(second.run.uuid),
       held = BatchWrite.Held(None, state = Some(second.state))
-    ).write(target, second, fewer, SchemaPolicy.Default, Map.empty, Vector.empty)
+    ).write(target, second, wide, SchemaPolicy.Default, Map.empty, Vector.empty)
       .asInstanceOf[Written]
-      .version shouldBe 1L
-    says(target, 1).length should be > 60000
-    CommitMetadata.stateOf(says(target, 1)) shouldBe Some(second.state)
+    written.version shouldBe 1L
+    read(target).columns.toSeq should contain allElementsOf names
+    delta.lastVersion(target, second.id.app) shouldBe Some(2L)
+
+    // The commit: its run, its batch and its state whole, and of the schema how many.
+    val said = says(target, 1)
+    said.length should be < 2048
+    CommitMetadata.stateOf(said) shouldBe Some(second.state)
+    CommitMetadata.runOf(said) shouldBe Some(second.run)
+    val ofTheSchema = StoredJson.parse(said).value.hcursor.downField("schema")
+    ofTheSchema.get[Boolean]("trimmed").value shouldBe true
+    ofTheSchema.downField("counts").get[Int]("added").value shouldBe 400
+    ofTheSchema.downField("counts").get[Int]("missing").value shouldBe 1
+    ofTheSchema.downField("added").failed shouldBe true
+    // And the write says the same to its run, which has the names: trimmed, and not unchanged.
+    written.change.trimmed shouldBe true
+    written.change.isEmpty shouldBe false
+    written.change.added.map(_.name) shouldBe names
+    written.change.missing shouldBe Vector("amount")
+
+    // A change that fits is said whole, name by name: rows with those columns, and one more.
+    val third = batch(returns, 3)
+    val some = Seq("3")
+      .toDF("id")
+      .select(col("id") +: lit("y").as("one_more") +: names.map(lit("x").as(_)): _*)
+    val fitting = write(target, third, some).asInstanceOf[Written]
+    fitting.change.trimmed shouldBe false
+    val whole = StoredJson.parse(says(target, 2)).value.hcursor.downField("schema")
+    whole.downField("added").values.value should have size 1
+    whole.downField("trimmed").failed shouldBe true
+  }
+
+  test(
+    "a batch whose state would not be read back of its commit is refused, with nothing written"
+  ) {
+    // The state is never trimmed: a commit that holds the transaction of a batch and says no
+    // state that anything reads is a table that every run is refused (ADR-0037 §3). No
+    // connector of the engine has a watermark that long.
+    val target = table("bronze/shop/a_state_too_long")
+    write(target, batch(returns, 1), rows("1" -> "10"))
+    val long = SaidByHand.NoWatermark.copy(
+      watermark = Some(Json.obj("value" -> Json.fromString("w" * 70000)))
+    )
+    val second = batch(returns, 2).copy(state = long)
+    val refused = refusal(write(target, second, rows("2" -> "20")))
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
+    refused.getMessage should include("Nothing was written, and the batch stays planned")
+    refused.getMessage should not include "on_new_column"
+    // Nothing of it is in the table: no commit, no transaction.
+    DeltaLog.forTable(spark, target.uri).update().version shouldBe 0L
+    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
   }
 
   test("a write held to a state that its commit does not say writes nothing, at no version") {
