@@ -23,7 +23,12 @@ import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector.{ConnectorRegistry, SourceConnector}
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions}
+import lakehouse.ingestion.engine.delta.{
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
@@ -152,7 +157,9 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       afterRead: () => Unit = () => (),
       on: ControlDatabase = database,
       tries: Profile.Retries = retries,
-      beforeAlone: (String, Int) => Unit = (_, _) => ()
+      beforeAlone: (String, Int) => Unit = (_, _) => (),
+      statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+        new KernelSequenceStates(_, _)
   ): IngestionService =
     new IngestionService(
       on,
@@ -164,7 +171,8 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       timing,
       tries,
       Clock.fixed(at, ZoneOffset.UTC),
-      hooks
+      hooks,
+      statesOf = statesOf
     )
 
   /** The service, as `service` puts it together, with a connector of a test's own. */
