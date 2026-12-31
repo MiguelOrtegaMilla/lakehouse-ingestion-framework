@@ -22,6 +22,7 @@ import lakehouse.ingestion.core.config.{
 }
 import lakehouse.ingestion.core.control.{BatchId, BatchSeq, FailureClass, Layer, RunId, TxnAppId}
 import lakehouse.ingestion.engine.Failures
+import lakehouse.ingestion.engine.control.StoredJson
 import lakehouse.ingestion.engine.delta.BatchWrite.{AlreadyThere, Merged, Reconciled}
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
@@ -506,39 +507,40 @@ final class SilverMergeSpec
   }
 
   test(
-    "a merge whose change of the table is more than a commit is read back for is refused, and " +
-      "nothing is written"
+    "a merge that changes more of its table than a commit says whole is written, and its " +
+      "commit says the state, and of the columns how many"
   ) {
-    // A range of Bronze within which very many columns were added: its one commit would say
-    // them all, with the state of its sequence, in a line that is read within a limit
-    // (ADR-0037 §3).
-    val target = made("too-many-added", Change(1, "10", Some(At), 1))
-    val before = read(target).columns.toSeq
-    val names = (1 to 1500).map(n => f"a_column_that_bronze_took_from_its_source_$n%05d")
-    def wide(of: Seq[String]): DataFrame =
-      changes(orders, Change(1, "11", Some(At), 2)).select(col("*") +: of.map(lit("x").as(_)): _*)
+    // A range of Bronze within which very many columns were added: its one commit says how
+    // many, and the state of its sequence whole (ADR-0037 §1), through a writer that the
+    // LogStore holds to that state.
+    val target = made("very-many-added", Change(1, "10", Some(At), 1))
+    // Of long names, so that some hundreds of columns are more than a commit says whole.
+    val names = (1 to 400).map(n => f"a_column_${"of_a_name_as_long_as_a_source_gives_" * 5}$n%05d")
+    val wide =
+      changes(orders, Change(1, "11", Some(At), 2))
+        .select(col("*") +: names.map(lit("x").as(_)): _*)
 
     val second = batch(orders, 2)
-    val refused = intercept[RunFailedException](merge(target, second, wide(names)))
-    refused.failure shouldBe FailureClass.Permanent
-    refused.getMessage should include(s"the commit of ${second.id} to ${target.uri} would say")
-    refused.getMessage should include("Nothing was written, and the batch stays planned")
-    refused.getMessage should include("the way on is a table of Silver made anew")
-    versionOf(target.uri) shouldBe 0L
-    read(target).columns.toSeq shouldBe before
-    delta.lastVersion(target, second.id.app) shouldBe Some(1L)
-
-    // Fewer of them at once are added, and their commit says its state, which is read back:
-    // by the engine, and by the LogStore that holds the commit to it, however long the commit
-    // is within the limit.
-    new SilverWriter(
+    val merged = new SilverWriter(
       lake,
       delta,
       CommitContext.forRun(second.run.uuid),
       held = BatchWrite.Held(None, state = Some(second.state))
-    ).merge(target, second, wide(names.take(800)), Keys) shouldBe a[Merged]
-    lastCommit(target).userMetadata.value.length should be > 60000
-    lastCommit(target).userMetadata.flatMap(CommitMetadata.stateOf) shouldBe Some(second.state)
+    ).merge(target, second, wide, Keys).asInstanceOf[Merged]
+    merged.version shouldBe 1L
+    merged.change.trimmed shouldBe true
+    merged.change.added.map(_.name) shouldBe names
+    read(target).columns.toSeq should contain allElementsOf names
+    delta.lastVersion(target, second.id.app) shouldBe Some(2L)
+
+    val said = lastCommit(target).userMetadata.value
+    said.length should be < 2048
+    CommitMetadata.stateOf(said) shouldBe Some(second.state)
+    CommitMetadata.runOf(said) shouldBe Some(second.run)
+    val ofTheSchema = StoredJson.parse(said).value.hcursor.downField("schema")
+    ofTheSchema.get[Boolean]("trimmed").value shouldBe true
+    ofTheSchema.downField("counts").get[Int]("added").value shouldBe 400
+    ofTheSchema.downField("added").failed shouldBe true
   }
 
   test("a merge looks at the rows of its source alone, whatever their keys") {

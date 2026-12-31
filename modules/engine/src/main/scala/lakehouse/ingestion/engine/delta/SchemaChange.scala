@@ -24,6 +24,10 @@ import org.apache.spark.sql.types.{DataType, StructField}
  *   and `_rescued_data` with nothing in it, which a read of text gives a table of types. They
  *   are not the source's, and no policy is asked about them. Where a rescue adds
  *   `_rescued_data`, `rescuedData` says it, and it is not here
+ * @param trimmed whether the change is said by how many columns and fields each of its lists
+ *   has, and not by which: as its commit says it where the lists do not fit in what is read of
+ *   a commit (`CommitMetadata.said`), and as a person is told it then. The lists are here all
+ *   the same, for the write that made the change
  */
 final case class SchemaChange(
     added: Vector[StructField],
@@ -33,9 +37,13 @@ final case class SchemaChange(
     rescuedData: Boolean,
     within: SchemaChange.Within = SchemaChange.Within.Empty,
     retyped: Vector[SchemaChange.Widening] = Vector.empty,
-    ofTheRead: Vector[String] = Vector.empty
+    ofTheRead: Vector[String] = Vector.empty,
+    trimmed: Boolean = false
 ) {
   import SchemaChange._
+
+  /** The same change, said by its counts. */
+  def byItsCounts: SchemaChange = copy(trimmed = true)
 
   /** Whether the table is changed: its write is the one that is to merge into its schema. */
   def changesTable: Boolean =
@@ -56,11 +64,17 @@ final case class SchemaChange(
 
   /**
    * One line for a person: what was added, widened, rescued and missing, each name with nothing
-   * in it that ends the line (`Text.printable`), a field within a column by its path.
+   * in it that ends the line (`Text.printable`), a field within a column by its path. Of a
+   * change that is said by its counts, how many of each, the fields within columns among them,
+   * and that the names are not said: never less than there is.
    */
   def summary: String = {
     def shown(name: String): String = Text.printable(name)
     def typed(dataType: DataType): String = shown(dataType.sql)
+    def named(what: String, names: Seq[String]): Option[String] =
+      Option.when(names.nonEmpty)(
+        if (trimmed) s"$what ${names.size}" else what + " " + names.mkString(", ")
+      )
     val adds = added.map(f => s"${shown(f.name)} (${typed(f.dataType)})") ++
       within.added.map(a => s"${a.at.shown} (${typed(a.dataType)})")
     val widenings = widened.map(w => s"${shown(w.column)} (${typed(w.from)} to ${typed(w.to)})") ++
@@ -68,15 +82,19 @@ final case class SchemaChange(
     val rescues = rescued.map(shown) ++ within.rescued.map(_.shown)
     val missings = missing.map(shown) ++ within.missing.map(_.shown)
     val retypings = retyped.map(r => s"${shown(r.column)} (${typed(r.from)} to ${typed(r.to)})")
-    Seq(
-      Option.when(adds.nonEmpty)("added " + adds.mkString(", ")),
-      Option.when(widenings.nonEmpty)("widened " + widenings.mkString(", ")),
-      Option.when(retypings.nonEmpty)("retyped " + retypings.mkString(", ")),
-      Option.when(rescues.nonEmpty)("rescued " + rescues.mkString(", ")),
-      Option.when(missings.nonEmpty)("missing " + missings.mkString(", ")),
+    val said = Seq(
+      named("added", adds),
+      named("widened", widenings),
+      named("retyped", retypings),
+      named("rescued", rescues),
+      named("missing", missings),
       Option.when(rescuedData)("_rescued_data added"),
-      Option.when(ofTheRead.nonEmpty)(ofTheRead.map(shown).mkString(", ") + " added")
+      Option.when(ofTheRead.nonEmpty)(
+        if (trimmed) s"${ofTheRead.size} of the read added"
+        else ofTheRead.map(shown).mkString(", ") + " added"
+      )
     ).flatten.mkString("; ")
+    if (trimmed) s"$said ($ByItsCounts)" else said
   }
 
   /**
@@ -84,8 +102,33 @@ final case class SchemaChange(
    * `within`, a column given another type under `retyped`, and the columns of a read that the
    * table gains under `of_the_read`, each there only where there is one: a commit with none of
    * them is written as before.
+   *
+   * A change that is said by its counts has no list. It says that it is trimmed, and under
+   * `counts` how many each list would have, every one of them: whoever asks it for a list finds
+   * none, and `trimmed` beside, and takes it for no change that is none.
    */
-  def json: Json =
+  def json: Json = if (trimmed) counted else listed
+
+  private def counted: Json = Json.obj(
+    "trimmed" -> Json.True,
+    "counts" -> Json.obj(
+      "added" -> Json.fromInt(added.size),
+      "widened" -> Json.fromInt(widened.size),
+      "rescued" -> Json.fromInt(rescued.size),
+      "missing" -> Json.fromInt(missing.size),
+      "within" -> Json.obj(
+        "added" -> Json.fromInt(within.added.size),
+        "widened" -> Json.fromInt(within.widened.size),
+        "rescued" -> Json.fromInt(within.rescued.size),
+        "missing" -> Json.fromInt(within.missing.size)
+      ),
+      "retyped" -> Json.fromInt(retyped.size),
+      "of_the_read" -> Json.fromInt(ofTheRead.size)
+    ),
+    "rescued_data_added" -> Json.fromBoolean(rescuedData)
+  )
+
+  private def listed: Json =
     Json.fromFields(
       Seq(
         "added" -> Json.fromValues(added.map { field =>
@@ -204,6 +247,11 @@ object SchemaChange {
 
   val Unchanged: SchemaChange =
     SchemaChange(Vector.empty, Vector.empty, Vector.empty, Vector.empty, rescuedData = false)
+
+  /** What a person is told of a change that is said by its counts, after them. */
+  val ByItsCounts: String =
+    "how many columns and fields within columns, and not which: the list of them is longer " +
+      "than a commit says whole, and its commit says the same"
 
   private def typeOf(dataType: DataType): Json = Json.fromString(dataType.sql)
 }
