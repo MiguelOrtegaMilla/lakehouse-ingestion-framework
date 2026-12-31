@@ -349,9 +349,10 @@ final class SaveStateCommandSpec
     val kept = Files.readAllBytes(file)
     Files.delete(file)
 
+    // Back afterwards as the message says: as it was, and disabled.
     val saved =
       try save("--due")
-      finally Files.write(file, kept): Unit
+      finally Files.write(file, kept ++ "enabled: false\n".getBytes(UTF_8)): Unit
 
     saved.exit shouldBe Main.Exit.Permanent
     saved.errors should have size 1
@@ -363,7 +364,7 @@ final class SaveStateCommandSpec
     exactly(1, saved.lines) should include(s"The state of $ofThere under its batch #1 was saved")
     foundOf(ofGone) shouldBe empty
 
-    // With the source back, what the message says saves it, and nothing is due.
+    // With the source back, disabled, what the message says saves it, and nothing is due.
     ok(save("--source", gone.id.value))
     foundOf(ofGone) shouldBe Seq(("1", "saved", "commit"))
     ok(save("--due")).lines shouldBe Seq(NothingDue)
