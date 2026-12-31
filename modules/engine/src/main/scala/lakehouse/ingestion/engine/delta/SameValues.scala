@@ -42,15 +42,15 @@ private[delta] object SameValues {
       ofTheTable: String => Column,
       ofTheChange: String => Column
   ): Column =
-    columns
-      .map { field =>
-        if (added.contains(field.name)) ofTheChange(field.name).isNull
-        else if (other.contains(field.name) || !comparable(field.dataType)) lit(false)
-        else
-          form(ofTheTable(field.name), field.dataType) <=>
-            form(ofTheChange(field.name), field.dataType)
-      }
-      .foldLeft(lit(true))(_ && _)
+    // Joined as a tree, and not one after the other: a table of some hundreds of columns is
+    // otherwise a condition that Spark cannot analyse (`Conditions`).
+    Conditions.all(columns.map { field =>
+      if (added.contains(field.name)) ofTheChange(field.name).isNull
+      else if (other.contains(field.name) || !comparable(field.dataType)) lit(false)
+      else
+        form(ofTheTable(field.name), field.dataType) <=>
+          form(ofTheChange(field.name), field.dataType)
+    })
 
   /** Whether `<=>` tells apart any two values of a type that a reader can, as they are. */
   private def plain(kind: DataType): Boolean = kind match {

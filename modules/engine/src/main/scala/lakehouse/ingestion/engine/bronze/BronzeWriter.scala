@@ -16,6 +16,7 @@ import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.delta.{
   BatchWrite,
   CommitMetadata,
+  Conditions,
   DeltaTableTransactions,
   KernelSequenceStates,
   Lake,
@@ -377,7 +378,8 @@ object BronzeWriter {
           val of = ofTheRead(keyOf(field.name))
           leavesOf(value.getField(of.name), of.dataType, field.dataType).as(field.name)
         }
-        when(fields.map(_.isNull).reduce(_ && _), lit(null).cast(t)).otherwise(struct(fields: _*))
+        // As a tree: a struct may have as many fields as a table has columns (`Conditions`).
+        when(Conditions.all(fields.map(_.isNull)), lit(null).cast(t)).otherwise(struct(fields: _*))
       case (ArrayType(re, _), ArrayType(te, _)) =>
         val elements = transform(value, leavesOf(_, re, te))
         when(forall(elements, _.isNull), lit(null).cast(rescued)).otherwise(elements)
