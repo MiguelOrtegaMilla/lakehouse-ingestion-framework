@@ -307,6 +307,13 @@ jobs:
       # second to the fourth. A source of twelve hundred columns taken to Silver by command,
       # four processes that start cold and some 140 seconds on the machine that wrote it, is
       # in the fourteenth.
+      #
+      # Shared again before what saves the state of a sequence (E12) adds its suites: in the
+      # build of f8e26878 the step of the sixth took 1,119 seconds and that of the fourteenth
+      # 1,120, of 996 and 979 of suites, and the vacuum is where the new ones go. The retention
+      # of a quarantine and its command (97 and 21) go from the sixth to the fifth, which had
+      # 697, and the source of twelve hundred columns (121) from the fourteenth to the tenth,
+      # which had 715.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -361,6 +368,8 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
+        lakehouse.ingestion.it.expiry.ExpirationSpec
+        lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
@@ -370,8 +379,6 @@ jobs:
         lakehouse.ingestion.it.ingestion.LostExecutorSpec
         lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideRunsSpec
-        lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
-        lakehouse.ingestion.it.expiry.ExpirationSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
@@ -394,6 +401,7 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
+        lakehouse.ingestion.it.silver.WideTableByCommandSpec
       PART_11: >-
         lakehouse.ingestion.it.erasure.ErasureSpec
         lakehouse.ingestion.it.erasure.DeletionViewsSpec
@@ -441,7 +449,6 @@ jobs:
         lakehouse.ingestion.it.vacuum.KilledVacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
         lakehouse.ingestion.it.cli.VacuumCommandSpec
-        lakehouse.ingestion.it.silver.WideTableByCommandSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
