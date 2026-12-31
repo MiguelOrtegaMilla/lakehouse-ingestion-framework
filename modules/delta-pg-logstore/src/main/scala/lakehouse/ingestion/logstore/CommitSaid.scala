@@ -48,6 +48,44 @@ private[logstore] object CommitSaid {
       }
   }
 
+  /** The name of the operation of a commit, in quotes. */
+  private val Operation = "\"operation\""
+
+  /**
+   * The operation of the commit, as its first line names it (ADR-0037 §11): the text under the
+   * name `operation` in the `commitInfo` itself, and not one in an object of it or in a text,
+   * where what a writer says of a commit could spell the name. None, where the line is not a
+   * `commitInfo` or names no operation as Delta writes one: with no space, and the operation as
+   * a text.
+   */
+  def operation(firstLine: Option[String]): Option[String] =
+    firstLine.filter(_.startsWith(CommitInfo)).flatMap(line => named(line, CommitInfo.length, 1))
+
+  /**
+   * The text under the name of the operation from `at` on, where the line is `depth` objects or
+   * lists deep: a text that is a name at the depth of the `commitInfo`, which a colon follows.
+   */
+  @tailrec
+  private def named(line: String, at: Int, depth: Int): Option[String] =
+    if (at >= line.length || depth < 1) None
+    else
+      line.charAt(at) match {
+        case '{' | '[' => named(line, at + 1, depth + 1)
+        case '}' | ']' => named(line, at + 1, depth - 1)
+        case '"' =>
+          closing(line, at + 1) match {
+            case -1 => None
+            case end
+                if depth == 1 && line.startsWith(":\"", end + 1) &&
+                  line.regionMatches(at, Operation, 0, Operation.length) &&
+                  end == at + Operation.length - 1 =>
+              val start = end + 3
+              Some(closing(line, start)).filter(_ >= 0).map(line.substring(start, _))
+            case end => named(line, end + 1, depth)
+          }
+        case _ => named(line, at + 1, depth)
+      }
+
   /**
    * The texts that the line has under the name, each as the line has it, escaped: the name in
    * quotes that are not escaped, a colon, and a text up to the next quote that is not escaped,

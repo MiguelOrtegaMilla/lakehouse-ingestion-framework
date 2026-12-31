@@ -268,28 +268,43 @@ final class DeltaKernelDomainContractSpec
   }
 
   test(
-    "a RESTORE through the LogStore of the engine is a commit as any other, which says what it is"
+    "a RESTORE through the LogStore of the engine is refused, by a version and by a time, and " +
+      "the table is as it was"
   ) {
     val path = create("restored-here")
     batch(path, Orders, 1L) // 1
     say(path, Orders, """{"batch":2}""") // 2
     batch(path, Orders, 2L) // 3
     countOf(path) shouldBe 30L
+    val moment = new java.sql.Timestamp(
+      DeltaLog.forTable(spark, path).getSnapshotAt(1L).timestamp
+    ).toString
 
-    DeltaTable.forPath(spark, path).restoreToVersion(1L): Unit
-
-    // Nothing of the engine refuses it today, with no run to its name: the rows of the second
-    // batch are gone, and the table says the batch committed.
+    // A RESTORE would take the rows of the second batch away and leave the table saying that
+    // the batch is written (`DeltaDomainMetadataContractSpec`): the batch would never be
+    // written again (ADR-0037 §11).
+    val ways = Seq[(String, () => Unit)](
+      "by a version" -> (() => DeltaTable.forPath(spark, path).restoreToVersion(1L): Unit),
+      "by a time" -> (() => DeltaTable.forPath(spark, path).restoreToTimestamp(moment): Unit),
+      "in SQL" -> (() => spark.sql(s"RESTORE TABLE delta.`$path` TO VERSION AS OF 1"): Unit)
+    )
+    ways.foreach { case (way, restore) =>
+      withClue(s"$way: ") {
+        val failure = intercept[Exception](restore())
+        val refused = causesOf(failure).collectFirst { case e: RestoreRefusedException => e }
+        refused.map(_.version) shouldBe Some(4L)
+        refused.map(_.getMessage).getOrElse("") should include("it is a RESTORE")
+        versionOf(path) shouldBe 3L
+        store.entry(keyOf(path), 4L) shouldBe None
+        countOf(path) shouldBe 30L
+        transactionsBySpark(path) shouldBe Map(Orders -> 2L)
+        domainsBySpark(path) shouldBe Map(Orders -> """{"batch":2}""")
+      }
+    }
+    // And the table is written as before.
+    batch(path, Orders, 3L) // 4
     versionOf(path) shouldBe 4L
-    entry(path, 4).complete shouldBe true
-    entry(path, 4).runId shouldBe None
-    countOf(path) shouldBe 20L
-    transactionsBySpark(path) shouldBe Map(Orders -> 2L)
-    domainsBySpark(path) shouldBe Map(Orders -> """{"batch":2}""")
-    // Its first line is what the LogStore is given first, and says the operation by its name.
-    linesOf(path, 4).head should startWith("""{"commitInfo":{""")
-    linesOf(path, 4).head should include(""""operation":"RESTORE"""")
-    info(s"MEASURE the first line of a RESTORE: ${linesOf(path, 4).head.take(260)}")
+    countOf(path) shouldBe 40L
   }
 
   test("a table that both write: batches, a MERGE, a checkpoint and a domain between them") {

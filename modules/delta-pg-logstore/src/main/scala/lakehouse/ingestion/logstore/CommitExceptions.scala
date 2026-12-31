@@ -176,6 +176,27 @@ final class NotSaidException(
     )
 
 /**
+ * The commit is a `RESTORE` (ADR-0037 §11), by a version or by a time: it would take the files of
+ * the table back and leave its transactions, so that the table would say that batches are written
+ * whose rows it no longer had, and those batches would never be written again. Nothing of it was
+ * committed, and no version was taken. It is refused whoever makes it, and trying again does not
+ * mend it.
+ */
+final class RestoreRefusedException(val table: TableUri, val version: Long)
+    extends IOException(
+      s"version $version of $table was not committed: it is a RESTORE, which takes the rows of " +
+        "the table back to an earlier version and not the batches that the table says are " +
+        "written, and a batch that a table says is written is never written to it again: the " +
+        "rows that the restore took away would be lost with nothing to say so. No table that " +
+        "this LogStore coordinates is restored. What a source wrote wrongly is read again from " +
+        "the source (lakehouse-ingestion reset-state, with a watermark set back, or " +
+        "lakehouse-ingestion reprocess, for a batch); and a table that is to start again is " +
+        "moved away or deleted, forgotten (lakehouse-ingestion maintain-table reset --table " +
+        s"$table --reason <text>), and written again from the start by its sources, each after " +
+        "a reset-state of its own"
+    )
+
+/**
  * The commit took its version and its file could not be given its name (ADR-0017). The commit
  * will appear: the next reader or writer of the table publishes it. The caller must therefore
  * not assume that it failed, and has to look at the table before writing the same data again.
