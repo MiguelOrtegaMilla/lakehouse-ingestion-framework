@@ -26,11 +26,13 @@ final class SavedStatesViewSpec
 
   /**
    * What the view says of a sequence: its state, the batch that it is under, for how many days
-   * its table is taken to keep its log, the command that saves it, the batch that the last
-   * look found, what the state was taken from, and whether the look said it to the table.
+   * its table was last found to keep its log, if a run has looked at it, the command that
+   * saves it, the batch that the last look found, what the state was taken from, and whether
+   * the look said it to the table.
    */
   private def said(of: Source, layer: Layer = Layer.Bronze): Seq[String] = read(
-    "SELECT state, batch_seq::text, (extract(epoch FROM keeps_log) / 86400)::int::text, " +
+    "SELECT state, batch_seq::text, " +
+      "coalesce((extract(epoch FROM keeps_log) / 86400)::int::text, '-'), " +
       "coalesce(to_save, '-'), coalesce(looked_at_batch::text, '-'), " +
       "coalesce(taken_from, '-'), (said_at_version IS NOT NULL)::text " +
       "FROM observability.saved_states WHERE sequence = ?",
@@ -51,19 +53,20 @@ final class SavedStatesViewSpec
       "log, each with what is to be done, and saved once a run saved it"
   ) {
     val orders = twoBatches()
-    val save = s"save-state --source ${orders.id.value}"
+    val save = "save-state --due"
 
-    // Thirty days is what Delta keeps a log for, and what is taken where no run has looked.
-    said(orders) shouldBe Seq("in its commit", "2", "30", "-", "-", "-", "false")
-    committed(orders, "14 days")
-    said(orders) shouldBe Seq("in its commit", "2", "30", "-", "-", "-", "false")
-    committed(orders, "16 days")
-    said(orders) shouldBe Seq("due", "2", "30", save, "-", "-", "false")
-    committed(orders, "31 days")
-    said(orders) shouldBe Seq("past its log", "2", "30", save, "-", "-", "false")
+    // No run has looked at its table: for how long it keeps its log is not known, and the
+    // state is due at once, as `save-state --due` has it.
+    said(orders) shouldBe Seq("due", "2", "-", save, "-", "-", "false")
+    read(
+      "SELECT table_path, (due_at = committed_at)::text, coalesce(leaves_log_at::text, '-') " +
+        "FROM observability.saved_states WHERE sequence = ?",
+      sequence(orders).value
+    ).loneElement shouldBe Seq(orders.targets.bronze.table.value, "true", "-")
 
     val did = vacuumed(vacuum(orders, Layer.Bronze))
 
+    // Thirty days is what Delta keeps a log for, and what the look found of this table.
     said(orders) shouldBe Seq("saved", "2", "30", "-", "2", "commit", "true")
     read(
       "SELECT looked_by_run::text, table_path, said_at_version::text, " +
@@ -76,9 +79,15 @@ final class SavedStatesViewSpec
       "true"
     )
 
-    // A batch more, and the state of the sequence is in the commit of that one.
+    // A batch more, and the state of the sequence is in the commit of that one, by its age.
     toBronze(orders, "f3.csv", "id,name\n3,c\n", laterStill)
     said(orders) shouldBe Seq("in its commit", "3", "30", "-", "-", "-", "false")
+    committed(orders, "14 days")
+    said(orders) shouldBe Seq("in its commit", "3", "30", "-", "-", "-", "false")
+    committed(orders, "16 days")
+    said(orders) shouldBe Seq("due", "3", "30", save, "-", "-", "false")
+    committed(orders, "31 days")
+    said(orders) shouldBe Seq("past its log", "3", "30", save, "-", "-", "false")
   }
 
   test("the view has one row for each sequence of a source, and goes by what a look found") {
@@ -95,13 +104,14 @@ final class SavedStatesViewSpec
       "SELECT layer, coalesce(backfill_id, '-'), state FROM observability.saved_states " +
         "WHERE source_id = ? ORDER BY layer",
       ours.id.value
-    ) shouldBe Seq(Seq("bronze", "-", "in its commit"), Seq("silver", "-", "in its commit"))
-    said(ours, Layer.Silver)(2) shouldBe "30"
+    ) shouldBe Seq(Seq("bronze", "-", "due"), Seq("silver", "-", "due"))
+    said(ours, Layer.Silver)(2) shouldBe "-"
 
     vacuumed(vacuum(ours, Layer.Silver))
 
     said(ours, Layer.Silver).take(3) shouldBe Seq("saved", "2", "10")
-    said(ours).take(3) shouldBe Seq("in its commit", "2", "30")
+    // The table of Bronze is another, which no run has looked at.
+    said(ours).take(3) shouldBe Seq("due", "2", "-")
   }
 
   test(

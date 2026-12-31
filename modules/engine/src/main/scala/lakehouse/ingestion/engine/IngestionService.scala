@@ -1315,17 +1315,22 @@ final class IngestionService(
      * its log for. A source that is run day after day and has nothing new would lose it there
      * with every run ending well.
      *
-     * '''Not in every run.''' The control plane is asked, in one statement and with no table
-     * opened, whether the last batch was committed longer ago than half that time and no run
-     * has looked at the sequence since (`SavedStates.due`). The look writes down what it
-     * finds, saved or not, so the runs after it ask and do nothing more: one commit, which
-     * says the state and changes nothing else of the table, for each batch that grows old.
+     * '''Not in every run.''' The control plane is asked, in one statement, whether the last
+     * batch was committed longer ago than half the time that the table keeps its log for, as
+     * the table says it now, and no run has looked at the sequence since (`SavedStates.isDue`).
+     * The look writes down what it finds, saved or not, so the runs after it ask and do nothing
+     * more: one commit, which says the state and changes nothing else of the table, for each
+     * batch that grows old.
      *
      * @throws java.lang.Exception what a commit to the table fails with: the run fails by it,
      *   and the next one asks again
      */
-    private def savedIfDue(): Unit =
-      if (database.run(SavedStates.due(_, Some(start.txnAppId))).nonEmpty) saved()
+    private def savedIfDue(): Unit = {
+      val due = tables.keepsLog(table).exists { keeps =>
+        database.run(SavedStates.isDue(_, start.txnAppId, keeps))
+      }
+      if (due) saved()
+    }
 
     /** Saves the state of the sequence in its table, from the commit of its last batch. */
     private def saved(): Unit = {

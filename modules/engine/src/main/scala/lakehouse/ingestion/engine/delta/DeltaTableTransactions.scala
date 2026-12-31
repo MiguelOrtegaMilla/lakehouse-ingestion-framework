@@ -176,6 +176,17 @@ final class DeltaTableTransactions(
     }
 
   /**
+   * For how long a table keeps its log, as it says now (`delta.logRetentionDuration`, or what
+   * Delta gives a table that says nothing); none, if there is no table there.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def keepsLog(table: TableLocation): Option[FiniteDuration] =
+    current(table).map { case (log, snapshot) =>
+      log.deltaRetentionMillis(snapshot.metadata).millis
+    }
+
+  /**
    * The schema of a table as it is now, with the columns of the engine and its metadata; none,
    * if there is no table there. What the rows of a write are shaped against (ADR-0025 §1).
    *

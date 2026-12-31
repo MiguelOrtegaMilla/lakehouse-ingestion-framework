@@ -16,6 +16,7 @@ import lakehouse.ingestion.core.config.{
   RelativePath,
   RootUri,
   Source,
+  SourceId,
   TableLocation
 }
 import lakehouse.ingestion.core.control._
@@ -672,16 +673,10 @@ final class OperatorActions(
    * It is no action of an operator: it changes nothing of what a sequence is, and says
    * neither who asked for it nor why.
    *
-   * @param only the sequences of the source to save, where it is not every one: those that
-   *   are due, for what saves them day by day (`SavedStates.due`)
    * @return how the run of each sequence ended, with what it found saved and what it saved, in
    *   the order Bronze, Silver, and the backfills by their ids
    */
-  def save(
-      source: Source,
-      config: ConfigVersion,
-      only: Option[Set[TxnAppId]] = None
-  ): Vector[Saving] = {
+  def save(source: Source, config: ConfigVersion): Vector[Saving] = {
     val regular = Layer.All.flatMap { layer =>
       SourceLayer.table(source, layer).map(table => (layer, Option.empty[BackfillId], table))
     }
@@ -690,44 +685,66 @@ final class OperatorActions(
         .table(source, backfill.layer)
         .map(table => (backfill.layer, Some(backfill.id), table))
     }
-    val starts = (regular ++ backfills).toVector.map { case (layer, backfill, name) =>
-      RunStart(
-        RunId.generate(),
-        source.id,
-        layer,
-        RunKind.Save,
-        Application.instance,
-        Application.version,
-        config.hash,
-        backfill = backfill
-      ) -> name
+    (regular ++ backfills).toVector.map { case (layer, backfill, name) =>
+      saved(source.id, layer, backfill, name, config)
     }
-    starts.filter { case (start, _) => only.forall(_.contains(start.txnAppId)) }.map {
-      case (start, name) =>
-        val found = new AtomicReference(Vector.empty[SavedStates.Found])
-        val outcome = held(start, config, () => None) { (leased, retried) =>
-          val table = locator.locate(name)
-          confinement.confine(table)
-          val by = CommitContext.forRun(
-            start.id.uuid,
-            WriterEpoch(start.leaseKey.value, leased.epoch.value)
-          )
-          found.set(saver.save(start.id, name, table, by, only = Some(Set(start.txnAppId))))
-          if (leased.finish(RunEnd.Succeeded(retried.into(RunCounts.Nothing)))) {
-            val done =
-              if (found.get.isEmpty)
-                s"the run ${start.id} found nothing of ${start.txnAppId} to save in the table " +
-                  s"at ${table.uri}: no batch of the sequence is in a table there that keeps " +
-                  "the states of its sequences, or the sequence went on in another table"
-              else
-                s"the run ${start.id} looked at the table at ${table.uri}" +
-                  StateSaver.toldAll(found.get)
-            log.info(done)
-            Outcome.Done(start.id, done)
-          } else lost(start, LeaseLoss.TakenOver, None)
-        }
-        Saving(start.txnAppId, outcome, found.get)
+  }
+
+  /**
+   * Saves the state of one sequence that is due (`SavedStates.due`), for what saves them day
+   * by day, in the table that its last batch was committed to, as the control plane has it:
+   * the commit of that batch is what says the state, and it is in that table, whatever the
+   * configuration says of the source now, and whether or not it has the source at all
+   * (decided 2026-12-31). The table is that name under the lake of the profile.
+   *
+   * @param config the configuration that the run is recorded with: that of the source now,
+   *   or, for a source that the configuration no longer has, the one that its last batch was
+   *   committed with
+   */
+  def save(due: SavedStates.Due, config: ConfigVersion): Saving =
+    saved(due.source, due.layer, due.sequence.backfill, due.table, config)
+
+  /** A run of the kind `save`, of one sequence, which saves its state in the table `name`. */
+  private def saved(
+      source: SourceId,
+      layer: Layer,
+      backfill: Option[BackfillId],
+      name: RelativePath,
+      config: ConfigVersion
+  ): Saving = {
+    val start = RunStart(
+      RunId.generate(),
+      source,
+      layer,
+      RunKind.Save,
+      Application.instance,
+      Application.version,
+      config.hash,
+      backfill = backfill
+    )
+    val found = new AtomicReference(Vector.empty[SavedStates.Found])
+    val outcome = held(start, config, () => None) { (leased, retried) =>
+      val table = locator.locate(name)
+      confinement.confine(table)
+      val by = CommitContext.forRun(
+        start.id.uuid,
+        WriterEpoch(start.leaseKey.value, leased.epoch.value)
+      )
+      found.set(saver.save(start.id, name, table, by, only = Some(Set(start.txnAppId))))
+      if (leased.finish(RunEnd.Succeeded(retried.into(RunCounts.Nothing)))) {
+        val done =
+          if (found.get.isEmpty)
+            s"the run ${start.id} found nothing of ${start.txnAppId} to save in the table " +
+              s"at ${table.uri}: no batch of the sequence is in a table there that keeps " +
+              "the states of its sequences, or the sequence went on in another table"
+          else
+            s"the run ${start.id} looked at the table at ${table.uri}" +
+              StateSaver.toldAll(found.get)
+        log.info(done)
+        Outcome.Done(start.id, done)
+      } else lost(start, LeaseLoss.TakenOver, None)
     }
+    Saving(start.txnAppId, outcome, found.get)
   }
 
   /** The watermark that a reset leaves, or why it cannot. */

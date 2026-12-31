@@ -4,12 +4,19 @@ import java.io.PrintStream
 import java.nio.file.Path
 
 import lakehouse.ingestion.core.Text
-import lakehouse.ingestion.core.config.{ConnectorKind, Durations, SecretResolver, Source, SourceId}
-import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming, SourceLayer, TxnAppId}
+import lakehouse.ingestion.core.config.{
+  ConfigVersion,
+  ConnectorKind,
+  Profile,
+  SecretResolver,
+  SourceId
+}
+import lakehouse.ingestion.core.control.{FailureClass, LeaseTiming}
 import lakehouse.ingestion.engine.Failures
-import lakehouse.ingestion.engine.control.SavedStates
+import lakehouse.ingestion.engine.control.{ConfigSnapshots, ControlDatabase, SavedStates}
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.{Outcome, Saving}
+import org.apache.spark.sql.SparkSession
 
 /**
  * The command `save-state`: the state of a sequence, which the commit of its last batch says,
@@ -24,10 +31,14 @@ import lakehouse.ingestion.engine.operator.OperatorActions.{Outcome, Saving}
  *    backfills, before the source is stopped or disabled for longer than its tables keep their
  *    logs;
  *  - `--due`, day by day, from whatever starts the runs: every sequence of the control plane,
- *    of whichever source, whose last batch was committed longer ago than half the time that
- *    its table keeps its log for and that no run has looked at since (`SavedStates.due`). The
- *    list is read from the control plane, with no table opened and no session of Spark: a day
- *    with nothing due ends there.
+ *    of whichever source, that no run has looked at since its last batch, and whose last
+ *    batch was committed longer ago than half the time that its table keeps its log for, or
+ *    to a table that no run has looked at yet, which is looked at once for what it keeps its
+ *    log for (`SavedStates.due`). The list is read from the control plane, with no table
+ *    opened and no session of Spark: a day with nothing due ends there. Each sequence is
+ *    saved in the table that its last batch was committed to, as the control plane has it:
+ *    the configuration is asked nothing, and a source that it no longer has is saved as any
+ *    other (decided 2026-12-31).
  *
  * It reads no source, and saves the state of one that is disabled. A sequence whose lease a
  * run holds is skipped, and said, and the others are saved all the same.
@@ -37,9 +48,8 @@ import lakehouse.ingestion.engine.operator.OperatorActions.{Outcome, Saving}
  * A state that could not be saved because the commit of its batch is out of the log, and that
  * the control plane has, ends well: nothing is lost, and the next batch of the sequence says a
  * state again. One that no place has, or that is no state that the engine reads, is a failure
- * that running again does not mend (4). So is, under `--due`, a sequence that is due and whose
- * source the configuration no longer has, or gives no table in its layer: nothing can save it
- * until the source is back.
+ * that running again does not mend (4): it is written down as it is found, so it is said by
+ * the command that finds it, once, and by the view after that.
  */
 private[cli] object SaveStateCommand {
 
@@ -65,7 +75,7 @@ private[cli] object SaveStateCommand {
       operator = true,
       done = "saved",
       waits = waits
-    )(ready => saved(ready, None, out, err))
+    )(ready => saved(ready, out, err))
 
   /**
    * The state of every sequence of the control plane that is due.
@@ -81,99 +91,114 @@ private[cli] object SaveStateCommand {
       err: PrintStream,
       stop: Stop = Stop.Never,
       waits: RunSession.LogStoreWaits = RunSession.NoWaits
-  ): Int = {
-    // The sequences that are due and that nothing here can save: said, each once.
-    var unreachable = 0
-    val codes = SourceCommand.several[Set[TxnAppId]](
-      profilePath,
-      sourcesPath,
-      secrets,
-      err,
-      done = "saved",
-      waits = waits,
-      goesOn = () =>
-        stop.requested match {
-          case None => true
-          case Some(signal) =>
-            err.println(
-              s"warning: ${Stop.name(signal)} came between two sources: the sequences of the " +
-                "sources after it were not looked at, and are as due as they were."
-            )
-            false
-        }
-    ) { (sources, database) =>
-      try {
-        val due = database.run(SavedStates.due(_))
-        if (due.isEmpty) {
-          out.println(
-            "No sequence of the control plane is due: none has a last batch that was " +
-              "committed longer ago than half the time that its table keeps its log for and " +
-              "that no run has looked at since. No table was opened."
-          )
-          Right(Vector.empty)
-        } else {
-          out.println(
-            s"${counted(due.size)} due: the commit of the last batch of each, which says its " +
-              "state, is past half the time that its table keeps its log for."
-          )
-          val bySource = due.groupBy(_.source).toVector.sortBy(_._1.value)
-          Right(bySource.flatMap { case (id, ofIt) =>
-            val source = sources.find(_.id == id)
-            val (within, without) = ofIt.partition { one =>
-              source.exists(SourceLayer.table(_, one.layer).nonEmpty)
-            }
-            without.foreach { one =>
-              unreachable += 1
+  ): Int =
+    SourceCommand
+      .several[Vector[SavedStates.Due]](
+        profilePath,
+        sourcesPath,
+        secrets,
+        err,
+        done = "saved",
+        waits = waits,
+        goesOn = () =>
+          stop.requested match {
+            case None => true
+            case Some(signal) =>
               err.println(
-                s"error: the state of ${one.sequence} under its batch #${one.batch} is due " +
-                  s"to be saved, since ${one.committedAt} (its table is taken to keep its " +
-                  s"log for ${Durations.render(one.keepsLog)}), and was not: " +
-                  source.fold(s"there is no source ${id.value} in $sourcesPath")(_ =>
-                    s"the source ${id.value} has no table in ${one.layer.name} in $sourcesPath"
-                  ) + ". Put the source back as it was, disabled (enabled: false) if it is " +
-                  s"not to run, and run save-state --source ${id.value}."
+                s"warning: ${Stop.name(signal)} came between two sources: the sequences of the " +
+                  "sources after it were not looked at, and are as due as they were."
               )
-            }
-            source.filter(_ => within.nonEmpty).map(_ -> within.map(_.sequence).toSet)
-          })
+              false
+          }
+      ) { (_, database) =>
+        try {
+          val due = database.run(SavedStates.due(_))
+          if (due.isEmpty)
+            out.println(
+              "No sequence of the control plane is due: none has a last batch that no run has " +
+                "looked at, and that was committed longer ago than half the time that its " +
+                "table keeps its log for, or to a table that no run has looked at yet. No " +
+                "table was opened."
+            )
+          else
+            out.println(
+              s"${counted(due.size)} due: no run has looked at the last batch of each, whose " +
+                "commit says its state, and that commit is past half the time that its table " +
+                "keeps its log for, or no run has looked at its table yet."
+            )
+          Right(due.groupBy(_.source).toVector.sortBy(_._1.value))
+        } catch {
+          case Failures.Known(classed) =>
+            err.println(s"error: ${Text.printable(classed.getMessage)}")
+            err.println("Nothing was saved.")
+            Left(exitOf(classed.failure))
         }
-      } catch {
-        case Failures.Known(classed) =>
-          err.println(s"error: ${Text.printable(classed.getMessage)}")
-          err.println("Nothing was saved.")
-          Left(exitOf(classed.failure))
-      }
-    }((ready, only) => saved(ready, Some(only), out, err))
-    codes.fold(
-      identity,
-      each => worst(each ++ Seq.fill(unreachable.min(1))(Main.Exit.Permanent))
-    )
-  }
+      }((among, due) => savedDue(among, due, sourcesPath, out, err))
+      .fold(identity, worst)
 
   private def counted(sequences: Int): String =
     if (sequences == 1) "1 sequence is" else s"$sequences sequences are"
 
-  /** Saves the states of the sequences of the source of `ready`, and says each. */
-  private def saved(
-      ready: SourceCommand.Ready,
-      only: Option[Set[TxnAppId]],
-      out: PrintStream,
-      err: PrintStream
-  ): Int = {
-    val actions = new OperatorActions(
-      ready.database,
-      ready.spark,
-      ready.profile.lake.uri,
-      LeaseTiming(ready.profile.leases.ttl),
-      ready.profile.retries,
+  private def actionsOf(
+      profile: Profile,
+      database: ControlDatabase,
+      spark: SparkSession
+  ): OperatorActions =
+    new OperatorActions(
+      database,
+      spark,
+      profile.lake.uri,
+      LeaseTiming(profile.leases.ttl),
+      profile.retries,
       // The kinds that the configuration was read with.
       ConnectorKind.BuiltIn
     )
-    worst(actions.save(ready.source, ready.config, only).map(said(_, ready.source, out, err)))
+
+  /** Saves the states of the sequences of the source of `ready`, and says each. */
+  private def saved(ready: SourceCommand.Ready, out: PrintStream, err: PrintStream): Int =
+    worst(
+      actionsOf(ready.profile, ready.database, ready.spark)
+        .save(ready.source, ready.config)
+        .map(said(_, ready.source.id, out, err))
+    )
+
+  /**
+   * Saves the states of the sequences of one source that are due, each in the table that its
+   * last batch was committed to, and says each. What says the state is the commit of that
+   * batch, and the control plane has where it is: the table, the sequence and the batch. The
+   * configuration is asked nothing for it, so a source that it no longer has is saved as any
+   * other, and its run is recorded with the configuration that its last batch was committed
+   * with.
+   */
+  private def savedDue(
+      among: SourceCommand.Among,
+      due: Vector[SavedStates.Due],
+      sourcesPath: Path,
+      out: PrintStream,
+      err: PrintStream
+  ): Int = {
+    val actions = actionsOf(among.profile, among.database, among.spark)
+    if (among.source.isEmpty)
+      out.println(
+        s"There is no source ${among.id.value} in $sourcesPath: what is due of it is saved " +
+          "in the table that its last batch was committed to, as the control plane has it."
+      )
+    worst(due.map { one =>
+      val config = among.source.map(ConfigVersion.of(among.profile, _)).getOrElse {
+        val last = among.database.run(ConfigSnapshots.ofRun(_, one.committedBy)).getOrElse {
+          throw new IllegalStateException(
+            s"the run ${one.committedBy}, which committed #${one.batch} of ${one.sequence}, " +
+              "has no configuration"
+          )
+        }
+        ConfigVersion(last.hash, last.content, Vector.empty)
+      }
+      said(actions.save(one, config), among.id, out, err)
+    })
   }
 
   /** Says how the saving of one sequence ended, and gives its code. */
-  private def said(saving: Saving, source: Source, out: PrintStream, err: PrintStream): Int =
+  private def said(saving: Saving, source: SourceId, out: PrintStream, err: PrintStream): Int =
     saving.outcome match {
       case Outcome.Done(_, message, _) =>
         val notThere = saving.found.filter(one =>
@@ -189,7 +214,7 @@ private[cli] object SaveStateCommand {
       case Outcome.Skipped(run, holder, until, awaited, compacts, erases) =>
         val why = RunCommand.busy(saving.sequence.value, holder, awaited, compacts, erases)
         out.println(
-          s"The run $run of ${source.id.value} was skipped: $why until $until, unless it is " +
+          s"The run $run of ${source.value} was skipped: $why until $until, unless it is " +
             s"renewed. Nothing of ${saving.sequence} was saved: the batch that the run " +
             "commits says its state, and save-state can be asked again once it has ended."
         )

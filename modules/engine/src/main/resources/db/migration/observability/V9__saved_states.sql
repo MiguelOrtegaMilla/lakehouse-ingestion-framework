@@ -18,8 +18,10 @@
 --                in its commit        no run has looked since the batch: its commit says the
 --                                     state, and is younger than half the time that its table
 --                                     keeps its log for. Nothing is to be done
---                due                  the commit is older than that half: save-state --due
---                                     saves it, and so does a vacuum of its table
+--                due                  the commit is older than that half, or no run has
+--                                     looked at its table yet, and nothing says for how long
+--                                     the table keeps its log: save-state --due saves it, and
+--                                     so does a vacuum of its table
 --                past its log         the commit is older than the table keeps its log for, and
 --                                     no run has looked: it is out of the log at the first
 --                                     checkpoint since, and then the state is only in the
@@ -33,21 +35,26 @@
 --                                     this version of the engine reads
 --   batch_seq    the last batch that the control plane has of the sequence, which the state is
 --                under; committed_at, when it was committed, by the clock of the control plane
---   keeps_log    for how long the tables of that batch are taken to keep their logs: the least
---                of what the last run that looked at each found, and thirty days, which is what
---                Delta keeps one for unless the table says otherwise, where none has looked
---   due_at       when the commit is, or was, older than half of that; leaves_log_at, older than
---                the whole of it
---   looked_at    when a run last looked at the sequence under that batch, by which run, in
---                which table, and what it found: the batch that the table has as the last of
---                the sequence, which is that one unless the state is lost; the version of the
+--   table_path   the table that the batch wrote its rows to, where its commit is: the one of
+--                its outputs that it was planned for, by the name that its source gave it then
+--   keeps_log    for how long that table keeps its log, as the last run that looked at the
+--                states of the table found; null where none has looked, and then the state is
+--                due at once: a table may keep its log for less than the thirty days that Delta
+--                gives one that says nothing, and the first look writes down what it says
+--   due_at       when the commit is, or was, older than half of that, and when it was committed
+--                where that is not known; leaves_log_at, older than the whole of it, and null
+--                where that is not known
+--   looked_at    when a run last looked at the sequence under that batch, by which run, and
+--                what it found: the batch that the table has as the last of the sequence,
+--                which is that one unless the state is lost; the version of the
 --                table at which the state was said, where that run said it; and what the state
 --                was taken from
 --   to_save      the command that saves the state, or says that its commit is out of the log,
---                where the state is due or past its log; null in every other state: one that is
---                only in the control plane is said in the commit of the next batch of its
---                sequence, and of one that is lost or not read the next run of the sequence
---                says what it finds, with the command for it
+--                where the state is due or past its log: save-state --due, which saves it
+--                whether or not the configuration has its source. Null in every other state:
+--                one that is only in the control plane is said in the commit of the next batch
+--                of its sequence, and of one that is lost or not read the next run of the
+--                sequence says what it finds, with the command for it
 CREATE VIEW observability.saved_states AS
 WITH sequence AS (
     SELECT source_id || '/' || layer AS txn_app_id,
@@ -65,44 +72,50 @@ WITH sequence AS (
            sequence.backfill_id,
            batch.batch_seq,
            batch.committed_at,
-           COALESCE((
-               SELECT min(known.keeps_log_ms)
-                 FROM jsonb_array_elements(batch.outputs) AS output
-                CROSS JOIN LATERAL (
-                    SELECT said.keeps_log_ms
-                      FROM control.saved_state said
-                     WHERE said.table_name = output ->> 'table'
-                     ORDER BY said.saved_state_id DESC
-                     LIMIT 1
-                ) known
-           ), 2592000000) * interval '1 millisecond' AS keeps_log
+           data.table_name,
+           (
+               SELECT said.keeps_log_ms
+                 FROM control.saved_state said
+                WHERE said.table_name = data.table_name
+                ORDER BY said.saved_state_id DESC
+                LIMIT 1
+           ) * interval '1 millisecond' AS keeps_log
       FROM sequence
       JOIN control.ingestion_batch batch USING (txn_app_id, batch_seq)
+     -- The table of its rows, and not the quarantine of its source, which keeps no state.
+     CROSS JOIN LATERAL (
+         SELECT output ->> 'table' AS table_name
+           FROM jsonb_array_elements(batch.outputs) AS output
+          WHERE right(batch.target_table, length(output ->> 'table') + 1)
+                    = '/' || (output ->> 'table')
+          LIMIT 1
+     ) data
      WHERE batch.status = 'COMMITTED'
-       AND jsonb_array_length(COALESCE(batch.outputs, '[]'::jsonb)) > 0
 )
 SELECT last.source_id,
        last.layer,
        last.backfill_id,
        last.txn_app_id                              AS sequence,
        CASE WHEN looked.outcome IS NOT NULL THEN looked.outcome
+            WHEN last.keeps_log IS NULL THEN 'due'
             WHEN last.committed_at < now() - last.keeps_log THEN 'past its log'
             WHEN last.committed_at < now() - last.keeps_log / 2 THEN 'due'
             ELSE 'in its commit' END                AS state,
        last.batch_seq,
        last.committed_at,
+       last.table_name                              AS table_path,
        last.keeps_log,
-       last.committed_at + last.keeps_log / 2       AS due_at,
+       COALESCE(last.committed_at + last.keeps_log / 2, last.committed_at) AS due_at,
        last.committed_at + last.keeps_log           AS leaves_log_at,
        looked.recorded_at                           AS looked_at,
        looked.run_id                                AS looked_by_run,
        looked.batch_seq                             AS looked_at_batch,
-       looked.table_name                            AS table_path,
        looked.said_at_version,
        looked.taken_from,
        CASE WHEN looked.outcome IS NULL
-                 AND last.committed_at < now() - last.keeps_log / 2
-            THEN 'save-state --source ' || last.source_id
+                 AND (last.keeps_log IS NULL
+                      OR last.committed_at < now() - last.keeps_log / 2)
+            THEN 'save-state --due'
        END                                          AS to_save
   FROM last
   LEFT JOIN LATERAL (

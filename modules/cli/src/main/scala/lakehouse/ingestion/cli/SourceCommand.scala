@@ -55,6 +55,24 @@ private[cli] object SourceCommand {
   )
 
   /**
+   * What a command that acts on several sources has for one of them, once nothing was refused
+   * (`several`): the source by its id, which the configuration may not have.
+   *
+   * @param sources every source of the configuration, disabled ones among them
+   */
+  final case class Among(
+      profile: Profile,
+      id: SourceId,
+      database: ControlDatabase,
+      spark: SparkSession,
+      sources: Vector[Source]
+  ) {
+
+    /** The source as the configuration has it; none, for one that it does not have. */
+    def source: Option[Source] = sources.find(_.id == id)
+  }
+
+  /**
    * @param reads whether the command reads the source. It needs the connector of the source and
    *   the landing zone
    * @param operator whether the command is an operator's action, which acts on a source that is
@@ -169,15 +187,17 @@ private[cli] object SourceCommand {
                       }
                     case Right(database) =>
                       try
-                        withSession(
-                          profile,
-                          source,
-                          configuration.sources,
-                          database,
-                          err,
-                          nothing,
-                          waits
-                        )(body(_, asked))
+                        withSession(profile, source.id, err, nothing, waits) { spark =>
+                          val ready = Ready(
+                            profile,
+                            source,
+                            ConfigVersion.of(profile, source),
+                            database,
+                            spark,
+                            configuration.sources
+                          )
+                          body(ready, asked)
+                        }
                       finally database.close()
                   }
             })
@@ -193,10 +213,11 @@ private[cli] object SourceCommand {
    * command of that source has it, with the control plane opened once.
    *
    * It reads no source, and goes on for one that is disabled, as an action of an operator
-   * does.
+   * does; and for one that the configuration does not have, which the control plane names.
    *
-   * @param asked the sources that the command acts on, each with what `body` is given for it;
-   *   or the code that the command ends in, where it cannot say, with what it said of it
+   * @param asked the sources that the command acts on, by their ids, each with what `body` is
+   *   given for it; or the code that the command ends in, where it cannot say, with what it
+   *   said of it
    * @param goesOn asked before each source after the first: whether the command goes on to it
    * @return the code of each source that it acted on, in their order; or the code of what
    *   kept it from acting on any
@@ -210,8 +231,8 @@ private[cli] object SourceCommand {
       waits: RunSession.LogStoreWaits,
       goesOn: () => Boolean
   )(
-      asked: (Vector[Source], ControlDatabase) => Either[Int, Vector[(Source, A)]]
-  )(body: (Ready, A) => Int): Either[Int, Vector[Int]] = {
+      asked: (Vector[Source], ControlDatabase) => Either[Int, Vector[(SourceId, A)]]
+  )(body: (Among, A) => Int): Either[Int, Vector[Int]] = {
     val nothing = s"Nothing was $done."
     ConfigLoader.load(profilePath, sourcesPath) match {
       case Left(errors) =>
@@ -240,18 +261,12 @@ private[cli] object SourceCommand {
             case Right(database) =>
               try
                 asked(configuration.sources, database).map { each =>
-                  each.zipWithIndex.flatMap { case ((source, given), index) =>
+                  each.zipWithIndex.flatMap { case ((id, given), index) =>
                     Option.when(index == 0 || goesOn()) {
-                      LogContext.ofSource(source.id) {
-                        withSession(
-                          profile,
-                          source,
-                          configuration.sources,
-                          database,
-                          err,
-                          nothing,
-                          waits
-                        )(body(_, given))
+                      LogContext.ofSource(id) {
+                        withSession(profile, id, err, nothing, waits) { spark =>
+                          body(Among(profile, id, database, spark, configuration.sources), given)
+                        }
                       }
                     }
                   }
@@ -268,35 +283,31 @@ private[cli] object SourceCommand {
    */
   private def withSession(
       profile: Profile,
-      source: Source,
-      sources: Vector[Source],
-      database: ControlDatabase,
+      source: SourceId,
       err: PrintStream,
       nothing: String,
       waits: RunSession.LogStoreWaits
-  )(body: Ready => Int): Int =
+  )(body: SparkSession => Int): Int =
     LocalDirectories.make(LocalDirectories.bases(profile.spark.settings)) match {
       case Left(problem) =>
         err.println(s"error: $problem")
         err.println(nothing)
         Main.Exit.Permanent
       case Right(local) =>
-        try inSession(profile, source, sources, database, err, nothing, waits, local)(body)
+        try inSession(profile, source, err, nothing, waits, local)(body)
         finally local.delete().foreach(problem => err.println(s"warning: $problem"))
     }
 
   private def inSession(
       profile: Profile,
-      source: Source,
-      sources: Vector[Source],
-      database: ControlDatabase,
+      source: SourceId,
       err: PrintStream,
       nothing: String,
       waits: RunSession.LogStoreWaits,
       local: LocalDirectories
-  )(body: Ready => Int): Int = {
-    val engine = RunSession.engine(profile, source.id, waits) + local.setting
-    val spark = RunSession.open(RunSession.settings(profile, source.id, waits) + local.setting)
+  )(body: SparkSession => Int): Int = {
+    val engine = RunSession.engine(profile, source, waits) + local.setting
+    val spark = RunSession.open(RunSession.settings(profile, source, waits) + local.setting)
     try {
       val effective = spark.sparkContext.getConf.getAll.toMap ++ spark.conf.getAll
       val foreign = RunSession.foreign(effective, engine)
@@ -310,9 +321,7 @@ private[cli] object SourceCommand {
         err.println(nothing)
         Main.Exit.Permanent
       } else
-        guarded(spark, profile, err, nothing).getOrElse {
-          body(Ready(profile, source, ConfigVersion.of(profile, source), database, spark, sources))
-        }
+        guarded(spark, profile, err, nothing).getOrElse(body(spark))
     } finally RunSession.close(spark)
   }
 

@@ -157,50 +157,73 @@ object SavedStates {
     }
 
   /**
-   * For how long a table is taken to keep its log where no run has said how long it does: what
-   * Delta gives a table that says nothing (`delta.logRetentionDuration`), which the engine
-   * does not set.
-   */
-  val LogKeptUnlessSaid: FiniteDuration = 30L.days.toMillis.millis
-
-  /**
-   * A sequence whose state is due to be saved: the commit of its last batch, which is what
-   * says its state, is past half the time that its table keeps its log for, and no run has
-   * looked at what the table has saved of it since that batch.
+   * A sequence whose state is due to be saved: no run has looked at what its table has saved
+   * of it since its last batch, and either the commit of that batch, which is what says its
+   * state, is past half the time that its table keeps its log for, or nothing is known of how
+   * long that is.
    *
    * @param batch the last batch that the control plane has committed of the sequence
+   * @param table the table that the batch wrote its rows to, by the name that its source gave
+   *   it then: where its commit is, whatever the configuration says now
+   * @param committedBy the run that committed it, whose configuration is the last that the
+   *   control plane has of the sequence
    * @param committedAt when the control plane committed that batch, by its own clock
-   * @param keepsLog for how long its table is taken to keep its log: what the last run that
-   *   looked at the states of that table found, or `LogKeptUnlessSaid` where none has
+   * @param keepsLog for how long that table keeps its log, as the last run that looked at the
+   *   states of the table found; none, where no run has looked at it
    */
   final case class Due(
       sequence: TxnAppId,
       source: SourceId,
       layer: Layer,
       batch: BatchSeq,
+      table: RelativePath,
+      committedBy: RunId,
       committedAt: Instant,
-      keepsLog: FiniteDuration
+      keepsLog: Option[FiniteDuration]
   )
 
   /**
-   * The sequences of the control plane whose state is due to be saved, in the order of their
-   * sources: those of every source, or `of` alone (ADR-0037 §2).
+   * The sequences of the control plane whose state is due to be saved, of every source, in
+   * the order of their sources (ADR-0037 §2).
    *
    * It is read from the control plane, and no table is opened for it: the last batch of each
-   * sequence that was committed with an output, by when it was; for how long its table keeps
-   * its log, as the last run that looked at the states of that table wrote it down, and
-   * thirty days where none has; and whether a run has looked at the sequence since that batch,
-   * whatever it found, since what a look finds of a batch does not change: its state is saved,
-   * or its commit is out of the log.
+   * sequence that was committed, by when it was and to which table; for how long that table
+   * keeps its log, as the last run that looked at its states wrote it down; and whether a run
+   * has looked at the sequence since that batch, whatever it found, since what a look finds
+   * of a batch does not change: its state is saved, or its commit is out of the log.
+   *
+   * '''A table that no run has looked at is due at once''' (decided 2026-12-31). Nothing here
+   * says for how long it keeps its log, and what Delta gives a table that says nothing,
+   * thirty days, is no bound for one that says seven: by half of thirty its commit is out of
+   * the log. It is looked at once, which writes down what it keeps its log for, and its
+   * sequences are due by that from then on.
    *
    * What it cannot know is a table whose log is kept for a shorter time than it was when a run
-   * last looked at it, or than Delta gives it, with no look since: the guide has the vacuum of
-   * such a table more often than half that time, and a vacuum looks.
+   * last looked at it, with no look since: the guide has `save-state --source` after the time
+   * that a table keeps its log for is made shorter.
    */
   @throws[SQLException]
-  def due(connection: Connection, of: Option[TxnAppId] = None): Vector[Due] =
+  def due(connection: Connection): Vector[Due] = asked(connection, None, None)
+
+  /**
+   * Whether the state of one sequence is due to be saved, for a run of the sequence, which
+   * has its table at hand and says for how long the table keeps its log now: its last batch
+   * was committed longer ago than half of that, and no run has looked at the sequence since.
+   */
+  @throws[SQLException]
+  def isDue(connection: Connection, sequence: TxnAppId, keepsLog: FiniteDuration): Boolean =
+    asked(connection, Some(sequence), Some(keepsLog)).nonEmpty
+
+  private def asked(
+      connection: Connection,
+      of: Option[TxnAppId],
+      keepsLog: Option[FiniteDuration]
+  ): Vector[Due] =
     Using.resource(connection.prepareStatement(DueQuery)) { statement =>
-      statement.setLong(1, LogKeptUnlessSaid.toMillis)
+      keepsLog match {
+        case Some(kept) => statement.setLong(1, kept.toMillis)
+        case None => statement.setNull(1, Types.BIGINT)
+      }
       statement.setString(2, of.map(_.value).orNull)
       statement.setString(3, of.map(_.value).orNull)
       Using.resource(statement.executeQuery()) { rows =>
@@ -208,21 +231,30 @@ object SavedStates {
           .continually(rows)
           .takeWhile(_.next())
           .map { row =>
+            val kept = row.getLong("keeps_log_ms")
             Due(
               sequence = known("txn_app_id", TxnAppId.parse(row.getString("txn_app_id"))),
               source = known("source_id", SourceId.parse(row.getString("source_id"))),
               layer = known("layer", Layer.parse(row.getString("layer"))),
               batch = known("batch_seq", BatchSeq.of(row.getLong("batch_seq"))),
+              table = known("table_name", RelativePath.stored(row.getString("table_name"))),
+              committedBy = known(
+                "committed_by_run",
+                RunId.of(row.getObject("committed_by_run", classOf[UUID]))
+              ),
               committedAt = row.getObject("committed_at", classOf[OffsetDateTime]).toInstant,
-              keepsLog = row.getLong("keeps_log_ms").millis
+              keepsLog = Option.when(!row.wasNull())(kept.millis)
             )
           }
           .toVector
       }
     }
 
-  // The last batch of each sequence, regular or of a backfill; what its tables were last said
-  // to keep their logs for, the least of them; and no look at the sequence since that batch.
+  // The last batch of each sequence, regular or of a backfill, with the table that it wrote
+  // its rows to: the one of its outputs that is where it was planned for, and not the
+  // quarantine of its source, which keeps no state. For how long that table keeps its log:
+  // what whoever asks says, or what the last look at the table found, or nothing. And no look
+  // at the sequence since that batch.
   private val DueQuery =
     """WITH sequence AS (
       |    SELECT source_id || '/' || layer AS txn_app_id,
@@ -234,31 +266,35 @@ object SavedStates {
       |     WHERE last_committed_batch_seq IS NOT NULL
       |), last AS (
       |    SELECT batch.txn_app_id, batch.source_id, batch.layer, batch.batch_seq,
-      |           batch.committed_at,
-      |           COALESCE((
-      |               SELECT min(known.keeps_log_ms)
-      |                 FROM jsonb_array_elements(batch.outputs) AS output
-      |                CROSS JOIN LATERAL (
-      |                    SELECT said.keeps_log_ms
-      |                      FROM control.saved_state said
-      |                     WHERE said.table_name = output ->> 'table'
-      |                     ORDER BY said.saved_state_id DESC
-      |                     LIMIT 1
-      |                ) known
-      |           ), ?) AS keeps_log_ms
+      |           batch.committed_by_run, batch.committed_at, data.table_name,
+      |           COALESCE(?::bigint, (
+      |               SELECT said.keeps_log_ms
+      |                 FROM control.saved_state said
+      |                WHERE said.table_name = data.table_name
+      |                ORDER BY said.saved_state_id DESC
+      |                LIMIT 1
+      |           )) AS keeps_log_ms
       |      FROM sequence
       |      JOIN control.ingestion_batch batch USING (txn_app_id, batch_seq)
+      |     CROSS JOIN LATERAL (
+      |         SELECT output ->> 'table' AS table_name
+      |           FROM jsonb_array_elements(batch.outputs) AS output
+      |          WHERE right(batch.target_table, length(output ->> 'table') + 1)
+      |                    = '/' || (output ->> 'table')
+      |          LIMIT 1
+      |     ) data
       |     WHERE batch.status = 'COMMITTED'
-      |       AND jsonb_array_length(COALESCE(batch.outputs, '[]'::jsonb)) > 0
       |       AND (?::text IS NULL OR batch.txn_app_id = ?)
       |       AND NOT EXISTS (
       |           SELECT FROM control.saved_state saved
       |            WHERE saved.txn_app_id = batch.txn_app_id
       |              AND saved.batch_seq >= batch.batch_seq)
       |)
-      |SELECT txn_app_id, source_id, layer, batch_seq, committed_at, keeps_log_ms
+      |SELECT txn_app_id, source_id, layer, batch_seq, table_name, committed_by_run,
+      |       committed_at, keeps_log_ms
       |  FROM last
-      | WHERE committed_at < now() - (keeps_log_ms / 2) * interval '1 millisecond'
+      | WHERE keeps_log_ms IS NULL
+      |    OR committed_at < now() - (keeps_log_ms / 2) * interval '1 millisecond'
       | ORDER BY source_id, txn_app_id""".stripMargin
 
   private def known[A](column: String, value: Either[String, A]): A =

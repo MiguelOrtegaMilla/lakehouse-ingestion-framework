@@ -156,6 +156,11 @@ final class SaveStateCommandSpec
     ) shouldBe 1
   }: Unit
 
+  /** The hash of the configuration that a run was recorded with. */
+  private def configOf(run: String): String = asSuperuser { c =>
+    query(c, "SELECT config_hash FROM control.ingestion_run WHERE run_id = ?::uuid", run).head.head
+  }
+
   private def lastRunOf(of: Source): String = asSuperuser { c =>
     query(
       c,
@@ -166,9 +171,46 @@ final class SaveStateCommandSpec
   }
 
   private val NothingDue =
-    "No sequence of the control plane is due: none has a last batch that was committed " +
-      "longer ago than half the time that its table keeps its log for and that no run has " +
-      "looked at since. No table was opened."
+    "No sequence of the control plane is due: none has a last batch that no run has looked " +
+      "at, and that was committed longer ago than half the time that its table keeps its log " +
+      "for, or to a table that no run has looked at yet. No table was opened."
+
+  private def dueLine(sequences: Int): String =
+    (if (sequences == 1) "1 sequence is" else s"$sequences sequences are") +
+      " due: no run has looked at the last batch of each, whose commit says its state, and " +
+      "that commit is past half the time that its table keeps its log for, or no run has " +
+      "looked at its table yet."
+
+  /**
+   * Nothing is due from here on but what the test makes so: a table that no run has looked at
+   * is due at once, and the sources of the tests before this one have theirs looked at.
+   */
+  private def settled(): Unit = {
+    ok(save("--due"))
+    ok(save("--due")).lines shouldBe Seq(NothingDue): Unit
+  }
+
+  /**
+   * The table keeps its log for `time`, as whoever owns it says: a statement of SQL in a
+   * session of the profile. The engine sets it for no table. Delta has a table keep its log for
+   * no less than its files.
+   */
+  private def keepsItsLog(of: Source, time: String): Unit = {
+    val profile = ConfigLoader.loadProfile(files.validProfile).value.value
+    val session = RunSession.open(RunSession.settings(profile, of.id))
+    try
+      session.sql(
+        s"ALTER TABLE delta.`${tableOf(of).toUri}` SET TBLPROPERTIES " +
+          s"('delta.logRetentionDuration' = 'interval $time', " +
+          s"'delta.deletedFileRetentionDuration' = 'interval $time')"
+      ): Unit
+    finally RunSession.close(session)
+  }
+
+  private def oneMore(of: Source, n: Int): Unit = {
+    drop(of, s"f$n.csv", s"id,name\n$n,a\n")
+    ok(ran("run", of)): Unit
+  }
 
   test(
     "save-state --source saves the state of every sequence of a source, each in a run of its " +
@@ -219,14 +261,21 @@ final class SaveStateCommandSpec
       "table keeps its log for, of whichever source, and opens nothing where none is"
   ) {
     val (first, second, recent) = (inBronze(), inBronze(), inBronze())
-    val sequences = Seq(first, second, recent).map(of => s"${of.id.value}/bronze")
-    val logs = Seq(first, second, recent).map(of => operationsOf(tableOf(of)))
+    val all = Seq(first, second, recent)
+    val sequences = all.map(of => s"${of.id.value}/bronze")
+    // Their tables are looked at once, which writes down for how long each keeps its log, and
+    // each has a batch more, whose commit says its state.
+    settled()
+    all.foreach(oneMore(_, 2))
+    val logs = all.map(of => operationsOf(tableOf(of)))
+    val looked = Seq(("1", "saved", "commit"))
+    sequences.map(foundOf) shouldBe Seq(looked, looked, looked)
 
     // Nothing is due: no table is opened, and no session of Spark is made for it.
     val none = ok(save("--due"))
     none.lines shouldBe Seq(NothingDue)
     SparkSession.getDefaultSession shouldBe empty
-    sequences.flatMap(foundOf) shouldBe empty
+    sequences.map(foundOf) shouldBe Seq(looked, looked, looked)
 
     // Delta keeps the log of a table for thirty days unless the table says another: fifteen
     // days and an hour is past half, and fourteen days is not.
@@ -236,21 +285,19 @@ final class SaveStateCommandSpec
 
     val saved = ok(save("--due"))
 
-    saved.lines.head shouldBe
-      "2 sequences are due: the commit of the last batch of each, which says its state, is " +
-      "past half the time that its table keeps its log for."
+    saved.lines.head shouldBe dueLine(2)
     saved.lines.tail should have size 2
     sequences.take(2).zip(logs).foreach { case (sequence, log) =>
       exactly(1, saved.lines.tail) should fullyMatch regex
         s"The run \\S+ looked at the table at file:\\S+\\. The state of $sequence under its " +
-        s"batch #1 was saved in the table, at its version ${log.size}, from the commit of " +
+        s"batch #2 was saved in the table, at its version ${log.size}, from the commit of " +
         "that batch\\."
-      foundOf(sequence) shouldBe Seq(("1", "saved", "commit"))
+      foundOf(sequence) shouldBe looked :+ (("2", "saved", "commit"))
     }
     // The one that is not due was not looked at.
-    foundOf(sequences(2)) shouldBe empty
+    foundOf(sequences(2)) shouldBe looked
     operationsOf(tableOf(recent)) shouldBe logs(2)
-    savesOf(recent) shouldBe empty
+    savesOf(recent) should have size 1
 
     // Once looked at, a sequence is due no more: the next day finds nothing.
     ok(save("--due")).lines shouldBe Seq(NothingDue)
@@ -258,39 +305,78 @@ final class SaveStateCommandSpec
 
     // A batch more is a commit more, which says its state: the sequence is due again once that
     // one is old.
-    drop(first, "f2.csv", "id,name\n2,b\n")
-    ok(ran("run", first))
+    oneMore(first, 3)
     ok(save("--due")).lines shouldBe Seq(NothingDue)
     committed(sequences.head, "16 days")
     val later = ok(save("--due"))
-    later.lines.head should startWith("1 sequence is due: ")
-    foundOf(sequences.head) shouldBe Seq(("1", "saved", "commit"), ("2", "saved", "commit"))
+    later.lines.head shouldBe dueLine(1)
+    foundOf(sequences.head).map(_._1) shouldBe Seq("1", "2", "3")
+    settled()
+  }
+
+  test(
+    "save-state --due saves at once a sequence whose table no run has looked at: a table " +
+      "that keeps its log for seven days is not taken to keep it for the thirty of Delta"
+  ) {
+    settled()
+    val of = inBronze()
+    val sequence = s"${of.id.value}/bronze"
+    // Seven days, as a deployment that erases the data of a person has its tables, and no
+    // look of the engine at the table since: nothing has written down what it keeps.
+    keepsItsLog(of, "7 days")
+    foundOf(sequence) shouldBe empty
+    // Four days is past half of seven, and far from half of thirty.
+    committed(sequence, "4 days")
+
+    val saved = ok(save("--due"))
+
+    saved.lines.head shouldBe dueLine(1)
+    exactly(1, saved.lines.tail) should include(
+      s"The state of $sequence under its batch #1 was saved in the table"
+    )
+    foundOf(sequence) shouldBe Seq(("1", "saved", "commit"))
+
+    // The look wrote down what the table keeps: its next batch is due by the seven days.
+    oneMore(of, 2)
+    committed(sequence, "3 days")
+    ok(save("--due")).lines shouldBe Seq(NothingDue)
+    committed(sequence, "4 days")
+    ok(save("--due")).lines.head shouldBe dueLine(1)
+    foundOf(sequence) shouldBe Seq(("1", "saved", "commit"), ("2", "saved", "commit"))
+  }
+
+  test(
+    "save-state --due saves at once a sequence whose table no run has looked at, however " +
+      "young its last batch, and once: the days after it open nothing"
+  ) {
+    settled()
+    val of = inBronze()
+    val sequence = s"${of.id.value}/bronze"
+    val log = operationsOf(tableOf(of))
+
+    val saved = ok(save("--due"))
+
+    saved.lines.head shouldBe dueLine(1)
+    foundOf(sequence) shouldBe Seq(("1", "saved", "commit"))
+    operationsOf(tableOf(of)) shouldBe log :+ "Manual Update"
+    ok(save("--due")).lines shouldBe Seq(NothingDue)
+    SparkSession.getDefaultSession shouldBe empty
+    operationsOf(tableOf(of)) shouldBe log :+ "Manual Update"
   }
 
   test(
     "save-state --due goes by the time that a table was last found to keep its log for, " +
       "where a run has looked at it"
   ) {
+    settled()
     val of = inBronze()
     val sequence = s"${of.id.value}/bronze"
-    // The table keeps its log for two days, as whoever owns it says: a statement of SQL in a
-    // session of the profile. The engine sets it for no table. Delta has a table keep its log
-    // for no less than its files.
-    val profile = ConfigLoader.loadProfile(files.validProfile).value.value
-    val session = RunSession.open(RunSession.settings(profile, of.id))
-    try
-      session.sql(
-        s"ALTER TABLE delta.`${tableOf(of).toUri}` SET TBLPROPERTIES " +
-          "('delta.logRetentionDuration' = 'interval 2 days', " +
-          "'delta.deletedFileRetentionDuration' = 'interval 2 days')"
-      ): Unit
-    finally RunSession.close(session)
-    // A look at the table writes down what it found of its log.
+    // Two days, and a look at the table, which writes down what it found of its log.
+    keepsItsLog(of, "2 days")
     ok(save("--source", of.id.value))
     foundOf(sequence) shouldBe Seq(("1", "saved", "commit"))
 
-    drop(of, "f2.csv", "id,name\n2,b\n")
-    ok(ran("run", of))
+    oneMore(of, 2)
     // A day and an hour is past half of two days, and is far from half of thirty.
     committed(sequence, "23 hours")
     ok(save("--due")).lines shouldBe Seq(NothingDue)
@@ -298,7 +384,7 @@ final class SaveStateCommandSpec
 
     val saved = ok(save("--due"))
 
-    saved.lines.head should startWith("1 sequence is due: ")
+    saved.lines.head shouldBe dueLine(1)
     foundOf(sequence) shouldBe Seq(("1", "saved", "commit"), ("2", "saved", "commit"))
   }
 
@@ -306,6 +392,7 @@ final class SaveStateCommandSpec
     "save-state --due skips a sequence whose lease a run holds, says it, and saves the " +
       "others; its code says that one was skipped"
   ) {
+    settled()
     val (busy, free) = (inBronze(), inBronze())
     val (ofBusy, ofFree) = (s"${busy.id.value}/bronze", s"${free.id.value}/bronze")
     Seq(ofBusy, ofFree).foreach(committed(_, "20 days"))
@@ -316,7 +403,7 @@ final class SaveStateCommandSpec
 
     saved.exit shouldBe Main.Exit.SkippedLocked
     saved.err shouldBe empty
-    saved.lines.head should startWith("2 sequences are due: ")
+    saved.lines.head shouldBe dueLine(2)
     exactly(1, saved.lines) should fullyMatch regex
       s"The run \\S+ of ${busy.id.value} was skipped: the run $holder holds the lease of " +
       s"$ofBusy until \\S+, unless it is renewed\\. Nothing of $ofBusy was saved: the batch " +
@@ -330,17 +417,20 @@ final class SaveStateCommandSpec
     // Once the run has ended, the one that was skipped is as due as it was.
     held(ofBusy, None)
     val later = ok(save("--due"))
-    later.lines.head should startWith("1 sequence is due: ")
+    later.lines.head shouldBe dueLine(1)
     foundOf(ofBusy) shouldBe Seq(("1", "saved", "commit"))
   }
 
   test(
-    "save-state --due says a sequence that is due and whose source the configuration has no " +
-      "longer, with how to save it, saves the others, and ends in 4"
+    "save-state --due saves a sequence that is due and whose source the configuration has no " +
+      "longer, in the table that the control plane has its last batch in, and ends in 0"
   ) {
+    settled()
     val (gone, there) = (inBronze(), inBronze())
     val (ofGone, ofThere) = (s"${gone.id.value}/bronze", s"${there.id.value}/bronze")
     Seq(ofGone, ofThere).foreach(committed(_, "20 days"))
+    val log = operationsOf(tableOf(gone))
+    val committedWith = configOf(lastRunOf(gone))
     val file = Using.resource(Files.list(files.sources)) {
       _.iterator.asScala
         .find(path => new String(Files.readAllBytes(path), UTF_8).contains(gone.id.value))
@@ -349,24 +439,27 @@ final class SaveStateCommandSpec
     val kept = Files.readAllBytes(file)
     Files.delete(file)
 
-    // Back afterwards as the message says: as it was, and disabled.
-    val saved =
-      try save("--due")
-      finally Files.write(file, kept ++ "enabled: false\n".getBytes(UTF_8)): Unit
+    try {
+      val saved = ok(save("--due"))
 
-    saved.exit shouldBe Main.Exit.Permanent
-    saved.errors should have size 1
-    saved.errors.head should fullyMatch regex
-      s"error: the state of $ofGone under its batch #1 is due to be saved, since \\S+ \\(its " +
-      s"table is taken to keep its log for 30d\\), and was not: there is no source " +
-      s"${gone.id.value} in \\S+\\. Put the source back as it was, disabled \\(enabled: " +
-      s"false\\) if it is not to run, and run save-state --source ${gone.id.value}\\."
-    exactly(1, saved.lines) should include(s"The state of $ofThere under its batch #1 was saved")
-    foundOf(ofGone) shouldBe empty
+      saved.lines.head shouldBe dueLine(2)
+      exactly(1, saved.lines) should fullyMatch regex
+        s"There is no source ${gone.id.value} in \\S+: what is due of it is saved in the " +
+        "table that its last batch was committed to, as the control plane has it\\."
+      Seq(ofGone, ofThere).foreach { sequence =>
+        exactly(1, saved.lines) should include(
+          s"The state of $sequence under its batch #1 was saved in the table"
+        )
+        foundOf(sequence) shouldBe Seq(("1", "saved", "commit"))
+      }
+      // In its table, by a run of its own that is recorded with the configuration that its
+      // last batch was committed with.
+      operationsOf(tableOf(gone)) shouldBe log :+ "Manual Update"
+      savesOf(gone) shouldBe Seq(ofGone -> "SUCCEEDED")
+      configOf(lastRunOf(gone)) shouldBe committedWith
 
-    // With the source back, disabled, what the message says saves it, and nothing is due.
-    ok(save("--source", gone.id.value))
-    foundOf(ofGone) shouldBe Seq(("1", "saved", "commit"))
-    ok(save("--due")).lines shouldBe Seq(NothingDue)
+      // A source that was retired is due no more: the days after it open nothing.
+      ok(save("--due")).lines shouldBe Seq(NothingDue)
+    } finally Files.write(file, kept): Unit
   }
 }
