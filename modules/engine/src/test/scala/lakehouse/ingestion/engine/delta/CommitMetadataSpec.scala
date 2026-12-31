@@ -734,4 +734,43 @@ final class CommitMetadataSpec
       None
   }
 
+  test("a commit says a dollar by its number, so that no setting has a reference in what it says") {
+    // What a `MERGE` says of itself is a setting of its session, and Spark reads a setting with
+    // the value of what it has as a reference, a dollar and a name in braces, put in its place
+    // (`DeltaMergeContractSpec`): a commit that had one would say another text than it was
+    // given. A text of JSON may write any character by its number, and whoever reads the text
+    // reads the character.
+    val dollar = "$"
+    val reference = dollar + "{system:java.version}"
+    val state = CommitMetadata.State(plane, Some(Json.obj("value" -> Json.fromString(reference))))
+    val added =
+      SchemaChange.Unchanged.copy(added = Vector(StructField(s"price_in_$dollar", IntegerType)))
+    val commit = CommitMetadata(run, source, batch, schema = added, state = Some(state))
+
+    commit.text should not include dollar
+    commit.text should include("\\u0024{system:java.version}")
+    commit.text should include("price_in_\\u0024")
+    // It is read back as it was said, and the state as the LogStore is given it is in it.
+    CommitMetadata.stateOf(commit.text).value shouldBe state
+    state.said should not include dollar
+    commit.text should endWith(state.said + "}")
+    StoredJson
+      .parse(commit.text)
+      .value
+      .hcursor
+      .downField("schema")
+      .downField("added")
+      .downArray
+      .get[String]("name")
+      .value shouldBe s"price_in_$dollar"
+
+    // And the commits that say no batch, which a session says for a statement too.
+    val by = TxnAppId.of(source, Layer.Bronze)
+    Seq(
+      CommitMetadata.compaction(run, source, by, whole = true, underLeases = false),
+      CommitMetadata.vacuum(run, source, by),
+      CommitMetadata.deletion(run, source, by, RunKind.Erase),
+      CommitMetadata.emptiedStaging(run, source, by, None)
+    ).foreach(_ should not include dollar)
+  }
 }

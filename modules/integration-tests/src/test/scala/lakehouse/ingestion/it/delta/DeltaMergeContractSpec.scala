@@ -517,7 +517,8 @@ final class DeltaMergeContractSpec
   test("a reference in what a session says for its commits is said by its value, and no other") {
     // What a MERGE says the state of its sequence by is a setting of its session (ADR-0037 §1),
     // and Spark reads a setting with what it has as a reference put in its place: a text that had
-    // one would be said otherwise than it was given.
+    // one would be said otherwise than it was given. Nothing that the engine says has one, since
+    // a dollar is written in it as JSON lets any character be (`CommitMetadata`).
     val path = made("says-a-reference", (Orders, 1, "a"))
     var batch = 0L
     def merged(text: String): String = {
