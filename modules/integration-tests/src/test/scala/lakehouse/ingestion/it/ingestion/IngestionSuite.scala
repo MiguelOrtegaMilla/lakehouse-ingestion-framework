@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Clock, Instant, ZoneOffset}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 import scala.util.Using
@@ -27,6 +28,7 @@ import lakehouse.ingestion.engine.delta.{
   CommitMetadata,
   DeltaTableTransactions,
   KernelSequenceStates,
+  SequenceState,
   SequenceStates
 }
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
@@ -34,6 +36,7 @@ import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
+import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.CommitInfo
@@ -174,6 +177,54 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       hooks,
       statesOf = statesOf
     )
+
+  /**
+   * The states of the tables as Kernel reads and says them, with what a test has happen at
+   * them: how a test breaks one step of whatever reads or saves a state, on the thread of
+   * whoever does.
+   *
+   * @param beforeRead what happens before each read of what a table has saved, given which
+   *   read it is of every service that has these states, from 1
+   * @param answered what a commit of a state is answered with, in place of being made
+   * @param onceSaid what happens once a commit of a state was asked for, before whoever asked
+   *   has its answer
+   */
+  protected def statesWith(
+      beforeRead: Int => Unit = _ => (),
+      answered: Option[SequenceStates.Answer] = None,
+      onceSaid: () => Unit = () => ()
+  ): (SparkSession, DeltaTableTransactions) => SequenceStates = {
+    val reads = new AtomicInteger
+    (session, tables) => {
+      val kernel = new KernelSequenceStates(session, tables)
+      new SequenceStates {
+        override def read(table: TableLocation, sequence: TxnAppId): SequenceStates.Read = {
+          beforeRead(reads.incrementAndGet())
+          kernel.read(table, sequence)
+        }
+        override def say(
+            table: TableLocation,
+            sequence: TxnAppId,
+            state: SequenceState,
+            inPlaceOf: Option[SequenceState],
+            by: CommitContext
+        ): SequenceStates.Answer = {
+          val answer = answered.getOrElse(kernel.say(table, sequence, state, inPlaceOf, by))
+          onceSaid()
+          answer
+        }
+        override def sayAll(
+            table: TableLocation,
+            saying: Seq[SequenceStates.Saying],
+            by: CommitContext
+        ): SequenceStates.Answer = {
+          val answer = answered.getOrElse(kernel.sayAll(table, saying, by))
+          onceSaid()
+          answer
+        }
+      }
+    }
+  }
 
   /** The service, as `service` puts it together, with a connector of a test's own. */
   protected def serviceWith(

@@ -90,6 +90,9 @@ final class StateSaver(
    * @param by the run and the epoch of the lease that it holds: of the table, or of the one
    *   sequence that it saves
    * @param only the sequences to look at; none, for every sequence that has written the table
+   * @param inTime asked before the commit that says the states: whether whoever saves still has
+   *   time for it. Always, but for a run that saves beside what it was started for, which
+   *   gives it a time (`IngestionService`). A commit that has begun is finished
    * @return what it found of each sequence that it looked at, in the order of their names:
    *   also what it had written down already at a look before. Nothing of a sequence whose
    *   last batch there has its commit out of the log, and which went on in another table
@@ -97,13 +100,16 @@ final class StateSaver(
    *   that was asked for, or the table changed under every look
    * @throws lakehouse.ingestion.logstore.EpochNotInForceException the run has lost its turn
    * @throws SequenceStates.StorageFailedException the storage of the table failed
+   * @throws StateSaver.OutOfTimeException there was a state to say, and no time to say it in:
+   *   nothing was said, and nothing written down
    */
   def save(
       run: RunId,
       name: RelativePath,
       table: TableLocation,
       by: CommitContext,
-      only: Option[Set[TxnAppId]] = None
+      only: Option[Set[TxnAppId]] = None,
+      inTime: () => Boolean = () => true
   ): Vector[Found] = {
     @tailrec def attempt(left: Int): Vector[Found] = {
       if (left == 0)
@@ -121,6 +127,8 @@ final class StateSaver(
             .filter(last => only.forall(_.contains(last.sequence)))
             .flatMap(last => look(run, name, table, written, last))
           val toSay = looked.collect { case one: ToSay => one }
+          if (toSay.nonEmpty && !inTime())
+            throw new OutOfTimeException(toSay.map(_.saying.sequence))
           Option.when(toSay.nonEmpty)(states.sayAll(table, toSay.map(_.saying), by)) match {
             // A state was set, or saved by another run, between the look and the commit:
             // every sequence is looked at again, and that one is found saved.
@@ -319,6 +327,16 @@ object StateSaver {
 
   /** How many times the sequences of a table are looked at while they change under the look. */
   val DefaultAttempts = 5
+
+  /**
+   * The states of `sequences` were read from the commits of their batches, and whoever saves
+   * had no time left to say them to the table (`StateSaver.save`, `inTime`). Nothing was said.
+   */
+  final class OutOfTimeException(val sequences: Seq[TxnAppId])
+      extends RuntimeException(
+        s"the time to save the state of ${sequences.mkString(", ")} in was past before the " +
+          "commit that says it"
+      )
 
   /**
    * What a look found that is news, for a person, as it follows what the run that looked says

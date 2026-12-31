@@ -1,6 +1,7 @@
 package lakehouse.ingestion.engine
 
 import java.time.{Clock, Instant}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.util.control.NonFatal
 
@@ -733,6 +734,9 @@ final class IngestionService(
     // it, and each is held to the epoch of the run.
     private val commits = CommitContext.forRun(start.id.uuid, turn)
 
+    // The jobs of the run, by its tag: for a part of it that is stopped by itself.
+    private val jobs = new RunJobs(spark, start.id)
+
     def run(): Outcome =
       prepared(heldToWhatWasIngested()) { _ =>
         leftPlanned() match {
@@ -1322,25 +1326,96 @@ final class IngestionService(
      * more: one commit, which says the state and changes nothing else of the table, for each
      * batch that grows old.
      *
-     * @throws java.lang.Exception what a commit to the table fails with: the run fails by it,
-     *   and the next one asks again
+     * '''The run ends as it would without it''' (`besideItsEnd`): it found nothing new, which
+     * is what it was started for.
      */
-    private def savedIfDue(): Unit = {
-      val due = tables.keepsLog(table).exists { keeps =>
-        database.run(SavedStates.isDue(_, start.txnAppId, keeps))
+    private def savedIfDue(): Unit =
+      besideItsEnd("found nothing new") {
+        tables.keepsLog(table).exists { keeps =>
+          database.run(SavedStates.isDue(_, start.txnAppId, keeps))
+        }
       }
-      if (due) saved()
-    }
 
     /** Saves the state of the sequence in its table, from the commit of its last batch. */
-    private def saved(): Unit = {
-      val found = saver.save(start.id, sequence.table, table, commits, Some(Set(start.txnAppId)))
+    private def saved(inTime: () => Boolean): Unit = {
+      val found =
+        saver.save(start.id, sequence.table, table, commits, Some(Set(start.txnAppId)), inTime)
       // What is told starts with the stop of the sentence before it.
       val told = StateSaver.told(found)
       if (found.exists(_.outcome != SavedStates.Outcome.Saved))
         log.warn(s"the run ${start.id} looked at the table at ${table.uri}$told")
       else if (told.nonEmpty)
         log.info(s"the run ${start.id} looked at the table at ${table.uri}$told")
+    }
+
+    /**
+     * Saves the state of the sequence where it is `due`, beside what the run was started for,
+     * at best (decided 2026-12-31): whatever it fails with, at any of its steps, the question
+     * of whether it is due, the read of the table, the commit that says the state and what is
+     * written down of it, the run says so with a warning and ends as it would have. What it
+     * was started for is done, or is nothing: a state that is not saved today is as due as it
+     * was, `save-state --due` and `observability.saved_states` go on listing it, and the next
+     * run of the source, a vacuum of its table or `save-state` saves it.
+     *
+     * '''Once, and within a time.''' Nothing of it is tried again, by itself or by the run:
+     * a run that is tried again plans again, and what it failed with here is of nothing that
+     * it planned. And it has a third of the time to live of the lease (`LeaseTiming.heartbeat`,
+     * 40 s under the lease of two minutes), counted from before the question: once that is
+     * past, the jobs of Spark that read the table for it are stopped, and no commit is begun.
+     * A lease that was renewed on time is good for half its time to live when the save begins,
+     * so the run has a sixth of it left to say its end in, with no renewal since. What is not
+     * stopped is a call that is under way when the time is past: one to the control plane or
+     * to the database of the LogStore, which has the timeouts of its database, and a commit
+     * that had begun, which is one claim of a version.
+     *
+     * '''A lease that is lost is not of the save.''' What says so is let through, and so is
+     * whatever the save fails with once the run knows that it lost its lease: the run ends as
+     * one that lost it.
+     *
+     * @param when what the run did, for the warning: "found nothing new"
+     * @param due whether the state is to be saved now: asked within the time, and its failure
+     *   is one of the save
+     */
+    private def besideItsEnd(when: String)(due: => Boolean): Unit = {
+      val within = timing.heartbeat
+      val stopped = s"the run ${start.id} did not save the state of ${start.txnAppId} within " +
+        s"${Durations.render(within)}, the time that a run has for it"
+      val time = new AtomicReference(Option.empty[RunJobs.Time])
+      val asked = new AtomicBoolean(false)
+      try
+        jobs.partWithin(SavingItsState, within, stopped) { has =>
+          time.set(Some(has))
+          if (due) {
+            asked.set(true)
+            saved(() => !has.past)
+          }
+        }
+      catch {
+        case refused: Throwable if Failures.outOfTurn(refused).nonEmpty => throw refused
+        case lost: LeaseLostException => throw lost
+        case NonFatal(failure) if leased.lost.nonEmpty => throw failure
+        case NonFatal(failure) =>
+          val why =
+            if (time.get.exists(_.past))
+              s"it did not fit in the time that a run has for it, ${Durations.render(within)} " +
+                "(a third of leases.ttl)"
+            else
+              failure match {
+                case Failures.Known(classed) => classed.getMessage
+                case other => Failures.unclassified(other)
+              }
+          val what =
+            if (asked.get) s"did not save the state of ${start.txnAppId} in"
+            else s"could not ask whether the state of ${start.txnAppId} is due to be saved in"
+          log.warn(
+            s"the run ${start.id} $when, and $what the table at ${table.uri}: $why. The run " +
+              "ends as it would without it. A state that is due to be saved is as due as it " +
+              "was: save-state --due and observability.saved_states list it, and the next " +
+              "run of the source that finds it due, a vacuum of the table or save-state " +
+              "saves it",
+            failure
+          )
+      }
     }
 
     /** Plans the next batch of the source, and ingests it. */
@@ -1749,8 +1824,14 @@ final class IngestionService(
      * is running, which is what writes down what it saved. A run that dies between the two
      * leaves the batch planned, and the one that rolls it forward comes by here again and
      * finds the state saved.
+     *
+     * '''At best''' (`besideItsEnd`, decided 2026-12-31): the rows of the batch are in the
+     * table, and what is left of the run is to say so to the control plane. A state that
+     * could not be saved does not keep the backfill from being complete: it is said with a
+     * warning, and it is as due as that of any sequence that has no batch to come.
      */
-    private def savedAtItsEnd(): Unit = saved()
+    private def savedAtItsEnd(): Unit =
+      besideItsEnd("has the last chunk of its backfill in its table")(true)
 
     private def completed(last: Boolean): String =
       if (last) s", and the backfill ${start.txnAppId} is complete" else ""
@@ -2625,6 +2706,9 @@ final class IngestionService(
 object IngestionService {
 
   private val log = LoggerFactory.getLogger(classOf[IngestionService])
+
+  /** The part of a run that saves the state of its sequence: what its jobs are stopped by. */
+  private val SavingItsState = "saving-its-state"
 
   /**
    * A table that a sequence writes under the number of a batch.

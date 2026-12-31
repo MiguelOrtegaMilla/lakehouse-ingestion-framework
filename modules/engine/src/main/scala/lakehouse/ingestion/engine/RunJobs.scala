@@ -1,5 +1,9 @@
 package lakehouse.ingestion.engine
 
+import java.util.concurrent.{Executors, ThreadFactory, TimeUnit}
+
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+
 import lakehouse.ingestion.core.control.RunId
 import org.apache.spark.sql.SparkSession
 
@@ -82,6 +86,36 @@ final class RunJobs(spark: SparkSession, run: RunId) {
   def stopPart(name: String, reason: String): Unit =
     context.cancelJobsWithTag(tagOf(name), reason)
 
+  /**
+   * Runs `body` as the part `name` of the run, with a time that it has: once `within` is past
+   * the jobs of the part that are running are stopped, and stopped again until `body` has
+   * ended, since what a part does may start a job after another. `body` is not: what it does
+   * that is no job of Spark goes on, and it is told whether its time is past (`Time.past`),
+   * to begin nothing more.
+   *
+   * @param reason what a job that is stopped fails with, for whoever reads its error
+   * @return what `body` gave; what it threw is thrown, a job of its own that was stopped too
+   */
+  def partWithin[T](name: String, within: FiniteDuration, reason: String)(body: Time => T): T = {
+    @volatile var stopped = false
+    val timer = Executors.newSingleThreadScheduledExecutor(Timer)
+    timer.scheduleWithFixedDelay(
+      () => {
+        stopped = true
+        stopPart(name, reason)
+      },
+      within.toMillis,
+      StopAgain.toMillis,
+      TimeUnit.MILLISECONDS
+    ): Unit
+    try part(name)(body(new Time { override def past: Boolean = stopped }))
+    finally {
+      timer.shutdown()
+      // What the part started after its jobs were last stopped.
+      if (stopped) stopPart(name, reason)
+    }
+  }
+
   private def tagOf(part: String): String = s"$tag-$part"
 }
 
@@ -92,4 +126,18 @@ object RunJobs {
 
   /** The property of a thread that says whether the tasks of its jobs are interrupted. */
   private val InterruptOnCancel = "spark.job.interruptOnCancel"
+
+  /** Whether the time that a part of a run has is past (`RunJobs.partWithin`). */
+  trait Time {
+    def past: Boolean
+  }
+
+  /** How often the jobs of a part whose time is past are stopped again, until it has ended. */
+  private val StopAgain = 200.millis
+
+  private val Timer: ThreadFactory = work => {
+    val thread = new Thread(work, "run-part-time")
+    thread.setDaemon(true)
+    thread
+  }
 }
