@@ -199,6 +199,7 @@ PGPASSWORD="$INGEST_READER_PASSWORD" psql -h 127.0.0.1 -U ingest_reader -d inges
   | `control plane only` | A run looked, and the commit was out of the log: the state is in the control plane and nowhere else | Nothing: the next batch of the sequence says its state in its commit. A control plane that is lost meanwhile has lost it |
   | `lost` | A run looked, the commit was out of the log, and the control plane did not have that batch as the last (`looked_at_batch` is the one that the table has) | The next run of the sequence says what it finds, with the command for it |
   | `unreadable` | What the table has saved, or the commit, is not what this version of the engine reads | The log of the run that looked (`looked_by_run`) has what it found |
+  | `no table` | `save-state --due` went to save it, and the table that the control plane has the batch in was not there: a source that was retired with its table, or pointed at another | Nothing: it is written once, and the sequence is looked at again with its next batch |
 
   `table_path` is the table that the batch wrote its rows to, where its commit is. `keeps_log` is for how long that table keeps its log, as the last run that looked at it found, and null where none has: its sequences are then due at once, with `due_at` the time of the batch and no `leaves_log_at`. `looked_at`, `looked_by_run`, `said_at_version` and `taken_from` say the last look at the sequence under that batch.
 
@@ -595,7 +596,7 @@ Delta skips a write under a number that a table has, and a run that finds its ba
 error: The run <run> of sales.returns failed (permanent): the table at file:/…/bronze/sales/returns has sales.returns/bronze#7 already, and it is of the run <other>, which this control plane does not have. The run does not take the batch for its own: nothing was committed for it in the control plane, nothing was written after it was found, and the batch stays planned. A table has the batch of another where two control planes write one lake, which is not supported: …
 ```
 
-Two control planes over one lake are not supported, and this refusal is what keeps one from committing the rows of the other as its own. Stop the one that is not to go on. Where the batch is in the quarantine of the source alone, and what the quarantine has under that number is not to be this batch's, give the batch up (`abandon-batch`), and the next run plans it under another number. Where it is in the table of the rows, the way on is `recover-state`, by which an operator takes the table over for this control plane with a reason: **it is not built yet** (E12, its second part), and until it is the source is given tables of its own ([the limits](../architecture/known-limitations.md#coordination-and-recovery)).
+Two control planes over one lake are not supported, and this refusal is what keeps one from committing the rows of the other as its own. Stop the one that is not to go on. Where the batch is in the quarantine of the source alone, and what the quarantine has under that number is not to be this batch's, give the batch up (`abandon-batch`), and the next run plans it under another number. Where it is in the table of the rows, the way on is `recover-state`, by which an operator takes the table over for this control plane with a reason ([below](#a-control-plane-that-does-not-have-what-its-tables-have-recover-state)).
 
 The same refusal meets a batch left planned whose commit the log of its table no longer keeps, unless a state saved in the table names it: nothing says whose that commit is.
 
@@ -608,7 +609,7 @@ Before it plans a batch, or finishes one that was left planned, a run asks the t
 | What the run finds | What it means | The way on, which the message has |
 |---|---|---|
 | The table is not there, has no batch of the source, or has an earlier one than the control plane wrote there | The table was lost, replaced, put back from a copy, or is another one after its target was changed | `reset-state` (with `--layer silver` for Silver), after `abandon-batch` where a batch was left planned. In Bronze what the table lost is not read again by it: choose the watermark, or give the source a table of its own. In Silver the run after it makes the rows again from all that Bronze has. A backfill is read again under another id |
-| The table has a batch after those of the control plane | Another control plane wrote it, or this one was restored from a copy earlier than the table | `recover-state`, **which is not built yet** (E12, its second part). Until then: the control plane that wrote the table, or tables of its own for the source |
+| The table has a batch after those of the control plane | Another control plane wrote it, or this one was restored from a copy earlier than the table | `recover-state`, which takes the state of the sequence from the table ([below](#a-control-plane-that-does-not-have-what-its-tables-have-recover-state)); or the control plane that wrote the table, or tables of its own for the source |
 | The table has a state saved under its last batch that is not the one of the control plane | A `reset-state` did not end | The same `reset-state` asked again as it was |
 | That state is of another control plane, or of a run that this one does not have | The table was taken over | `recover-state`, as above |
 | What is saved there cannot be read | It is of a batch that the table does not have, or of another version of the engine | `reset-state` for the first, which says the state again as the table is; the version that wrote it for the second |
@@ -880,7 +881,7 @@ The run 01a2… looked at the table at file:/…/lake/bronze/sales/returns. The 
   ```
 
 - **A table that no run has looked at is due at once.** Nothing in the control plane says for how long such a table keeps its log, and the thirty days of Delta are no bound for a table that says seven: by half of thirty its commit is out of the log. So the first `--due` after a table has its first batch looks at it, saves the state of its sequence, and writes down what the table keeps its log for; from then on its sequences are due by half of that. The first `--due` of a lake that is there already looks at every table once.
-- **`--due` saves each sequence in the table that its last batch was committed to, as the control plane has it**: the commit of that batch is what says the state, and it is there whatever the configuration says of the source now. **A source that the configuration no longer has is saved as any other**, and so is one that was pointed at another table and has written nothing there yet: its run is recorded with the configuration that its last batch was committed with, and the command says that the source is not in the configuration.
+- **`--due` saves each sequence in the table that its last batch was committed to, as the control plane has it**: the commit of that batch is what says the state, and it is there whatever the configuration says of the source now. **A source that the configuration no longer has is saved as any other**, and so is one that was pointed at another table and has written nothing there yet: its run is recorded with the configuration that its last batch was committed with, and the command says that the source is not in the configuration. **Where that table is no longer there**, of a source that was retired with its table, the run writes it down once and says it, with 0: the view has the sequence as `no table`, and it is not due again until its next batch.
 
   ```text
   There is no source sales.returns in conf/sources: what is due of it is saved in the table that its last batch was committed to, as the control plane has it.
@@ -909,6 +910,49 @@ The run 01a2… looked at the table at file:/…/lake/bronze/sales/returns. The 
 | 70 | A mistake of the application, which nothing classified. Alert |
 
 The code is that of the sequence that ended worst. `SaveStateCommandSpec` tests the command, and `StatesSavedByAVacuumSpec` and `StatesSavedByAnErasureSpec` what is saved, from where, and what is said where it cannot be.
+
+### A control plane that does not have what its tables have: `recover-state`
+
+A control plane that was lost and made anew, or restored from a copy that is earlier than its tables, does not have the batches that the tables have, and every run is refused before it plans (4), with this command in its message. The state of each sequence is in its table ([ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md) §9), and `recover-state` takes it from there.
+
+**After a control plane was lost, in this order**, with every run stopped:
+
+```bash
+lakehouse-ingestion migrate --profile <file> --password <reference>
+lakehouse-ingestion maintain-table align-epochs --all --profile <file> --password <reference> --reason <text>
+lakehouse-ingestion recover-state --all --dry-run --profile <file> --sources <dir>
+lakehouse-ingestion recover-state --all --reason <text> --profile <file> --sources <dir>
+```
+
+`align-epochs` comes first: a run, or a recovery, whose lease is at an epoch below the one that the coordination store has is refused by the store, and the message of that refusal says the epoch and not this order. Then each source is run as before.
+
+**The dry run is what to decide by.** It takes no lease, records no run and writes nothing, and says of each sequence of each source of the configuration, in Bronze, in Silver and of each backfill that the control plane or a table has:
+
+- that it is **well**, where a run would go on as it is: nothing is done to it;
+- what would be **recovered**, and from where: the commit of the last batch, or the state that the table has saved;
+- that its state is **lost**, where the commit of its last batch is out of the log of its table and nothing saved it: the ways on are in the line;
+- the **backfills that are not complete**, each with its range, its chunk, how far it read and the command that recovers it;
+- for a source of files, how many files that the rows of its table name would be recorded as taken, and **which files of the landing zone would be read again**: those that left no row in the table.
+
+It ends by saying that it is a picture of a moment, which a run of a sequence or an action on it may change, and with the count of each.
+
+**`recover-state --source <id>`** does one sequence: that of the source in Bronze, with `--layer silver` that in Silver, and with `--backfill <id>` that of a backfill. It is a run of its own under the lease of the sequence, with `--reason`, and a sequence whose lease a run holds is skipped (2). **`--all`** does every one, each on its own: one that is lost, refused or held does not stop the others, and the code is that of the one that ended worst. Asked again, it does nothing where nothing is left to do.
+
+**Where the state is lost** the command ends in 4 with nothing written, and an operator gives the state, with the option that the message names:
+
+| | |
+|---|---|
+| Bronze | `--watermark <time>`: the source is read from there, and rows may be read twice. `--forget-watermark`: it is read from its `start`. `--keep-watermark`: only where the control plane has a state to keep |
+| Silver | `--rebuild`: Bronze is whole, and the next run into Silver makes the rows of the source again from all that it has |
+| A backfill | None: its range is read again as a backfill of its own, under another id |
+
+A state is given only where nothing says one: with a state in the table, the option is refused.
+
+**What it leaves**: the state of the sequence, said to the table as this control plane's and then written in the control plane; the next batch numbered after every number that a table of the sequence has; and, for a source of files, the files that the rows of its table name recorded as taken. The configuration that the command is given is the one that later runs are compared with. `observability.runs` has the run, of kind `recover`, and `control.state_recovery` what it did.
+
+**What is not recovered**, each in [the limits](../architecture/known-limitations.md#coordination-and-recovery): the runs, the batches and the audit trail of before, which are gone with the control plane that had them, so that a `reprocess` of a batch of before is not possible; a file that left no row in its table, which is read again; and a backfill that was created and had committed no chunk.
+
+`RecoverStateSpec`, `SilverRecoverStateSpec` and `RecoverStateCommandSpec` test it, the last by dropping the schemas of the control plane and following the order above.
 
 ### Deleting what a quarantine has kept long enough: `expire-quarantine`
 
