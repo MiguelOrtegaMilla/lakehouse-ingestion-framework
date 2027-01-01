@@ -5,9 +5,11 @@
 # command line of the application in a process of its own, held to the code that it is to end in
 # and to what it is to say, and at the end the lake is compared with the table of the source.
 #
-# On demand and once a week. Not on pull requests: the tests of ci.yml are the gate, and this is
-# what keeps the demo that the README sends a reader to from rotting, as the commands, their
-# messages and the views change. A step that does not hold fails the job.
+# On demand and once a week, in main. Every pull request runs the same script as a job of
+# ci.yml, which the check that main requires waits for: a change to what a command says or
+# commits is held to the demo before it is merged. This run is of main as it is, on a day of
+# its own: what keeps the demo that the README sends a reader to from rotting where nothing was
+# merged, as the images and the runners change. A step that does not hold fails the job.
 #
 # Its report is the summary of the job, and it is kept with what each command wrote as an
 # artifact. The source goes back the same number of days whichever day it runs.

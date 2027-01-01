@@ -24,6 +24,11 @@ import lakehouse.ingestion.core.control._
  */
 object Batches {
 
+  // The floor of the numbers of a sequence, as a scalar of SQL with the sequence as its one
+  // parameter: the greatest number that a recovery found a table to have for it.
+  private val Floor =
+    "(SELECT NULLIF(max(batch_floor), 0) FROM control.state_recovery WHERE txn_app_id = ?)"
+
   /**
    * The batches of the sequences of `source` that are planned and not committed, of whatever
    * layer and of whatever backfill, in the order of their sequences: what an erasure asks
@@ -97,17 +102,23 @@ object Batches {
     }
 
   /**
-   * The last batch that the sequence has, whatever became of it: the one whose number the next
-   * plan comes after. None, for a sequence that no batch was planned of.
+   * The last number of a batch that the sequence has, whatever became of that batch: the one
+   * that the next plan comes after. It is the greater of the batches that the control plane
+   * has of the sequence and of the floor that a recovery of its state left
+   * (`Recoveries.floor`, ADR-0037 §9): the batches that a table has of the sequence and that
+   * this control plane never numbered. None, for a sequence with neither.
    */
   @throws[SQLException]
   def last(connection: Connection, app: TxnAppId): Option[BatchSeq] =
     Using.resource(
       connection.prepareStatement(
-        "SELECT max(batch_seq) FROM control.ingestion_batch WHERE txn_app_id = ?"
+        s"""SELECT GREATEST(
+           |  (SELECT max(batch_seq) FROM control.ingestion_batch WHERE txn_app_id = ?),
+           |  $Floor)""".stripMargin
       )
     ) { statement =>
       statement.setString(1, app.value)
+      statement.setString(2, app.value)
       Using.resource(statement.executeQuery()) { row =>
         row.next()
         val seq = row.getLong(1)
@@ -143,7 +154,8 @@ object Batches {
 
   /**
    * Writes a plan down, as the next batch of the sequence of `start`: the number after the
-   * last one the sequence has, whatever became of that one. A number belongs to one plan.
+   * last one the sequence has, whatever became of that one, and after the floor that a
+   * recovery of its state left (`last`). A number belongs to one plan.
    *
    * @param target the table that the batch is to write its data to. It is written down with the
    *   plan, and as little changed afterwards: it is the table that is asked whether it has the
@@ -173,30 +185,32 @@ object Batches {
     readable("plan", plan)
     Using.resource(
       connection.prepareStatement(
-        """INSERT INTO control.ingestion_batch
+        s"""INSERT INTO control.ingestion_batch
           |  (txn_app_id, batch_seq, source_id, layer, run_kind, plan, planned_by_run, target_table,
           |   reprocess_of, planned_at_version)
-          |SELECT ?, COALESCE(max(batch_seq), 0) + 1, ?, ?, ?, ?::jsonb, ?, ?, ?, ?
+          |SELECT ?, GREATEST(COALESCE(max(batch_seq), 0), COALESCE($Floor, 0)) + 1,
+          |       ?, ?, ?, ?::jsonb, ?, ?, ?, ?
           |  FROM control.ingestion_batch WHERE txn_app_id = ?
           |RETURNING batch_seq, planned_at""".stripMargin
       )
     ) { statement =>
       statement.setString(1, start.txnAppId.value)
-      statement.setString(2, start.source.value)
-      statement.setString(3, start.layer.name)
-      statement.setString(4, start.kind.name)
-      statement.setString(5, plan.noSpaces)
-      statement.setObject(6, start.id.uuid)
-      statement.setString(7, target.uri)
+      statement.setString(2, start.txnAppId.value)
+      statement.setString(3, start.source.value)
+      statement.setString(4, start.layer.name)
+      statement.setString(5, start.kind.name)
+      statement.setString(6, plan.noSpaces)
+      statement.setObject(7, start.id.uuid)
+      statement.setString(8, target.uri)
       reprocessOf match {
-        case Some(seq) => statement.setLong(8, seq.value)
-        case None => statement.setNull(8, java.sql.Types.BIGINT)
-      }
-      tableAt match {
-        case Some(version) => statement.setLong(9, version)
+        case Some(seq) => statement.setLong(9, seq.value)
         case None => statement.setNull(9, java.sql.Types.BIGINT)
       }
-      statement.setString(10, start.txnAppId.value)
+      tableAt match {
+        case Some(version) => statement.setLong(10, version)
+        case None => statement.setNull(10, java.sql.Types.BIGINT)
+      }
+      statement.setString(11, start.txnAppId.value)
       Using.resource(statement.executeQuery()) { row =>
         if (!row.next())
           throw new IllegalStateException(s"no batch was written for ${start.txnAppId}")

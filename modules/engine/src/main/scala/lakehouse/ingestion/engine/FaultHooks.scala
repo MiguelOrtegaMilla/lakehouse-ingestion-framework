@@ -154,6 +154,14 @@ object VacuumPoint {
   case object WithItsLease extends VacuumPoint("WithItsLease")
 
   /**
+   * The run has saved in its table the state of the sequences that write it, where one was
+   * not saved (ADR-0037 §2), and the control plane has what it found. It has looked for no run
+   * in flight, and deleted nothing. A run gets here each time that it is tried again, and not
+   * at all where its table is not there, or is the quarantine of a source.
+   */
+  case object AfterItsStates extends VacuumPoint("AfterItsStates")
+
+  /**
    * The run has looked for the runs in flight that write its table, found none that keeps it
    * from deleting, and written down the version that it looks at its table from: the control
    * plane has it as a vacuum that may have deleted. Its `VACUUM` has not started.
@@ -175,7 +183,8 @@ object VacuumPoint {
   case object AfterItsLog extends VacuumPoint("AfterItsLog")
 
   /** Those of a vacuum, in the order that it reaches them. */
-  val All: Seq[VacuumPoint] = Seq(WithItsLease, BeforeItsVacuum, AfterItsVacuum, AfterItsLog)
+  val All: Seq[VacuumPoint] =
+    Seq(WithItsLease, AfterItsStates, BeforeItsVacuum, AfterItsVacuum, AfterItsLog)
 }
 
 /** What a run does when it reaches a fault point. Outside tests: nothing. */
@@ -320,6 +329,35 @@ object ResetPoint {
   val All: Seq[ResetPoint] = Seq(BeforeItsState, AfterItsState)
 }
 
+/**
+ * A point of a recovery of the state of a sequence (`OperatorActions.recover`, ADR-0037 §9),
+ * at which a test can make it fail or kill its process.
+ *
+ * @param name what a test names it by
+ */
+sealed abstract class RecoverPoint(val name: String) {
+  override def toString: String = name
+}
+
+object RecoverPoint {
+
+  /**
+   * The action holds the lease of the sequence, has announced its epoch, and has read what the
+   * control plane and the tables have of the sequence. Nothing is said to the table, and the
+   * control plane is as it was. An action gets here each time that it is tried again.
+   */
+  case object BeforeItsState extends RecoverPoint("BeforeItsState")
+
+  /**
+   * The table says the state that the action recovers as that of this control plane, or said
+   * it already, or the action has nothing to say to it: the control plane is as it was.
+   */
+  case object AfterItsState extends RecoverPoint("AfterItsState")
+
+  /** Those of a recovery, in the order that it reaches them. */
+  val All: Seq[RecoverPoint] = Seq(BeforeItsState, AfterItsState)
+}
+
 trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
@@ -373,6 +411,12 @@ trait FaultHooks {
    * with the run that resets.
    */
   def resetting(point: ResetPoint, run: RunStart): Unit = ()
+
+  /**
+   * Called when a recovery of the state of a sequence reaches a point of its own
+   * (`RecoverPoint`), with the run that recovers.
+   */
+  def recovering(point: RecoverPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

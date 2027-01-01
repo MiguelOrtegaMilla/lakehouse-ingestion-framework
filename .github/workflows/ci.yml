@@ -29,7 +29,8 @@ jobs:
           persist-credentials: false
       - run: scripts/check-pins.sh
 
-  # The build is three jobs side by side, and a fourth that says whether all three ended well.
+  # The build is four jobs side by side, the checks, the unit tests, the integration tests and
+  # the demo, and a fifth that says whether all four ended well.
   checks:
     name: Format, boundaries and what production reaches
     runs-on: ubuntu-24.04
@@ -307,6 +308,18 @@ jobs:
       # second to the fourth. A source of twelve hundred columns taken to Silver by command,
       # four processes that start cold and some 140 seconds on the machine that wrote it, is
       # in the fourteenth.
+      #
+      # Shared again before what saves the state of a sequence (E12) adds its suites: in the
+      # build of f8e26878 the step of the sixth took 1,119 seconds and that of the fourteenth
+      # 1,120, of 996 and 979 of suites, and the vacuum is where the new ones go. The retention
+      # of a quarantine and its command (97 and 21) go from the sixth to the fifth, which had
+      # 697, and the source of twelve hundred columns (121) from the fourteenth to the tenth,
+      # which had 715.
+      #
+      # What recovers the state of a sequence (E12) goes where the build of 05ad8c35 left most
+      # room, by the time of each job: the seventh (715 seconds), which takes its two suites
+      # of the engine, some 220 seconds on the machine that wrote them; its command from end
+      # to end, 170, is in the eighth (822), as every suite that no part names.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -341,6 +354,7 @@ jobs:
         lakehouse.ingestion.it.cli.SilverRunCommandLogsSpec
       PART_3: >-
         lakehouse.ingestion.it.silver.SilverFaultMatrixSpec
+        lakehouse.ingestion.it.vacuum.StatesSavedByAVacuumSpec
       PART_4: >-
         lakehouse.ingestion.it.silver.SilverFanInSpec
         lakehouse.ingestion.it.silver.SilverConflictSpec
@@ -361,6 +375,9 @@ jobs:
         lakehouse.ingestion.it.silver.SilverRangesSpec
         lakehouse.ingestion.it.cli.TableThatAsksToBeCompactedSpec
         lakehouse.ingestion.it.compaction.CompactionControlPlaneFaultSpec
+        lakehouse.ingestion.it.expiry.ExpirationSpec
+        lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
+        lakehouse.ingestion.it.vacuum.SavedStatesViewSpec
       PART_6: >-
         lakehouse.ingestion.it.silver.SilverStagedFaultMatrixSpec
         lakehouse.ingestion.it.silver.SilverStagedBatchSpec
@@ -370,12 +387,12 @@ jobs:
         lakehouse.ingestion.it.ingestion.LostExecutorSpec
         lakehouse.ingestion.it.silver.SilverPlannedBatchSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideRunsSpec
-        lakehouse.ingestion.it.cli.ExpireQuarantineCommandSpec
-        lakehouse.ingestion.it.expiry.ExpirationSpec
       PART_7: >-
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
+        lakehouse.ingestion.it.ingestion.RecoverStateSpec
+        lakehouse.ingestion.it.silver.SilverRecoverStateSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec
@@ -394,6 +411,7 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaDataSkippingContractSpec
         lakehouse.ingestion.it.silver.SilverLedgerSpec
         lakehouse.ingestion.it.silver.BronzeRangesSpec
+        lakehouse.ingestion.it.silver.WideTableByCommandSpec
       PART_11: >-
         lakehouse.ingestion.it.erasure.ErasureSpec
         lakehouse.ingestion.it.erasure.DeletionViewsSpec
@@ -404,6 +422,7 @@ jobs:
         lakehouse.ingestion.it.silver.SilverWithDeletionVectorsSpec
         lakehouse.ingestion.it.silver.SilverOperatorActionsSpec
         lakehouse.ingestion.it.silver.SilverOneSourceSpec
+        lakehouse.ingestion.it.delta.DeltaKernelFailuresContractSpec
       PART_12: >-
         lakehouse.ingestion.it.erasure.ErasureFaultMatrixSpec
         lakehouse.ingestion.it.erasure.ErasureControlPlaneFaultSpec
@@ -418,6 +437,7 @@ jobs:
         lakehouse.ingestion.it.delta.DeltaCommitMetricsContractSpec
         lakehouse.ingestion.it.silver.SilverSameRowSpec
         lakehouse.ingestion.it.silver.SilverStateBeforeAPlanSpec
+        lakehouse.ingestion.it.cli.SaveStateCommandSpec
       PART_13: >-
         lakehouse.ingestion.it.erasure.ErasureBesideAProcessSpec
         lakehouse.ingestion.it.erasure.KilledErasureSpec
@@ -433,6 +453,7 @@ jobs:
         lakehouse.ingestion.it.cli.ReconcileDeletesCommandSpec
         lakehouse.ingestion.it.ingestion.StateBeforeAPlanSpec
         lakehouse.ingestion.it.silver.TablesThatForgetSpec
+        lakehouse.ingestion.it.erasure.StatesSavedByAnErasureSpec
       PART_14: >-
         lakehouse.ingestion.it.vacuum.VacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumFaultMatrixSpec
@@ -441,7 +462,7 @@ jobs:
         lakehouse.ingestion.it.vacuum.KilledVacuumSpec
         lakehouse.ingestion.it.vacuum.VacuumBesideAProcessSpec
         lakehouse.ingestion.it.cli.VacuumCommandSpec
-        lakehouse.ingestion.it.silver.WideTableByCommandSpec
+        lakehouse.ingestion.it.vacuum.StatesSavedByARunSpec
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -492,15 +513,64 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The demo of the example sources, whole (scripts/demo.sh, docs/demo.md): each step is the
+  # command line of the application in a process of its own, held to the code that it is to end
+  # in and to what it is to say, and at the end the lake is compared with the table of the
+  # source. No test runs that script, and it holds the commands to their words: a change to
+  # what a command says or commits broke it in main for as long as nothing ran it on a pull
+  # request (E12, the commit of a batch with no rows). So it is a job of every build, beside
+  # the tests, and the check that main requires waits for it. demo.yml runs the same script in
+  # main, once a week and on demand.
+  demo:
+    name: The demo of the example sources
+    runs-on: ubuntu-24.04
+    # Some eight minutes on a runner, and the build before it.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - name: Resolve the build
+        run: scripts/retry-on-429.sh sbt -batch update
+      # PostgreSQL is started by the script, with the compose file of the repository.
+      - name: The demo
+        run: scripts/demo.sh
+      - name: Its report
+        if: always()
+        run: |
+          report=target/demo/sales/report.txt
+          if [[ ! -f "$report" ]]; then
+            echo "No report: the demo did not get as far as one." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '```text'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-sales
+          # Its report and the outputs of each command. Not its configuration nor its file of
+          # keys, and not the lake.
+          path: |
+            target/demo/sales/report.txt
+            target/demo/sales/out/
+          retention-days: 7
+          if-no-files-found: ignore
+
   # The check that main requires, under the name that it had when it was one job. It runs
-  # whatever the three jobs ended in (`always()`), and fails unless each of them succeeded (the
+  # whatever the four jobs ended in (`always()`), and fails unless each of them succeeded (the
   # result of the integration tests is that of their fourteen parts: success only if each is): a
   # job that is skipped counts as passed for a required check, so one that only ran when they
   # succeeded would be skipped when one of them failed, and let the pull request through.
   build:
     name: Format, boundaries, compile and test
     if: always()
-    needs: [checks, unit-tests, integration-tests]
+    needs: [checks, unit-tests, integration-tests, demo]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -509,9 +579,10 @@ jobs:
           CHECKS: ${{ needs.checks.result }}
           UNIT_TESTS: ${{ needs.unit-tests.result }}
           INTEGRATION_TESTS: ${{ needs.integration-tests.result }}
+          DEMO: ${{ needs.demo.result }}
         run: |
-          echo "checks: $CHECKS; unit tests: $UNIT_TESTS; integration tests: $INTEGRATION_TESTS"
-          [[ "$CHECKS" == success && "$UNIT_TESTS" == success && "$INTEGRATION_TESTS" == success ]]
+          echo "checks: $CHECKS; unit tests: $UNIT_TESTS; integration tests: $INTEGRATION_TESTS; demo: $DEMO"
+          [[ "$CHECKS" == success && "$UNIT_TESTS" == success && "$INTEGRATION_TESTS" == success && "$DEMO" == success ]]
 
   # Dependency scanning (ADR-0013 §4). GitHub does not read sbt builds, so the resolved graph is
   # submitted (scripts/dependency-snapshot.sh); Dependabot alerts and the review below work from it. Both need the repository to

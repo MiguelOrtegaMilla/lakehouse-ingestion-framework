@@ -179,6 +179,42 @@ object IngestionLedger {
   final case class Rows(run: String, batch: Long, count: Long)
 
   /**
+   * What a recovery did to a sequence (`control.state_recovery`, ADR-0037 §9).
+   *
+   * @param takenFrom where it took the state from, as its row says it; none, where it
+   *   recovered the numbers of the sequence alone
+   * @param table the last batch of the sequence that its table had
+   * @param watermark the watermark of the state that it took, if it has one
+   * @param floor the number that the next batch of the sequence is numbered after
+   * @param abandoned the planned batch that it gave up, and `answered` the one that the
+   *   operator answered for, which stays planned
+   * @param files how many files it says that it recorded as taken
+   * @param reached for a backfill, how far the state that it took says that its chunks read
+   * @param cursor for a sequence of Silver, the version of Bronze that the state that it took
+   *   says; none, where it took the state of a sequence that starts again
+   */
+  final case class Recovery(
+      run: RunId,
+      takenFrom: Option[String],
+      table: Option[Long],
+      watermark: Option[Json],
+      floor: Long,
+      abandoned: Option[Long] = None,
+      answered: Option[Long] = None,
+      files: Long = 0,
+      reached: Option[Instant] = None,
+      cursor: Option[Long] = None
+  )
+
+  /**
+   * The state of the sequence that a table has saved under its name (ADR-0037 §6).
+   *
+   * @param batch the batch that it names, and `run` the run
+   * @param from what said it: "commit", "reset-state" or "recover-state"
+   */
+  final case class Saved(batch: Option[Long], state: CommitMetadata.State, run: RunId, from: String)
+
+  /**
    * A table that the source writes, as its log and its rows say.
    *
    * @param commits the commits that its log still keeps, read as files
@@ -195,7 +231,8 @@ object IngestionLedger {
       keptFrom: Option[Long] = None,
       lastTxn: Option[Long] = None,
       rows: Seq[Rows] = Nil,
-      keysTwice: Long = 0
+      keysTwice: Long = 0,
+      saved: Option[Saved] = None
   )
 
   /**
@@ -252,8 +289,44 @@ object IngestionLedger {
       failed: Set[(TakenFile, Long)] = Set.empty,
       layer: Layer = Layer.Bronze,
       staging: Option[Staging] = None,
-      controlPlane: Option[UUID] = None
-  )
+      controlPlane: Option[UUID] = None,
+      recoveries: Seq[Recovery] = Nil,
+      recovered: Set[(TakenFile, RunId)] = Set.empty,
+      othersFloor: Long = 0
+  ) {
+
+    /**
+     * The recovery that says where the sequence was when a batch was planned: the last one
+     * that took a state and that the batch is numbered after, if no batch was committed
+     * between the two.
+     *
+     * @param committed the last batch committed before `seq`, if there is one
+     */
+    def recoveredBefore(seq: Long, committed: Option[Long]): Option[Recovery] =
+      recoveries.findLast(recovery =>
+        recovery.takenFrom.nonEmpty && recovery.answered.isEmpty && recovery.floor < seq &&
+          committed.forall(_ <= recovery.floor)
+      )
+
+    /**
+     * The number that the batches of the sequence are numbered after, by its recoveries: what
+     * a table has up to it may be of a control plane of before.
+     */
+    def floor: Long = recoveries.map(_.floor).maxOption.getOrElse(0L)
+
+    /**
+     * Whether what a table has under a number may be of before a recovery: the number is not
+     * after the floor, and this control plane committed no batch under it.
+     *
+     * `othersFloor` is the same for the rows of a table of Bronze, which do not say their
+     * sequence: those of a run of before, of a backfill that was recovered, are among the
+     * rows that the facts of the regular sequence of the source are given.
+     */
+    def ofBefore(seq: Long): Boolean =
+      seq <= floor && !batches.exists(batch =>
+        batch.seq == seq && batch.status == BatchStatus.Committed
+      )
+  }
 
   sealed abstract class Rule(val name: String) {
     override def toString: String = name
@@ -294,6 +367,10 @@ object IngestionLedger {
     case object StateOfAnotherControlPlane extends Rule("StateOfAnotherControlPlane")
     case object StateNotOfItsBatch extends Rule("StateNotOfItsBatch")
     case object CommitOfNoRun extends Rule("CommitOfNoRun")
+    case object RecoveryOfNoRun extends Rule("RecoveryOfNoRun")
+    case object FloorBelowItsTable extends Rule("FloorBelowItsTable")
+    case object RecoveredNotAsSaid extends Rule("RecoveredNotAsSaid")
+    case object SavedNotAsSaid extends Rule("SavedNotAsSaid")
   }
 
   final case class Violation(rule: Rule, message: String) {
@@ -304,7 +381,7 @@ object IngestionLedger {
   def check(facts: Facts): Seq[Violation] =
     tables(facts) ++ txns(facts) ++ rows(facts) ++ state(facts) ++ resets(facts) ++
       files(facts) ++ failed(facts) ++ reprocesses(facts) ++ runs(facts) ++ backfill(facts) ++
-      silver(facts) ++ said(facts)
+      silver(facts) ++ said(facts) ++ recoveries(facts) ++ saved(facts)
 
   // -----------------------------------------------------------------------------------------------
   // Batches and the commits of the tables
@@ -372,9 +449,12 @@ object IngestionLedger {
         case BatchStatus.Abandoned =>
           // A batch writes its quarantine before its data, whatever becomes of it: one that
           // was given up afterwards has its records there (ADR-0018, discovery §13.4).
+          // A batch that a recovery gave up is one that its table has of another writer:
+          // what the table has under its number is not its commit.
+          val ofAnother = facts.recoveries.exists(_.abandoned.contains(seq))
           facts.data.flatMap { table =>
             val versions = holding(table, seq)
-            Option.when(versions.nonEmpty)(
+            Option.when(versions.nonEmpty && !ofAnother)(
               Violation(
                 Rule.AbandonedInTable,
                 s"batch $seq was given up, and is in ${table.uri} at ${versions.mkString(", ")}"
@@ -413,7 +493,8 @@ object IngestionLedger {
     val known = facts.batches.map(_.seq).toSet
     (facts.data :+ facts.quarantine).flatMap { table =>
       table.commits.flatMap(commit => commit.txns.map(commit.version -> _)).collect {
-        case (version, seq) if !known(seq) =>
+        // A number of before a recovery is of the control plane that wrote the table then.
+        case (version, seq) if !known(seq) && seq > facts.floor =>
           Violation(
             Rule.TxnOfNoBatch,
             s"${table.uri} has batch $seq at version $version, and the control plane has no " +
@@ -431,11 +512,18 @@ object IngestionLedger {
     val runs = facts.runs.map(run => run.id.toString -> run).toMap
     val batches = facts.batches.map(batch => batch.seq -> batch).toMap
 
-    def ofRuns(table: Table, isData: Boolean): Seq[Violation] = {
+    def ofRuns(read: Table, isData: Boolean): Seq[Violation] = {
+      // The rows of a run that the control plane does not have, under a number that a
+      // recovery of another sequence of the source took over, are of that sequence.
+      val table = read.copy(rows =
+        read.rows.filterNot(rows => !runs.contains(rows.run) && rows.batch <= facts.othersFloor)
+      )
       val each = table.rows.flatMap { rows =>
         val label = s"${rows.count} rows of ${table.uri} under the run ${rows.run} and batch " +
           rows.batch
         (runs.get(rows.run), batches.get(rows.batch)) match {
+          // The rows of a batch of before a recovery, by a run of the control plane of then.
+          case (None, _) if facts.ofBefore(rows.batch) => Nil
           case (None, _) =>
             Seq(Violation(Rule.RowsOfNoRun, s"$label: the source has no such run"))
           case (Some(run), _) if !run.batch.contains(rows.batch) =>
@@ -501,7 +589,38 @@ object IngestionLedger {
 
   private def state(facts: Facts): Seq[Violation] = {
     val last = facts.batches.filter(_.status == BatchStatus.Committed).maxByOption(_.seq)
+    // The recovery that gave the sequence the state that it has: the one whose run the state
+    // says, which no batch was committed after, and no reset made.
+    val recovered =
+      facts.state.flatMap(state => facts.recoveries.findLast(_.run == state.updatedBy))
     (last, facts.state) match {
+      case (_, Some(state)) if recovered.nonEmpty =>
+        val recovery = recovered.get
+        val wrong = Seq(
+          Option.when(recovery.takenFrom.isEmpty || recovery.answered.nonEmpty)(
+            "took no state for the control plane"
+          ),
+          Option.when(state.watermark != recovery.watermark)(
+            s"took the watermark ${recovery.watermark.fold("none")(_.noSpaces)}, and the state " +
+              s"has ${state.watermark.fold("none")(_.noSpaces)}"
+          ),
+          Option.when(recovery.table.exists(_ > state.lastCommitted))(
+            s"found batch ${recovery.table.getOrElse(0L)} in the table, and the state is at " +
+              s"batch ${state.lastCommitted}"
+          ),
+          last
+            .filter(_.seq > state.lastCommitted)
+            .map(batch =>
+              s"left the state at batch ${state.lastCommitted}, and batch ${batch.seq} is " +
+                "committed"
+            )
+        ).flatten
+        wrong.map(why =>
+          Violation(
+            Rule.StateNotOfLastBatch,
+            s"the state was moved by the run ${recovery.run}, a recovery that $why"
+          )
+        )
       case (None, None) => Nil
       case (None, Some(state)) =>
         Seq(
@@ -571,15 +690,25 @@ object IngestionLedger {
         .orElse(committed.toMap.get(reset.before.lastCommitted).flatMap { batch =>
           batch.committedBy.map(State(batch.watermark, batch.seq, _))
         })
-      val by = s"the reset by the run ${reset.run}"
+      // A state that a recovery gave a control plane that had none is in no change before.
+      val givenByARecovery = facts.recoveries.exists(recovery =>
+        recovery.run == reset.before.updatedBy && recovery.watermark == reset.before.watermark
+      )
+      val recovers = byId.get(reset.run).exists(_.kind == RunKind.Recover)
+      val by = s"the ${if (recovers) "recovery" else "reset"} by the run ${reset.run}"
       Seq(
-        Option.when(!was.contains(reset.before))(
+        Option.when(!was.contains(reset.before) && !givenByARecovery)(
           s"$by says the state was ${shown(reset.before)}, and it was " +
             was.fold("no state of a committed batch")(shown)
         ),
-        Option.when(reset.after.lastCommitted != reset.before.lastCommitted)(
+        // A reset moves no batch. A recovery takes the last batch that the table has, which
+        // is never before the one that the control plane had.
+        Option.when(
+          if (recovers) reset.after.lastCommitted < reset.before.lastCommitted
+          else reset.after.lastCommitted != reset.before.lastCommitted
+        )(
           s"$by moved the last batch from ${reset.before.lastCommitted} to " +
-            s"${reset.after.lastCommitted}: the sequence goes on"
+            s"${reset.after.lastCommitted}" + (if (recovers) "" else ": the sequence goes on")
         ),
         Option.when(reset.after.updatedBy != reset.run)(
           s"$by says the state was moved by ${reset.after.updatedBy}"
@@ -587,6 +716,9 @@ object IngestionLedger {
       ).flatten.map(Violation(Rule.ResetNotChained, _)) ++
         (byId.get(reset.run) match {
           case Some(run) if run.kind == RunKind.Reset && run.status == RunStatus.Succeeded => None
+          // A recovery that changed a state that there was wrote the change down as a reset
+          // does, and is held to its own row besides (`recoveries`).
+          case Some(run) if recovers && run.status == RunStatus.Succeeded => None
           case found =>
             Some(
               Violation(
@@ -696,26 +828,37 @@ object IngestionLedger {
    * when the chunks committed have read up to the end of its range.
    */
   private def backfill(facts: Facts): Seq[Violation] = facts.backfill.toSeq.flatMap { range =>
-    val (reached, untiled) =
-      facts.batches.sortBy(_.seq).foldLeft((Option.empty[Instant], Vector.empty[Violation])) {
-        case ((reached, found), batch) =>
-          val from = reached.getOrElse(range.from)
-          val wrong = batch.window match {
-            case None => Some(s"chunk ${batch.seq} has a plan with no window")
-            case Some(Window(lower, _)) if !lower.contains(from) =>
-              Some(
-                s"chunk ${batch.seq} starts at ${lower.fold("no moment")(_.toString)}, and the " +
-                  s"chunks committed before it read up to $from"
-              )
-            case Some(Window(_, upper)) if !upper.isAfter(from) || upper.isAfter(range.to) =>
-              Some(s"chunk ${batch.seq} ends at $upper, outside ($from, ${range.to}]")
-            case Some(_) => None
-          }
-          val next =
-            if (batch.status == BatchStatus.Committed) batch.window.map(_.upper).orElse(reached)
-            else reached
-          (next, found ++ wrong.map(Violation(Rule.ChunksNotTiled, _)))
+    // A chunk starts where the chunks committed before it read up to, or where the state
+    // that a recovery took says, if the recovery came after them (ADR-0037 §9).
+    val start = (Option.empty[Long], Option.empty[Instant], Vector.empty[Violation])
+    val (last, byItsChunks, untiled) =
+      facts.batches.sortBy(_.seq).foldLeft(start) { case ((committed, reached, found), batch) =>
+        val from = facts
+          .recoveredBefore(batch.seq, committed)
+          .flatMap(_.reached)
+          .orElse(reached)
+          .getOrElse(range.from)
+        val wrong = batch.window match {
+          case None => Some(s"chunk ${batch.seq} has a plan with no window")
+          case Some(Window(lower, _)) if !lower.contains(from) =>
+            Some(
+              s"chunk ${batch.seq} starts at ${lower.fold("no moment")(_.toString)}, and the " +
+                s"chunks committed before it read up to $from"
+            )
+          case Some(Window(_, upper)) if !upper.isAfter(from) || upper.isAfter(range.to) =>
+            Some(s"chunk ${batch.seq} ends at $upper, outside ($from, ${range.to}]")
+          case Some(_) => None
+        }
+        val ends = batch.status == BatchStatus.Committed
+        (
+          if (ends) Some(batch.seq) else committed,
+          if (ends) batch.window.map(_.upper).orElse(Some(from)) else reached,
+          found ++ wrong.map(Violation(Rule.ChunksNotTiled, _))
+        )
       }
+    // A recovery after the last chunk committed says how far the backfill read.
+    val reached =
+      facts.recoveredBefore(Long.MaxValue, last).flatMap(_.reached).orElse(byItsChunks)
     val read = reached.contains(range.to)
     untiled ++ Option.when(range.complete != read)(
       Violation(
@@ -755,7 +898,7 @@ object IngestionLedger {
       table <- facts.data :+ facts.quarantine
       commit <- table.commits
       seq <- commit.txns
-      if !commit.run.exists(known)
+      if !commit.run.exists(known) && !facts.ofBefore(seq)
     } yield Violation(
       Rule.CommitOfNoRun,
       s"the commit of batch $seq at version ${commit.version} of ${table.uri} says " +
@@ -766,6 +909,8 @@ object IngestionLedger {
       table <- facts.data
       commit <- table.commits
       seq <- commit.txns
+      // A commit of before a recovery says the control plane that wrote the table then.
+      if !facts.ofBefore(seq)
       at = s"the commit of batch $seq at version ${commit.version} of ${table.uri}"
       violation <- commit.state match {
         case None =>
@@ -811,6 +956,196 @@ object IngestionLedger {
   }
 
   // -----------------------------------------------------------------------------------------------
+  // Recoveries, and the state that a table has saved
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * What a recovery did is written once, by a run that recovers and that succeeded, in the
+   * transaction that ends it: a run that recovers and succeeded has one such row, and no other
+   * run has any (ADR-0037 §9). Its floor is not below what its table had; the batch that it gave up is given up, and the one that it
+   * answered for is one that the control plane still has, and the last that its table had;
+   * the files that are recorded as taken by its run are as many as it says, and none of them
+   * is in the plan of a batch that is planned or was committed.
+   */
+  private def recoveries(facts: Facts): Seq[Violation] = {
+    val byId = facts.runs.map(run => run.id -> run).toMap
+    val batches = facts.batches.map(batch => batch.seq -> batch).toMap
+    val ofRuns = facts.recoveries.flatMap { recovery =>
+      byId.get(recovery.run) match {
+        case Some(run) if run.kind == RunKind.Recover && run.status == RunStatus.Succeeded => None
+        case found =>
+          Some(
+            Violation(
+              Rule.RecoveryOfNoRun,
+              "a recovery was written by " + found.fold(s"${recovery.run}, which is no run") {
+                run =>
+                  s"the run ${run.id}, of the kind ${run.kind.name}, which ended " +
+                    run.status.name
+              }
+            )
+          )
+      }
+    }
+    val written = facts.recoveries.groupBy(_.run)
+    val ofRows = facts.runs
+      .filter(run => run.kind == RunKind.Recover && run.status == RunStatus.Succeeded)
+      .flatMap { run =>
+        val rows = written.get(run.id).fold(0)(_.size)
+        Option.when(rows != 1)(
+          Violation(
+            Rule.RecoveryOfNoRun,
+            s"the run ${run.id} recovered and succeeded, and wrote down $rows recoveries"
+          )
+        )
+      }
+    // The floor of a recovery is of what it found: that of the sequence is the greatest.
+    val floors = facts.recoveries.flatMap { recovery =>
+      Option.when(recovery.table.exists(_ > recovery.floor))(
+        Violation(
+          Rule.FloorBelowItsTable,
+          s"the recovery by the run ${recovery.run} found batch " +
+            s"${recovery.table.getOrElse(0L)} in its table, and numbers the next after " +
+            recovery.floor
+        )
+      )
+    }
+    val ofBatches = facts.recoveries.flatMap { recovery =>
+      val by = s"the recovery by the run ${recovery.run}"
+      Seq(
+        recovery.abandoned
+          .filterNot(seq => batches.get(seq).exists(_.status == BatchStatus.Abandoned))
+          .map(seq => s"$by says that it gave up batch $seq, which is not given up"),
+        recovery.answered
+          .filterNot(seq => batches.get(seq).exists(_.status != BatchStatus.Abandoned))
+          .map(seq => s"$by answers for batch $seq, which the control plane does not have so"),
+        recovery.answered
+          .filterNot(recovery.table.contains)
+          .map(seq =>
+            s"$by answers for batch $seq, and its table had " +
+              recovery.table.fold("no batch")(last => s"batch $last")
+          )
+      ).flatten.map(Violation(Rule.RecoveredNotAsSaid, _))
+    }
+    val recorded = facts.recovered.toSeq.groupMap(_._2)(_._1)
+    val ofFiles = (facts.recoveries.map(_.run) ++ recorded.keys).distinct.flatMap { run =>
+      val said = written.get(run).map(_.map(_.files).sum)
+      val there = recorded.get(run).fold(0L)(_.size.toLong)
+      Option.when(!said.contains(there))(
+        Violation(
+          Rule.RecoveredNotAsSaid,
+          s"$there files are recorded as taken by the run $run, and " +
+            said.fold("it wrote down no recovery")(files => s"its recovery says $files")
+        )
+      )
+    }
+    val taken = facts.recovered.map(_._1)
+    val ofPlans = facts.batches
+      .filter(batch => batch.status != BatchStatus.Abandoned && batch.reprocessOf.isEmpty)
+      .flatMap(batch => batch.files.toSeq.sortBy(_.path).map(_ -> batch.seq))
+      .collect {
+        case (file, seq) if taken(file) =>
+          Violation(
+            Rule.RecoveredNotAsSaid,
+            s"${file.path} is recorded as taken by a recovery, and is in the plan of batch $seq"
+          )
+      }
+    ofRuns ++ ofRows ++ floors ++ ofBatches ++ ofFiles ++ ofPlans
+  }
+
+  /**
+   * The state that a table has saved under the name of the sequence is the one that something
+   * said (ADR-0037 §6, §9): the commit of the batch that it names, while the log of the table
+   * keeps it, and then the plan of that batch, if this control plane committed it; or an
+   * action of the control plane, a reset or a recovery, by its run. An action that died after
+   * it told the table, and before it wrote the control plane, left the table with its state
+   * and a run that did not succeed: the action asked again finishes it.
+   */
+  private def saved(facts: Facts): Seq[Violation] = {
+    val byId = facts.runs.map(run => run.id -> run).toMap
+    val batches = facts.batches.map(batch => batch.seq -> batch).toMap
+    facts.data.flatMap { table =>
+      table.saved.toSeq.flatMap { saved =>
+        val named = saved.batch.fold("no batch")(seq => s"batch $seq")
+        val what = s"the state that ${table.uri} has saved, of $named and the run ${saved.run}"
+        def unfinished(kind: RunKind): Boolean =
+          byId.get(saved.run).exists(run => run.kind == kind && run.status != RunStatus.Succeeded)
+        val ofThisPlane = Option.when(!facts.controlPlane.forall(_ == saved.state.controlPlane))(
+          s"is of the control plane ${saved.state.controlPlane}"
+        )
+        def watermark(of: Option[Json]): String = of.fold("none")(_.noSpaces)
+        val wrong: Seq[String] = saved.from match {
+          case "commit" =>
+            val commit = for {
+              seq <- saved.batch
+              commit <- table.commits.find(_.txns.contains(seq))
+            } yield commit
+            commit match {
+              case Some(commit) =>
+                Seq(
+                  Option.when(!commit.state.contains(saved.state))(
+                    s"is not the one that the commit of the batch says, at version " +
+                      s"${commit.version}"
+                  ),
+                  Option.when(!commit.run.contains(saved.run))(
+                    s"names another run than the commit of the batch, at version " +
+                      s"${commit.version}"
+                  )
+                ).flatten
+              case None =>
+                // Out of the log: what the plan of the batch says, where it is of this
+                // control plane. Of a batch of before a recovery, nothing says more.
+                val committed = saved.batch.flatMap(batches.get).filter { batch =>
+                  batch.status == BatchStatus.Committed && batch.target == table.uri
+                }
+                committed.toSeq.flatMap { batch =>
+                  Seq(
+                    ofThisPlane,
+                    Option.when(saved.state.watermark != batch.watermark)(
+                      s"has the watermark ${watermark(saved.state.watermark)}, and the plan " +
+                        s"of the batch says ${watermark(batch.watermark)}"
+                    )
+                  ).flatten
+                } ++ Option.when(saved.batch.isEmpty)("is of a commit, and names no batch")
+            }
+          case "reset-state" =>
+            facts.resets.findLast(_.run == saved.run) match {
+              case Some(reset) =>
+                Seq(
+                  ofThisPlane,
+                  Option.when(saved.state.watermark != reset.after.watermark)(
+                    s"has the watermark ${watermark(saved.state.watermark)}, and the reset " +
+                      s"left ${watermark(reset.after.watermark)}"
+                  )
+                ).flatten
+              case None if unfinished(RunKind.Reset) => ofThisPlane.toSeq
+              case None => Seq("is of a reset that the control plane does not have")
+            }
+          case "recover-state" =>
+            facts.recoveries.findLast(_.run == saved.run) match {
+              case Some(recovery) =>
+                Seq(
+                  ofThisPlane,
+                  Option.when(recovery.takenFrom.isEmpty)("is of a recovery that took no state"),
+                  Option.when(saved.state.watermark != recovery.watermark)(
+                    s"has the watermark ${watermark(saved.state.watermark)}, and the " +
+                      s"recovery took ${watermark(recovery.watermark)}"
+                  ),
+                  Option.when(saved.batch != recovery.table)(
+                    s"names another batch than the one that the recovery found in the table, " +
+                      recovery.table.fold("none")(_.toString)
+                  )
+                ).flatten
+              case None if unfinished(RunKind.Recover) => ofThisPlane.toSeq
+              case None => Seq("is of a recovery that the control plane does not have")
+            }
+          case other => Seq(s"is said by $other, which says no state")
+        }
+        wrong.map(why => Violation(Rule.SavedNotAsSaid, s"$what, $why"))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
   // A sequence of Silver
   // -----------------------------------------------------------------------------------------------
 
@@ -836,8 +1171,12 @@ object IngestionLedger {
       batch.reads.flatMap { reads =>
         val before =
           ordered.filter(b => b.seq < batch.seq && b.status == BatchStatus.Committed).lastOption
-        val left = before.flatMap(_.reads).map(_.to)
-        val reset = facts.resets.exists(r => before.exists(_.seq == r.before.lastCommitted))
+        // A recovery after the last batch committed says where the sequence is: the cursor
+        // of the state that it took, or none, which starts the sequence again.
+        val recovered = facts.recoveredBefore(batch.seq, before.map(_.seq))
+        val left = recovered.fold(before.flatMap(_.reads).map(_.to))(_.cursor)
+        val reset = recovered.isEmpty &&
+          facts.resets.exists(r => before.exists(_.seq == r.before.lastCommitted))
         val was: Set[Option[Long]] =
           if (!reset) Set(left)
           else if (batch.status == BatchStatus.Abandoned) Set(left, None)

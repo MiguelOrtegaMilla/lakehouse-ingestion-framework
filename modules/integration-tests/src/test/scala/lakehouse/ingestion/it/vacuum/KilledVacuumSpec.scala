@@ -76,8 +76,13 @@ final class KilledVacuumSpec extends AnyFunSuite with Matchers with VacuumSuite 
   override protected def versionOf(source: Source): ConfigVersion =
     ConfigVersion.of(ofTheDeployment, source)
 
-  /** A table of Bronze of the deployment with three files that it has no longer, old enough. */
-  final private class Cell {
+  /**
+   * A table of Bronze of the deployment with three files that it has no longer, old enough.
+   *
+   * @param saved whether the table has the state of its sequence saved already (ADR-0037 §2),
+   *   so that the vacuum makes the two commits of its `VACUUM` and no other
+   */
+  final private class Cell(saved: Boolean = false) {
 
     val source: Source = deployment.fileSource(newSourceId())
     toBronze(source, "f1.csv", "id,amount\n1,10\n")
@@ -87,6 +92,7 @@ final class KilledVacuumSpec extends AnyFunSuite with Matchers with VacuumSuite 
     val table: TableLocation = bronze(source)
     keeps(table, KeepsFor)
     compacted(compact(source, Layer.Bronze)).compaction.value.commit.value.filesRemoved shouldBe 3
+    if (saved) stateSaved(source)
     oldEnough(table, Gone)
 
     /** The version that the table has when the vacuum looks at it. */
@@ -220,13 +226,25 @@ final class KilledVacuumSpec extends AnyFunSuite with Matchers with VacuumSuite 
    * them or the one after it, and killed there once the process has said that it waits and the
    * commit has left what a writer there leaves.
    *
+   * The table of the cell has the state of its sequence saved: the wait is counted by the
+   * LogStore that delta-spark has of the table, which the commits of its `VACUUM` go through,
+   * and the commit that saves a state goes through the one that Delta Kernel has, which counts
+   * its own. A vacuum that dies with a state to save has its cell at `AfterItsStates`.
+   *
    * @param commit the first, of its start, or the second, of its end
    */
   private def killedInside(commit: Int, point: LogPoint): Unit = {
-    val cell = new Cell
+    val cell = new Cell(saved = true)
     val process = CommandProcess.start(
-      Seq("--wait-in", point.key, "--of", cell.table.uri, "--after", (commit - 1).toString, "--") ++
-        cell.vacuum,
+      Seq(
+        "--wait-in",
+        point.key,
+        "--of",
+        cell.table.uri,
+        "--after",
+        (commit - 1).toString,
+        "--"
+      ) ++ cell.vacuum,
       deployment.newLog(),
       Heap,
       main = HeldMain.getClass.getName.stripSuffix("$")
@@ -236,7 +254,8 @@ final class KilledVacuumSpec extends AnyFunSuite with Matchers with VacuumSuite 
       leftOf(cell.table.uri, cell.before + commit) shouldBe leftBy(point)
     }
     // The commit of its start is whole by the time that it waits inside that of its end.
-    if (commit == 2) leftOf(cell.table.uri, cell.before + 1) shouldBe ((Some(true), true))
+    if (commit == 2)
+      leftOf(cell.table.uri, cell.before + 1) shouldBe ((Some(true), true))
     killedAndVacuumedAgain(cell, process, leftInside(commit, point))
   }
 

@@ -212,8 +212,53 @@ object RunKind {
         ofBackfills = false
       )
 
+  /**
+   * The saving of the state of a sequence in the table that it writes (ADR-0037 §2), when an
+   * operator asks for it with `save-state`: of the regular sequence of a source in a layer, or
+   * of a backfill of it, under the lease of that sequence, so that the state that it saves is
+   * the last. It plans no batch, commits none and moves no state; and it is no action of an
+   * operator, since it changes nothing of what the sequence is.
+   */
+  case object Save
+      extends RunKind(
+        "save",
+        operators = false,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = true
+      )
+
+  /**
+   * The taking of the state of a sequence from what its table says (ADR-0037 §9), with
+   * `recover-state`: the action of an operator who answers for the table as it is, where the
+   * control plane does not have the state, or has another. Of the regular sequence of a source
+   * in a layer, or of a backfill of it, under the lease of that sequence. It plans no batch and
+   * commits none.
+   */
+  case object Recover
+      extends RunKind(
+        "recover",
+        operators = true,
+        plans = false,
+        ofRegular = true,
+        ofBackfills = true
+      )
+
   val All: Seq[RunKind] =
-    Seq(Regular, Abandon, Reset, Reprocess, Backfill, Reconcile, Compact, Vacuum, Erase, Expire)
+    Seq(
+      Regular,
+      Abandon,
+      Reset,
+      Reprocess,
+      Backfill,
+      Reconcile,
+      Compact,
+      Vacuum,
+      Erase,
+      Expire,
+      Save,
+      Recover
+    )
 
   /** The kinds that a batch may have: those of the runs that plan one. */
   val OfBatches: Seq[RunKind] = All.filter(_.plans)

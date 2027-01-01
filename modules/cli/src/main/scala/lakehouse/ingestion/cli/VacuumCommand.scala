@@ -134,7 +134,7 @@ private[cli] object VacuumCommand {
           case None =>
             val outcome = vacuums.vacuum(ready.source, ready.config, layer, quarantine, others)
             outcome match {
-              case Outcome.Done(_, _, message) => out.println(s"${capitalized(message)}.")
+              case Outcome.Done(_, _, message, _) => out.println(s"${capitalized(message)}.")
               case Outcome.Skipped(run, table, holder, until, holderIs) =>
                 out.println(
                   s"The run $run of ${id.value} was skipped: the run $holder, " +
@@ -146,7 +146,7 @@ private[cli] object VacuumCommand {
                        ", and so do a vacuum of a quarantine and an expiry of its records"
                      else "") + ". Nothing was deleted."
                 )
-              case Outcome.KeptBack(_, _, message) =>
+              case Outcome.KeptBack(_, _, message, _) =>
                 err.println(s"error: ${Text.printable(message)}")
               case Outcome.Failed(_, _, message) =>
                 err.println(s"error: ${Text.printable(message)}")

@@ -24,9 +24,17 @@ import lakehouse.ingestion.engine.control.{
   ControlDatabase,
   LeasedRun,
   LeaseLostException,
+  SavedStates,
   VacuumGuard
 }
-import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  Lake,
+  SequenceStates,
+  StateSaver
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.{
   EpochAnnouncement,
@@ -96,6 +104,19 @@ import org.slf4j.LoggerFactory
  * of each vacuum of the table that was abandoned, or failed, having looked at it, and writes
  * what it finds. What such a run deleted was to be deleted; what it left, this one deletes.
  *
+ * '''It saves the state of the sequences that write its table before it does anything else
+ * to it''' (ADR-0037 §2): the state of a sequence is in the commit of its last batch, which
+ * the checkpoint that the vacuum writes may have Delta clean out of the log. Each sequence
+ * that has a transaction in the table, and whose state the table has not saved under it, has
+ * it saved there, all in one commit of the run, under its lease (`StateSaver`). At each
+ * attempt, and whether or not its guard then lets it delete: a table whose vacuum is kept back
+ * for long has its states saved all the same. A vacuum that cannot save, for a commit that
+ * fails, ends there as any failure of it does, and writes no checkpoint. One that finds a
+ * state that it cannot save, with the commit of its last batch out of the log, goes on, and
+ * says so with its end (`Outcome.Done.saved`): what is saved is what a commit of the table
+ * said, and never what the control plane has. The quarantine of a source has no sequence whose
+ * state is its own, and nothing is saved there.
+ *
  * '''Asked to stop, it goes on''': a vacuum waits for nothing, and one that has started has
  * said in the log what it deletes. Whoever starts it sees to that.
  *
@@ -110,6 +131,8 @@ import org.slf4j.LoggerFactory
  *   apart (ADR-0022 §5): those of the profile
  * @param settings the margin of its guard
  * @param hooks what a vacuum does at its fault points (`VacuumPoint`): nothing, but in tests
+ * @param statesOf what reads and says the state that a table has saved of a sequence: that of
+ *   the engine, but in tests
  */
 final class Vacuums(
     database: ControlDatabase,
@@ -118,7 +141,9 @@ final class Vacuums(
     timing: LeaseTiming,
     retries: Profile.Retries,
     settings: Profile.Vacuum,
-    hooks: FaultHooks = FaultHooks.Off
+    hooks: FaultHooks = FaultHooks.Off,
+    statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+      new KernelSequenceStates(_, _)
 ) {
   import Vacuums._
 
@@ -126,6 +151,8 @@ final class Vacuums(
   // The configuration that Delta hands the LogStore: where its coordination store is.
   private val hadoop = spark.sessionState.newHadoopConf()
   private val tables = new DeltaTableTransactions(spark)
+  // What saves the state of the sequences of a table before the vacuum does anything to it.
+  private val saver = new StateSaver(database, tables, statesOf(spark, tables))
   private val confinement = new Lake(lake, hadoop)
 
   /**
@@ -168,7 +195,9 @@ final class Vacuums(
           config.hash,
           vacuums = Some(VacuumedTable(name, lease))
         )
-        LogContext.ofRun(start, spark.sparkContext)(held(start, config, table, writers, batchesFor))
+        LogContext.ofRun(start, spark.sparkContext)(
+          held(start, config, table, writers, batchesFor, saves = !quarantine)
+        )
     }
   }
 
@@ -311,7 +340,8 @@ final class Vacuums(
       config: ConfigVersion,
       table: TableLocation,
       writers: Seq[SourceId],
-      batchesFor: Option[String]
+      batchesFor: Option[String],
+      saves: Boolean
   ): Outcome = {
     val retried = new RunRetries(retries, s"the run ${start.id} of ${start.source}")
     opened(start, config, retried) match {
@@ -323,7 +353,7 @@ final class Vacuums(
           leased.onLost { loss =>
             jobs.stop(s"the run ${start.id} lost the lease of ${start.leaseKey}: ${loss.reason}")
           }
-          val attempt = new Attempt(leased, retried, table, writers, batchesFor)
+          val attempt = new Attempt(leased, retried, table, writers, batchesFor, saves)
           try
             jobs.during(retried(leased.lost.isEmpty && !leased.ending) {
               val turn = WriterEpoch(start.leaseKey.value, leased.epoch.value)
@@ -435,13 +465,16 @@ final class Vacuums(
    * @param writers the sources that write the table
    * @param batchesFor the table as the plan of a batch that writes it says it; none, for a
    *   quarantine
+   * @param saves whether the table is one whose sequences have their state saved in it: that
+   *   of the rows of a source, and not its quarantine
    */
   final private class Attempt(
       leased: LeasedRun,
       retried: RunRetries,
       table: TableLocation,
       writers: Seq[SourceId],
-      batchesFor: Option[String]
+      batchesFor: Option[String],
+      saves: Boolean
   ) {
     private val start = leased.start
     private val name = nameOf(start)
@@ -456,6 +489,8 @@ final class Vacuums(
     // The versions of the table that the commits of its attempts found another writer had
     // taken: none, until an attempt asked for its `VACUUM`.
     private var contention = Option.empty[Long]
+    // What the attempts found saved of the sequences of the table, and saved.
+    private var saved = Vector.empty[SavedStates.Found]
 
     /**
      * What the run counted, as its end says it: what its retries count, and the versions that
@@ -481,6 +516,23 @@ final class Vacuums(
               "written to it, and there is nothing to vacuum"
           }
         case Some(kept) =>
+          // Before anything else is done to the table, at every attempt, and whatever keeps
+          // the run from deleting after it (ADR-0037 §2): its checkpoint comes after this,
+          // and a commit that fails here ends the attempt before it.
+          if (saves) {
+            val found =
+              saver.save(start.id, name, table, CommitContext.forRun(start.id.uuid, turn))
+            // What an attempt before this one saved is told as saved by this run: this
+            // attempt found it there.
+            saved = found.map { now =>
+              saved
+                .find(was =>
+                  was.saidAt.nonEmpty && was.sequence == now.sequence && was.batch == now.batch
+                )
+                .getOrElse(now)
+            }
+            hooks.vacuuming(VacuumPoint.AfterItsStates, start)
+          }
           // Before it deletes anything: what the log says of them now is all that it will say.
           if (!saidOfTheOthers) {
             sayOfTheOthers()
@@ -815,7 +867,7 @@ final class Vacuums(
           s"than vacuum.guard_margin, ${Durations.render(settings.guardMargin)}. A file of " +
           "its write that no commit names yet may be older than the table keeps one for, " +
           s"and a VACUUM would delete it. ${writer.wayOn}. A vacuum that is asked for once " +
-          s"${writer.gone} deletes what there is to delete"
+          s"${writer.gone} deletes what there is to delete" + StateSaver.told(saved)
       def end = RunEnd.Failed(
         FailureClass.Transient,
         message,
@@ -830,7 +882,7 @@ final class Vacuums(
         case Right(false) => lostTo(start, LeaseLoss.TakenOver.reason)
         case Right(true) =>
           log.warn(message)
-          Outcome.KeptBack(start.id, writer, message)
+          Outcome.KeptBack(start.id, writer, message, saved)
         case Left(untold) =>
           log.warn(
             s"the control plane gave no answer, and may not have been told that the run " +
@@ -838,7 +890,7 @@ final class Vacuums(
               "expires, and the run that takes it over ends this one",
             untold
           )
-          Outcome.KeptBack(start.id, writer, message)
+          Outcome.KeptBack(start.id, writer, message, saved)
       }
     }
 
@@ -943,8 +995,9 @@ final class Vacuums(
     /** Ends the run well, and says `done`; or says that its lease was another's by then. */
     private def ended(end: => RunEnd, did: Option[Vacuum])(done: => String): Outcome =
       if (leased.finish(end)) {
-        log.info(done)
-        Outcome.Done(start.id, did, done)
+        val all = done + StateSaver.told(saved)
+        log.info(all)
+        Outcome.Done(start.id, did, all, saved)
       } else lostTo(start, LeaseLoss.TakenOver.reason)
   }
 
@@ -1145,8 +1198,16 @@ object Vacuums {
      *
      * @param vacuum what it did: none, where its table is not there yet
      * @param message what it did, for a person
+     * @param saved what it found saved of the state of each sequence that writes the table,
+     *   and saved (ADR-0037 §2). One whose state it could not save, with the commit of its
+     *   last batch out of the log, is among them, and is said: the vacuum did all that it does
      */
-    final case class Done(run: RunId, vacuum: Option[Vacuum], message: String) extends Outcome
+    final case class Done(
+        run: RunId,
+        vacuum: Option[Vacuum],
+        message: String,
+        saved: Vector[SavedStates.Found] = Vector.empty
+    ) extends Outcome
 
     /**
      * A compaction of the table holds its lease, or another vacuum of it, or, of a
@@ -1169,9 +1230,14 @@ object Vacuums {
      * that passes.
      *
      * @param writer the run that it deleted nothing for
+     * @param saved as for `Done`: the states are saved whether or not the vacuum then deletes
      */
-    final case class KeptBack(run: RunId, writer: VacuumGuard.InFlight, message: String)
-        extends Outcome
+    final case class KeptBack(
+        run: RunId,
+        writer: VacuumGuard.InFlight,
+        message: String,
+        saved: Vector[SavedStates.Found] = Vector.empty
+    ) extends Outcome
 
     /** It failed, for the reason given, of the class that says what running again does. */
     final case class Failed(run: RunId, failure: FailureClass, message: String) extends Outcome

@@ -707,7 +707,8 @@ final class DeltaKernelDomainContractSpec
     dieAfterTaking(path, version = 2, Seq(CoordinatedDeltaSuite.EmptyCommit))
     Files.exists(commitFile(path, 2)) shouldBe false
 
-    // Kernel lists the log by the file system, and not by the LogStore.
+    // Kernel lists the log through the LogStore, which publishes the commit of the dead writer
+    // before Kernel reads the table (`DeltaKernelFailuresContractSpec`): it asks for version 3.
     val version = say(path, Orders, """{"batch":2}""")
 
     info(s"MEASURE the version that Kernel took after an unpublished commit: $version")

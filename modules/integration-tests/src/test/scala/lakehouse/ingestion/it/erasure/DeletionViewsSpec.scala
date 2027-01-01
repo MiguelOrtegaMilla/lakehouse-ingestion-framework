@@ -45,6 +45,9 @@ final class DeletionViewsSpec
     ingested(toSilver(ours))
     assertSilverLedger(ours)
     assertLedger(ours)
+    // With its states saved, as the suites of the erasure start (`withThreePeople`): an
+    // erasure makes the commits of what it deletes, and no other.
+    Layer.All.foreach(stateSaved(ours, _))
     ours
   }
 
@@ -248,7 +251,9 @@ final class DeletionViewsSpec
     )
 
     meanwhile.loneElement shouldBe Seq("purge pending", "-", again, "false")
-    commitsOf(table).last._2 shouldBe "REORG"
+    // Its purge, and then the state of the batch that came since, which it saves before its
+    // checkpoint (ADR-0037 §2).
+    commitsOf(table).takeRight(2).map(_._2) shouldBe Seq("REORG", "Manual Update")
     // And then it is deleted, by the run that ended it: its files are kept from the purge of
     // that run on, and not from its own delete.
     ended(dead, ofBronze) shouldBe Seq("yes", done.run.toString, "-", "true")

@@ -207,11 +207,13 @@ object VacuumGuard {
     require(sources.nonEmpty, "a table is written by one source at the least")
     val among = s"run.source_id IN (${sources.map(_ => "?").mkString(", ")})"
     // Which runs write the table, and since when: the same of one in flight and of one that
-    // another ended.
+    // another ended. A run that saves the state of a sequence, or takes it from its table,
+    // writes no file that a table keeps: a commit of its log, and nothing else.
     val writesIt =
       s"""run.layer = ?
          |          AND ($among OR planned.target_table = ?)
-         |          AND run.run_kind NOT IN ('compact', 'vacuum', 'expire', 'erase')
+         |          AND run.run_kind NOT IN
+         |              ('compact', 'vacuum', 'expire', 'erase', 'save', 'recover')
          |          AND run.started_at < asked.horizon + (? * interval '1 millisecond')""".stripMargin
     Using.resource(
       connection.prepareStatement(

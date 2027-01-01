@@ -65,16 +65,13 @@ object SequenceState {
     /** What the commit of the batch says. */
     case object Commit extends From("commit", saved = true)
 
-    /** The copy of the control plane, where that commit was out of the log. */
-    case object ControlPlane extends From("control plane", saved = true)
-
     /** The state that a `reset-state` set. */
     case object ResetState extends From("reset-state", saved = false)
 
     /** The state that a `recover-state` took the table over with. */
     case object RecoverState extends From("recover-state", saved = false)
 
-    val all: Seq[From] = Seq(Commit, ControlPlane, ResetState, RecoverState)
+    val all: Seq[From] = Seq(Commit, ResetState, RecoverState)
 
     def parse(name: String): Option[From] = all.find(_.name == name)
   }
@@ -199,6 +196,7 @@ trait SequenceStates {
    *
    * @throws lakehouse.ingestion.engine.failure.RunFailedException a permanent failure, for a
    *   table that forgets its transactions (ADR-0037 §13)
+   * @throws SequenceStates.StorageFailedException the storage of the table failed
    */
   def read(table: TableLocation, sequence: TxnAppId): SequenceStates.Read
 
@@ -210,6 +208,8 @@ trait SequenceStates {
    * @param by the run that says it
    * @throws IllegalStateException for a table that does not keep the state of its sequences:
    *   whoever asks has read it, and the commit would change what the table is
+   * @throws SequenceStates.StorageFailedException the storage of the table failed: the state
+   *   may be said, or not
    */
   def say(
       table: TableLocation,
@@ -218,12 +218,42 @@ trait SequenceStates {
       inPlaceOf: Option[SequenceState],
       by: CommitContext
   ): SequenceStates.Answer
+
+  /**
+   * Says the states of several sequences of a table in one commit with nothing else, if the
+   * table has for each the state that is named for it when the commit is made: all of them
+   * are said, or none is. It is how the states of the sequences of a table are saved
+   * (ADR-0037 §2), with one commit for the table, however many sequences write it.
+   *
+   * @param saying each sequence once, with its state and the one that whoever asks read of it
+   * @return `Anothers`, with what the table has for the first sequence that has another state
+   *   than the one named: nothing was said, of that sequence or of any other
+   * @throws IllegalArgumentException for no sequence, or for one named twice
+   * @throws IllegalStateException as `say`
+   * @throws SequenceStates.StorageFailedException as `say`
+   */
+  def sayAll(
+      table: TableLocation,
+      saying: Seq[SequenceStates.Saying],
+      by: CommitContext
+  ): SequenceStates.Answer
 }
 
 object SequenceStates {
 
   /** What a table has saved for a sequence: a state, or a document that is none (and why). */
   type Found = Option[Either[String, SequenceState]]
+
+  /**
+   * A state to say for a sequence.
+   *
+   * @param inPlaceOf the state that whoever asks read of the sequence; none, if it read none
+   */
+  final case class Saying(
+      sequence: TxnAppId,
+      state: SequenceState,
+      inPlaceOf: Option[SequenceState]
+  )
 
   /** What a table has saved of a sequence, by the last batch of it that the table has. */
   sealed trait Read
@@ -299,6 +329,29 @@ object SequenceStates {
      */
     final case class OutOfTurn(refusal: Throwable) extends Answer
   }
+
+  /**
+   * The storage of a table failed while what the table has saved of a sequence was read, or
+   * while a state was said to it: a failure of I/O that is neither a refusal of the LogStore
+   * nor a failure of its database, each of which says what it is by itself. It is what a file
+   * of the log that could not be read is, and not one that was read and is not right.
+   *
+   * It may pass (ADR-0022): the table is read again. '''A state that was being said may be in
+   * the table''', or not: a state is said in place of the one that was read, so that whoever
+   * asks again finds what is there (`SequenceStates.say`).
+   *
+   * @param saying whether a state was being said, and not only read
+   */
+  final class StorageFailedException(
+      val table: TableLocation,
+      val sequence: TxnAppId,
+      val saying: Boolean,
+      cause: Throwable
+  ) extends RuntimeException(
+        s"the storage of the table at ${table.uri} failed while the state of $sequence " +
+          (if (saying) "was said to it" else "that it has saved was read"),
+        cause
+      )
 
   /**
    * What a table has saved of a sequence by what it has (ADR-0037 §3), with no I/O.

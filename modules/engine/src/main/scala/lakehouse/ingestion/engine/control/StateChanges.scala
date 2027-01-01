@@ -85,6 +85,48 @@ object StateChanges {
     }
 
   /**
+   * Whether an action ever set the state of a source in a layer: a reset, or a recovery in a
+   * control plane that had a state of it. A recovery in one that had none writes no change,
+   * since there was no state to change, and is the first thing that the control plane has of
+   * the sequence (`Recoveries.lastSeen`).
+   */
+  @throws[SQLException]
+  def any(connection: Connection, source: SourceId, layer: Layer): Boolean =
+    Using.resource(
+      connection.prepareStatement(
+        "SELECT EXISTS (SELECT 1 FROM control.state_change_log WHERE source_id = ? AND layer = ?)"
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      statement.setString(2, layer.name)
+      Using.resource(statement.executeQuery()) { row =>
+        row.next()
+        row.getBoolean(1)
+      }
+    }
+
+  /**
+   * Whether the last change of the state of a source in a layer was made by a recovery, and
+   * not by a reset: how a message names the action that a run holds its table to. False,
+   * where the log has no change.
+   */
+  @throws[SQLException]
+  def lastByARecovery(connection: Connection, source: SourceId, layer: Layer): Boolean =
+    Using.resource(
+      connection.prepareStatement(
+        """SELECT run.run_kind = 'recover'
+          |  FROM control.state_change_log change
+          |  JOIN control.ingestion_run run ON run.run_id = change.run_id
+          | WHERE change.source_id = ? AND change.layer = ?
+          | ORDER BY change.change_id DESC LIMIT 1""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      statement.setString(2, layer.name)
+      Using.resource(statement.executeQuery())(row => row.next() && row.getBoolean(1))
+    }
+
+  /**
    * Writes down that the run `run` changed the state of its source from `before` to `after`.
    *
    * @param table what the table of the sequence had when the change was made, if it was asked

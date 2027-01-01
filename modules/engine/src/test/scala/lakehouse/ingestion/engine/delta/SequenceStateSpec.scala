@@ -53,9 +53,12 @@ final class SequenceStateSpec
       s""","from":"commit","saved_by":{"control_plane":"$another","run":"$saver"}}"""
     )
     SequenceState.parse(SequenceState.render(saved)).value shouldBe saved
-    val fromTheCopy = saved.copy(from = From.ControlPlane)
-    SequenceState.render(fromTheCopy) should include(""""from":"control plane"""")
-    SequenceState.parse(SequenceState.render(fromTheCopy)).value shouldBe fromTheCopy
+    // Never from the control plane: what is saved is what a commit of the table said.
+    SequenceState
+      .parse(
+        SequenceState.render(saved).replace(""""from":"commit"""", """"from":"control plane"""")
+      )
+      .isLeft shouldBe true
 
     // A sequence that has no batch in its table, and one with nothing to keep, say so.
     val before = SequenceState(
@@ -99,9 +102,9 @@ final class SequenceStateSpec
   private def StoredJsonOf(text: String) =
     lakehouse.ingestion.engine.control.StoredJson.parse(text).value.hcursor
 
-  test("a state is taken from one of four places, and only one that was saved says who saved it") {
-    From.all.map(_.name) shouldBe Seq("commit", "control plane", "reset-state", "recover-state")
-    From.all.filter(_.saved) shouldBe Seq(From.Commit, From.ControlPlane)
+  test("a state is taken from one of three places, and only one that was saved says who saved it") {
+    From.all.map(_.name) shouldBe Seq("commit", "reset-state", "recover-state")
+    From.all.filter(_.saved) shouldBe Seq(From.Commit)
     From.all.foreach(from => From.parse(from.name).value shouldBe from)
     From.parse("Commit") shouldBe None
 

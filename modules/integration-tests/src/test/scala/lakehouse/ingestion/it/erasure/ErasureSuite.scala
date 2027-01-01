@@ -3,11 +3,16 @@ package lakehouse.ingestion.it.erasure
 import java.nio.file.Files
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
-import lakehouse.ingestion.core.config.{Source, TableLocation}
+import lakehouse.ingestion.core.config.{Profile, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.{ErasurePoint, FaultHooks, FaultPoint}
 import lakehouse.ingestion.engine.control.{ControlDatabase, Deletions, Leases}
-import lakehouse.ingestion.engine.delta.CommitMetadata
+import lakehouse.ingestion.engine.delta.{
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.erasure.Erasures
 import lakehouse.ingestion.engine.silver.MaskKey
 import lakehouse.ingestion.it.vacuum.VacuumSuite
@@ -50,8 +55,11 @@ trait ErasureSuite extends VacuumSuite { this: TestSuite with Matchers =>
       hooks: FaultHooks = FaultHooks.Off,
       waits: FiniteDuration = Waits,
       control: ControlDatabase = database,
-      leases: LeaseTiming = timing
-  ): Erasures = new Erasures(control, session, lakeRoot, leases, retries, waits, hooks)
+      leases: LeaseTiming = timing,
+      tries: Profile.Retries = retries,
+      statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+        new KernelSequenceStates(_, _)
+  ): Erasures = new Erasures(control, session, lakeRoot, leases, tries, waits, hooks, statesOf)
 
   /** Hooks that do `action` when an erasure reaches `where`, and nothing anywhere else. */
   protected def erasingAt(where: ErasurePoint)(action: RunStart => Unit): FaultHooks =
@@ -164,10 +172,15 @@ trait ErasureSuite extends VacuumSuite { this: TestSuite with Matchers =>
    * A source with a table of Silver whose amounts are whole numbers, with two batches in
    * Bronze and in Silver: three people, one of them in both batches, and two rows that Silver
    * set apart, for an amount that is no number, one of them of that person.
+   *
+   * @param saved whether its tables have the state of its sequences saved already (ADR-0037
+   *   §2), so that an erasure commits to each what it deletes and nothing else: as they are
+   *   for every test that is not of what an erasure saves
    */
   protected def threePeople(
       silverTable: Option[String] = None,
-      id: Option[String] = None
+      id: Option[String] = None,
+      saved: Boolean = true
   ): Source = {
     val ours = id.fold(
       orders(
@@ -183,11 +196,11 @@ trait ErasureSuite extends VacuumSuite { this: TestSuite with Matchers =>
         silverTable = silverTable
       )
     )
-    withThreePeople(ours)
+    withThreePeople(ours, saved)
   }
 
   /** The two batches of `threePeople`, in Bronze and in Silver, of a source that has none. */
-  protected def withThreePeople(ours: Source): Source = {
+  protected def withThreePeople(ours: Source, saved: Boolean = true): Source = {
     toBronze(ours, "a1.csv", s"id,amount\n$Anna,10\n$Bob,20\n$Anna,no number\n")
     ingested(toSilver(ours))
     toBronze(ours, "a2.csv", s"id,amount\n$Anna,11\n$Carl,30\n$Carl,none\n", later)
@@ -196,6 +209,7 @@ trait ErasureSuite extends VacuumSuite { this: TestSuite with Matchers =>
     setApartOf(ours) should have size 2
     assertSilverLedger(ours)
     assertLedger(ours)
+    if (saved) Layer.All.foreach(stateSaved(ours, _))
     ours
   }
 

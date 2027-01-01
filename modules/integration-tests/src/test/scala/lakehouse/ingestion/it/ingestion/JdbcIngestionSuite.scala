@@ -8,9 +8,15 @@ import scala.util.Using
 import lakehouse.ingestion.core.config.{Profile, SecretResolver, Source}
 import lakehouse.ingestion.core.state.StoredWatermark
 import lakehouse.ingestion.engine.connector.ConnectorRegistry
+import lakehouse.ingestion.engine.delta.{
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
 import lakehouse.ingestion.engine.{FaultHooks, IngestionService}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.scalatest.Suite
 import org.scalatest.matchers.should.Matchers
@@ -114,10 +120,14 @@ trait JdbcIngestionSuite extends IngestionSuite {
    * The service, as an application puts it together, with the JDBC connector alone.
    *
    * @param tries for how long its runs try again: as the suite says, unless a test says otherwise
+   * @param statesOf how it reads and says what a table has saved: by Kernel, unless a test has
+   *   states of its own, to break (`statesWith`)
    */
   protected def reading(
       hooks: FaultHooks = FaultHooks.Off,
-      tries: Profile.Retries = retries
+      tries: Profile.Retries = retries,
+      statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+        new KernelSequenceStates(_, _)
   ): IngestionService =
     new IngestionService(
       database,
@@ -127,7 +137,8 @@ trait JdbcIngestionSuite extends IngestionSuite {
       timing,
       tries,
       Clock.fixed(Now, ZoneOffset.UTC),
-      hooks
+      hooks,
+      statesOf = statesOf
     )
 
   // ---------------------------------------------------------------------------------------------

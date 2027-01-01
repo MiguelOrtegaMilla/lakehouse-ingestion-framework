@@ -37,7 +37,7 @@ import org.scalatest.Suite
  */
 trait CoordinatedDeltaSuite extends LocalSparkSuite with Assertions { self: Suite =>
 
-  private lazy val pg = BootstrappedPostgres.start()
+  protected lazy val pg: BootstrappedPostgres = BootstrappedPostgres.start()
 
   protected lazy val settings: CoordinationSettings =
     CoordinationStores.settings(pg.jdbcUrl(CoordinationSchema.Database), pg)

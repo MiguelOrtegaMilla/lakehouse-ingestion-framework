@@ -374,6 +374,8 @@ object VacuumFaultMatrixSpec {
   /** What a vacuum that dies at a point of its own leaves. */
   def leftAt(point: VacuumPoint): Left = point match {
     case VacuumPoint.WithItsLease => Left.NotLooked
+    // With the states of its table saved, which is no commit of a vacuum, and nothing looked for.
+    case VacuumPoint.AfterItsStates => Left.NotLooked
     case VacuumPoint.BeforeItsVacuum => Left.Nothing
     case VacuumPoint.AfterItsVacuum => Left.Ended
     case VacuumPoint.AfterItsLog => Left.Ended

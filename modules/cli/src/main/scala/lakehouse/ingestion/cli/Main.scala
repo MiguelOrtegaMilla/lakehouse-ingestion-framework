@@ -49,6 +49,14 @@ import org.slf4j.LoggerFactory
  *  - `expire-quarantine` deletes from the quarantine of a source the records that it has kept
  *    for longer than the source says: a run of its own kind, under the lease of the compaction
  *    of the quarantine (ADR-0035; `ExpireQuarantineCommand`);
+ *  - `save-state` saves in the table that a sequence writes the state that the commit of its
+ *    last batch says, before Delta cleans that commit out of the log: the sequences of one
+ *    source, or those of the control plane that are due, each in a run of its own kind under
+ *    the lease of the sequence (ADR-0037 §2; `SaveStateCommand`);
+ *  - `recover-state` takes the state of a sequence from the table that it writes, for a control
+ *    plane that does not have what the table has: one sequence of a source, or every one of
+ *    the configuration, each in a run of an operator under the lease of the sequence; or, with
+ *    `--dry-run`, says what it would do and is no run (ADR-0037 §9; `RecoverStateCommand`);
  *  - `erase` deletes the rows of a person from the tables of a source, by the keys that a file
  *    has: a run of an operator, under the lease of every sequence that writes those tables and
  *    that of the compaction of each; or, with `--dry-run`, says how many rows it would delete
@@ -149,6 +157,8 @@ object Main {
        |                               [--layer <layer>] [--quarantine] [--dry-run]
        |       lakehouse-ingestion expire-quarantine --profile <file> --sources <directory>
        |                               --source <id> [--layer <layer>]
+       |       lakehouse-ingestion save-state --profile <file> --sources <directory>
+       |                               (--source <id> | --due)
        |       lakehouse-ingestion erase --profile <file> --sources <directory> --source <id>
        |                               --keys-file <file> (--reason <text> | --dry-run)
        |       lakehouse-ingestion abandon-batch --profile <file> --sources <directory>
@@ -160,6 +170,11 @@ object Main {
        |                               --source <id> --reason <text>
        |                               (--watermark <moment> | --forget-watermark
        |                                | --keep-watermark | --layer silver)
+       |       lakehouse-ingestion recover-state --profile <file> --sources <directory>
+       |                               (--source <id> [--layer silver | --backfill <id>]
+       |                                [--watermark <moment> | --forget-watermark
+       |                                 | --keep-watermark | --rebuild] | --all)
+       |                               (--reason <text> | --dry-run)
        |       lakehouse-ingestion backfill --profile <file> --sources <directory>
        |                               --source <id> --backfill <id> --from <moment>
        |                               --to <moment> [--chunk <duration>] --reason <text>
@@ -230,6 +245,17 @@ object Main {
        |              the files that the quarantine had until a vacuum of it
        |              (vacuum --quarantine) that comes after the time that the table keeps a
        |              file for. Started as run is, before that vacuum.
+       |  save-state  Saves in the table that a sequence writes the state that the commit of
+       |              its last batch says, before the table lets that commit go from its log
+       |              (delta.logRetentionDuration): what a vacuum of the table does first, and
+       |              nothing else. With --source, every sequence of a source: before it is
+       |              stopped for long. With --due, every sequence of the control plane, of
+       |              whichever source, whose last batch was committed longer ago than half
+       |              the time that its table keeps its log for and that no run has looked at
+       |              since: the list is read from the control plane, and with nothing due no
+       |              table is opened. Started every day, beside the vacuum of each table. A
+       |              run of its own for each sequence, under its lease: one that a run holds
+       |              is skipped, and the others are saved all the same.
        |  erase       Deletes the rows of a person from the tables of a source: from Silver,
        |              from Bronze and from what Silver set apart, by the keys of --keys-file.
        |              It is a run of its own that records who asked for it (the user of the
@@ -263,6 +289,26 @@ object Main {
        |              that masked its rows, and the next run into Silver makes them all again
        |              from Bronze, under the configuration and with the key of now. The key is
        |              not read.
+       |  recover-state  Takes the state of a sequence from the table that it writes, for a
+       |              control plane that does not have what the table has: one made anew over
+       |              a lake, or restored from a copy earlier than its tables. The commit of
+       |              the last batch of the sequence says its state, and the table has it saved
+       |              once that commit is out of its log. The state is said in the table as
+       |              that of this control plane and written down, with the numbers of the
+       |              batches that the tables of the sequence have and the files that the rows
+       |              of the table name, which stay taken. Where the control plane and the
+       |              table say the same, nothing is touched. A state that nothing says is
+       |              lost: nothing is deduced or written, unless one is given, with
+       |              --watermark, --forget-watermark or --keep-watermark, or with --rebuild
+       |              for Silver, which is made again from Bronze by its next run. With
+       |              --source, one sequence: that of Bronze, that of Silver (--layer silver,
+       |              after Bronze) or that of a backfill (--backfill). With --all, every
+       |              sequence of every source of the configuration, in the two layers and
+       |              their backfills, each on its own: one that is lost or busy does not
+       |              stop the others, and the code is that of the one that ended worst. With
+       |              --dry-run it says what it would do and writes nothing: no lease and no
+       |              run, so it is a picture of a moment. After a control plane is made anew:
+       |              migrate, maintain-table align-epochs --all, recover-state --all.
        |  backfill    Reads the range (from, to] of the watermark column of a source: the rows
        |              whose watermark is from exactly are not read, and those at to are. It is
        |              read on a sequence of its own, a chunk a run, beside the regular runs of
@@ -301,10 +347,17 @@ object Main {
        |              bronze unless said
        |  --quarantine  compact, vacuum: the quarantine of the source in the layer, and not
        |              its table
+       |  --due       save-state: the sequences of the control plane that are due, of
+       |              whichever source, and not those of one source
+       |  --all       recover-state: every sequence of every source of the configuration
+       |  --rebuild   recover-state --layer silver: for a state that is lost, the next run
+       |              into Silver makes the rows of the source again from all that Bronze has
        |  --dry-run   vacuum: each path that a vacuum would delete now, on a line of the
        |              standard output, and nothing deleted. In a table that is partitioned
        |              they say values of its source. erase: how many rows of the keys each
-       |              table has now, and nothing deleted; no run, and no lease
+       |              table has now, and nothing deleted; no run, and no lease.
+       |              recover-state: what it would do for each sequence, and nothing written;
+       |              no run, and no lease
        |  --keys-file  erase: the file with the keys, text of UTF-8. Its first line names the
        |              columns of the key of the source, apart by commas; each line after it
        |              is a key, with a value for each, as the source has it. A value with a
@@ -370,11 +423,15 @@ object Main {
        |              vacuum would delete was shown, or the records that a quarantine had kept
        |              long enough were deleted, or it had none, or the rows of the keys of an
        |              erasure were deleted, or its tables had none, or how many they have was
-       |              shown;
+       |              shown, or the states of the sequences were saved, or were saved already,
+       |              or none was due, or the commit of one is out of the log of its table and
+       |              the control plane has its state;
        |            2 another run holds the lease of the source, or of the backfill, or an
        |              erasure holds a lease that the run asked for, or a compaction waits for
        |              it or holds it, or another compaction holds that of the table, or a
-       |              vacuum of it does, or an expiry of its records: nothing was done;
+       |              vacuum of it does, or an expiry of its records: nothing was done; or a
+       |              run holds the lease of a sequence whose state was to be saved, and the
+       |              others were saved;
        |            3 a database could not be reached, the run lost its lease, its batch was
        |              given up, a table could not be read, a table is being written while it
        |              is maintained, or a compaction did not come to hold the leases of the
@@ -403,7 +460,9 @@ object Main {
        |              run, or no such batch, or nothing was erased: the file of the keys is
        |              not one, a key is no value of its column, the configuration changed in
        |              a way that what was ingested cannot follow, or the key of the masks is
-       |              another;
+       |              another, or a state was not saved: no place has it, it is no state that
+       |              this version reads, or it is due and its source is not in the
+       |              configuration;
        |            5 more records were rejected than the source allows: nothing committed;
        |            64 the command line is not one;
        |            70 a failure that nothing classified, a mistake of the application: the log
@@ -436,7 +495,8 @@ object Main {
    * `vacuum` asks before it starts, and one that has started goes on (ADR-0034), while its dry
    * run does not ask, and so does `expire-quarantine` (ADR-0035); `erase` asks before it
    * starts and while it waits for the leases of the sequences that write its tables, and its
-   * dry run does not ask; no other command asks.
+   * dry run does not ask; `save-state --due` and `recover-state --all` ask between two sources; no other command
+   * asks.
    */
   def onASignal(commandLine: Seq[String]): String = commandLine.headOption match {
     case Some("run" | "backfill" | "reconcile-deletes") =>
@@ -452,6 +512,10 @@ object Main {
     case Some("erase") if !commandLine.contains("--dry-run") =>
       "an erasure that has not started, or that waits for the leases of the sequences that " +
         "write its tables, stops, and deletes nothing; one that deletes goes on to its end"
+    case Some("save-state") if commandLine.contains("--due") =>
+      "the states of the source in course are saved, and no other source is started"
+    case Some("recover-state") if commandLine.contains("--all") =>
+      "the sequences of the source in course are finished, and no other source is started"
     case _ => "the command goes on to its end"
   }
 
@@ -690,6 +754,46 @@ object Main {
           )
         case Left(problem) => usage(problem, err)
       }
+    case "save-state" :: options =>
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources"),
+          optional = Set("--source"),
+          flags = Set("--due")
+        )
+        source <- (found.get("--source"), found.contains("--due")) match {
+          case (Some(id), false) =>
+            SourceId.parse(id).left.map(reason => s"--source $reason").map(Some(_))
+          case (None, true) => Right(None)
+          case (Some(_), true) =>
+            Left("--source and --due are two ways to say which sequences: give one")
+          case (None, false) => Left("--source or --due must be given")
+        }
+      } yield (found("--profile"), found("--sources"), source)
+      asked match {
+        case Right((profile, sources, Some(source))) =>
+          SaveStateCommand.ofSource(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            SecretResolver(environment),
+            out,
+            err,
+            waits
+          )
+        case Right((profile, sources, None)) =>
+          SaveStateCommand.due(
+            Paths.get(profile),
+            Paths.get(sources),
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits
+          )
+        case Left(problem) => usage(problem, err)
+      }
     case "erase" :: options =>
       val asked = for {
         found <- parse(
@@ -840,7 +944,129 @@ object Main {
             request,
             SecretResolver(environment),
             out,
-            err
+            err,
+            hooks
+          )
+        case Left(problem) => usage(problem, err)
+      }
+    case "recover-state" :: options =>
+      val modes = Set("--watermark", "--forget-watermark", "--keep-watermark", "--rebuild")
+      val asked = for {
+        found <- parse(
+          options,
+          Set("--profile", "--sources"),
+          optional = Set("--source", "--layer", "--backfill", "--watermark", "--reason"),
+          flags = (modes - "--watermark") ++ Set("--all", "--dry-run")
+        )
+        // A dry run is no run, and nobody's to record: it says no reason.
+        request <- (found.get("--reason"), found.contains("--dry-run")) match {
+          case (Some(reason), false) => OperatorRequest.of(operator, reason).map(Some(_))
+          case (None, true) => Right(None)
+          case (Some(_), true) =>
+            Left("--reason is given with --dry-run, which writes nothing and is no run")
+          case (None, false) => Left("one of --reason and --dry-run must be given")
+        }
+        named = modes.filter(found.contains).toSeq.sorted
+        which <- (found.get("--source"), found.contains("--all")) match {
+          case (None, false) => Left("--source or --all must be given")
+          case (Some(_), true) =>
+            Left("--source and --all are two ways to say which sequences: give one")
+          case (None, true) =>
+            val ofOne = (Seq("--layer", "--backfill").filter(found.contains) ++ named).sorted
+            Either.cond(
+              ofOne.isEmpty,
+              None,
+              s"${ofOne.mkString(" and ")} ${if (ofOne.size == 1) "is" else "are"} given " +
+                "with --all: a layer, a backfill and a state that is given are of one " +
+                "sequence, which --source names"
+            )
+          case (Some(id), false) =>
+            for {
+              source <- SourceId.parse(id).left.map(reason => s"--source $reason")
+              layer <- layerOf(found.get("--layer"))
+              backfill <- found.get("--backfill") match {
+                case None => Right(None)
+                case Some(text) =>
+                  BackfillId
+                    .parse(text)
+                    .map(Some(_))
+                    .left
+                    .map(reason => s"--backfill '${shown(text)}' $reason")
+              }
+              _ <- Either.cond(
+                backfill.isEmpty || layer == Layer.Bronze,
+                (),
+                "--backfill and --layer silver are given: a backfill is a sequence of " +
+                  "Bronze, and Silver has none"
+              )
+              given <- (named, layer, backfill) match {
+                case (Seq(), _, _) => Right(None)
+                case (more, _, _) if more.size > 1 =>
+                  Left(s"${more.mkString(" and ")} are given: one of them is")
+                case (one, _, _) if request.isEmpty =>
+                  Left(s"${one.head} is given with --dry-run, which gives no state")
+                case (one, _, Some(_)) =>
+                  Left(
+                    s"${one.head} is given with --backfill: the state of a backfill is its " +
+                      "range and how far it has read, and none is given for it"
+                  )
+                case (Seq("--rebuild"), Layer.Silver, _) => Right(Some(WatermarkReset.Forget))
+                case (Seq("--rebuild"), Layer.Bronze, _) =>
+                  Left(
+                    "--rebuild is given without --layer silver: it is the state that is " +
+                      "given for Silver, and Bronze is given a watermark"
+                  )
+                case (one, Layer.Silver, _) =>
+                  Left(
+                    s"${one.head} is given with --layer silver: the state of Silver is a " +
+                      "cursor, and it has no watermark; --rebuild is the one state that is " +
+                      "given for it"
+                  )
+                case (Seq("--watermark"), _, _) =>
+                  Timestamps
+                    .parse(found("--watermark"))
+                    .map(moment => Some(WatermarkReset.At(moment)))
+                    .left
+                    .map(reason => s"--watermark '${shown(found("--watermark"))}' $reason")
+                case (Seq("--forget-watermark"), _, _) => Right(Some(WatermarkReset.Forget))
+                case (_, _, _) => Right(Some(WatermarkReset.Keep))
+              }
+            } yield Some(
+              (
+                source,
+                backfill.fold[RecoverStateCommand.Which](
+                  RecoverStateCommand.Which.Regular(layer)
+                )(RecoverStateCommand.Which.OfBackfill(_)),
+                given
+              )
+            )
+        }
+      } yield (found("--profile"), found("--sources"), which, request)
+      asked match {
+        case Right((profile, sources, Some((source, which, given)), request)) =>
+          RecoverStateCommand.ofSource(
+            Paths.get(profile),
+            Paths.get(sources),
+            source,
+            which,
+            request,
+            given,
+            SecretResolver(environment),
+            out,
+            err,
+            waits,
+            hooks
+          )
+        case Right((profile, sources, None, request)) =>
+          RecoverStateCommand.all(
+            Paths.get(profile),
+            Paths.get(sources),
+            request,
+            SecretResolver(environment),
+            out,
+            err,
+            stop,
+            waits
           )
         case Left(problem) => usage(problem, err)
       }

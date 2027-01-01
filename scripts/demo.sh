@@ -187,8 +187,10 @@ run 0 create "$orders" --create --from "$from" "${sales[@]}"
 run 0 run-bronze "$ingest" run "${conf[@]}" --source sales.orders
 says "the invocation committed six batches, a run each" "made 6 runs and committed 6 batches"
 run 0 run-bronze-again "$ingest" run "${conf[@]}" --source sales.orders
-says "run again at once, its batch is the time since then: no rows, and no commit to the table" \
-  "0 rows read, 0 written, 0 rejected, into no table"
+# A batch with no rows is a commit all the same: it adds no file, and says the state of its
+# sequence, which is how far the source was read (ADR-0037).
+says "run again at once, its batch is the time since then: no rows, and a commit that says how far it read" \
+  "0 rows read, 0 written, 0 rejected, into bronze/sales/orders at version [0-9]+"
 
 # ---------------------------------------------------------------------------------------------
 title "Silver: one row for each key, typed and masked"
@@ -246,6 +248,14 @@ run 0 compact-silver "$ingest" compact "${conf[@]}" --source sales.orders --laye
 run 0 vacuum-bronze "$ingest" vacuum "${conf[@]}" --source sales.orders --layer bronze
 says "the vacuum deletes no file that its table still keeps, and collects what its log no longer needs" \
   "found nothing to delete in bronze/sales/orders.* Its log has a checkpoint of version"
+says "and, before anything else, it saves in the table the state of each sequence that writes it" \
+  "The state of sales.orders/bronze under its batch #[0-9]+ was saved in the table"
+run 0 save-state "$ingest" save-state "${conf[@]}" --source sales.orders
+says "the state of every sequence of the source is saved in its table: that of Silver, now" \
+  "The state of sales.orders/silver under its batch #[0-9]+ was saved in the table"
+run 0 save-state-due "$ingest" save-state "${conf[@]}" --due
+says "what is started every day finds nothing due, and opens no table" \
+  "^No sequence of the control plane is due"
 
 # ---------------------------------------------------------------------------------------------
 title "The lake against the source, row by row"

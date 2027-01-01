@@ -303,7 +303,7 @@ final class SilverStateBeforeAPlanSpec extends AnyFunSuite with Matchers with Si
     message should include(
       s"reset-state --source ${source.id} --layer silver --reason <text>, with the --profile"
     )
-    message should include(s"recover-state, for ${source.id} --layer silver and with a reason")
+    message should include(s"recover-state --source ${source.id} --layer silver --reason <text>")
 
     val returns = orders()
     toBronze(returns, "a.csv", "id,amount\n1,10\n")
@@ -351,7 +351,7 @@ final class SilverStateBeforeAPlanSpec extends AnyFunSuite with Matchers with Si
       s"the table at ${silver(source).uri} has the batches of ${app(source)} up to #3, and " +
         "the control plane of this run knows them up to #2"
     )
-    message should include(s"recover-state, for ${source.id} --layer silver and with a reason")
+    message should include(s"recover-state --source ${source.id} --layer silver --reason <text>")
     batch(source, 2).status shouldBe BatchStatus.Planned
   }
 }

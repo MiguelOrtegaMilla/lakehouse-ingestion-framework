@@ -9,7 +9,7 @@ import scala.concurrent.duration._
 import io.circe.Json
 import lakehouse.ingestion.core.config.{SourceId, TableLocation}
 import lakehouse.ingestion.core.control._
-import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
+import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read, Saying}
 import lakehouse.ingestion.engine.delta.{CommitMetadata, SequenceState, SequenceStates}
 import lakehouse.ingestion.logstore.CommitContext
 import org.scalatest.funsuite.AnyFunSuite
@@ -279,6 +279,57 @@ abstract class SequenceStatesContract
     states().read(table, orders) shouldBe Read.Beginning
     // The table may be asked again.
     states().say(table, orders, before(1, by), None, by) shouldBe Answer.Said(4L, 0)
+  }
+
+  test("the states of the sequences of a table are said in one commit, or none of them is") {
+    val table = newTable("all-or-none")
+    val (ours, theirs) = (run(), run())
+    write(table, batch(orders, 1)) shouldBe true
+    write(table, batch(returns, 1)) shouldBe true
+    val (ofOrders, ofReturns) = (state(1, ours), state(1, ours))
+
+    // Both in the one commit, which is the third of the table.
+    states().sayAll(
+      table,
+      Seq(Saying(orders, ofOrders, None), Saying(returns, ofReturns, None)),
+      ours
+    ) shouldBe Answer.Said(3L, 0)
+    states().read(table, orders) shouldBe Read.Saved(ofOrders)
+    states().read(table, returns) shouldBe Read.Saved(ofReturns)
+
+    // Another sets the state of one of them. What read both before it says neither: not that
+    // of the sequence that was set, and not that of the other, which is as it was read.
+    val set = state(1, theirs).copy(from = SequenceState.From.RecoverState)
+    states().say(table, returns, set, Some(ofReturns), theirs) shouldBe Answer.Said(4L, 0)
+    val both = Seq(
+      Saying(orders, before(2, ours), Some(ofOrders)),
+      Saying(returns, before(2, ours), Some(ofReturns))
+    )
+    states().sayAll(table, both, ours) shouldBe Answer.Anothers(Some(Right(set)))
+    versionOf(table) shouldBe 4L
+    states().read(table, orders) shouldBe Read.Saved(ofOrders)
+    states().read(table, returns) shouldBe Read.Saved(set)
+
+    // And where it is set between the comparison and the commit: the version is another's,
+    // and what looks again finds a state that it did not read.
+    val later = state(1, theirs).copy(from = SequenceState.From.RecoverState)
+    val beaten = states(between = once {
+      states().say(table, orders, later, Some(ofOrders), theirs) shouldBe Answer.Said(5L, 0): Unit
+    })
+    beaten.sayAll(
+      table,
+      Seq(
+        Saying(orders, before(2, ours), Some(ofOrders)),
+        Saying(returns, before(9, ours), Some(set))
+      ),
+      ours
+    ) shouldBe Answer.Anothers(Some(Right(later)))
+    versionOf(table) shouldBe 5L
+    states().read(table, returns) shouldBe Read.Saved(set)
+
+    // Nothing to say is no commit.
+    intercept[IllegalArgumentException](states().sayAll(table, Nil, ours))
+    versionOf(table) shouldBe 5L
   }
 
   test("a state saved under the batch of a sequence while that batch is committed says nothing") {

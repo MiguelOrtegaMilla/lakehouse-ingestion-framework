@@ -132,4 +132,52 @@ object SourceStates {
       statement.executeUpdate() == 1
     }
   }
+
+  /**
+   * Sets the state of a source to the one that a recovery took from its table (ADR-0037 §9),
+   * by the run `run`: the first time, it is made. The last batch committed is the greater of
+   * the one that the control plane had and of the one that the table has: the numbers of a
+   * sequence never go back.
+   *
+   * @param before the state as it was read under the lease of the run; none, if there was none
+   * @param batch the last batch of the sequence that the table has
+   * @return false if the state is not `before` any more, and nothing was changed
+   */
+  @throws[SQLException]
+  def recover(
+      connection: Connection,
+      source: SourceId,
+      layer: Layer,
+      before: Option[SourceState],
+      watermark: Option[Json],
+      batch: BatchSeq,
+      run: RunId
+  ): Boolean = {
+    watermark.foreach(Batches.readable("watermark", _))
+    find(connection, source, layer) == before &&
+    Using.resource(
+      connection.prepareStatement(
+        """INSERT INTO control.source_state
+          |  (source_id, layer, watermark, last_committed_batch_seq, updated_by_run)
+          |VALUES (?, ?, ?::jsonb, ?, ?)
+          |ON CONFLICT (source_id, layer) DO UPDATE
+          |   SET watermark = EXCLUDED.watermark,
+          |       last_committed_batch_seq = GREATEST(
+          |         control.source_state.last_committed_batch_seq,
+          |         EXCLUDED.last_committed_batch_seq),
+          |       updated_by_run = EXCLUDED.updated_by_run,
+          |       updated_at = now()""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, source.value)
+      statement.setString(2, layer.name)
+      watermark match {
+        case Some(value) => statement.setString(3, value.noSpaces)
+        case None => statement.setNull(3, Types.VARCHAR)
+      }
+      statement.setLong(4, batch.value)
+      statement.setObject(5, run.uuid)
+      statement.executeUpdate() == 1
+    }
+  }
 }

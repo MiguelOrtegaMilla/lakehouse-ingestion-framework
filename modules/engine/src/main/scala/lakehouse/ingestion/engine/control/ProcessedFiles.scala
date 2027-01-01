@@ -6,7 +6,7 @@ import java.time.OffsetDateTime
 import scala.util.Using
 
 import lakehouse.ingestion.core.config.{RelativePath, SourceId}
-import lakehouse.ingestion.core.control.BatchId
+import lakehouse.ingestion.core.control.{BatchId, RunId, TxnAppId}
 import lakehouse.ingestion.core.files.{FileName, FilePlan, LandedFile}
 
 /**
@@ -153,6 +153,61 @@ object ProcessedFiles {
       )
       statement.executeUpdate() == files.size
     }
+
+  /**
+   * A file that the rows of a table name: where it was under the landing zone, as a row says
+   * it (`_source_file`), with its size and when it was last changed, in milliseconds.
+   */
+  final case class Named(path: String, size: Long, modifiedMs: Long)
+
+  /**
+   * Records as taken the files that the rows of the table of a source name, by the run of a
+   * recovery of its state (ADR-0037 §9): batches that this control plane does not have took
+   * them, so each names that run in place of a batch. A file that is recorded already, taken
+   * or failed, stays as it is.
+   *
+   * @param sequence the sequence of the run
+   * @return how many were written
+   */
+  @throws[SQLException]
+  def recover(
+      connection: Connection,
+      source: SourceId,
+      sequence: TxnAppId,
+      run: RunId,
+      files: Seq[Named]
+  ): Long =
+    if (files.isEmpty) 0L
+    else
+      Using.resource(
+        connection.prepareStatement(
+          s"""INSERT INTO control.processed_file
+             |  (source_id, path, size, modified_at, txn_app_id, batch_seq, status, error,
+             |   recovered_by_run)
+             |SELECT ?, file.path, file.size,
+             |       timestamptz 'epoch' + file.modified_ms * interval '1 millisecond', ?, NULL,
+             |       '$Taken', NULL, ?
+             |  FROM unnest(?::text[], ?::bigint[], ?::bigint[]) AS file (path, size, modified_ms)
+             |ON CONFLICT DO NOTHING""".stripMargin
+        )
+      ) { statement =>
+        statement.setString(1, source.value)
+        statement.setString(2, sequence.value)
+        statement.setObject(3, run.uuid)
+        statement.setArray(
+          4,
+          connection.createArrayOf("text", files.map(_.path).toArray[AnyRef])
+        )
+        statement.setArray(
+          5,
+          connection.createArrayOf("bigint", files.map(f => Long.box(f.size)).toArray[AnyRef])
+        )
+        statement.setArray(
+          6,
+          connection.createArrayOf("bigint", files.map(f => Long.box(f.modifiedMs)).toArray[AnyRef])
+        )
+        statement.executeLargeUpdate()
+      }
 
   /** The status of a file that a committed batch took. */
   val Taken = "TAKEN"

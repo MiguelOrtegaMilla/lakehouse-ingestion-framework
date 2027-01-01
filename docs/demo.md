@@ -4,7 +4,7 @@
 
 **It checks itself.** The script stops at the first command that does not end in the code that it is to end in, or does not say what it is to say, and at the end it compares the tables of the lake with the table of the source, row by row. It ends in 0 only if everything held.
 
-What follows is its report as it ran on **2026-12-25**, from a clean clone of the repository at commit `5470b111`, on the development machine of the project: **45 checks in 11 steps, in 772 s**, the first build of the clone among them, with what the build downloads already on the machine (597 s on 2026-12-24, at `629c0800`, with the project built). The ids of the runs and the dates are of that run. A [workflow](../.github/workflows/demo.yml) runs it every week, and on demand, and keeps its report.
+What follows is its report as it ran on **2026-12-31** (UTC), on the development machine of the project, with the project built: **50 checks in 11 steps, in 699 s** (772 s on 2026-12-25 from a clean clone at `5470b111`, its first build among them, with 45 checks: the five since are those of the states that are saved, in step 8). The ids of the runs and the dates are of that run. Every pull request runs it, as a job of [its build](../.github/workflows/ci.yml), and a [workflow](../.github/workflows/demo.yml) runs it in `main` every week, and on demand: each keeps its report.
 
 No process is killed here. Several processes on the same tables, with `kill -9` at random and a verifier at the end, are [the demo of several processes](testing/tests-and-ci.md#the-demo-of-several-processes).
 
@@ -41,15 +41,15 @@ It then makes what it runs on, and nothing of it is shared with anything else: t
 $ sbt demoLaunchers   # compiles, and writes target/demo/bin/ingest and sales-orders
 $ docker compose -p lakehouse-demo up   # PostgreSQL on port 5433: control plane, coordination and the database sales
 $ target/demo/bin/ingest migrate --profile target/demo/sales/conf/app/demo.yaml --password env:INGEST_MIGRATOR_PASSWORD
-  control: version 19, 19 migrations applied (jdbc:postgresql://localhost:5433/ingestion_control)
+  control: version 22, 22 migrations applied (jdbc:postgresql://localhost:5433/ingestion_control)
   delta_coordination: version 7, 7 migrations applied (jdbc:postgresql://localhost:5433/ingestion_control)
-  observability: version 8, 8 migrations applied (jdbc:postgresql://localhost:5433/ingestion_control)
+  observability: version 9, 9 migrations applied (jdbc:postgresql://localhost:5433/ingestion_control)
   ✓ the three schemas are migrated
 $ target/demo/bin/ingest validate --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources
   The configuration is valid: target/demo/sales/conf/app/demo.yaml, and 2 sources.
   The lake is file:///…/target/demo/sales/lake.
-    sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  7ba8910fe0a9
-    sales.returns  enabled  file  new_files    bronze/sales/returns                      94c1cfbe238f
+    sales.orders   enabled  jdbc  incremental  bronze/sales/orders, silver/sales/orders  456e29584a1c
+    sales.returns  enabled  file  new_files    bronze/sales/returns                      ebaf5bc7fe1a
   ✓ the configuration is valid, with its two sources
 ```
 
@@ -66,23 +66,23 @@ The second example source, [`sales.returns`](../conf/sources/sales.returns.yaml)
 
 [`sales.orders`](../conf/sources/sales.orders.yaml) reads `public.orders` by its column `updated_at`. The generator makes the table as the applications of the source would, with inserts, updates and deletes spread over the 165 days. `run` then loads it: each batch is a window of the clock of the source, at most four weeks long, that is written down before anything is read ([ADR-0020](adr/0020-the-watermark-of-an-incremental-load.md)); one invocation runs one batch after another, a run each, up to the moment at which it started.
 
-Run again at once, the source has a batch more, and it is empty: the window from where the last one ended. A window with no rows is still a batch, with its run and its state, and it commits nothing to the table.
+Run again at once, the source has a batch more, and it is empty: the window from where the last one ended. A window with no rows is still a batch, with its run and its state, and with a commit to the table: one that adds no file, and says how far the source was read. The state of a sequence is in the commit of its last batch ([ADR-0037](adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md)), so that a control plane that is lost can be made again from the tables.
 
 ```text
-$ target/demo/bin/sales-orders --create --from 2026-07-13T00:00:00Z --url jdbc:postgresql://localhost:5433/sales
-  public.orders was made, with 1083 rows changed in 24 rounds of a week, from 2026-07-13T00:00:00Z to 2026-12-25T23:11:06Z.
+$ target/demo/bin/sales-orders --create --from 2026-07-19T00:00:00Z --url jdbc:postgresql://localhost:5433/sales
+  public.orders was made, with 1083 rows changed in 24 rounds of a week, from 2026-07-19T00:00:00Z to 2026-12-31T23:17:55Z.
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
-  The run 01a2af7a-df32-7562-862f-4cfb7f54bf96 of sales.orders committed the batch sales.orders/bronze#1: 95 rows read, 95 written, 0 rejected, into bronze/sales/orders at version 0.
-  The run 01a2af7b-2db0-7d16-8824-fbf2a4e45009 of sales.orders committed the batch sales.orders/bronze#2: 153 rows read, 153 written, 0 rejected, into bronze/sales/orders at version 1.
-  The run 01a2af7b-4065-7df7-b82c-4df608a59852 of sales.orders committed the batch sales.orders/bronze#3: 182 rows read, 182 written, 0 rejected, into bronze/sales/orders at version 2.
-  The run 01a2af7b-5289-7fc7-b40a-ac433e3ab446 of sales.orders committed the batch sales.orders/bronze#4: 201 rows read, 201 written, 0 rejected, into bronze/sales/orders at version 3.
-  The run 01a2af7b-615e-7b4e-b425-bfcb74a5a4df of sales.orders committed the batch sales.orders/bronze#5: 216 rows read, 216 written, 0 rejected, into bronze/sales/orders at version 4.
-  The run 01a2af7b-6f0d-7737-a97f-9a8d6d8ab988 of sales.orders committed the batch sales.orders/bronze#6: 236 rows read, 236 written, 0 rejected, into bronze/sales/orders at version 5.
+  The run 01a2ce67-4632-77f9-bfd6-ce6cdc7fe1ca of sales.orders committed the batch sales.orders/bronze#1: 95 rows read, 95 written, 0 rejected, into bronze/sales/orders at version 0.
+  The run 01a2ce67-895f-7040-a1df-df2a5a5d936a of sales.orders committed the batch sales.orders/bronze#2: 153 rows read, 153 written, 0 rejected, into bronze/sales/orders at version 1.
+  The run 01a2ce67-9f90-7cd9-a98c-cf75830817ce of sales.orders committed the batch sales.orders/bronze#3: 182 rows read, 182 written, 0 rejected, into bronze/sales/orders at version 2.
+  The run 01a2ce67-b5c0-7660-bf73-d8fd1fa78ec6 of sales.orders committed the batch sales.orders/bronze#4: 201 rows read, 201 written, 0 rejected, into bronze/sales/orders at version 3.
+  The run 01a2ce67-c85f-7512-a5fb-3137dccf2af6 of sales.orders committed the batch sales.orders/bronze#5: 216 rows read, 216 written, 0 rejected, into bronze/sales/orders at version 4.
+  The run 01a2ce67-d909-7342-8f18-f5f97c928ba4 of sales.orders committed the batch sales.orders/bronze#6: 236 rows read, 236 written, 0 rejected, into bronze/sales/orders at version 5.
   The invocation of sales.orders made 6 runs and committed 6 batches.
   ✓ the invocation committed six batches, a run each
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
-  The run 01a2af7b-95a9-706f-9cdd-80bbe69a51ce of sales.orders committed the batch sales.orders/bronze#7: 0 rows read, 0 written, 0 rejected, into no table.
-  ✓ run again at once, its batch is the time since then: no rows, and no commit to the table
+  The run 01a2ce68-032c-7787-8b29-3285abbc62e0 of sales.orders committed the batch sales.orders/bronze#7: 0 rows read, 0 written, 0 rejected, into bronze/sales/orders at version 6.
+  ✓ run again at once, its batch is the time since then: no rows, and a commit that says how far it read
 ```
 
 ### 4. Silver: one row for each key, typed and masked
@@ -91,7 +91,7 @@ $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --so
 
 ```text
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --layer silver
-  The run 01a2af7b-e42e-7949-bc4a-d68f1c620779 of sales.orders committed the batch sales.orders/silver#1: 1083 rows read, 1083 written, 0 rejected, into silver/sales/orders at version 0.
+  The run 01a2ce68-7cf7-7fac-b0b8-9cbb278e09ca of sales.orders committed the batch sales.orders/silver#1: 1083 rows read, 1083 written, 0 rejected, into silver/sales/orders at version 0.
   ✓ the first batch of Silver is made of all that Bronze has
 ```
 
@@ -101,7 +101,7 @@ The file of step 2 has five records, and two of them cannot be parsed as rows of
 
 ```text
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.returns
-  error: The run 01a2af7c-69ab-78f5-991a-6adb5ac6506c of sales.returns failed (data): 2 of the 5 records of sales.returns/bronze#1 were set apart, as records that could not be parsed or that are not as their source writes them, which is more than the share that sales.returns allows, 0.0 (quality.max_rejected_ratio). The batch is not committed, and nothing of it was written to Bronze: it stays planned. The records are in quarantine, at file:///…/target/demo/sales/lake/_quarantine/bronze/sales.returns
+  error: The run 01a2ce69-0322-7f3e-a9c6-a38e4e731059 of sales.returns failed (data): 2 of the 5 records of sales.returns/bronze#1 were set apart, as records that could not be parsed or that are not as their source writes them, which is more than the share that sales.returns allows, 0.0 (quality.max_rejected_ratio). The batch is not committed, and nothing of it was written to Bronze: it stays planned. The records are in quarantine, at file:///…/target/demo/sales/lake/_quarantine/bronze/sales.returns
   ✓ it ends in 5, the code of data that is not right, and says why: 2 of 5 records are more than the source allows
 $ target/demo/bin/ingest quarantine --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.returns --records 20
   ✓ quarantine gives the two records, whole, a line of JSON each (kept in out/, and not shown)
@@ -115,16 +115,16 @@ A load by `updated_at` never sees a row that was deleted. `reconcile-deletes` re
 
 ```text
 $ target/demo/bin/sales-orders --changes --url jdbc:postgresql://localhost:5433/sales
-  public.orders was changed at moments after 2026-12-25T23:14:34Z and up to 2026-12-25T23:15:34Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-25T23:15:34Z.
-  Waiting for the clock of the database to be a minute past 2026-12-25T23:15:34Z, the margin of the source.
+  public.orders was changed at moments after 2026-12-31T23:21:41Z and up to 2026-12-31T23:22:41Z: 9 rows inserted, 6 updated and 2 deleted. A run reads them once the clock of the database is a minute past 2026-12-31T23:22:41Z.
+  Waiting for the clock of the database to be a minute past 2026-12-31T23:22:41Z, the margin of the source.
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
-  The run 01a2af7e-06b4-7478-87bc-4977ce926ea8 of sales.orders committed the batch sales.orders/bronze#8: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 6.
+  The run 01a2ce6a-b745-7506-8cd5-e62a5bb82402 of sales.orders committed the batch sales.orders/bronze#8: 14 rows read, 14 written, 0 rejected, into bronze/sales/orders at version 7.
   ✓ the next batch reads only what changed
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --layer silver
-  The run 01a2af7e-7448-711c-b6bd-cce176558731 of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
+  The run 01a2ce6b-2775-70f9-b507-67ef71be1e75 of sales.orders committed the batch sales.orders/silver#2: 14 rows read, 14 written, 0 rejected, into silver/sales/orders at version 1.
   ✓ Silver merges that range of versions of Bronze
 $ target/demo/bin/ingest reconcile-deletes --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
-  The run 01a2af7f-12a5-79e3-a502-69d78eae09c7 of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 1090 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
+  The run 01a2ce6b-ac8c-708b-91fc-9d84278b6afe of sales.orders reconciled the deletes of the source by the batch sales.orders/silver#3: 1090 keys of the source read, 2 rows of Silver marked deleted or brought back, into silver/sales/orders at version 2.
   ✓ the keys that the source no longer has are marked deleted
 ```
 
@@ -133,16 +133,16 @@ $ target/demo/bin/ingest reconcile-deletes --profile target/demo/sales/conf/app/
 A backfill reads a stretch of the history again, here the fifth and sixth weeks, as a sequence of its own with its own lease and its own state: it runs beside the regular load of the same source into the same table, and moves none of its state ([ADR-0021](adr/0021-operator-actions-and-backfills.md)). Bronze, which is only appended to, has those images twice. Silver is given them as a batch and writes none: each has the values of the row that Silver already has for its key, and a change that changes nothing is not written again (`rows_unchanged` in the views of step 11).
 
 ```text
-$ target/demo/bin/ingest backfill --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --backfill weeks-5-and-6 --from 2026-08-10T00:00:00Z --to 2026-08-24T00:00:00Z --chunk 7d --reason 'two weeks read again, to show a backfill'
-  The run 01a2af7f-adcb-7229-82ec-37dabf2f1d20 of sales.orders created the backfill weeks-5-and-6: it reads (2026-08-10T00:00:00Z, 2026-08-24T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-08-10T00:00:00Z exactly are not read; those at 2026-08-24T00:00:00Z are.
-  The run 01a2af7f-adcb-7229-82ec-37dabf2f1d20 of sales.orders committed the chunk 1 of the backfill weeks-5-and-6: 33 rows read, 33 written, 0 rejected, into bronze/sales/orders at version 7.
-  The run 01a2af7f-fd89-79e9-b0a3-a6c5afa98476 of sales.orders committed the chunk 2 of the backfill weeks-5-and-6: 40 rows read, 40 written, 0 rejected, into bronze/sales/orders at version 8.
-  The backfill weeks-5-and-6 of sales.orders is complete: it has read (2026-08-10T00:00:00Z, 2026-08-24T00:00:00Z].
+$ target/demo/bin/ingest backfill --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --backfill weeks-5-and-6 --from 2026-08-16T00:00:00Z --to 2026-08-30T00:00:00Z --chunk 7d --reason 'two weeks read again, to show a backfill'
+  The run 01a2ce6c-32f9-7b7a-acea-0d6e12f5f327 of sales.orders created the backfill weeks-5-and-6: it reads (2026-08-16T00:00:00Z, 2026-08-30T00:00:00Z] of updated_at, in chunks of 7d. The rows whose updated_at is 2026-08-16T00:00:00Z exactly are not read; those at 2026-08-30T00:00:00Z are.
+  The run 01a2ce6c-32f9-7b7a-acea-0d6e12f5f327 of sales.orders committed the chunk 1 of the backfill weeks-5-and-6: 33 rows read, 33 written, 0 rejected, into bronze/sales/orders at version 8.
+  The run 01a2ce6c-80a4-7de4-876a-fcc1e991c978 of sales.orders committed the chunk 2 of the backfill weeks-5-and-6: 40 rows read, 40 written, 0 rejected, into bronze/sales/orders at version 9.
+  The backfill weeks-5-and-6 of sales.orders is complete: it has read (2026-08-16T00:00:00Z, 2026-08-30T00:00:00Z].
   The invocation of the backfill weeks-5-and-6 of sales.orders made 2 runs and committed 2 chunks.
   ✓ the backfill committed its two chunks, as a sequence of its own
   ✓ and is complete
 $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --layer silver
-  The run 01a2af80-26d2-7206-aaab-ecf481906b42 of sales.orders committed the batch sales.orders/silver#4: 73 rows read, 0 written, 0 rejected, into silver/sales/orders at version 3.
+  The run 01a2ce6c-acf8-7f11-b15e-9177c18cb556 of sales.orders committed the batch sales.orders/silver#4: 73 rows read, 0 written, 0 rejected, into silver/sales/orders at version 3.
   ✓ every image that was read again has the values of its row: 0 written
 ```
 
@@ -152,14 +152,25 @@ $ target/demo/bin/ingest run --profile target/demo/sales/conf/app/demo.yaml --so
 
 `vacuum` deletes the files that a table has no longer, by the time that the table keeps them for. A week has not passed, so it deletes none and says so; it still writes a checkpoint of the log and collects the temporary files of the commits that the log no longer needs ([ADR-0034](adr/0034-the-vacuum-of-the-tables-of-the-engine.md)).
 
+A checkpoint is when Delta lets the old commits of a log go, and the commit of the last batch of a sequence is what says its state. So before anything else the vacuum **saves in the table the state of each sequence that writes it**, in a commit that changes nothing else, where it lasts as long as the table: here that of the regular load into Bronze; that of the backfill was saved by the run that completed it. `save-state` does that alone ([the guide](operations/running-a-source.md#saving-the-state-of-a-sequence-in-its-table-save-state)): for every sequence of a source, where it finds the two of Bronze saved and saves that of Silver; and for those of the whole control plane that are due, which is what is started every day, and which finds none here and opens no table.
+
 ```text
 $ target/demo/bin/ingest compact --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
-  The run 01a2af80-aa1e-78be-a002-ea61f173f420 compacted the table bronze/sales/orders, at file:///…/target/demo/sales/lake/bronze/sales/orders: 9 files (53689 bytes) written again as 1 file (26176 bytes), at version 9.
+  The run 01a2ce6d-3a9a-7e0d-84d2-1daf2316a29e compacted the table bronze/sales/orders, at file:///…/target/demo/sales/lake/bronze/sales/orders: 9 files (53703 bytes) written again as 1 file (26175 bytes), at version 11.
 $ target/demo/bin/ingest compact --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --layer silver
-  The run 01a2af81-0640-71a2-bc7d-31bcbdbd50dc found nothing to put together in the partition of sales.orders in silver/sales/orders, at file:///…/target/demo/sales/lake/silver/sales/orders: nothing was committed.
+  The run 01a2ce6d-a3ed-7da3-b83f-b954883a14eb found nothing to put together in the partition of sales.orders in silver/sales/orders, at file:///…/target/demo/sales/lake/silver/sales/orders: nothing was committed.
 $ target/demo/bin/ingest vacuum --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --layer bronze
-  The run 01a2af81-575a-79c3-8c39-b7725b16fe72 found nothing to delete in bronze/sales/orders, at file:///…/target/demo/sales/lake/bronze/sales/orders: it has no file that it has not had for 7d, which is what it keeps one for; its commits are the versions 10 and 11. Its log has a checkpoint of version 11 and the commits from version 0 on, and 12 temporary files of its commits were collected.
+  The run 01a2ce6e-0117-7a9b-a11e-ae5add75a593 found nothing to delete in bronze/sales/orders, at file:///…/target/demo/sales/lake/bronze/sales/orders: it has no file that it has not had for 7d, which is what it keeps one for; its commits are the versions 13 and 14. Its log has a checkpoint of version 14 and the commits from version 0 on, and 15 temporary files of its commits were collected. The state of sales.orders/bronze under its batch #8 was saved in the table, at its version 12, from the commit of that batch.
   ✓ the vacuum deletes no file that its table still keeps, and collects what its log no longer needs
+  ✓ and, before anything else, it saves in the table the state of each sequence that writes it
+$ target/demo/bin/ingest save-state --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders
+  The run 01a2ce6e-b64c-7969-afef-ac2892933f08 looked at the table at file:///…/target/demo/sales/lake/bronze/sales/orders. The state of sales.orders/bronze under its batch #8 is saved in the table (commit).
+  The run 01a2ce6e-f9f2-7672-91af-7f00b6a39de6 looked at the table at file:///…/target/demo/sales/lake/silver/sales/orders. The state of sales.orders/silver under its batch #4 was saved in the table, at its version 4, from the commit of that batch.
+  The run 01a2ce6f-0e14-71e0-8fea-dfe709c28767 looked at the table at file:///…/target/demo/sales/lake/bronze/sales/orders. The state of sales.orders/bronze/backfill/weeks-5-and-6 under its batch #2 is saved in the table (commit).
+  ✓ the state of every sequence of the source is saved in its table: that of Silver, now
+$ target/demo/bin/ingest save-state --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --due
+  No sequence of the control plane is due: none has a last batch that no run has looked at, and that was committed longer ago than half the time that its table keeps its log for, or to a table that no run has looked at yet. No table was opened.
+  ✓ what is started every day finds nothing due, and opens no table
 ```
 
 ### 9. The lake against the source, row by row
@@ -185,7 +196,7 @@ $ target/demo/bin/ingest erase --profile target/demo/sales/conf/app/demo.yaml --
   An erasure of 3 keys of sales.orders would delete now: 3 rows from silver/sales/orders, 5 rows from bronze/sales/orders. It holds no lease, and is no run: an erasure deletes what the tables have when it comes, and nothing while a batch of the source is planned or its Silver is behind its Bronze. Nothing was deleted.
   ✓ the dry run says what it would delete, and deletes nothing
 $ target/demo/bin/ingest erase --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --keys-file target/demo/sales/keys.csv --reason 'demo request 1'
-  The run 01a2af82-9b7d-7412-8cbe-aaa40233988b erased 3 keys of sales.orders: 3 rows from silver/sales/orders, in its version 4: they are in the files that the table had until a vacuum of it that comes 7d after this, and the least and greatest values of its key in its log until one that comes 30d after; 5 rows from bronze/sales/orders, in its version 12: they are in the files that the table had until a vacuum of it that comes 7d after this, and the least and greatest values of its key in its log until one that comes 30d after. The staging of the source was swept (0 files). The records that Bronze rejected of the source are text that was not read as a row, which no key tells: they are deleted once they are 7d old (quarantine.retention), by expire-quarantine --source sales.orders.
+  The run 01a2ce6f-dd7a-7643-9fba-d1816314ec78 erased 3 keys of sales.orders: 3 rows from silver/sales/orders, in its version 5: they are in the files that the table had until a vacuum of it that comes 7d after this, and the least and greatest values of its key in its log until one that comes 30d after; 5 rows from bronze/sales/orders, in its version 15: they are in the files that the table had until a vacuum of it that comes 7d after this, and the least and greatest values of its key in its log until one that comes 30d after. The staging of the source was swept (0 files). The records that Bronze rejected of the source are text that was not read as a row, which no key tells: they are deleted once they are 7d old (quarantine.retention), by expire-quarantine --source sales.orders.
   ✓ the rows are deleted from both tables, and it says until when their files have them
 $ target/demo/bin/ingest erase --profile target/demo/sales/conf/app/demo.yaml --sources target/demo/sales/conf/sources --source sales.orders --keys-file target/demo/sales/keys.csv --dry-run
   An erasure of 3 keys of sales.orders would delete now: 0 rows from silver/sales/orders, 0 rows from bronze/sales/orders. It holds no lease, and is no run: an erasure deletes what the tables have when it comes, and nothing while a batch of the source is planned or its Silver is behind its Bronze. Nothing was deleted.
@@ -202,33 +213,36 @@ Nothing above was read from a log. Each run, each batch, each commit of a table 
 
 ```text
   Every run of the table, by kind and sequence:
-   run_kind  |                  sequence                  |  status   | runs | rows_read | rows_written
+   run_kind  |                  sequence                  |  status   | runs | rows_read | rows_written 
   -----------+--------------------------------------------+-----------+------+-----------+--------------
-   compact   | sales.orders/bronze                        | SUCCEEDED |    1 |           |
-   erase     | sales.orders/bronze                        | SUCCEEDED |    1 |           |
+   compact   | sales.orders/bronze                        | SUCCEEDED |    1 |           |             
+   erase     | sales.orders/bronze                        | SUCCEEDED |    1 |           |             
    regular   | sales.orders/bronze                        | SUCCEEDED |    8 |      1097 |         1097
-   vacuum    | sales.orders/bronze                        | SUCCEEDED |    1 |           |
+   save      | sales.orders/bronze                        | SUCCEEDED |    1 |           |             
+   vacuum    | sales.orders/bronze                        | SUCCEEDED |    1 |           |             
    backfill  | sales.orders/bronze/backfill/weeks-5-and-6 | SUCCEEDED |    2 |        73 |           73
-   compact   | sales.orders/silver                        | SUCCEEDED |    1 |           |
+   save      | sales.orders/bronze/backfill/weeks-5-and-6 | SUCCEEDED |    1 |           |             
+   compact   | sales.orders/silver                        | SUCCEEDED |    1 |           |             
    reconcile | sales.orders/silver                        | SUCCEEDED |    1 |      1090 |            2
    regular   | sales.orders/silver                        | SUCCEEDED |    3 |      1170 |         1097
-  (8 rows)
-
+   save      | sales.orders/silver                        | SUCCEEDED |    1 |           |             
+  (11 rows)
+  
   Each batch of Silver: what it was given, and what it did not write.
-   batch_seq | rows_read | rows_written | rows_not_applied | rows_late | rows_unchanged
+   batch_seq | rows_read | rows_written | rows_not_applied | rows_late | rows_unchanged 
   -----------+-----------+--------------+------------------+-----------+----------------
            1 |      1083 |         1083 |                0 |         0 |              0
            2 |        14 |           14 |                0 |         0 |              0
            4 |        73 |            0 |               73 |         0 |             73
   (3 rows)
-
+  
   The erasure: who asked, how many rows, until when the files and the log have them, and never a key.
-       table_path      |  status   |     reason     | keys | rows_deleted | files_kept_until | log_kept_until
+       table_path      |  status   |     reason     | keys | rows_deleted | files_kept_until | log_kept_until 
   ---------------------+-----------+----------------+------+--------------+------------------+----------------
-   bronze/sales/orders | SUCCEEDED | demo request 1 |    3 |            5 | 2027-01-01       | 2027-01-25
-   silver/sales/orders | SUCCEEDED | demo request 1 |    3 |            3 | 2027-01-01       | 2027-01-25
+   bronze/sales/orders | SUCCEEDED | demo request 1 |    3 |            5 | 2027-01-07       | 2027-01-31
+   silver/sales/orders | SUCCEEDED | demo request 1 |    3 |            3 | 2027-01-07       | 2027-01-31
   (2 rows)
-
+  
   ✓ no run of sales.orders ended otherwise than well
   ✓ the one run that failed is that of the file, for its data
   ✓ both layers are at their last batch, and Silver has read all of Bronze
@@ -238,7 +252,7 @@ Nothing above was read from a log. Each run, each batch, each commit of a table 
 And its last lines:
 
 ```text
-The demo held: 45 checks in 11 steps, in 772 s.
+The demo held: 50 checks in 11 steps, in 699 s.
 Its report is target/demo/sales/report.txt, and what each command wrote, its log among it, target/demo/sales/out/.
 The database is left up, to look at:
   docker compose -p lakehouse-demo -f docker/docker-compose.yml exec postgres psql -U ingest_reader -d ingestion_control

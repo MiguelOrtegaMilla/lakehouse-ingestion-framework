@@ -139,6 +139,54 @@ final class DeltaTableTransactions(
       }
 
   /**
+   * The sequences that have written a table, each with the last batch of it that the table
+   * has, by its transaction, and when the table says that it was written; with for how long
+   * the table keeps its log, and whether it keeps the state of its sequences. None, if there
+   * is no table there.
+   *
+   * All of it is in the state of the table that the session has: no commit is read
+   * (`DeltaDomainMetadataContractSpec`, the time of a transaction). A transaction under a name
+   * that is no sequence of the engine is of another writer, and is not given.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def written(table: TableLocation): Option[Written] =
+    current(table).map { case (log, snapshot) =>
+      Written(
+        snapshot.version,
+        log.deltaRetentionMillis(snapshot.metadata).millis,
+        snapshot.protocol.writerFeatures.exists(_.contains(TableShape.KeepsStates)),
+        snapshot.setTransactions
+          .flatMap { transaction =>
+            TxnAppId
+              .parse(transaction.appId)
+              .toOption
+              .filter(_ => transaction.version >= 1)
+              .map { sequence =>
+                Written.Last(
+                  sequence,
+                  transaction.version,
+                  transaction.lastUpdated.map(Instant.ofEpochMilli)
+                )
+              }
+          }
+          .sortBy(_.sequence.value)
+          .toVector
+      )
+    }
+
+  /**
+   * For how long a table keeps its log, as it says now (`delta.logRetentionDuration`, or what
+   * Delta gives a table that says nothing); none, if there is no table there.
+   *
+   * @throws RunFailedException a permanent failure, for a table that forgets its transactions
+   */
+  def keepsLog(table: TableLocation): Option[FiniteDuration] =
+    current(table).map { case (log, snapshot) =>
+      log.deltaRetentionMillis(snapshot.metadata).millis
+    }
+
+  /**
    * The schema of a table as it is now, with the columns of the engine and its metadata; none,
    * if there is no table there. What the rows of a write are shaped against (ADR-0025 §1).
    *
@@ -728,6 +776,31 @@ object DeltaTableTransactions {
    * @param version the version of the snapshot that says it
    */
   final case class Kept(version: Long, retention: FiniteDuration)
+
+  /**
+   * The sequences that have written a table, as the table said at a version.
+   *
+   * @param keepsLog for how long it keeps its log (`delta.logRetentionDuration`)
+   * @param keepsStates whether it keeps the state of its sequences (`TableShape.keepsStates`)
+   * @param sequences each sequence that has a transaction there, in the order of its name
+   */
+  final case class Written(
+      version: Long,
+      keepsLog: FiniteDuration,
+      keepsStates: Boolean,
+      sequences: Vector[Written.Last]
+  )
+
+  object Written {
+
+    /**
+     * The last batch of a sequence that a table has.
+     *
+     * @param at when the table says that its transaction was written; none, where the commit
+     *   that wrote it did not say
+     */
+    final case class Last(sequence: TxnAppId, batch: Long, at: Option[Instant])
+  }
 
   /**
    * How a table stood at a version, for a run that deletes rows from it.

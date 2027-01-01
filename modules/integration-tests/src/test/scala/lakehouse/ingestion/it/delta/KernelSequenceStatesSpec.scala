@@ -1,8 +1,11 @@
 package lakehouse.ingestion.it.delta
 
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.Comparator
 
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 
 import io.delta.kernel.defaults.engine.DefaultEngine
 import io.delta.kernel.engine.Engine
@@ -10,7 +13,8 @@ import io.delta.kernel.utils.CloseableIterable
 import io.delta.kernel.{Operation, Table}
 import io.delta.tables.DeltaTable
 import lakehouse.ingestion.core.config.{PathTableLocator, RelativePath, RootUri, TableLocation}
-import lakehouse.ingestion.core.control.{BatchId, RunId, TxnAppId}
+import lakehouse.ingestion.core.control.{BatchId, FailureClass, RunId, TxnAppId}
+import lakehouse.ingestion.engine.Failures
 import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
 import lakehouse.ingestion.engine.delta.{
   DeltaTableTransactions,
@@ -156,8 +160,113 @@ final class KernelSequenceStatesSpec extends SequenceStatesContract with Coordin
     Files.exists(commitFile(table.uri, 1L)) shouldBe false
 
     // What reads the transactions of the table goes through the LogStore, which publishes the
-    // commit; Kernel, which lists the log by the file system, reads after it.
+    // commit, and so does Kernel (`DeltaKernelFailuresContractSpec`), which reads after it.
     states().read(table, orders) shouldBe Read.Saved(first)
     states().say(table, orders, before(2, by), Some(first), by) shouldBe Answer.Said(2L, 0)
+  }
+
+  private def without[A](permissions: String, of: java.nio.file.Path)(body: => A): A = {
+    val before = Files.getPosixFilePermissions(of)
+    Files.setPosixFilePermissions(of, PosixFilePermissions.fromString(permissions))
+    try body
+    finally Files.setPosixFilePermissions(of, before): Unit
+  }
+
+  private def classed(failure: Throwable): Option[FailureClass] =
+    Failures.classify(failure).map(_.failure)
+
+  test(
+    "what a table has saved is not read while a file of its log cannot be: a failure that " +
+      "passes, which says no path of a file; and the table is read once the file can be"
+  ) {
+    val table = newTable("log-not-read")
+    val by = run()
+    val first = before(1, by)
+    states().say(table, orders, first, None, by) shouldBe Answer.Said(1L, 0)
+    // delta-spark has the table as it is from here on, and Kernel reads its log each time.
+    states().read(table, orders) shouldBe Read.Saved(first)
+
+    val failure = without("---------", of = commitFile(table.uri, 1L)) {
+      assume(!Files.isReadable(commitFile(table.uri, 1L)), "this user may read any file")
+      intercept[Exception](states().read(table, orders))
+    }
+
+    val classed = Failures.classify(failure).value
+    classed.failure shouldBe FailureClass.Transient
+    classed.getMessage shouldBe
+      s"what the table at ${table.uri} has saved of the state of shop.orders/bronze could " +
+      "not be read: the storage of the table failed (java.io.FileNotFoundException). Nothing " +
+      "was written for it, and the table is read again when this is tried again. The log of " +
+      "the instance has the failure whole"
+    states().read(table, orders) shouldBe Read.Saved(first)
+  }
+
+  test(
+    "a file of the log of a table that is cut short is no failure that passes: it has no class"
+  ) {
+    val table = newTable("log-cut-short")
+    val by = run()
+    val first = before(1, by)
+    states().say(table, orders, first, None, by) shouldBe Answer.Said(1L, 0)
+    states().read(table, orders) shouldBe Read.Saved(first)
+    val whole = Files.readAllBytes(commitFile(table.uri, 1L))
+    Files.write(commitFile(table.uri, 1L), whole.take(whole.length / 2))
+
+    val failure = intercept[Exception](states().read(table, orders))
+
+    // delta-spark, which sees that the file changed, reads it first, and has no class either.
+    classed(failure) shouldBe None
+  }
+
+  test(
+    "a state whose commit the LogStore takes and cannot publish: a failure that passes, and " +
+      "whoever asks again finds the state that it said in the table, and commits nothing more"
+  ) {
+    val table = newTable("pending")
+    val by = run()
+    val first = before(1, by)
+
+    val failure = without("r-xr-xr-x", of = logOf(table.uri)) {
+      assume(!Files.isWritable(logOf(table.uri)), "this user may write to any directory")
+      intercept[Exception](states().say(table, orders, first, None, by))
+    }
+
+    classed(failure) shouldBe Some(FailureClass.Transient)
+    Failures.classify(failure).value.getMessage should startWith(
+      "a commit of the run is to be looked at again, from the table as it is now: version 1 of"
+    )
+    entry(table.uri, 1L).complete shouldBe false
+    // The read publishes the commit, and the state is the one that was said.
+    states().read(table, orders) shouldBe Read.Saved(first)
+    states().say(table, orders, first, None, by) shouldBe Answer.Anothers(Some(Right(first)))
+    versionOf(table) shouldBe 1L
+  }
+
+  test(
+    "a state that is said to a table that is gone since it was read is refused by the " +
+      "LogStore, as a table that is gone under its registry is, and takes no version"
+  ) {
+    val table = newTable("gone-under-its-state")
+    val by = run()
+    val gone = states(
+      attempts = 1,
+      between = () =>
+        Using.resource(Files.walk(directoryOf(table.uri)))(
+          _.sorted(Comparator.reverseOrder[java.nio.file.Path]()).forEach(file =>
+            Files.delete(file)
+          )
+        )
+    )
+
+    val failure = intercept[Exception](gone.say(table, orders, before(1, by), None, by))
+
+    // What the LogStore refused is among the causes of what Kernel threw, and says its class.
+    val refused = Failures.classify(failure).value
+    refused.failure shouldBe FailureClass.Permanent
+    refused.getMessage should startWith(
+      "the LogStore refused a table of the run, and running again does not mend it: version 0 of"
+    )
+    refused.getMessage should include("lakehouse-ingestion maintain-table reset --table")
+    store.entry(keyOf(table.uri), 1L) shouldBe None
   }
 }

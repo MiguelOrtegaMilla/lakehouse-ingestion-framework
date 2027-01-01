@@ -27,10 +27,19 @@ import lakehouse.ingestion.engine.control.{
   DisabledSource,
   LeasedRun,
   LeaseLostException,
+  SavedStates,
   SourceStates,
   WriterLeases
 }
-import lakehouse.ingestion.engine.delta.{BatchWrite, CommitMetadata, DeltaTableTransactions, Lake}
+import lakehouse.ingestion.engine.delta.{
+  BatchWrite,
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  Lake,
+  SequenceStates,
+  StateSaver
+}
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.silver.{
   BronzeRanges,
@@ -111,6 +120,13 @@ import org.slf4j.LoggerFactory
  * checkpoint happens to be written (`DeltaErasureContractSpec`). Silver first, so that what
  * fails the run halfway leaves in Silver nothing that Bronze has not.
  *
+ * '''Before the checkpoint of a table, the states of the sequences that write it are saved in
+ * it''' (`StateSaver`, ADR-0037 §2), as a vacuum saves them before its own: a checkpoint is
+ * when Delta lets go of the commits that are old enough, and the commit of a batch is what
+ * says the state of its sequence. An erasure that cannot save ends there, as with any failure
+ * of it, and writes no checkpoint of that table. What Silver set apart has the state of no
+ * sequence, and nothing is saved there.
+ *
  * '''What is deleted is then in the files that each table had''', and the least and greatest
  * values of its key in the log of each, until a vacuum of the table that comes after the time
  * that the table keeps them for. What the run says is by when, for each table. The records
@@ -126,6 +142,8 @@ import org.slf4j.LoggerFactory
  * @param leaseWait for how long it waits for the leases of the sequences that write its tables:
  *   that of a compaction (`compaction.lease_wait`)
  * @param hooks what an erasure does at its fault points (`ErasurePoint`): nothing, but in tests
+ * @param statesOf what reads and says the state that a table has saved of a sequence: that of
+ *   Delta Kernel, but in a test of an erasure that cannot save
  */
 final class Erasures(
     database: ControlDatabase,
@@ -134,7 +152,9 @@ final class Erasures(
     timing: LeaseTiming,
     retries: Profile.Retries,
     leaseWait: FiniteDuration,
-    hooks: FaultHooks = FaultHooks.Off
+    hooks: FaultHooks = FaultHooks.Off,
+    statesOf: (SparkSession, DeltaTableTransactions) => SequenceStates =
+      new KernelSequenceStates(_, _)
 ) {
   import Erasures._
 
@@ -144,6 +164,8 @@ final class Erasures(
   private val tables = new DeltaTableTransactions(spark)
   private val confinement = new Lake(lake, hadoop)
   private val ranges = new BronzeRanges(spark)
+  // What saves the state of the sequences of a table before the erasure writes its checkpoint.
+  private val saver = new StateSaver(database, tables, statesOf(spark, tables))
 
   /**
    * Deletes the rows of `keys` from the tables of `source`.
@@ -567,6 +589,9 @@ final class Erasures(
     // The tables that the run has looked at to delete from them, the first first, each with
     // the version that its commits there are after.
     private var lookedAt = Vector.empty[(Target, Long)]
+    // What the run found saved of the states of the sequences of each table, and saved: what
+    // an attempt said to a table stays said for the attempts after it.
+    private var saved = Map.empty[LeaseKey, Vector[SavedStates.Found]]
 
     /** What the run counted, as its end says it: its retries, and the versions found taken. */
     def counts: RunCounts =
@@ -951,10 +976,29 @@ final class Erasures(
         // vector or none (`DeltaErasureContractSpec`).
         if (did.purge.isEmpty && tables.hidesRows(target.table))
           inItsCommits(target, turn, epochs)(purged(target, _))
+        // Before its checkpoint, which is when Delta lets the commits that are old enough go
+        // from the log: the state of each sequence that writes the table, as the commit of its
+        // last batch says it (ADR-0037 §2). A save that fails ends the attempt here.
+        if (target.what != What.SetApart) {
+          val before = saved.getOrElse(target.lease, Vector.empty)
+          val found = saver.save(
+            start.id,
+            target.name,
+            target.table,
+            CommitContext.forRun(start.id.uuid, turn, epochs)
+          )
+          saved += target.lease -> found.map { now =>
+            before
+              .find(was =>
+                was.saidAt.nonEmpty && was.sequence == now.sequence && was.batch == now.batch
+              )
+              .getOrElse(now)
+          }
+        }
         // After its commits, whether it made any: the commits before this one go from the log
         // of the table together, once they are old enough.
         tables.checkpointed(target.table): Unit
-        Erased(target.name, target.what, looked, did)
+        Erased(target.name, target.what, looked, did, saved.getOrElse(target.lease, Vector.empty))
       }
     }
 
@@ -1602,8 +1646,16 @@ object Erasures {
    *
    * @param looked how the table stood when the run first looked at it
    * @param deleted the commits that it made there: none, where the table had no row of a key
+   * @param saved what it found saved there of the state of each sequence that writes the table,
+   *   and saved, before its checkpoint (ADR-0037 §2)
    */
-  final case class Erased(table: RelativePath, what: What, looked: Deletion, deleted: Deleted) {
+  final case class Erased(
+      table: RelativePath,
+      what: What,
+      looked: Deletion,
+      deleted: Deleted,
+      saved: Vector[SavedStates.Found] = Vector.empty
+  ) {
 
     /** How many rows it deleted there. */
     def rows: Long = deleted.delete.fold(0L)(_.rows)
@@ -1644,7 +1696,8 @@ object Erasures {
     s"the run ${done.run} erased $keys of ${source.id}: $there$staging$untyped. The records that " +
       "Bronze rejected of the source are text that was not read as a row, which no key " +
       s"tells: they are deleted once they are ${Durations.render(done.keepsRejected)} old " +
-      s"(quarantine.retention), by expire-quarantine --source ${source.id}"
+      s"(quarantine.retention), by expire-quarantine --source ${source.id}" +
+      StateSaver.told(done.erased.flatMap(_.saved))
   }
 
   /**

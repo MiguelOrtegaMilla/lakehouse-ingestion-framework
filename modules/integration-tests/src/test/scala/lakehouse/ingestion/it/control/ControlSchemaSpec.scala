@@ -3010,6 +3010,322 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
     }
   }
 
+  /** What `run` found saved of a sequence in a table, unless `columns` say otherwise. */
+  private def found(c: Connection, run: RunId, sequence: String)(
+      columns: (String, String)*
+  ): String =
+    insert(
+      c,
+      "saved_state",
+      Seq(
+        "run_id" -> text(run),
+        "table_name" -> "'bronze/sales/orders'",
+        "txn_app_id" -> text(sequence),
+        "batch_seq" -> "7",
+        "outcome" -> "'saved'",
+        "taken_from" -> "'commit'",
+        "state_control_plane" -> "gen_random_uuid()",
+        "state_run" -> "gen_random_uuid()",
+        "said_at_version" -> "12",
+        "commit_version" -> "9",
+        "keeps_log_ms" -> "2592000000",
+        "written_at" -> "now()"
+      )
+    )(columns: _*)
+
+  private val NotSaved = Seq(
+    "taken_from" -> "NULL",
+    "state_control_plane" -> "NULL",
+    "state_run" -> "NULL",
+    "said_at_version" -> "NULL"
+  )
+
+  test("a run that saves a state, or takes one from its table, is of a sequence and no batch") {
+    // V22 (ADR-0037 §2, §9): `save-state` is a run of the sequence whose state it saves, of a
+    // backfill too, and says no reason; `recover-state` is an operator's, and says one.
+    val source = newSource()
+    val regular = s"$source/bronze"
+    val history = s"$source/bronze/backfill/history-2024"
+    as(Engine) { c =>
+      snapshot(c)
+      Seq(regular, history).foreach { sequence =>
+        runOn(c, source, sequence, RunKind.Save)()
+        runOn(c, source, sequence, RunKind.Recover)()
+      }
+      violated(runOn(c, source, regular, RunKind.Save)(Asked: _*)) shouldBe
+        "asked_for_iff_an_operator_action"
+      violated(
+        runOn(c, source, regular, RunKind.Recover)("reason" -> "NULL", "requested_by" -> "NULL")
+      ) shouldBe "asked_for_iff_an_operator_action"
+      Seq(RunKind.Save, RunKind.Recover).foreach { kind =>
+        withClue(s"$kind: ") {
+          violated(runOn(c, source, regular, kind)("batch_seq" -> "1")) shouldBe
+            "save_and_recover_take_no_batch"
+        }
+      }
+    }
+  }
+
+  test("what a run found saved of a sequence in a table is written once, by a run that runs") {
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    as(Engine) { c =>
+      snapshot(c)
+      // A vacuum, for every sequence of its table: of another source too, and of a source
+      // that this control plane does not have. And the same batch again, by a later look.
+      val vacuum = runOn(c, source, sequence, RunKind.Vacuum)()
+      found(c, vacuum, sequence)()
+      found(c, vacuum, "another.source/bronze/backfill/history-2024")()
+      found(c, vacuum, sequence)("commit_version" -> "NULL")
+      // A state that it found saved already, by an action: no commit of its own says it.
+      found(c, vacuum, sequence)("taken_from" -> "'reset-state'", "said_at_version" -> "NULL")
+      found(c, vacuum, sequence)("taken_from" -> "'recover-state'", "written_at" -> "NULL")
+      // And what it could not save, with why.
+      Seq("control plane only", "lost", "unreadable").foreach { outcome =>
+        found(c, vacuum, sequence)(("outcome" -> text(outcome)) +: NotSaved: _*)
+      }
+      // By the run of a sequence, for its own: `save-state`, and a run that planned nothing.
+      found(c, runOn(c, source, sequence, RunKind.Save)(), sequence)()
+      found(c, runOn(c, source, sequence, RunKind.Regular)(), sequence)()
+
+      val whose = "saved_state_says_whose_exactly_when_saved"
+      val notOnes = Seq[(String, Seq[(String, String)], String)](
+        ("a table that is no name", Seq("table_name" -> "' '"), "saved_state_table_name_check"),
+        ("a sequence that is no name", Seq("txn_app_id" -> "''"), "saved_state_txn_app_id_check"),
+        ("no batch", Seq("batch_seq" -> "NULL"), "saved_state_batch_seq_not_null"),
+        ("a batch below the first", Seq("batch_seq" -> "0"), "saved_state_batch_seq_check"),
+        ("an outcome that is none", Seq("outcome" -> "'kept'"), "saved_state_outcome_check"),
+        ("a place that is none", Seq("taken_from" -> "'memory'"), "saved_state_taken_from_check"),
+        // What is saved in a table is what a commit of it said, never what this schema has.
+        (
+          "saved from the control plane",
+          Seq("taken_from" -> "'control plane'"),
+          "saved_state_taken_from_check"
+        ),
+        ("saved from nowhere", Seq("taken_from" -> "NULL"), whose),
+        ("saved, of no control plane", Seq("state_control_plane" -> "NULL"), whose),
+        ("saved, of no run", Seq("state_run" -> "NULL"), whose),
+        ("lost, and taken from somewhere", ("outcome" -> "'lost'") +: NotSaved.drop(1), whose),
+        (
+          "not saved, and said by a commit",
+          ("outcome" -> "'control plane only'") +: NotSaved.take(3),
+          "saved_state_said_only_where_saved"
+        ),
+        (
+          "a version below zero",
+          Seq("said_at_version" -> "-1"),
+          "saved_state_said_at_version_check"
+        ),
+        ("a commit below zero", Seq("commit_version" -> "-1"), "saved_state_commit_version_check"),
+        (
+          "no time of its log, with a table",
+          Seq("keeps_log_ms" -> "NULL"),
+          "saved_state_keeps_a_log_where_there_is_a_table"
+        ),
+        (
+          "no table, and a time of its log",
+          ("outcome" -> "'no table'") +: NotSaved,
+          "saved_state_keeps_a_log_where_there_is_a_table"
+        ),
+        ("a time below none", Seq("keeps_log_ms" -> "-1"), "saved_state_keeps_log_ms_check")
+      )
+      notOnes.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ") {
+          val refused = intercept[PSQLException](found(c, vacuum, sequence)(columns: _*))
+          Option(refused.getServerErrorMessage.getConstraint)
+            .getOrElse(
+              s"saved_state_${refused.getServerErrorMessage.getColumn}_not_null"
+            ) shouldBe constraint
+        }
+      }
+
+      // A run that ended looks at nothing: nor one that was skipped, nor one that never was.
+      val ended = runOn(c, source, sequence, RunKind.Save)()
+      update(c, s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?", ended.uuid)
+      val skipped = runOn(c, source, sequence, RunKind.Save)(Skipped: _*)
+      Seq(ended, skipped).foreach { run =>
+        val refused = intercept[SQLException](found(c, run, sequence)())
+        refused.getSQLState shouldBe CheckViolation
+        refused.getMessage should include("is not running")
+      }
+      sqlState(found(c, RunId.generate(), sequence)()) shouldBe CheckViolation
+
+      // It is written once: the engine neither changes one nor deletes it.
+      Seq(
+        "UPDATE control.saved_state SET outcome = 'saved'",
+        "DELETE FROM control.saved_state",
+        "SELECT control.refuse_a_saved_state_that_no_run_found()"
+      ).foreach { statement =>
+        withClue(s"$statement: ")(sqlState(update(c, statement)) shouldBe InsufficientPrivilege)
+      }
+    }
+  }
+
+  /** What a recovery did to a sequence, unless `columns` say otherwise. */
+  private def recovered(c: Connection, run: RunId, sequence: String)(
+      columns: (String, String)*
+  ): String =
+    insert(
+      c,
+      "state_recovery",
+      Seq(
+        "run_id" -> text(run),
+        "txn_app_id" -> text(sequence),
+        "table_uri" -> "'file:/lake/bronze/orders'",
+        "table_transaction" -> "7",
+        "taken_from" -> "'commit'",
+        "state" -> """'{"watermark":null}'::jsonb""",
+        "batch_floor" -> "9"
+      )
+    )(columns: _*)
+
+  test("what a recovery did to a sequence is written once, by a recover run that runs") {
+    // V23 (ADR-0037 §9).
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    as(Engine) { c =>
+      snapshot(c)
+      val run = runOn(c, source, sequence, RunKind.Recover)()
+      recovered(c, run, sequence)()
+      // The numbers alone: no state was taken. And a table that had none of the sequence.
+      recovered(c, run, sequence)("taken_from" -> "NULL", "state" -> "NULL")
+      recovered(c, run, sequence)("table_transaction" -> "NULL", "batch_floor" -> "0")
+      Seq("saved state", "plan", "given", "beginning").foreach { from =>
+        recovered(c, run, sequence)("taken_from" -> text(from))
+      }
+      // A planned batch: given up, or answered for, which is then the one that the table has.
+      recovered(c, run, sequence)("abandoned_batch" -> "7")
+      recovered(c, run, sequence)("answered_batch" -> "7", "taken_from" -> "'plan'")
+      query(
+        c,
+        "SELECT DISTINCT files_recorded::text, unfinished_backfills::text, " +
+          "recovered_at <= now() FROM control.state_recovery WHERE txn_app_id = ?",
+        sequence
+      ) shouldBe Seq(Seq("0", null, "t"))
+
+      val notOnes = Seq[(String, Seq[(String, String)], String)](
+        (
+          "a sequence that is no name",
+          Seq("txn_app_id" -> "' '"),
+          "state_recovery_txn_app_id_check"
+        ),
+        ("a table that is nowhere", Seq("table_uri" -> "''"), "state_recovery_table_uri_check"),
+        (
+          "a batch that is none",
+          Seq("table_transaction" -> "0"),
+          "state_recovery_table_transaction_check"
+        ),
+        (
+          "a place that is none",
+          Seq("taken_from" -> "'memory'"),
+          "state_recovery_taken_from_check"
+        ),
+        // The state of now is never where a state is taken from.
+        (
+          "taken from the state of the source",
+          Seq("taken_from" -> "'source state'"),
+          "state_recovery_taken_from_check"
+        ),
+        ("a state from nowhere", Seq("taken_from" -> "NULL"), "state_recovery_state_iff_taken"),
+        ("a place with no state", Seq("state" -> "NULL"), "state_recovery_state_iff_taken"),
+        ("no floor", Seq("batch_floor" -> "NULL"), "state_recovery_batch_floor_not_null"),
+        ("a floor below none", Seq("batch_floor" -> "-1"), "state_recovery_batch_floor_check"),
+        (
+          "a floor below what its table has",
+          Seq("batch_floor" -> "6"),
+          "state_recovery_floor_covers_its_table"
+        ),
+        (
+          "answering for a batch that the table does not have",
+          Seq("answered_batch" -> "8"),
+          "state_recovery_answers_for_what_the_table_has"
+        ),
+        (
+          "a batch given up and answered for",
+          Seq("abandoned_batch" -> "7", "answered_batch" -> "7"),
+          "state_recovery_gives_up_or_answers"
+        ),
+        ("files below none", Seq("files_recorded" -> "-1"), "state_recovery_files_recorded_check")
+      )
+      notOnes.foreach { case (what, columns, constraint) =>
+        withClue(s"$what: ") {
+          val refused = intercept[PSQLException](recovered(c, run, sequence)(columns: _*))
+          Option(refused.getServerErrorMessage.getConstraint)
+            .getOrElse(
+              s"state_recovery_${refused.getServerErrorMessage.getColumn}_not_null"
+            ) should include(constraint)
+        }
+      }
+
+      // By a run of the sequence, of the kind recover, that is running: none else.
+      withClue("of another sequence: ")(
+        sqlState(recovered(c, run, s"$source/silver")()) shouldBe ForeignKeyViolation
+      )
+      Seq(RunKind.Regular, RunKind.Save, RunKind.Reset).foreach { kind =>
+        withClue(s"$kind: ") {
+          val refused =
+            intercept[SQLException](recovered(c, runOn(c, source, sequence, kind)(), sequence)())
+          refused.getSQLState shouldBe CheckViolation
+          refused.getMessage should include("is not a recover run that is running")
+        }
+      }
+      val ended = runOn(c, source, sequence, RunKind.Recover)()
+      update(c, s"UPDATE control.ingestion_run SET $Ended WHERE run_id = ?", ended.uuid)
+      sqlState(recovered(c, ended, sequence)()) shouldBe CheckViolation
+
+      // It is written once: the engine neither changes one nor deletes it.
+      Seq(
+        "UPDATE control.state_recovery SET batch_floor = 0",
+        "DELETE FROM control.state_recovery",
+        "SELECT control.refuse_a_recovery_that_no_run_makes()"
+      ).foreach { statement =>
+        withClue(s"$statement: ")(sqlState(update(c, statement)) shouldBe InsufficientPrivilege)
+      }
+    }
+  }
+
+  test("a file is taken by a batch, or recorded as taken by a recovery, and never by both") {
+    // V23: the files that the rows of a table name, which batches of a control plane that is
+    // gone took (ADR-0037 §9).
+    val source = newSource()
+    val sequence = s"$source/bronze"
+    as(Engine) { c =>
+      snapshot(c)
+      val run = runOn(c, source, sequence, RunKind.Recover)()
+      def file(name: String)(columns: (String, String)*): String =
+        insert(
+          c,
+          "processed_file",
+          Seq(
+            "source_id" -> text(source),
+            "path" -> text(s"orders/$name"),
+            "size" -> "12",
+            "modified_at" -> "'2026-03-01T00:00:00Z'",
+            "txn_app_id" -> text(sequence),
+            "batch_seq" -> "NULL",
+            "status" -> "'TAKEN'",
+            "recovered_by_run" -> text(run)
+          )
+        )(columns: _*)
+      file("a.csv")()
+      query(
+        c,
+        "SELECT status, batch_seq::text FROM control.processed_file WHERE source_id = ?",
+        source
+      ) shouldBe Seq(Seq("TAKEN", null))
+
+      violated(file("b.csv")("recovered_by_run" -> "NULL")) shouldBe
+        "processed_file_of_a_batch_or_recovered"
+      violated(file("b.csv")("status" -> "'FAILED'", "error" -> "'it is not read'")) shouldBe
+        "processed_file_recovered_as_taken"
+      withClue("by a run that is none: ")(
+        sqlState(file("b.csv")("recovered_by_run" -> text(RunId.generate()))) shouldBe
+          ForeignKeyViolation
+      )
+      withClue("the same file again: ")(sqlState(file("a.csv")()) shouldBe UniqueViolation)
+    }
+  }
+
   test("a backfill is created by a run of its sequence, and what it reads is written once") {
     val source = newSource()
     val history = s"$source/bronze/backfill/history-2024"

@@ -57,6 +57,7 @@ final class ObservabilityMigrationSpec
       "paused_sources",
       "runs",
       "runs_in_flight",
+      "saved_states",
       "table_versions",
       "vacuums"
     )

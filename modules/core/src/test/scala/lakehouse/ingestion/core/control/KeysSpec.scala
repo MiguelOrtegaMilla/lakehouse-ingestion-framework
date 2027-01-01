@@ -154,6 +154,10 @@ final class KeysSpec extends AnyFunSuite with Matchers with EitherValues {
     LeaseKey.backfill(orders, Layer.Bronze, history).value shouldBe app.value
     app.backfill shouldBe Some(history)
     TxnAppId.of(orders, Layer.Bronze).backfill shouldBe None
+    // And of which source and layer it is, either of them.
+    (app.source, app.layer) shouldBe ((orders, Layer.Bronze))
+    val ofSilver = TxnAppId.of(orders, Layer.Silver)
+    (ofSilver.source, ofSilver.layer) shouldBe ((orders, Layer.Silver))
 
     // Not the regular sequence, nor a backfill of another layer, source or id: the same id in
     // two sources is two backfills.

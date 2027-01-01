@@ -54,6 +54,7 @@ final class ReaderRoleSpec extends AnyFunSuite with Matchers with ControlPlaneSu
       "paused_sources",
       "runs",
       "runs_in_flight",
+      "saved_states",
       "table_versions",
       "vacuums"
     )

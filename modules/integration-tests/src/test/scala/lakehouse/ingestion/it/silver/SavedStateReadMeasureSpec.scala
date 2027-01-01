@@ -72,6 +72,11 @@ final class SavedStateReadMeasureSpec extends AnyFunSuite with Matchers with Sil
           inPlaceOf: Option[SequenceState],
           by: CommitContext
       ): SequenceStates.Answer = kernel.say(table, sequence, state, inPlaceOf, by)
+      override def sayAll(
+          table: TableLocation,
+          saying: Seq[SequenceStates.Saying],
+          by: CommitContext
+      ): SequenceStates.Answer = kernel.sayAll(table, saying, by)
     }
   }
 
@@ -247,6 +252,11 @@ object SavedStateReadMeasureSpec {
         sequence: TxnAppId,
         state: SequenceState,
         inPlaceOf: Option[SequenceState],
+        by: CommitContext
+    ): SequenceStates.Answer = throw new IllegalStateException("no state is said here")
+    override def sayAll(
+        table: TableLocation,
+        saying: Seq[SequenceStates.Saying],
         by: CommitContext
     ): SequenceStates.Answer = throw new IllegalStateException("no state is said here")
   }
