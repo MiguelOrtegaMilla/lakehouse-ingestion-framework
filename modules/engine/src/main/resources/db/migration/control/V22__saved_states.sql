@@ -74,6 +74,10 @@ ALTER TABLE control.ingestion_run
 --    saved it and ended without writing it here;
 --  - commit_version: the version of the commit of the batch, where the run read it in the
 --    log. Null where it was out of the log, or was not looked for;
+--      'no table'   nothing was saved: the control plane has the last batch of the sequence
+--                   as committed to this table, and there is no table there. It is written
+--                   once, by the run that was to save the state, and the sequence is not due
+--                   again until its next batch;
 --  - keeps_log_ms: for how long the table said that it keeps its log, in milliseconds
 --    (`delta.logRetentionDuration`), when the run looked: the commit of a batch is in the log
 --    for that long at the least, counted from the commit;
@@ -89,14 +93,14 @@ CREATE TABLE control.saved_state (
     txn_app_id          text        NOT NULL CHECK (txn_app_id ~ '\S'),
     batch_seq           bigint      NOT NULL CHECK (batch_seq >= 1),
     outcome             text        NOT NULL
-        CHECK (outcome IN ('saved', 'control plane only', 'lost', 'unreadable')),
+        CHECK (outcome IN ('saved', 'control plane only', 'lost', 'unreadable', 'no table')),
     taken_from          text
         CHECK (taken_from IN ('commit', 'reset-state', 'recover-state')),
     state_control_plane uuid,
     state_run           uuid,
     said_at_version     bigint      CHECK (said_at_version >= 0),
     commit_version      bigint      CHECK (commit_version >= 0),
-    keeps_log_ms        bigint      NOT NULL CHECK (keeps_log_ms >= 0),
+    keeps_log_ms        bigint      CHECK (keeps_log_ms >= 0),
     written_at          timestamptz,
     recorded_at         timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT saved_state_says_whose_exactly_when_saved CHECK (
@@ -105,7 +109,9 @@ CREATE TABLE control.saved_state (
         AND (outcome = 'saved') = (state_run IS NOT NULL)
     ),
     CONSTRAINT saved_state_said_only_where_saved
-        CHECK (said_at_version IS NULL OR outcome = 'saved')
+        CHECK (said_at_version IS NULL OR outcome = 'saved'),
+    CONSTRAINT saved_state_keeps_a_log_where_there_is_a_table
+        CHECK ((outcome = 'no table') = (keeps_log_ms IS NULL))
 );
 
 -- Written by a run that is running, and by no other: one that ended looks at nothing.

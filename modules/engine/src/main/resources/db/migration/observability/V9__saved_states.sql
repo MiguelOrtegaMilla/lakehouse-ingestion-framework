@@ -33,6 +33,8 @@
 --                                     control plane did not have that batch as the last
 --                unreadable           what the table has saved, or the commit, is not what
 --                                     this version of the engine reads
+--                no table             a run went to save it, and the table that the control
+--                                     plane has the batch in was not there: written once
 --   batch_seq    the last batch that the control plane has of the sequence, which the state is
 --                under; committed_at, when it was committed, by the clock of the control plane
 --   table_path   the table that the batch wrote its rows to, where its commit is: the one of

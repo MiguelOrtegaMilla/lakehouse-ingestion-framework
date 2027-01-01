@@ -10,7 +10,7 @@ import lakehouse.ingestion.cli.{Main, RunSession}
 import lakehouse.ingestion.core.config.{ConfigLoader, Source}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.DeploymentFiles
+import lakehouse.ingestion.it.support.{CoordinationSchema, DeploymentFiles, LocalSparkSuite}
 import org.apache.spark.sql.SparkSession
 import org.scalatest.EitherValues
 import org.scalatest.funsuite.AnyFunSuite
@@ -461,5 +461,58 @@ final class SaveStateCommandSpec
       // A source that was retired is due no more: the days after it open nothing.
       ok(save("--due")).lines shouldBe Seq(NothingDue)
     } finally Files.write(file, kept): Unit
+  }
+
+  test(
+    "save-state --due writes down once a sequence that is due and whose table is no longer " +
+      "there, says it and ends in 0; the days after it open nothing, and the view says it"
+  ) {
+    settled()
+    val (gone, there) = (inBronze(), inBronze())
+    val (ofGone, ofThere) = (s"${gone.id.value}/bronze", s"${there.id.value}/bronze")
+    Seq(ofGone, ofThere).foreach(committed(_, "20 days"))
+    // The table of one is deleted, and its registry reset, as the guide has a table removed.
+    val table = tableOf(gone)
+    val key = s"file:${table.toRealPath()}"
+    LocalSparkSuite.deleteRecursively(table)
+    val reset = lakehouse.ingestion.it.support.ControlPlaneSchema.command(
+      Map("MAINTENANCE_PASSWORD" -> pg.password(CoordinationSchema.MaintenanceRole))
+    )(
+      "maintain-table",
+      "reset",
+      "--table",
+      key,
+      "--profile",
+      files.validProfile.toString,
+      "--password",
+      "env:MAINTENANCE_PASSWORD",
+      "--reason",
+      "the table was removed"
+    )
+    withClue(reset.err)(reset.exit shouldBe Main.Exit.Ok)
+
+    val saved = ok(save("--due"))
+
+    saved.lines.head shouldBe dueLine(2)
+    exactly(1, saved.lines) should include(
+      s"The state of $ofGone under its batch #1 was NOT saved: the control plane has that " +
+        "batch as committed to the table"
+    )
+    exactly(1, saved.lines) should include("and there is no table there. It is written down")
+    foundOf(ofGone) shouldBe Seq(("1", "no table", "-"))
+    foundOf(ofThere) shouldBe Seq(("1", "saved", "commit"))
+    savesOf(gone) shouldBe Seq(ofGone -> "SUCCEEDED")
+    Files.exists(table) shouldBe false
+
+    // Written once: it is due no more, and what is due opens nothing the days after.
+    ok(save("--due")).lines shouldBe Seq(NothingDue)
+    foundOf(ofGone) should have size 1
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT state, coalesce(to_save, '-') FROM observability.saved_states WHERE sequence = ?",
+        ofGone
+      )
+    } shouldBe Seq(Seq("no table", "-"))
   }
 }

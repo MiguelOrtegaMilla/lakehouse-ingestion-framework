@@ -1033,7 +1033,7 @@ final class OperatorActions(
       Some(whose),
       saidAt = said,
       commitAt = None,
-      keepsLog = keepsLog,
+      keepsLog = Some(keepsLog),
       writtenAt = None
     )
     val done = Recoveries.Done(
@@ -1227,7 +1227,7 @@ final class OperatorActions(
    *   committed with
    */
   def save(due: SavedStates.Due, config: ConfigVersion): Saving =
-    saved(due.source, due.layer, due.sequence.backfill, due.table, config)
+    saved(due.source, due.layer, due.sequence.backfill, due.table, config, Some(due))
 
   /** A run of the kind `save`, of one sequence, which saves its state in the table `name`. */
   private def saved(
@@ -1235,7 +1235,8 @@ final class OperatorActions(
       layer: Layer,
       backfill: Option[BackfillId],
       name: RelativePath,
-      config: ConfigVersion
+      config: ConfigVersion,
+      due: Option[SavedStates.Due] = None
   ): Saving = {
     val start = RunStart(
       RunId.generate(),
@@ -1256,6 +1257,23 @@ final class OperatorActions(
         WriterEpoch(start.leaseKey.value, leased.epoch.value)
       )
       found.set(saver.save(start.id, name, table, by, only = Some(Set(start.txnAppId))))
+      // A sequence that is due by what the control plane has, and whose table is not there:
+      // written down once, so that it is not in what is due every day until its next batch
+      // (decided 2027-01-01).
+      for (its <- due if found.get.isEmpty && states.read(table, start.txnAppId) == Read.NoTable) {
+        val noTable = SavedStates.Found(
+          name,
+          start.txnAppId,
+          its.batch,
+          SavedStates.Outcome.NoTable,
+          whose = None,
+          saidAt = None,
+          commitAt = None,
+          keepsLog = None,
+          writtenAt = None
+        )
+        if (database.run(SavedStates.record(_, start.id, noTable))) found.set(Vector(noTable))
+      }
       if (leased.finish(RunEnd.Succeeded(retried.into(RunCounts.Nothing)))) {
         val done =
           if (found.get.isEmpty)

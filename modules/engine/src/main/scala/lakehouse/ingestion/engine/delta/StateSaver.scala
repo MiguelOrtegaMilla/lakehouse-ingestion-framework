@@ -198,7 +198,7 @@ final class StateSaver(
         whose,
         saidAt = None,
         commitAt,
-        written.keepsLog,
+        Some(written.keepsLog),
         // Of the batch that the look is of, and of no other.
         last.at.filter(_ => last.batch == batch.value)
       )
@@ -377,6 +377,11 @@ object StateSaver {
           "of the sequence. The next run of the sequence, under the control plane that has " +
           "it, holds its table to what it has before it plans, and says its state with its " +
           "next batch"
+      case (Outcome.NoTable, _, _) =>
+        s"${of.capitalize} was NOT saved: the control plane has that batch as committed to " +
+          s"the table ${found.table.value} of the lake, and there is no table there. It is " +
+          "written down, and the sequence is not looked at again until its next batch. Its " +
+          "state is only in the control plane"
       case (Outcome.Unreadable, _, _) =>
         s"${of.capitalize} was NOT saved: what the table has saved of the sequence, or the " +
           "commit of that batch, is no state that this version of the engine reads. The log " +

@@ -3117,7 +3117,16 @@ final class ControlSchemaSpec extends AnyFunSuite with Matchers with BeforeAndAf
           "saved_state_said_at_version_check"
         ),
         ("a commit below zero", Seq("commit_version" -> "-1"), "saved_state_commit_version_check"),
-        ("no time of its log", Seq("keeps_log_ms" -> "NULL"), "saved_state_keeps_log_ms_not_null"),
+        (
+          "no time of its log, with a table",
+          Seq("keeps_log_ms" -> "NULL"),
+          "saved_state_keeps_a_log_where_there_is_a_table"
+        ),
+        (
+          "no table, and a time of its log",
+          ("outcome" -> "'no table'") +: NotSaved,
+          "saved_state_keeps_a_log_where_there_is_a_table"
+        ),
         ("a time below none", Seq("keeps_log_ms" -> "-1"), "saved_state_keeps_log_ms_check")
       )
       notOnes.foreach { case (what, columns, constraint) =>

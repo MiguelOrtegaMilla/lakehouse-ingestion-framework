@@ -44,7 +44,14 @@ object SavedStates {
     /** Nothing saved: what the table has saved of the sequence is no state of its batch. */
     case object Unreadable extends Outcome("unreadable")
 
-    val All: Seq[Outcome] = Seq(Saved, ControlPlaneOnly, Lost, Unreadable)
+    /**
+     * Nothing saved: the control plane has the last batch of the sequence as committed to the
+     * table, and no table is there. Written once, so that the sequence is not due again until
+     * its next batch (decided 2027-01-01).
+     */
+    case object NoTable extends Outcome("no table")
+
+    val All: Seq[Outcome] = Seq(Saved, ControlPlaneOnly, Lost, Unreadable, NoTable)
 
     def parse(name: String): Either[String, Outcome] =
       All.find(_.name == name).toRight(s"must be one of ${All.map(_.name).mkString(", ")}")
@@ -67,7 +74,8 @@ object SavedStates {
    * @param saidAt the version that the commit of the run that saved it made; none, for a state
    *   that the run found saved
    * @param commitAt the version of the commit of the batch, where the run read it in the log
-   * @param keepsLog for how long the table said that it keeps its log
+   * @param keepsLog for how long the table said that it keeps its log; none, where there is
+   *   no table
    * @param writtenAt when the table says that the transaction of the batch was written
    */
   final case class Found(
@@ -78,9 +86,13 @@ object SavedStates {
       whose: Option[Whose],
       saidAt: Option[Long],
       commitAt: Option[Long],
-      keepsLog: FiniteDuration,
+      keepsLog: Option[FiniteDuration],
       writtenAt: Option[Instant]
   ) {
+    require(
+      (outcome == Outcome.NoTable) == keepsLog.isEmpty,
+      "a table that is there says for how long it keeps its log, and no other"
+    )
     require(
       (outcome == Outcome.Saved) == whose.nonEmpty,
       s"what is ${outcome.name} says whose it is exactly when it is saved"
@@ -119,7 +131,7 @@ object SavedStates {
       statement.setObject(7, found.whose.map(_.run.uuid).orNull, Types.OTHER)
       setLong(8, found.saidAt)
       setLong(9, found.commitAt)
-      statement.setLong(10, found.keepsLog.toMillis)
+      setLong(10, found.keepsLog.map(_.toMillis))
       found.writtenAt match {
         case Some(at) => statement.setObject(11, OffsetDateTime.ofInstant(at, ZoneOffset.UTC))
         case None => statement.setNull(11, Types.TIMESTAMP_WITH_TIMEZONE)
@@ -323,7 +335,7 @@ object SavedStates {
       whose = whose,
       saidAt = long("said_at_version"),
       commitAt = long("commit_version"),
-      keepsLog = row.getLong("keeps_log_ms").millis,
+      keepsLog = long("keeps_log_ms").map(_.millis),
       writtenAt = Option(row.getObject("written_at", classOf[OffsetDateTime])).map(_.toInstant)
     )
   }
