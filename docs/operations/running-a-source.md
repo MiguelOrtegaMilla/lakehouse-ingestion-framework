@@ -952,7 +952,9 @@ A state is given only where nothing says one: with a state in the table, the opt
 
 **What is not recovered**, each in [the limits](../architecture/known-limitations.md#coordination-and-recovery): the runs, the batches and the audit trail of before, which are gone with the control plane that had them, so that a `reprocess` of a batch of before is not possible; a file that left no row in its table, which is read again; and a backfill that was created and had committed no chunk.
 
-`RecoverStateSpec`, `SilverRecoverStateSpec` and `RecoverStateCommandSpec` test it, the last by dropping the schemas of the control plane and following the order above.
+**How long it takes** (measured on one machine, with a local disk; [ADR-0037](../adr/0037-the-state-of-a-sequence-is-kept-in-its-table.md), As built): `--all` and its dry run take a second to a second and a half for each sequence, about two and a half minutes for a hundred, whether or not there is something to recover. One sequence of a source of files takes longer by the files that the rows of its table name: a second and a half with a thousand, and six to eleven seconds with a hundred thousand, which the recovery records in one transaction.
+
+`RecoverStateSpec`, `SilverRecoverStateSpec` and `RecoverStateCommandSpec` test it, the last by dropping the schemas of the control plane and following the order above; `KilledStateCommandsSpec` kills the command between the table and the control plane, and asks it again.
 
 ### Deleting what a quarantine has kept long enough: `expire-quarantine`
 
