@@ -13,6 +13,8 @@ import lakehouse.ingestion.engine.{
   ExpiryPoint,
   FaultHooks,
   FaultPoint,
+  RecoverPoint,
+  ResetPoint,
   VacuumPoint
 }
 import lakehouse.ingestion.logstore.coordination.TableUri
@@ -27,8 +29,9 @@ import lakehouse.ingestion.logstore.{FaultPoint => LogStorePoint}
  *    of the command reaches it, the process says so on its standard output (`heldAt`), and
  *    waits there for ever. A point of a batch, or one of a compaction (`CompactionPoint`) or of
  *    a vacuum (`VacuumPoint`), which have no batch: the process then says the run. So have an
- *    erasure (`--hold-erasure`, at an `ErasurePoint`) and the expiry of a quarantine
- *    (`--hold-expiry`, at an `ExpiryPoint`).
+ *    erasure (`--hold-erasure`, at an `ErasurePoint`), the expiry of a quarantine
+ *    (`--hold-expiry`, at an `ExpiryPoint`), a reset of a state (`--hold-reset`, at a
+ *    `ResetPoint`) and a recovery of one (`--hold-recovery`, at a `RecoverPoint`).
  *  - `HeldMain --wait-in <point> --of <table> [--after <commits>] -- <command line>`, at a
  *    point of the LogStore, inside a commit of the table at that path: a writer waits there for
  *    `WaitInside`, and the LogStore says so the first time (`waitingIn`). The commits of the
@@ -54,6 +57,12 @@ object HeldMain {
 
   /** What the process says, and then the run, once a compaction is held at a point of its own. */
   def heldAt(point: CompactionPoint): String = s"held at $point of the compaction"
+
+  /** What the process says, and then the run, once a reset of a state is held at a point. */
+  def heldAt(point: ResetPoint): String = s"held at $point of the reset"
+
+  /** What the process says, and then the run, once a recovery of a state is held at a point. */
+  def heldAt(point: RecoverPoint): String = s"held at $point of the recovery"
 
   /** What the process says, and then the run, once a vacuum is held at a point of its own. */
   def heldAt(point: VacuumPoint): String = s"held at $point of the vacuum"
@@ -139,6 +148,42 @@ object HeldMain {
           sys.env.get,
           Stop.onSignals(System.err, Main.onASignal(command)),
           hooks = holdingAnErasure(point)
+        )
+      )
+    case "--hold-reset" :: name :: "--" :: command =>
+      val point = ResetPoint.All
+        .find(_.name == name)
+        .getOrElse(
+          throw new IllegalArgumentException(
+            s"no point of a reset is named $name: ${ResetPoint.All.mkString(", ")} are"
+          )
+        )
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err, Main.onASignal(command)),
+          hooks = holdingAReset(point)
+        )
+      )
+    case "--hold-recovery" :: name :: "--" :: command =>
+      val point = RecoverPoint.All
+        .find(_.name == name)
+        .getOrElse(
+          throw new IllegalArgumentException(
+            s"no point of a recovery is named $name: ${RecoverPoint.All.mkString(", ")} are"
+          )
+        )
+      sys.exit(
+        Main.run(
+          command,
+          System.out,
+          System.err,
+          sys.env.get,
+          Stop.onSignals(System.err, Main.onASignal(command)),
+          hooks = holdingARecovery(point)
         )
       )
     case "--hold-expiry" :: name :: "--" :: command =>
@@ -260,6 +305,36 @@ object HeldMain {
         System.out.println(s"${heldAt(point)} ${run.id}")
         System.out.flush()
         // Counted down by nobody: the erasure stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold a reset of a state the first time it reaches `point`, and nothing else. */
+  private def holdingAReset(point: ResetPoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def resetting(reached: ResetPoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the reset stays here until the process is killed.
+        new CountDownLatch(1).await()
+      }
+  }
+
+  /** Hooks that hold a recovery of a state the first time it reaches `point`. */
+  private def holdingARecovery(point: RecoverPoint): FaultHooks = new FaultHooks {
+    private val held = new AtomicBoolean(false)
+
+    override def at(reached: FaultPoint, batch: PlannedBatch): Unit = ()
+
+    override def recovering(reached: RecoverPoint, run: RunStart): Unit =
+      if (reached == point && held.compareAndSet(false, true)) {
+        System.out.println(s"${heldAt(point)} ${run.id}")
+        System.out.flush()
+        // Counted down by nobody: the recovery stays here until the process is killed.
         new CountDownLatch(1).await()
       }
   }

@@ -1077,4 +1077,300 @@ final class IngestionLedgerSpec extends AnyFunSuite with Matchers {
         "action that acted last on the sequence started, at 2026-12-06T10:00:00Z, and swept it"
     )
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Recoveries, and the state that a table has saved (ADR-0037 §6, §9)
+  // -----------------------------------------------------------------------------------------------
+
+  private val mine = UUID.randomUUID()
+  private val mark = Json.fromString("2026-11-01T00:00:00Z")
+  private val rec, old, next = RunId.generate()
+
+  /**
+   * A control plane made anew over a table that had three batches of one before it: the
+   * recovery `rec` took the state of the third from its commit, recorded the three files that
+   * its rows name, and the next batch, the fourth, was committed by next.
+   */
+  private val recovered = Facts(
+    batches = Seq(
+      Batch(4, BatchStatus.Committed, T, Some(next), Seq(Output(T, Some(3))), Some(mark))
+    ),
+    runs = Seq(
+      Run(rec, None, RunStatus.Succeeded, kind = RunKind.Recover),
+      Run(next, Some(4), RunStatus.Succeeded, Some(1))
+    ),
+    state = Some(State(Some(mark), 4, next)),
+    taken = Set.empty,
+    data = Seq(
+      Table(
+        T,
+        Seq(
+          Commit(0, Seq(1), Some(CommitMetadata.State(UUID.randomUUID(), None)), Some(old)),
+          Commit(1, Seq(2), Some(CommitMetadata.State(UUID.randomUUID(), None)), Some(old)),
+          Commit(2, Seq(3), Some(CommitMetadata.State(UUID.randomUUID(), Some(mark))), Some(old)),
+          Commit(3, Seq(4), Some(CommitMetadata.State(mine, Some(mark))), Some(next))
+        ),
+        keptFrom = Some(0),
+        lastTxn = Some(4),
+        rows = Seq(Rows(old.toString, 1, 2), Rows(old.toString, 3, 1), Rows(next.toString, 4, 1)),
+        saved = Some(Saved(Some(3), CommitMetadata.State(mine, Some(mark)), rec, "recover-state"))
+      )
+    ),
+    quarantine = Table(Q, Seq(Commit(0, Seq(2), run = Some(old))), Some(0), Some(2)),
+    controlPlane = Some(mine),
+    recoveries = Seq(Recovery(rec, Some("commit"), Some(3), Some(mark), floor = 3, files = 2)),
+    recovered = Set(file("a") -> rec, file("b") -> rec)
+  )
+
+  /** The same, before any batch was committed after the recovery. */
+  private val justRecovered = recovered.copy(
+    batches = Nil,
+    runs = recovered.runs.filter(_.id == rec),
+    state = Some(State(Some(mark), 3, rec)),
+    data = recovered.data.map(table =>
+      table.copy(
+        commits = table.commits.take(3),
+        lastTxn = Some(3),
+        rows = table.rows.filter(_.batch < 4)
+      )
+    )
+  )
+
+  private def recovery(facts: Facts)(change: Recovery => Recovery): Facts =
+    facts.copy(recoveries = facts.recoveries.map(change))
+
+  private def saved(facts: Facts)(change: Saved => Saved): Facts =
+    table(facts)(table => table.copy(saved = table.saved.map(change)))
+
+  test("a sequence that was recovered, and went on, is as it should be") {
+    IngestionLedger.check(recovered) shouldBe empty
+    IngestionLedger.check(justRecovered) shouldBe empty
+  }
+
+  test("what a table has of before a recovery is held to nothing, and what came after is") {
+    // Without the recovery, the three batches are of no one.
+    rules(justRecovered.copy(recoveries = Nil, recovered = Set.empty)) shouldBe Set(
+      Rule.StateNotOfLastBatch,
+      Rule.TxnOfNoBatch,
+      Rule.RowsOfNoRun,
+      Rule.CommitOfNoRun,
+      Rule.StateOfAnotherControlPlane,
+      Rule.SavedNotAsSaid,
+      Rule.RecoveryOfNoRun
+    )
+    // A number under the floor that the control plane committed again: its commit in the
+    // table is another's, and Delta wrote nothing under it.
+    rules(
+      recovered.copy(batches =
+        recovered.batches :+ Batch(2, BatchStatus.Committed, T, Some(next), Seq(Output(T, Some(1))))
+      )
+    ) should contain allOf (Rule.CommitOfNoRun, Rule.StateOfAnotherControlPlane)
+    // A commit after the floor by a run that the control plane does not have.
+    rules(
+      table(recovered)(table =>
+        table.copy(commits =
+          table.commits.updated(3, table.commits(3).copy(run = Some(RunId.generate())))
+        )
+      )
+    ) shouldBe Set(Rule.CommitOfNoRun)
+  }
+
+  test("a recovery by a run that does not recover, did not succeed, or wrote two") {
+    rules(run(justRecovered, rec)(_.copy(kind = RunKind.Reset))) should contain(
+      Rule.RecoveryOfNoRun
+    )
+    rules(run(justRecovered, rec)(_.copy(status = RunStatus.Failed))) should contain(
+      Rule.RecoveryOfNoRun
+    )
+    rules(
+      justRecovered.copy(recoveries = justRecovered.recoveries ++ justRecovered.recoveries)
+    ) should contain(Rule.RecoveryOfNoRun)
+    // A run that recovered and succeeded, and wrote nothing down.
+    val silent = RunId.generate()
+    rules(
+      justRecovered.copy(runs =
+        justRecovered.runs :+ Run(silent, None, RunStatus.Succeeded, kind = RunKind.Recover)
+      )
+    ) shouldBe Set(Rule.RecoveryOfNoRun)
+  }
+
+  test("a floor below what the table had") {
+    rules(recovery(justRecovered)(_.copy(floor = 2))) should contain(Rule.FloorBelowItsTable)
+    // The floor of a sequence is the greatest of its recoveries: a later one may find less.
+    val again = RunId.generate()
+    IngestionLedger.check(
+      justRecovered.copy(
+        runs = justRecovered.runs :+ Run(again, None, RunStatus.Succeeded, kind = RunKind.Recover),
+        recoveries = justRecovered.recoveries :+ Recovery(again, None, Some(1), None, floor = 1)
+      )
+    ) shouldBe empty
+  }
+
+  test("rows of a run of before, under a number that a recovery of another sequence took over") {
+    val stranger = RunId.generate().toString
+    val beside = table(recovered)(table => table.copy(rows = table.rows :+ Rows(stranger, 6, 2)))
+    rules(beside) shouldBe Set(Rule.RowsOfNoRun)
+    IngestionLedger.check(beside.copy(othersFloor = 6)) shouldBe empty
+  }
+
+  test("a chunk of a backfill that does not start where a recovery left its range") {
+    val day = Instant.parse("2026-11-01T00:00:00Z")
+    val chunks = Facts(
+      batches = Seq(
+        Batch(
+          3,
+          BatchStatus.Committed,
+          T,
+          Some(next),
+          window = Some(Window(Some(day.plusSeconds(20)), day.plusSeconds(30)))
+        )
+      ),
+      runs = Seq(
+        Run(rec, None, RunStatus.Succeeded, kind = RunKind.Recover),
+        Run(next, Some(3), RunStatus.Succeeded)
+      ),
+      state = Some(State(None, 3, next)),
+      taken = Set.empty,
+      data = Seq(Table(T)),
+      quarantine = Table(Q),
+      backfill = Some(Backfill(day, day.plusSeconds(30), complete = true)),
+      recoveries = Seq(
+        Recovery(rec, Some("commit"), Some(2), None, floor = 2, reached = Some(day.plusSeconds(20)))
+      )
+    )
+    IngestionLedger.check(chunks) shouldBe empty
+    rules(recovery(chunks)(_.copy(reached = Some(day.plusSeconds(10))))) shouldBe
+      Set(Rule.ChunksNotTiled)
+    // With no chunk after it, the recovery says how far the backfill read.
+    val whole = recovery(chunks.copy(batches = Nil, state = None, runs = chunks.runs.take(1)))(
+      _.copy(reached = Some(day.plusSeconds(30)))
+    )
+    IngestionLedger.check(whole) shouldBe empty
+    rules(recovery(whole)(_.copy(reached = Some(day.plusSeconds(20))))) shouldBe
+      Set(Rule.CompleteNotAsRead)
+  }
+
+  test("a state that is not the one that the recovery took") {
+    val other = Json.fromString("2026-12-01T00:00:00Z")
+    rules(justRecovered.copy(state = Some(State(Some(other), 3, rec)))) shouldBe
+      Set(Rule.StateNotOfLastBatch)
+    rules(justRecovered.copy(state = Some(State(Some(mark), 2, rec)))) shouldBe
+      Set(Rule.StateNotOfLastBatch)
+    // A recovery of the numbers alone gives the control plane no state.
+    rules(recovery(justRecovered)(_.copy(takenFrom = None))) should contain(
+      Rule.StateNotOfLastBatch
+    )
+  }
+
+  test("the files of a recovery: not as many as it says, of no recovery, or in a plan") {
+    rules(recovery(recovered)(_.copy(files = 3))) shouldBe Set(Rule.RecoveredNotAsSaid)
+    rules(recovered.copy(recovered = recovered.recovered + (file("z") -> next))) shouldBe
+      Set(Rule.RecoveredNotAsSaid)
+    // The file of a batch that stays planned, recorded as taken: the batch is never committed.
+    rules(
+      recovered.copy(batches =
+        recovered.batches :+ Batch(5, BatchStatus.Planned, T, files = Set(file("b")))
+      )
+    ) shouldBe Set(Rule.RecoveredNotAsSaid)
+  }
+
+  test("a batch that a recovery gave up or answered for, which the control plane has otherwise") {
+    // Given up, with its number in the table under another's commit: as it should be.
+    val givenUp = justRecovered.copy(
+      batches = Seq(Batch(3, BatchStatus.Abandoned, T)),
+      recoveries = justRecovered.recoveries.map(_.copy(abandoned = Some(3)))
+    )
+    IngestionLedger.check(givenUp) shouldBe empty
+    rules(recovery(givenUp)(_.copy(abandoned = None))) shouldBe Set(Rule.AbandonedInTable)
+    rules(batch(givenUp, 3)(_.copy(status = BatchStatus.Planned))) should contain(
+      Rule.RecoveredNotAsSaid
+    )
+    // Answered for: the batch stays planned, and is the last that the table had.
+    rules(recovery(justRecovered)(_.copy(takenFrom = Some("plan"), answered = Some(3)))) should
+      contain(Rule.RecoveredNotAsSaid)
+    rules(
+      recovery(justRecovered.copy(batches = Seq(Batch(2, BatchStatus.Planned, T))))(
+        _.copy(takenFrom = Some("plan"), answered = Some(2))
+      )
+    ) should contain(Rule.RecoveredNotAsSaid)
+  }
+
+  test("a saved state that is not what a recovery, a reset or a commit said") {
+    val other = Json.fromString("2026-12-01T00:00:00Z")
+    // Of a recovery: another watermark, another batch, another control plane, or no recovery.
+    rules(saved(justRecovered)(_.copy(state = CommitMetadata.State(mine, Some(other))))) shouldBe
+      Set(Rule.SavedNotAsSaid)
+    rules(saved(justRecovered)(_.copy(batch = Some(2)))) shouldBe Set(Rule.SavedNotAsSaid)
+    rules(
+      saved(justRecovered)(_.copy(state = CommitMetadata.State(UUID.randomUUID(), Some(mark))))
+    ) shouldBe Set(Rule.SavedNotAsSaid)
+    rules(saved(justRecovered)(_.copy(run = RunId.generate()))) shouldBe Set(Rule.SavedNotAsSaid)
+    // Of a recovery that told the table and died: the action asked again finishes it.
+    val dead = RunId.generate()
+    IngestionLedger.check(
+      saved(
+        justRecovered.copy(runs =
+          justRecovered.runs :+ Run(dead, None, RunStatus.Abandoned, kind = RunKind.Recover)
+        )
+      )(_.copy(run = dead, state = CommitMetadata.State(mine, Some(other))))
+    ) shouldBe empty
+    // Of a commit that the log keeps: what that commit says, and its run.
+    val ofItsCommit =
+      saved(recovered)(_ => Saved(Some(4), CommitMetadata.State(mine, Some(mark)), next, "commit"))
+    IngestionLedger.check(ofItsCommit) shouldBe empty
+    rules(saved(ofItsCommit)(_.copy(state = CommitMetadata.State(mine, Some(other))))) shouldBe
+      Set(Rule.SavedNotAsSaid)
+    rules(saved(ofItsCommit)(_.copy(run = rec))) shouldBe Set(Rule.SavedNotAsSaid)
+    // Of a commit that the log let go: what the plan of the batch says.
+    val outOfTheLog =
+      table(ofItsCommit)(table => table.copy(commits = Nil, keptFrom = Some(4), rows = Nil))
+    IngestionLedger.check(outOfTheLog) shouldBe empty
+    rules(saved(outOfTheLog)(_.copy(state = CommitMetadata.State(mine, Some(other))))) shouldBe
+      Set(Rule.SavedNotAsSaid)
+    // Of a reset: what the reset left, by its run.
+    val rst = RunId.generate()
+    val wasReset = saved(
+      recovered.copy(
+        runs = recovered.runs :+ Run(rst, None, RunStatus.Succeeded, kind = RunKind.Reset),
+        state = Some(State(Some(other), 4, rst)),
+        resets = Seq(Reset(rst, State(Some(mark), 4, next), State(Some(other), 4, rst)))
+      )
+    )(_ => Saved(Some(4), CommitMetadata.State(mine, Some(other)), rst, "reset-state"))
+    IngestionLedger.check(wasReset) shouldBe empty
+    rules(saved(wasReset)(_.copy(state = CommitMetadata.State(mine, Some(mark))))) shouldBe
+      Set(Rule.SavedNotAsSaid)
+    rules(wasReset.copy(resets = Nil, state = recovered.state)) shouldBe Set(Rule.SavedNotAsSaid)
+  }
+
+  test(
+    "a change of a state by a recovery is held as one: it may take a later batch, not an earlier"
+  ) {
+    val again = RunId.generate()
+    val changed = justRecovered.copy(
+      runs = justRecovered.runs :+ Run(again, None, RunStatus.Succeeded, kind = RunKind.Recover),
+      state = Some(State(Some(mark), 5, again)),
+      resets = Seq(Reset(again, State(Some(mark), 3, rec), State(Some(mark), 5, again))),
+      recoveries = justRecovered.recoveries :+
+        Recovery(again, Some("commit"), Some(5), Some(mark), floor = 5),
+      data = justRecovered.data.map(table =>
+        table.copy(
+          commits = table.commits ++ Seq(
+            Commit(3, Seq(4), Some(CommitMetadata.State(UUID.randomUUID(), None)), Some(old)),
+            Commit(4, Seq(5), Some(CommitMetadata.State(UUID.randomUUID(), Some(mark))), Some(old))
+          ),
+          lastTxn = Some(5),
+          saved = Some(
+            Saved(Some(5), CommitMetadata.State(mine, Some(mark)), again, "recover-state")
+          )
+        )
+      )
+    )
+    IngestionLedger.check(changed) shouldBe empty
+    rules(
+      changed.copy(
+        state = Some(State(Some(mark), 2, again)),
+        resets = Seq(Reset(again, State(Some(mark), 3, rec), State(Some(mark), 2, again)))
+      )
+    ) should contain(Rule.ResetNotChained)
+  }
 }

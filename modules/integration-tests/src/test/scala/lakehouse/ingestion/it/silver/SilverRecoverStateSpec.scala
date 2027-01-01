@@ -1,16 +1,13 @@
 package lakehouse.ingestion.it.silver
 
-import java.util.UUID
-
-import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.{ConnectorKind, Source}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.ControlSchema
 import lakehouse.ingestion.engine.operator.OperatorActions.{Recovered, WatermarkReset}
 import lakehouse.ingestion.engine.operator.{OperatorActions, StateRecovery}
 import lakehouse.ingestion.engine.silver.SilverPlan
-import lakehouse.ingestion.it.support.ControlPlaneSchema
+import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, RecoverPoint}
+import lakehouse.ingestion.it.support.Died
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -25,27 +22,14 @@ import org.scalatest.matchers.should.Matchers
  */
 final class SilverRecoverStateSpec extends AnyFunSuite with Matchers with SilverRunsSuite {
 
-  private def actions =
-    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+  private def actions: OperatorActions = actionsWith(FaultHooks.Off)
+
+  private def actionsWith(hooks: FaultHooks) =
+    new OperatorActions(database, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn, hooks)
 
   private val asked = OperatorRequest.of("ops.oncall", "the control plane was lost").toOption.get
 
-  private def plane: UUID = database.run(ControlSchema.identity)
-
-  private def planeLost(): Unit = {
-    val before = plane
-    asSuperuser { c =>
-      Seq(
-        "DROP SCHEMA control CASCADE",
-        "DROP SCHEMA observability CASCADE",
-        "CREATE SCHEMA control AUTHORIZATION ingest_migrator",
-        "CREATE SCHEMA observability AUTHORIZATION ingest_migrator"
-      ).foreach(update(c, _))
-    }
-    val ran = ControlPlaneSchema.migrate(pg)
-    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    (plane should not be before): Unit
-  }
+  private def planeLost(): Unit = controlPlaneLost(): Unit
 
   private def of(source: Source, layer: Layer): StateRecovery.Of =
     StateRecovery.Of(
@@ -57,8 +41,9 @@ final class SilverRecoverStateSpec extends AnyFunSuite with Matchers with Silver
   private def recover(
       source: Source,
       layer: Layer,
-      given: Option[WatermarkReset] = None
-  ): Recovered = actions.recover(of(source, layer), versionOf(source), asked, given)
+      given: Option[WatermarkReset] = None,
+      by: OperatorActions = actions
+  ): Recovered = by.recover(of(source, layer), versionOf(source), asked, given)
 
   private def done(recovered: Recovered): OperatorActions.Outcome.Done = recovered match {
     case Recovered.By(_, done: OperatorActions.Outcome.Done) => done
@@ -109,6 +94,7 @@ final class SilverRecoverStateSpec extends AnyFunSuite with Matchers with Silver
     )
     // Its tables have the batches of a control plane that is gone.
     leftWithAnothers(source)
+    assertSilverLedger(source)
   }
 
   test(
@@ -149,5 +135,74 @@ final class SilverRecoverStateSpec extends AnyFunSuite with Matchers with Silver
     }
     silverRows(source).map(row => (row._1, row._2)) shouldBe Seq(("1", "10"), ("2", "21"))
     leftWithAnothers(source)
+    assertSilverLedger(source)
+  }
+
+  test(
+    "a recovery of Silver that dies before it says anything changed nothing, and one that " +
+      "dies after it told the table is finished by asking again, with nothing said twice"
+  ) {
+    val source = orders()
+    toBronze(source, "a.csv", "id,amount\n1,10\n2,20\n")
+    toSilver(source) shouldBe a[Outcome.Ingested]
+    val cursor = cursorOf(source).value
+    planeLost()
+    aligned(source)
+    done(recover(source, Layer.Bronze))
+    def dying(where: RecoverPoint): FaultHooks = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def recovering(point: RecoverPoint, run: RunStart): Unit =
+        if (point == where) throw new Died
+    }
+    def expired(): Unit = asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        LeaseKey.of(source.id, Layer.Silver).value
+      ) shouldBe 1: Unit
+    }
+    def recoveries: Seq[Seq[String]] = asSuperuser { c =>
+      query(
+        c,
+        "SELECT taken_from, table_transaction::text FROM control.state_recovery " +
+          "WHERE txn_app_id = ? ORDER BY recovery_id",
+        app(source).value
+      )
+    }
+    def version: Long = versionAt(silver(source))
+
+    val before = version
+    intercept[Died](
+      recover(source, Layer.Silver, by = actionsWith(dying(RecoverPoint.BeforeItsState)))
+    )
+    expired()
+    version shouldBe before
+    recoveries shouldBe empty
+
+    intercept[Died](
+      recover(source, Layer.Silver, by = actionsWith(dying(RecoverPoint.AfterItsState)))
+    )
+    val dead = holderOfSilver(source).value
+    expired()
+    // The table says the cursor, and the control plane does not have it: Silver is refused.
+    version shouldBe before + 1
+    cursorOf(source) shouldBe None
+    failed(toSilver(source)).message should include("recover-state")
+
+    val recovered = done(recover(source, Layer.Silver))
+
+    version shouldBe before + 1
+    recovered.run should not be dead
+    recoveries shouldBe Seq(Seq("saved state", "1"))
+    cursorOf(source).value shouldBe cursor
+    toBronze(source, "b.csv", "id,amount\n2,21\n", anHourAgo.plusSeconds(60))
+    toSilver(source) match {
+      case _: Outcome.Ingested => planOf(source, 2) shouldBe a[SilverPlan.Range]
+      case other => fail(s"Silver did not go on: $other")
+    }
+    silverRows(source).map(row => (row._1, row._2)) shouldBe Seq(("1", "10"), ("2", "21"))
+    leftWithAnothers(source)
+    assertSilverLedger(source)
   }
 }

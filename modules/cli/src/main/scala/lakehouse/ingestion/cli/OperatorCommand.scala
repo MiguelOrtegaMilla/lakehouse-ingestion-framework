@@ -6,6 +6,7 @@ import java.nio.file.Path
 import lakehouse.ingestion.core.Text
 import lakehouse.ingestion.core.config.{ConnectorKind, SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{FailureClass, Layer, LeaseTiming}
+import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.operator.OperatorActions
 import lakehouse.ingestion.engine.operator.OperatorActions.Outcome
 
@@ -37,7 +38,8 @@ private[cli] object OperatorCommand {
       err: PrintStream,
       lease: String = "the source",
       layer: Layer = Layer.Bronze,
-      waits: RunSession.LogStoreWaits = RunSession.NoWaits
+      waits: RunSession.LogStoreWaits = RunSession.NoWaits,
+      hooks: FaultHooks = FaultHooks.Off
   )(act: (OperatorActions, SourceCommand.Ready) => Outcome): Int =
     SourceCommand.prepared[Unit](
       profilePath,
@@ -67,7 +69,8 @@ private[cli] object OperatorCommand {
         LeaseTiming(ready.profile.leases.ttl),
         ready.profile.retries,
         // The kinds that the configuration was read with.
-        ConnectorKind.BuiltIn
+        ConnectorKind.BuiltIn,
+        hooks
       )
       val outcome = act(actions, ready)
       outcome match {

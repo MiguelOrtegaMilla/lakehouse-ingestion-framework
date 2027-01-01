@@ -5,6 +5,7 @@ import java.nio.file.Path
 
 import lakehouse.ingestion.core.config.{SecretResolver, SourceId}
 import lakehouse.ingestion.core.control.{Layer, OperatorRequest}
+import lakehouse.ingestion.engine.FaultHooks
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
 
 /**
@@ -52,7 +53,8 @@ object ResetStateCommand {
       request: OperatorRequest,
       secrets: SecretResolver,
       out: PrintStream,
-      err: PrintStream
+      err: PrintStream,
+      hooks: FaultHooks = FaultHooks.Off
   ): Int =
     OperatorCommand(
       profilePath,
@@ -62,7 +64,8 @@ object ResetStateCommand {
       out,
       err,
       lease = OperatorCommand.leaseOf(reset.layer),
-      layer = reset.layer
+      layer = reset.layer,
+      hooks = hooks
     ) { (actions, ready) =>
       reset match {
         case Reset.OfBronze(to) => actions.reset(ready.source, ready.config, to, request)

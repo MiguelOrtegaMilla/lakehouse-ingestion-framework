@@ -7,18 +7,18 @@ import java.nio.file.{Files, Paths}
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.{ConnectorKind, Source, TableLocation}
 import lakehouse.ingestion.core.control._
 import lakehouse.ingestion.core.state.StoredWatermark
 import lakehouse.ingestion.core.watermark.BackfillRange
 import lakehouse.ingestion.engine.IngestionService.Outcome
-import lakehouse.ingestion.engine.control.{Backfills, ControlSchema, ProcessedFiles}
+import lakehouse.ingestion.engine.control.{Backfills, ControlSchema, Leases, ProcessedFiles}
 import lakehouse.ingestion.engine.delta.SequenceStates.{Answer, Read}
 import lakehouse.ingestion.engine.bronze.{BronzeBatch, BronzeWriter}
 import lakehouse.ingestion.engine.delta.{
@@ -34,7 +34,6 @@ import lakehouse.ingestion.engine.operator.{OperatorActions, StateRecovery}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, RecoverPoint}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
 import lakehouse.ingestion.it.support.{
-  ControlPlaneSchema,
   CoordinationSchema,
   CoordinationStores,
   Died,
@@ -93,21 +92,7 @@ final class RecoverStateSpec
    *
    * @return the identity of the one that was lost
    */
-  private def planeLost(): UUID = {
-    val before = plane
-    asSuperuser { c =>
-      Seq(
-        "DROP SCHEMA control CASCADE",
-        "DROP SCHEMA observability CASCADE",
-        "CREATE SCHEMA control AUTHORIZATION ingest_migrator",
-        "CREATE SCHEMA observability AUTHORIZATION ingest_migrator"
-      ).foreach(update(c, _))
-    }
-    val ran = ControlPlaneSchema.migrate(pg)
-    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
-    plane should not be before
-    before
-  }
+  private def planeLost(): UUID = controlPlaneLost()
 
   /** The files that the landing zone has of a source now, each as a row of Bronze names it. */
   private def landed(of: Source): Vector[ProcessedFiles.Named] = {
@@ -268,6 +253,9 @@ final class RecoverStateSpec
       .toSeq
 
   /** A run of a source that dies at `point`, and whose lease then runs out. */
+  /** The lease of the source in Bronze runs out, if a run holds it. */
+  private def expireIfHeld(of: Source): Unit = if (holderOf(of).nonEmpty) expire(of)
+
   private def dies(of: Source, at: FaultPoint, by: FaultHooks => Outcome): RunId = {
     intercept[Died](by(hookAt(at)(_ => throw new Died)))
     val dead = holderOf(of).value
@@ -383,6 +371,7 @@ final class RecoverStateSpec
     val third = ingested(run(orders))
     third.batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("1", "2", "3")
+    assertLedger(orders)
   }
 
   test(
@@ -417,6 +406,7 @@ final class RecoverStateSpec
     third.batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("1", "2", "3")
     takenBy(orders) shouldBe Seq("a.csv" -> "recovery", "b.csv" -> "recovery", "c.csv" -> "batch 3")
+    assertLedger(orders)
   }
 
   test(
@@ -442,6 +432,7 @@ final class RecoverStateSpec
     stamped(orders, 2 -> day(2).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test(
@@ -481,6 +472,7 @@ final class RecoverStateSpec
     stamped(orders, 2 -> day(2).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test(
@@ -518,6 +510,7 @@ final class RecoverStateSpec
     stamped(orders, 2 -> day(2).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test("a state that the table says is not given by hand") {
@@ -580,6 +573,7 @@ final class RecoverStateSpec
     last.batch.seq.value shouldBe 4
     last.next shouldBe Outcome.Next.Ends
     idsOf(orders) shouldBe Seq("1", "2", "3", "4")
+    assertLedger(orders)
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -642,6 +636,7 @@ final class RecoverStateSpec
     savedIn(bronze(orders), sequenceOf(orders)).value.state.controlPlane shouldBe plane
     ingested(launch(orders)).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test(
@@ -672,6 +667,7 @@ final class RecoverStateSpec
     stamped(orders, 8 -> day(7).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("1", "7", "8")
+    assertLedger(orders)
   }
 
   test(
@@ -708,6 +704,7 @@ final class RecoverStateSpec
     stamped(orders, 3 -> day(3).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("1", "2", "3")
+    assertLedger(orders)
   }
 
   test(
@@ -740,6 +737,7 @@ final class RecoverStateSpec
     drop(orders, "c.csv", "id\n3\n", laterStill)
     ingested(launch(orders)).batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("1", "2", "3")
+    assertLedger(orders)
   }
 
   test(
@@ -779,6 +777,7 @@ final class RecoverStateSpec
     // After every number that a table of the sequence had: the second of before too.
     ingested(run(orders)).batch.seq.value shouldBe 3
     idsOf(orders) shouldBe Seq("7", "8")
+    assertLedger(orders)
   }
 
   test(
@@ -812,6 +811,7 @@ final class RecoverStateSpec
     savedIn(bronze(orders), history).value.state.controlPlane shouldBe plane
     ingested(backfill(orders, "history", day(1), day(5))).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test("a table that has less than the control plane wrote to it is reset, not recovered") {
@@ -876,6 +876,153 @@ final class RecoverStateSpec
     stamped(orders, 2 -> day(2).plusSeconds(60))
     ingested(run(orders)).batch.seq.value shouldBe 2
     idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
+  }
+
+  test(
+    "a recovery whose lease is taken over after it told the table writes nothing in the " +
+      "control plane, and the recovery asked again finishes it"
+  ) {
+    val orders = changes()
+    stamped(orders, 1 -> day(1).plusSeconds(60))
+    ingested(run(orders))
+    val before = watermarkOf(orders).value
+    planeLost()
+    epochsAligned(LeaseKey.of(orders.id, Layer.Bronze))
+    // Between the table and the control plane its lease runs out, and a run of the source
+    // takes it: the run is refused, for the table says a state that the control plane lacks.
+    val takenOver = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def recovering(point: RecoverPoint, start: RunStart): Unit =
+        if (point == RecoverPoint.AfterItsState) {
+          expire(orders)
+          refused(run(orders)) should include("recover-state"): Unit
+        }
+    }
+
+    val zombie = recover(orders, by = actions(takenOver)) match {
+      case Recovered.By(_, OperatorActions.Outcome.Failed(run, FailureClass.Transient, message)) =>
+        message should include("lost the lease")
+        message should include("and the control plane does not have it")
+        run
+      case other => fail(s"the recovery did not lose its lease: $other")
+    }
+
+    runOf(zombie).status shouldBe RunStatus.Abandoned
+    recoveriesOf(sequenceOf(orders)) shouldBe empty
+    stateOf(orders) shouldBe None
+    savedIn(bronze(orders), sequenceOf(orders)).value.run shouldBe zombie
+
+    val recovered = done(recover(orders))
+
+    recovered.run should not be zombie
+    recoveriesOf(sequenceOf(orders)) shouldBe Seq(("saved state", 1L, 0L, "-", "-"))
+    watermarkOf(orders).value shouldBe before
+    stamped(orders, 2 -> day(2).plusSeconds(60))
+    ingested(run(orders)).batch.seq.value shouldBe 2
+    idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
+  }
+
+  test(
+    "a state that is saved in the table between the look of a recovery and what it says is " +
+      "not said over: the table is read again, and the state is taken from what was saved"
+  ) {
+    val orders = changes()
+    stamped(orders, 1 -> day(1).plusSeconds(60))
+    val first = ingested(run(orders))
+    val before = watermarkOf(orders).value
+    val old = planeLost()
+    epochsAligned(LeaseKey.of(orders.id, Layer.Bronze))
+    val said = delta.commit(bronze(orders), first.batch).value.state.value
+    said.controlPlane shouldBe old
+    // What saves the states of a table, a vacuum or an erasure of another source that
+    // writes it, saves this one from its commit, once.
+    val looks = new AtomicInteger
+    val savedMeanwhile = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def recovering(point: RecoverPoint, start: RunStart): Unit =
+        if (point == RecoverPoint.BeforeItsState && looks.incrementAndGet() == 1)
+          says(orders, Some(1), said, first.run, SequenceState.From.Commit): Unit
+    }
+
+    val recovered = recover(orders, by = actions(savedMeanwhile)) match {
+      case Recovered.By(_, done: OperatorActions.Outcome.Done) => done
+      // Said by the run as a failure that passes: the action asked again finishes.
+      case Recovered.By(_, OperatorActions.Outcome.Failed(_, FailureClass.Transient, message)) =>
+        message should include("it was said meanwhile")
+        expireIfHeld(orders)
+        done(recover(orders))
+      case other => fail(s"nothing was recovered: $other")
+    }
+
+    // The state is the one that was saved, said again as this control plane's.
+    recoveriesOf(sequenceOf(orders)) shouldBe Seq(("saved state", 1L, 0L, "-", "-"))
+    val now = savedIn(bronze(orders), sequenceOf(orders)).value
+    now.state shouldBe said.copy(controlPlane = plane)
+    now.run shouldBe recovered.run
+    watermarkOf(orders).value shouldBe before
+    stamped(orders, 2 -> day(2).plusSeconds(60))
+    ingested(run(orders)).batch.seq.value shouldBe 2
+    idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
+  }
+
+  test(
+    "a recovery of a backfill that dies before it says anything changed nothing, and one " +
+      "that dies after it told the table is finished by asking again"
+  ) {
+    val orders = changes(start = "2026-01-01T00:00:00Z")
+    stamped(orders, 1 -> day(1).plusSeconds(60), 2 -> day(2).plusSeconds(60))
+    val id = BackfillId.parse("history").value
+    val history = TxnAppId.backfill(orders.id, Layer.Bronze, id)
+    val key = LeaseKey.backfill(orders.id, Layer.Bronze, id)
+    ingested(backfill(orders, "history", day(1), day(5)))
+    planeLost()
+    epochsAligned(key)
+    def dying(where: RecoverPoint): FaultHooks = new FaultHooks {
+      override def at(point: FaultPoint, batch: PlannedBatch): Unit = ()
+      override def recovering(point: RecoverPoint, run: RunStart): Unit =
+        if (point == where) throw new Died
+    }
+    def expired(): Unit = asSuperuser { c =>
+      update(
+        c,
+        "UPDATE control.source_lease SET expires_at = now() - interval '1 second' " +
+          "WHERE lease_key = ?",
+        key.value
+      ) shouldBe 1: Unit
+    }
+    def theBackfill = database.run(Backfills.find(_, orders.id, Layer.Bronze, id))
+
+    val version = tableVersion(orders)
+    intercept[Died](
+      recover(orders, Some("history"), by = actions(dying(RecoverPoint.BeforeItsState)))
+    )
+    expired()
+    tableVersion(orders) shouldBe version
+    theBackfill shouldBe None
+
+    intercept[Died](
+      recover(orders, Some("history"), by = actions(dying(RecoverPoint.AfterItsState)))
+    )
+    val dead = database.run(Leases.find(_, key)).flatMap(_.holder).map(_.run).value
+    expired()
+    tableVersion(orders) shouldBe version + 1
+    savedIn(bronze(orders), history).value.run shouldBe dead
+    theBackfill shouldBe None
+    // Its command makes no backfill of that id over the one that the table has.
+    refused(backfill(orders, "history", day(1), day(5))) should include("recover-state")
+
+    done(recover(orders, Some("history")))
+
+    tableVersion(orders) shouldBe version + 1
+    savedIn(bronze(orders), history).value.run shouldBe dead
+    recoveriesOf(history) shouldBe Seq(("saved state", 1L, 0L, "-", "-"))
+    theBackfill.value.progress.value.lastCommitted.value shouldBe 1
+    ingested(backfill(orders, "history", day(1), day(5))).batch.seq.value shouldBe 2
+    idsOf(orders) shouldBe Seq("1", "2")
+    assertLedger(orders)
   }
 
   test("a recovery of a sequence whose lease a run holds is skipped, with nothing changed") {

@@ -1,5 +1,6 @@
 package lakehouse.ingestion.it.ingestion
 
+import java.nio.file.Files
 import java.time.{Clock, Instant, OffsetDateTime, ZoneOffset}
 
 import scala.annotation.tailrec
@@ -16,10 +17,10 @@ import lakehouse.ingestion.core.state.StoredWatermark
 import lakehouse.ingestion.core.watermark.{BackfillRange, WatermarkPlan}
 import lakehouse.ingestion.engine.IngestionService.Outcome
 import lakehouse.ingestion.engine.connector._
-import lakehouse.ingestion.engine.control.{Backfills, ControlDatabase, Leases}
+import lakehouse.ingestion.engine.control.{Backfills, ControlDatabase, Leases, ProcessedFiles}
 import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.jdbc.JdbcSourceConnector
-import lakehouse.ingestion.engine.operator.OperatorActions
+import lakehouse.ingestion.engine.operator.{OperatorActions, StateRecovery}
 import lakehouse.ingestion.engine.operator.OperatorActions.WatermarkReset
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService, RunEnded}
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
@@ -253,6 +254,63 @@ final class LostAnswerSpec
     drop(moved, "b.csv", "id\n2\n")
     ingested(launch(moved)).batch shouldBe batchId(moved, 2)
     assertLedger(moved)
+  }
+
+  test("a recover-state whose transaction is made with its answer lost says that it was done") {
+    val orders = fileSource()
+    drop(orders, "a.csv", "id\n1\n")
+    ingested(launch(orders))
+    // A control plane made anew over the lake: the table has a batch that it does not have.
+    controlPlaneLost()
+    epochsAligned(LeaseKey.of(orders.id, Layer.Bronze))
+    val sequence = TxnAppId.of(orders.id, Layer.Bronze)
+    def recoveries: Seq[Seq[String]] = asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text, taken_from, files_recorded::text FROM control.state_recovery " +
+          "WHERE txn_app_id = ?",
+        sequence.value
+      )
+    }
+    val landed = () =>
+      Vector(
+        ProcessedFiles.Named(
+          s"${directoryOf(orders).getFileName}/a.csv",
+          Files.size(directoryOf(orders).resolve("a.csv")),
+          Files.getLastModifiedTime(directoryOf(orders).resolve("a.csv")).toMillis
+        )
+      )
+    val its =
+      StateRecovery.Of(orders, Layer.Bronze, None, Some(connectors.bind(orders)), Some(landed))
+
+    val (outcome, logged) =
+      try
+        settling(throughTheProxy(Patient) { control =>
+          val actions =
+            new OperatorActions(control, spark, lakeRoot, timing, retries, ConnectorKind.BuiltIn)
+          // The state, the file and the end of the run are one transaction: its answer is
+          // the one that is lost.
+          loseTheAnswer(recoveries.nonEmpty)
+          actions.recover(its, versionOf(orders), asked, None)
+        })
+      finally heldBackNoMore()
+
+    val done = outcome match {
+      case OperatorActions.Recovered.By(_, done: OperatorActions.Outcome.Done) => done
+      case other => fail(s"nothing was recovered: $other")
+    }
+    logged.filter(_.contains(CommittedLost)) should have size 1
+    // Written once, by the run of the recovery, which ended well and tried nothing again.
+    recoveries shouldBe Seq(Seq(done.run.toString, "commit", "1"))
+    runOf(done.run).status shouldBe RunStatus.Succeeded
+    runOf(done.run).counts.retries shouldBe None
+    holderOf(orders) shouldBe None
+
+    // The source goes on: its file stays taken, and the next one is the batch after.
+    launch(orders) shouldBe a[Outcome.NothingNew]
+    drop(orders, "b.csv", "id\n2\n")
+    ingested(launch(orders)).batch shouldBe batchId(orders, 2)
+    assertLedger(orders)
   }
 
   test("a chunk of a backfill committed with its answer lost moves the backfill on, once") {

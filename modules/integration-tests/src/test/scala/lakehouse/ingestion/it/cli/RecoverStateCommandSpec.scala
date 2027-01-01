@@ -1,23 +1,6 @@
 package lakehouse.ingestion.it.cli
 
-import java.nio.file.Files
-import java.sql.Connection
-import java.time.Instant
-
-import scala.collection.mutable
-import scala.util.Using
-
-import lakehouse.ingestion.cli.{Main, RunSession}
-import lakehouse.ingestion.core.config.Source
-import lakehouse.ingestion.it.control.ControlPlaneSuite
-import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{
-  ControlPlaneSchema,
-  CoordinationSchema,
-  DeploymentFiles,
-  LocalSparkSuite
-}
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import lakehouse.ingestion.cli.Main
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -40,154 +23,7 @@ import org.scalatest.matchers.should.Matchers
  *
  * Each test has a deployment of its own: `--all` is every source of the configuration.
  */
-final class RecoverStateCommandSpec extends AnyFunSuite with Matchers with ControlPlaneSuite {
-
-  private val deployments = mutable.Buffer.empty[DeploymentFiles]
-
-  private def deployment(): DeploymentFiles = {
-    val files = new DeploymentFiles(pg, Files.createTempDirectory("recover-state-"))
-    deployments += files
-    files
-  }
-
-  override def afterAll(): Unit =
-    try deployments.foreach(_.close())
-    finally super.afterAll()
-
-  private lazy val maintenancePassword =
-    Map("MAINTENANCE_PASSWORD" -> pg.password(CoordinationSchema.MaintenanceRole))
-
-  /** A command of the deployment, and what it said that is no warning of its profile. */
-  private def ran(files: DeploymentFiles, command: String, more: String*): Ran = {
-    val ended = ControlPlaneSchema.command(Map.empty)(
-      Seq(command, "--profile", files.validProfile.toString, "--sources", files.sources.toString) ++
-        more: _*
-    )
-    // The command leaves the JVM as it found it.
-    SparkSession.getDefaultSession shouldBe empty
-    ended.copy(err =
-      ended.errors.filterNot(_.startsWith("warning: the profile")).map(_ + "\n").mkString
-    )
-  }
-
-  private def ok(ended: Ran): Ran = {
-    withClue(ended.err + ended.out)(ended.exit shouldBe Main.Exit.Ok)
-    ended
-  }
-
-  private def run(files: DeploymentFiles, of: Source, more: String*): Ran =
-    ran(files, "run", Seq("--source", of.id.value) ++ more: _*)
-
-  private def recover(files: DeploymentFiles, more: String*): Ran =
-    ran(files, "recover-state", more: _*)
-
-  private val Reason = Seq("--reason", "the control database was lost")
-
-  /** The control plane is lost, and made anew by `migrate`: empty, and another. */
-  private def planeLost(): Unit = {
-    asSuperuser { c =>
-      Seq(
-        "DROP SCHEMA control CASCADE",
-        "DROP SCHEMA observability CASCADE",
-        "CREATE SCHEMA control AUTHORIZATION ingest_migrator",
-        "CREATE SCHEMA observability AUTHORIZATION ingest_migrator"
-      ).foreach(update(c, _))
-    }
-    val migrated = ControlPlaneSchema.migrate(pg)
-    withClue(migrated.err)(migrated.exit shouldBe Main.Exit.Ok): Unit
-  }
-
-  private def alignEpochs(files: DeploymentFiles): Ran =
-    ControlPlaneSchema.command(maintenancePassword)(
-      "maintain-table",
-      "align-epochs",
-      "--profile",
-      files.validProfile.toString,
-      "--password",
-      "env:MAINTENANCE_PASSWORD",
-      "--reason",
-      "the control plane was made anew",
-      "--all"
-    )
-
-  private def ownerOfSales(): Connection = pg.connect("sales_owner", "sales")
-
-  private def inSales(statements: String*): Unit =
-    Using.resource(ownerOfSales())(c =>
-      Using.resource(c.createStatement())(s => statements.foreach(s.execute(_): Unit))
-    )
-
-  /** The clock of the source, which the windows of an incremental source are of. */
-  private def salesNow(): Instant = Using.resource(ownerOfSales()) { c =>
-    Using.resource(c.createStatement()) { statement =>
-      val result = statement.executeQuery("SELECT now()")
-      result.next()
-      result.getTimestamp(1).toInstant
-    }
-  }
-
-  /** What a table of the source has now: each id with its time, as text of the source. */
-  private def inSource(table: String): Seq[(Int, Instant)] = Using.resource(ownerOfSales()) { c =>
-    Using.resource(c.createStatement()) { statement =>
-      val result = statement.executeQuery(s"SELECT id, updated_at FROM $table ORDER BY id")
-      Iterator
-        .continually(result)
-        .takeWhile(_.next())
-        .map(row => (row.getInt(1), row.getTimestamp(2).toInstant))
-        .toVector
-    }
-  }
-
-  /** What a table of the lake has, read by a session of Spark that is closed once it is read. */
-  private def read[T](files: DeploymentFiles, table: String)(rows: DataFrame => T): T = {
-    val session = LocalSparkSuite
-      .baseConf(Files.createTempDirectory("recover-state-read-"), "recover-state-read")
-      .foldLeft(SparkSession.builder()) { case (builder, (key, value)) =>
-        builder.config(key, value)
-      }
-      .getOrCreate()
-    try rows(session.read.format("delta").load(files.lake.resolve(table).toUri.toString))
-    finally RunSession.close(session)
-  }
-
-  private def tableOf(of: Source, layer: String = "bronze"): String =
-    s"$layer/${of.id.value.replace('.', '/')}"
-
-  /** The rows of a source of files in a table, as (id, name), each as many times as it is there. */
-  private def named(files: DeploymentFiles, table: String, of: Source): Seq[(String, String)] =
-    read(files, table) {
-      _.where(s"_source_id = '${of.id.value}'")
-        .selectExpr("cast(id as string)", "cast(name as string)")
-        .collect()
-        .toSeq
-        .map(row => (row.getString(0), row.getString(1)))
-        .sorted
-    }
-
-  /** The rows of a source that reads a table, as (id, updated_at), each as often as it is there. */
-  private def stamped(files: DeploymentFiles, table: String, of: Source): Seq[(Int, Instant)] =
-    read(files, table) {
-      _.where(s"_source_id = '${of.id.value}'")
-        .select("id", "updated_at")
-        .collect()
-        .toSeq
-        .map(row => (row.getInt(0), row.getTimestamp(1).toInstant))
-        .sortBy(row => (row._1, row._2))
-    }
-
-  private def day(n: Int): Instant = Instant.parse(f"2025-01-$n%02dT00:00:00Z")
-
-  private def sequencesIn(table: String): Seq[String] = asSuperuser { c =>
-    query(c, s"SELECT DISTINCT txn_app_id FROM control.$table ORDER BY 1").map(_.head)
-  }
-
-  /** How many runs of the kind `recover` the control plane has. */
-  private def recoveries(): Int = asSuperuser { c =>
-    query(
-      c,
-      "SELECT count(*)::text FROM control.ingestion_run WHERE run_kind = 'recover'"
-    ).head.head.toInt
-  }
+final class RecoverStateCommandSpec extends AnyFunSuite with Matchers with RecoverStateCommands {
 
   test(
     "a control plane that is lost is brought back by migrate, align-epochs --all and " +
@@ -195,7 +31,7 @@ final class RecoverStateCommandSpec extends AnyFunSuite with Matchers with Contr
       "source of a table, one of files with Silver, two that share a table, and a backfill " +
       "that was half done"
   ) {
-    val files = deployment()
+    val files = deployed()
     import files.{connection, drop}
 
     // A table of changes, read from the tenth of January on, with Silver; its history before
@@ -350,13 +186,17 @@ final class RecoverStateCommandSpec extends AnyFunSuite with Matchers with Contr
     Seq(changes, returns, north, south).foreach(of => ok(run(files, of)))
     named(files, shared, south).size shouldBe 3
     named(files, tableOf(returns), returns).size shouldBe 4
+
+    // What the control plane made anew has of each sequence, its tables and the files that
+    // it has as taken say one thing: the two layers, and the backfill.
+    Seq(changes, returns, north, south).foreach(assertLedger(_))
   }
 
   test(
     "recover-state of one source says what it does, and its dry run changes nothing; a state " +
       "that is lost ends in 4 with the ways on, and goes on from the one that is given"
   ) {
-    val files = deployment()
+    val files = deployed()
     import files.drop
     val orders = files.fileSource(newSourceId())
     drop(orders, "a.csv", "id,name\n1,a\n")
@@ -387,7 +227,7 @@ final class RecoverStateCommandSpec extends AnyFunSuite with Matchers with Contr
   }
 
   test("what a command line of recover-state may not say is a usage error, with nothing opened") {
-    val files = deployment()
+    val files = deployed()
     def usage(more: String*): String = {
       val ended = recover(files, more: _*)
       withClue(ended.err)(ended.exit shouldBe Main.Exit.Usage)

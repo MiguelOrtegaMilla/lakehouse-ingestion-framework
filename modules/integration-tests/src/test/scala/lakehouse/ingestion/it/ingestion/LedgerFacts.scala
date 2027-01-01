@@ -14,13 +14,20 @@ import lakehouse.ingestion.core.config.{
   Profile,
   RelativePath,
   RootUri,
-  Source
+  Source,
+  TableLocation
 }
 import lakehouse.ingestion.core.control._
+import lakehouse.ingestion.core.state.StoredWatermark
 import lakehouse.ingestion.core.watermark.WatermarkPlan
 import lakehouse.ingestion.engine.connector.{ConnectorRegistry, Progress}
 import lakehouse.ingestion.engine.control._
-import lakehouse.ingestion.engine.delta.{CommitMetadata, DeltaTableTransactions}
+import lakehouse.ingestion.engine.delta.{
+  CommitMetadata,
+  DeltaTableTransactions,
+  KernelSequenceStates,
+  SequenceStates
+}
 import lakehouse.ingestion.engine.silver.{SilverPlan, SilverSchema}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.ingestion.IngestionLedger.{Facts, Reads, TakenFile, Violation}
@@ -207,7 +214,7 @@ trait LedgerFacts {
         c,
         "SELECT path, size::text, (extract(epoch FROM modified_at) * 1000)::bigint::text, " +
           "batch_seq::text FROM control.processed_file " +
-          "WHERE source_id = ? AND txn_app_id = ? AND status = ?",
+          "WHERE source_id = ? AND txn_app_id = ? AND status = ? AND batch_seq IS NOT NULL",
         of.id.value,
         app.value,
         status
@@ -215,6 +222,17 @@ trait LedgerFacts {
     }.map(row => TakenFile(row(0), row(1).toLong, row(2).toLong) -> row(3).toLong).toSet
     val taken = files("TAKEN")
     val failed = files("FAILED")
+    // Those that a recovery recorded as taken, which name its run and no batch (ADR-0037 §9).
+    val recovered = asSuperuser { c =>
+      query(
+        c,
+        "SELECT path, size::text, (extract(epoch FROM modified_at) * 1000)::bigint::text, " +
+          "recovered_by_run::text FROM control.processed_file " +
+          "WHERE source_id = ? AND txn_app_id = ? AND batch_seq IS NULL",
+        of.id.value,
+        app.value
+      )
+    }.map(row => TakenFile(row(0), row(1).toLong, row(2).toLong) -> RunId.parse(row(3)).value).toSet
 
     val data = (batches.map(_.target) :+ configured.uri).distinct.map { uri =>
       ledgerTable(
@@ -271,7 +289,21 @@ trait LedgerFacts {
       resets,
       backfill,
       failed,
-      controlPlane = Some(controlPlane)
+      controlPlane = Some(controlPlane),
+      recoveries = recoveriesOf(app),
+      recovered = recovered,
+      // The numbers that the recoveries of the other sequences of the source took over.
+      othersFloor = asSuperuser { c =>
+        query(
+          c,
+          "SELECT COALESCE(max(r.batch_floor), 0)::text FROM control.state_recovery r " +
+            "JOIN control.ingestion_run i ON i.run_id = r.run_id " +
+            "WHERE i.source_id = ? AND i.layer = ? AND r.txn_app_id <> ?",
+          of.id.value,
+          Layer.Bronze.name,
+          app.value
+        )
+      }.head.head.toLong
     )
   }
 
@@ -347,7 +379,8 @@ trait LedgerFacts {
       layer = Layer.Silver,
       staging = Some(stagingOf(of, app)),
       // Whose the states are that the commits of the sequence say (ADR-0037 §10).
-      controlPlane = Some(database.run(ControlSchema.identity))
+      controlPlane = Some(database.run(ControlSchema.identity)),
+      recoveries = recoveriesOf(app)
     )
   }
 
@@ -429,6 +462,51 @@ trait LedgerFacts {
     )
   }
 
+  /** What the recoveries of a sequence did, in the order they were made. */
+  private def recoveriesOf(app: TxnAppId): Seq[IngestionLedger.Recovery] =
+    asSuperuser { c =>
+      query(
+        c,
+        "SELECT run_id::text, taken_from, table_transaction::text, state::text, " +
+          "batch_floor::text, abandoned_batch::text, answered_batch::text, " +
+          "files_recorded::text FROM control.state_recovery WHERE txn_app_id = ? " +
+          "ORDER BY recovery_id",
+        app.value
+      )
+    }.map { row =>
+      def number(at: Int): Option[Long] = Option(row(at)).map(_.toLong)
+      val watermark = Option(row(3)).flatMap(StoredJson.parse(_).toOption).flatMap { state =>
+        state.hcursor.downField("watermark").focus.filterNot(_.isNull)
+      }
+      IngestionLedger.Recovery(
+        RunId.parse(row(0)).value,
+        Option(row(1)),
+        number(2),
+        watermark,
+        number(4).value,
+        number(5),
+        number(6),
+        number(7).value,
+        // How far a backfill read, and the cursor of a sequence of Silver, as each says it.
+        reached = watermark.flatMap(StoredWatermark.fromJson(_).toOption).map(_.value),
+        cursor = watermark.flatMap(_.hcursor.get[Long]("bronze_version").toOption)
+      )
+    }
+
+  /** The state of a sequence that a table has saved under its name, whatever batch it names. */
+  private def savedIn(location: TableLocation, app: TxnAppId): Option[IngestionLedger.Saved] = {
+    val states =
+      new KernelSequenceStates(ledgerSession, new DeltaTableTransactions(ledgerSession))
+    (states.read(location, app) match {
+      case SequenceStates.Read.Saved(said) => Some(said)
+      case SequenceStates.Read.InItsCommit(_, before) => before
+      case SequenceStates.Read.Unreadable(_, saved) => saved
+      case _ => None
+    }).map(saved =>
+      IngestionLedger.Saved(saved.batch.map(_.value), saved.state, saved.run, saved.from.name)
+    )
+  }
+
   /** The resets of the state of a source in a layer, in the order they were made. */
   private def resetsOf(of: Source, layer: Layer): Seq[IngestionLedger.Reset] =
     asSuperuser { c =>
@@ -482,7 +560,7 @@ trait LedgerFacts {
       // A first commit that the LogStore refused leaves the directory of a log with no version
       // in it, which Delta asked just now: there is no table, as there is none for Delta.
       if (log.versions.isEmpty) IngestionLedger.Table(uri)
-      else tableOf(uri, app, run, batch, itsRows, lastTxn, log, keys)
+      else tableOf(uri, app, run, batch, itsRows, lastTxn, log, keys, savedIn(location, app))
     }
   }
 
@@ -495,7 +573,8 @@ trait LedgerFacts {
       itsRows: Column,
       lastTxn: Option[Long],
       log: LogModel.LogView,
-      keys: Option[Seq[String]]
+      keys: Option[Seq[String]],
+      saved: Option[IngestionLedger.Saved]
   ): IngestionLedger.Table = {
     val its = ledgerSession.read.format("delta").load(uri).filter(itsRows)
     val twice = keys.filter(_.forall(its.columns.contains)).fold(0L) { names =>
@@ -520,7 +599,8 @@ trait LedgerFacts {
       log.versions.minOption,
       lastTxn,
       rows,
-      twice
+      twice,
+      saved
     )
   }
 }

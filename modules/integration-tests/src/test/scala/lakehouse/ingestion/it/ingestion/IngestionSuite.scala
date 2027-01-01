@@ -5,12 +5,14 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.FileTime
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Clock, Instant, ZoneOffset}
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 import scala.util.Using
 
 import io.circe.Json
+import lakehouse.ingestion.cli.Main
 import lakehouse.ingestion.core.config.{
   ConnectorConfig,
   PathTableLocator,
@@ -35,7 +37,12 @@ import lakehouse.ingestion.engine.files.{FileSourceConnector, Landing}
 import lakehouse.ingestion.engine.{FaultHooks, FaultPoint, IngestionService}
 import lakehouse.ingestion.it.control.ControlPlaneSuite
 import lakehouse.ingestion.it.support.ControlPlaneSchema._
-import lakehouse.ingestion.it.support.{CoordinationSchema, CoordinationStores, LocalSparkSuite}
+import lakehouse.ingestion.it.support.{
+  ControlPlaneSchema,
+  CoordinationSchema,
+  CoordinationStores,
+  LocalSparkSuite
+}
 import lakehouse.ingestion.logstore.CommitContext
 import lakehouse.ingestion.logstore.coordination.{MaintenanceRequest, PostgresRegistryMaintenance}
 import org.apache.spark.sql.delta.DeltaLog
@@ -254,6 +261,29 @@ trait IngestionSuite extends ControlPlaneSuite with LocalSparkSuite with LedgerF
       horizon: Option[Json] = None
   ): Outcome =
     by.run(of, versionOf(of), horizon)
+
+  /**
+   * The control plane is lost, and one is made anew over the lake: its schema and that of its
+   * views are dropped, and `migrate` makes them again. The lake and the coordination store of
+   * the LogStore are as they were, with the epochs of the runs of before (ADR-0037 §9).
+   *
+   * @return the identity of the one that was lost
+   */
+  protected def controlPlaneLost(): UUID = {
+    val before = database.run(ControlSchema.identity)
+    asSuperuser { c =>
+      Seq(
+        "DROP SCHEMA control CASCADE",
+        "DROP SCHEMA observability CASCADE",
+        "CREATE SCHEMA control AUTHORIZATION ingest_migrator",
+        "CREATE SCHEMA observability AUTHORIZATION ingest_migrator"
+      ).foreach(update(c, _))
+    }
+    val ran = ControlPlaneSchema.migrate(pg)
+    withClue(ran.err)(ran.exit shouldBe Main.Exit.Ok)
+    database.run(ControlSchema.identity) should not be before
+    before
+  }
 
   /**
    * What an operator does about the runs of a key that the LogStore refuses for the epochs of

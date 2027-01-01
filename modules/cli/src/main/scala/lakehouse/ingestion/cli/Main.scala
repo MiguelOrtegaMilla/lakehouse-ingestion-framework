@@ -944,7 +944,8 @@ object Main {
             request,
             SecretResolver(environment),
             out,
-            err
+            err,
+            hooks
           )
         case Left(problem) => usage(problem, err)
       }
