@@ -42,6 +42,7 @@ import lakehouse.ingestion.engine.control.{
   LeasedRun,
   LeaseLostException,
   ProcessedFiles,
+  Recoveries,
   Runs,
   SavedStates,
   SourceStates,
@@ -58,7 +59,8 @@ import lakehouse.ingestion.engine.delta.{
   SequenceState,
   SequenceStates,
   StateSaver,
-  TableWarnings
+  TableWarnings,
+  WhoseBatch
 }
 import lakehouse.ingestion.engine.failure.RunFailedException
 import lakehouse.ingestion.engine.quarantine.{QuarantineBatch, QuarantineWriter}
@@ -282,6 +284,8 @@ final class IngestionService(
   // (ADR-0037 §2): for a run that has no batch and whose last one is old, and for the one that
   // completes a backfill.
   private lazy val saver = new StateSaver(database, tables, states)
+  // Whose a batch is that a table has under its number (ADR-0037 §8).
+  private lazy val whose = new WhoseBatch(database, tables, states, () => controlPlane)
 
   /**
    * Runs `source` once.
@@ -1037,14 +1041,15 @@ final class IngestionService(
         val has = tables.lastVersion(table, start.txnAppId)
         val (numbered, committed, reset) = database.run { connection =>
           val committed = Batches.lastWrittenTo(connection, start.txnAppId, sequence.table)
-          // The state of the sequence of a backfill is its progress, which no action resets.
-          val reset =
-            if (start.backfill.nonEmpty) None
-            else
-              StateChanges.lastTable(connection, source.id, start.layer).collect {
-                case (seen, at) if seen.uri == table.uri && committed.forall(_.value <= at.value) =>
-                  seen.transaction
-              }
+          // What the last action that set the state of the sequence saw of the table: a
+          // reset, or a recovery (`Recoveries.lastSeen`).
+          val reset = Recoveries.lastSeen(
+            connection,
+            start.txnAppId,
+            Option.when(start.backfill.isEmpty)((source.id, start.layer)),
+            table.uri,
+            committed
+          )
           (Batches.last(connection, start.txnAppId), committed.map(_.value), reset)
         }
         val written = reset.getOrElse(committed)
@@ -1077,9 +1082,8 @@ final class IngestionService(
     /** What an operator takes the table over with (ADR-0037 §9). */
     private def takingOver: String =
       "Where this control plane is the one that goes on with the table, and the other is " +
-        "stopped for good, an operator takes the table over with recover-state, for " +
-        s"${source.id}$ofItsSequence and with a reason, and the run after it goes on from what " +
-        "the table has"
+        s"stopped for good, an operator takes the table over ($recovering), and the run after " +
+        "it goes on from what the table has"
 
     private val NothingDone =
       "Nothing was planned, read or written, and a batch that a run left planned is as it was"
@@ -1105,13 +1109,32 @@ final class IngestionService(
         case None if there => s"has no batch of ${start.txnAppId}"
         case None => "is not there"
       }
+      // The action that the table is held to: a reset, or a recovery, which is the one
+      // that the log of the changes has last, and the only one of a backfill or of a control
+      // plane that had no state of the source.
+      val recovered = sinceAReset && database.run { connection =>
+        start.backfill.nonEmpty || !StateChanges.any(connection, source.id, start.layer) ||
+        StateChanges.lastByARecovery(connection, source.id, start.layer)
+      }
+      val (wasSet, thatAction) =
+        if (recovered) ("recovered", "recovery") else ("reset", "reset")
+      // Whether the last batch of the table is one that this control plane committed: what
+      // a reset goes on from. From any other, the state is taken from the table.
+      val notCommittedHere = has.exists { last =>
+        !BatchSeq
+          .of(last)
+          .toOption
+          .flatMap(seq => database.run(Batches.find(_, BatchId(start.txnAppId, seq))))
+          .exists(_.status == BatchStatus.Committed)
+      }
       val knows =
         (if (sinceAReset)
            written.fold(
-             "has that it had no batch of the sequence when the state of the source was last reset"
+             "has that it had no batch of the sequence when the state of the source was " +
+               s"last $wasSet"
            )(last =>
              s"has #$last as the last batch of the sequence that it had when the state of the " +
-               "source was last reset"
+               s"source was last $wasSet"
            )
          else
            written.fold("has no batch of the sequence as written there")(last =>
@@ -1130,10 +1153,14 @@ final class IngestionService(
         if (ahead && sinceAReset)
           // Within the numbers of this control plane, and more than the reset saw: a table
           // that was put back after it, or whose files came after it.
-          "The table has more of the sequence than it had at that reset, and no batch was " +
-            s"written there since: it was put back, or given other files, after it. $NothingDone. " +
-            s"To go on from the table as it is, $resetsIt. The reset is refused for a batch " +
-            "that this control plane did not commit"
+          s"The table has more of the sequence than it had at that $thatAction, and no batch " +
+            "was written there since: it was put back, or given other files, after it. " +
+            s"$NothingDone. " +
+            (if (notCommittedHere)
+               "Its last batch is none that this control plane committed, which a reset does " +
+                 s"not go on from: the state of the sequence is taken from the table " +
+                 s"($recovering, with the --profile and the --sources of this command)"
+             else s"To go on from the table as it is, $resetsIt")
         else if (ahead)
           "The table has a batch of the sequence that this control plane did not write there, " +
             "or gave up: it was written under another control plane, or under a copy of this " +
@@ -1145,6 +1172,13 @@ final class IngestionService(
             "write the batches that follow to a table that does not have the ones before, " +
             s"under a state that says that it has. $NothingDone. " +
             ((start.backfill, start.layer) match {
+              // Put back to a batch of another control plane, or of this one before a
+              // recovery: a reset goes on from a batch that this control plane committed.
+              case _ if notCommittedHere =>
+                "Its last batch is none that this control plane committed, which a reset " +
+                  s"does not go on from: an operator ${givenUp}takes the state of the " +
+                  s"sequence from the table ($recovering, with the --profile and the " +
+                  "--sources of this command) (ADR-0037 §9)"
               case (Some(id), _) =>
                 s"A backfill has no state to reset: an operator ${givenUp}reads the range of " +
                   s"$id again from its start, as a backfill of its own under another id: the " +
@@ -1552,6 +1586,10 @@ final class IngestionService(
         case Layer.Silver => " --layer silver"
       })(id => s" --backfill $id")
 
+    /** The command that recovers the state of the sequence of this run, but for its profile. */
+    private def recovering: String =
+      s"recover-state --source ${source.id}$ofItsSequence --reason <text>"
+
     /** The command that gives `batch` up, but for where its profile and its sources are. */
     private def givingUp(batch: PlannedBatch): String =
       s"abandon-batch --source ${source.id} --batch ${batch.id.seq} --reason <text>$ofItsSequence"
@@ -1687,7 +1725,9 @@ final class IngestionService(
             "table the source is given. The batch that this run was to plan would take a " +
             "number that it has: Delta writes nothing under such a number, without a word, " +
             "and what the batch was to write there would be taken for written. Nothing was " +
-            s"planned, read or written. $restore; or ${outOfTheWay(first)}" +
+            s"planned, read or written. $restore; or an operator takes its numbers over " +
+            s"($recovering), which keeps what it has, and the next batch of the sequence is " +
+            s"numbered after them (ADR-0037 §9); or ${outOfTheWay(first)}" +
             others
               .drop(1)
               .map { case (written, has) =>
@@ -1913,8 +1953,8 @@ final class IngestionService(
              else
                "Where this control plane is the one that goes on " +
                  "with the table, and the other is stopped for good, an operator takes the " +
-                 s"table over with recover-state, for ${source.id}$ofItsSequence and with a " +
-                 "reason, and the run after it goes on from what the table has (ADR-0037 §8)" +
+                 s"table over ($recovering), and the run after it goes on from what the " +
+                 "table has (ADR-0037 §8)" +
                  // A quarantine is of records set apart alone: a batch that has nothing in the
                  // table of its rows can be given up, and read again under another number.
                  (if (in == table) ""
@@ -1924,74 +1964,8 @@ final class IngestionService(
                       s"is run again ($readAgain): its next batch reads the same under " +
                       "another number"))
         )
-        val held = tables.commit(in, batch.id)
-        val whose = held match {
-          case Some(commit) =>
-            val at = s"its commit, at version ${commit.version},"
-            val run = commit.run.getOrElse(notTaken(s"$at does not say the run that wrote it"))
-            if (in == table && commit.state.isEmpty)
-              notTaken(s"$at says no state of its sequence that can be read")
-            (commit.state.map(_.controlPlane), run)
-          case None if in == table =>
-            states.read(in, batch.id.app) match {
-              case SequenceStates.Read.Saved(saved) if saved.batch.contains(batch.id.seq) =>
-                (Some(saved.state.controlPlane), saved.run)
-              case _ =>
-                notTaken(
-                  "no commit that its log still keeps holds it, nor does a state of the " +
-                    "sequence that was saved in the table name it: nothing says whose it is"
-                )
-            }
-          case None =>
-            notTaken("no commit that its log still keeps holds it: nothing says whose it is")
-        }
-        whose match {
-          case (Some(another), _) if another != controlPlane =>
-            notTaken(s"it is of the control plane $another, and this one is $controlPlane")
-          case (_, run) =>
-            database.run(Runs.find(_, run)) match {
-              case None =>
-                notTaken(s"it is of the run $run, which this control plane does not have")
-              case Some(writer) if writer.start.id == batch.plannedBy => ()
-              // A batch is written by a run of its sequence that plans batches: the epoch of
-              // any other run is that of another lease, and says nothing here.
-              case Some(writer) if writer.txnAppId != batch.id.app || !writer.start.kind.plans =>
-                notTaken(
-                  s"it is of the run $run, which is no run that writes the batches of " +
-                    s"${batch.id.app}: a ${writer.start.kind} run of ${writer.txnAppId}"
-                )
-              // A copy of a control plane has the runs that the original had when it was
-              // taken, and each of the two plans its own batch under the next number. A batch is
-              // written by the run that planned it or by one that found it planned, and so took
-              // the lease of the sequence after the one that planned: by no run of an epoch
-              // before. Each taking of a lease counts one epoch more, and an epoch is never
-              // lowered (ADR-0036), so the order is that of the takings, whatever a clock said
-              // of when a run started or a batch was planned: a clock steps back.
-              case Some(writer) =>
-                val planner = database.run(Runs.find(_, batch.plannedBy)).flatMap(_.epoch)
-                val after =
-                  for (its <- writer.epoch; planned <- planner) yield its.value > planned.value
-                if (!after.contains(true))
-                  notTaken(
-                    s"it is of the run $run, which did not plan the batch and did not take the " +
-                      s"lease of its sequence after the run ${batch.plannedBy}, which planned " +
-                      s"it (the epochs ${writer.epoch.fold("none")(_.toString)} and " +
-                      s"${planner.fold("none")(_.toString)}): what it wrote under this number " +
-                      "is a batch of another plan"
-                  )
-            }
-        }
-        // And of which plan, where the commit says it: the state after the batch is of its plan
-        // alone, and a batch of another plan under this number says another. The control plane
-        // would record one state for the batch, and its table say another.
-        for {
-          commit <- held if in == table
-          said <- commit.state if said != stateAfter(batch)
-        } notTaken(
-          s"its commit, at version ${commit.version}, says another state of its sequence than " +
-            "the plan of the batch gives: what was written under this number is a batch of " +
-            "another plan"
-        )
+        // Whose the batch is there, by the one rule of it (`WhoseBatch`).
+        whose.notOf(in, batch, ofItsRows = in == table, stateAfter(batch)).foreach(notTaken)
       }
 
     /** Where a batch is in a table that has it; none, if its log no longer keeps the commit. */

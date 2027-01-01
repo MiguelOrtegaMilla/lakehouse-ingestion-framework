@@ -329,6 +329,35 @@ object ResetPoint {
   val All: Seq[ResetPoint] = Seq(BeforeItsState, AfterItsState)
 }
 
+/**
+ * A point of a recovery of the state of a sequence (`OperatorActions.recover`, ADR-0037 §9),
+ * at which a test can make it fail or kill its process.
+ *
+ * @param name what a test names it by
+ */
+sealed abstract class RecoverPoint(val name: String) {
+  override def toString: String = name
+}
+
+object RecoverPoint {
+
+  /**
+   * The action holds the lease of the sequence, has announced its epoch, and has read what the
+   * control plane and the tables have of the sequence. Nothing is said to the table, and the
+   * control plane is as it was. An action gets here each time that it is tried again.
+   */
+  case object BeforeItsState extends RecoverPoint("BeforeItsState")
+
+  /**
+   * The table says the state that the action recovers as that of this control plane, or said
+   * it already, or the action has nothing to say to it: the control plane is as it was.
+   */
+  case object AfterItsState extends RecoverPoint("AfterItsState")
+
+  /** Those of a recovery, in the order that it reaches them. */
+  val All: Seq[RecoverPoint] = Seq(BeforeItsState, AfterItsState)
+}
+
 trait FaultHooks {
 
   /** @param batch the batch that the run is on: every point is after its plan */
@@ -382,6 +411,12 @@ trait FaultHooks {
    * with the run that resets.
    */
   def resetting(point: ResetPoint, run: RunStart): Unit = ()
+
+  /**
+   * Called when a recovery of the state of a sequence reaches a point of its own
+   * (`RecoverPoint`), with the run that recovers.
+   */
+  def recovering(point: RecoverPoint, run: RunStart): Unit = ()
 }
 
 object FaultHooks {

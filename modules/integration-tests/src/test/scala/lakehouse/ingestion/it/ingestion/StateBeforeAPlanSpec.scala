@@ -317,7 +317,7 @@ final class StateBeforeAPlanSpec
       s"reset-state --source ${orders.id} --reason <text>, with --keep-watermark, --watermark " +
         "or --forget-watermark"
     )
-    message should include(s"recover-state, for ${orders.id} and with a reason")
+    message should include(s"recover-state --source ${orders.id} --reason <text>")
     // The next run is told the same, and the file is taken by none.
     unmoved(orders)(refused(launch(orders))) shouldBe message
     takenOf(orders).map(_._1) shouldBe Seq("a.csv")
@@ -358,7 +358,7 @@ final class StateBeforeAPlanSpec
     drop(orders, "b.csv", "id\n2\n", later)
     val ofAnother = unmoved(orders)(refused(launch(orders)))
     ofAnother should include(s"it is of the control plane $another, and this one is $plane")
-    ofAnother should include(s"recover-state, for ${orders.id} and with a reason")
+    ofAnother should include(s"recover-state --source ${orders.id} --reason <text>")
     // Nor does a reset take the table back: it says its state in place of one of this
     // control plane, and of no other.
     val taken = tableVersion(orders)
@@ -368,7 +368,7 @@ final class StateBeforeAPlanSpec
         s"the batch #1, and it is of the control plane $another, and this one is $plane: " +
         "another control plane took the table over"
     )
-    notBack should include(s"recover-state, for ${orders.id} and with a reason")
+    notBack should include(s"recover-state --source ${orders.id} --reason <text>")
     notBack should endWith("Nothing was changed")
     tableVersion(orders) shouldBe taken
 
@@ -380,7 +380,7 @@ final class StateBeforeAPlanSpec
     drop(returns, "b.csv", "id\n2\n", later)
     val ofACopy = unmoved(returns)(refused(launch(returns)))
     ofACopy should include(s"it is of the run $stranger, which this control plane does not have")
-    ofACopy should include(s"recover-state, for ${returns.id} and with a reason")
+    ofACopy should include(s"recover-state --source ${returns.id} --reason <text>")
     // A reset that left the state of such a run where it is, since the state is the one that
     // it sets, would end well and leave every run refused, time after time.
     val copied = tableVersion(returns)
@@ -416,7 +416,7 @@ final class StateBeforeAPlanSpec
       s"the table at ${bronze(orders).uri} has the batches of ${sequenceOf(orders)} up to #3, " +
         "and the control plane of this run knows them up to #2"
     )
-    message should include(s"recover-state, for ${orders.id} and with a reason")
+    message should include(s"recover-state --source ${orders.id} --reason <text>")
     batchOf(batchId(orders, 2)).status shouldBe BatchStatus.Planned
   }
 
@@ -438,7 +438,7 @@ final class StateBeforeAPlanSpec
         "written there"
     )
     message should include("did not write there, or gave up")
-    message should include(s"recover-state, for ${orders.id} and with a reason")
+    message should include(s"recover-state --source ${orders.id} --reason <text>")
     batchesOf(orders) shouldBe Seq((1L, "COMMITTED"), (2L, "ABANDONED"))
 
     // Nor is a reset of the state the way around it: it goes on from what this control plane
@@ -448,7 +448,7 @@ final class StateBeforeAPlanSpec
       s"the table at ${bronze(orders).uri} has the batches of ${sequenceOf(orders)} up to #2, " +
         "and this control plane has that batch as ABANDONED"
     )
-    givenUp should include(s"recover-state, for ${orders.id} and with a reason")
+    givenUp should include(s"recover-state --source ${orders.id} --reason <text>")
     givenUp should endWith("Nothing was changed")
     // A number that this control plane never gave a batch.
     writtenByHand(orders, 7)

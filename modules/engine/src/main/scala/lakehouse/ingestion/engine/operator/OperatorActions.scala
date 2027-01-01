@@ -29,6 +29,8 @@ import lakehouse.ingestion.engine.control.{
   ControlSchema,
   LeasedRun,
   LeaseLostException,
+  ProcessedFiles,
+  Recoveries,
   Runs,
   SavedStates,
   SourceStates,
@@ -53,6 +55,7 @@ import lakehouse.ingestion.engine.{
   Failures,
   FaultHooks,
   LogContext,
+  RecoverPoint,
   ResetPoint,
   RunEnded,
   RunRetries
@@ -513,10 +516,16 @@ final class OperatorActions(
             "from a table that has what this control plane committed, or less, and takes over " +
             "nothing that another wrote. Where this control plane is the one that goes on " +
             "with the table, and the other is stopped for good, an operator takes the table " +
-            s"over with recover-state, for ${start.source} and with a reason. Nothing was changed"
+            s"over (${recovering(start)}). Nothing was changed"
         )
     }
     StateChanges.TableSeen(table.uri, has)
+  }
+
+  /** The command that recovers the state of the sequence of a run, but for its profile. */
+  private def recovering(start: RunStart): String = {
+    val layer = if (start.layer == Layer.Silver) " --layer silver" else ""
+    s"recover-state --source ${start.source}$layer --reason <text>"
   }
 
   /**
@@ -541,8 +550,7 @@ final class OperatorActions(
             s"$why (ADR-0037 §10). A reset says its state in place of one of this control " +
             "plane, and takes over nothing that another said. Where this control plane is the " +
             "one that goes on with the table, and the other is stopped for good, an operator " +
-            s"takes the table over with recover-state, for ${start.source} and with a reason. " +
-            "Nothing was changed"
+            s"takes the table over (${recovering(start)}). Nothing was changed"
         )
         if (said.state.controlPlane != controlPlane)
           takenOver(
@@ -653,6 +661,523 @@ final class OperatorActions(
           )
         case Answer.OutOfTurn(refusal) => throw refusal
       }
+    }
+  }
+
+  // What `recover-state` finds of a sequence: what its action acts on, and what its dry run
+  // says.
+  private val recovery =
+    new StateRecovery(database, tables, states, locator, confinement, () => controlPlane)
+
+  /**
+   * What there is of the sequence `of` to recover, with the files that the rows of its table
+   * name and the backfills that the table has: what `recover-state --dry-run` says. It takes
+   * no lease and is no run: it is a picture of a moment, which a run of the sequence, or an
+   * action on it, may change (decided 2027-01-01).
+   */
+  def wouldRecover(of: StateRecovery.Of): WouldRecover = {
+    val look = recovery.look(of)
+    val regular = of.backfill.isEmpty
+    // The files that a recovery would record: none, where it would record nothing.
+    val recording = look match {
+      case StateRecovery.Look.Recoverable(_, todo) => Some(todo.staysPlanned)
+      case StateRecovery.Look.Lost(_, _, todo, _) => Some(todo.staysPlanned)
+      case _: StateRecovery.Look.Well | _: StateRecovery.Look.Refused => None
+    }
+    WouldRecover(
+      look,
+      files = if (regular) recording.flatMap(filesOf(of, _)) else None,
+      backfills = if (regular) recovery.backfillsIn(of) else Vector.empty
+    )
+  }
+
+  /**
+   * Recovers the state of the sequence `of` from the table that it writes (ADR-0037 §9), for
+   * a control plane that does not have what the table has: one that was made anew over the
+   * lake, or restored from a copy that is earlier than the table; or for a table that another
+   * control plane, which is stopped for good, wrote or took over.
+   *
+   * Where a run of the sequence would go on as things are there is nothing to recover: it is
+   * said, and nothing is touched, with no run (`Recovered.Well`). Where there is, the action
+   * is a run of the kind `recover`, under the lease of the sequence, which looks again once
+   * it holds it. '''The table first, and then the control plane''': it says the state to the
+   * table as that of this control plane and of its own run, under the last batch of the
+   * sequence that the table has, and then writes down, in one transaction with the end of
+   * its run, the state, the floor of the numbers of the sequence, the files that the rows of
+   * the table name, and what it did (`LeasedRun.recover`). An action that stops between the
+   * two leaves the table saying a state that the control plane does not have, which every
+   * run refuses, and which the action, asked again, finishes.
+   *
+   * A state that nothing says is '''lost''': the action is refused, with nothing written,
+   * unless it is given one (`given`): a watermark, none, or the one that this control plane
+   * has, for a source in Bronze; none alone for one in Silver, whose next run then makes its
+   * rows again from all that Bronze has. A state that the table says is never given.
+   *
+   * @param config the configuration that the run is recorded with, which is the one that
+   *   later runs are compared with where the state of a source is set
+   * @param given the state to go on from, for a state that is lost
+   */
+  def recover(
+      of: StateRecovery.Of,
+      config: ConfigVersion,
+      request: OperatorRequest,
+      given: Option[WatermarkReset] = None
+  ): Recovered =
+    recovery.look(of) match {
+      case StateRecovery.Look.Well(sequence, said) if given.isEmpty =>
+        log.info(s"nothing of $sequence is recovered: $said")
+        Recovered.Well(sequence, said)
+      case _ => Recovered.By(of.sequence, recovered(of, config, request, given))
+    }
+
+  /** The run of a recovery, for a sequence that a look found something of. */
+  private def recovered(
+      of: StateRecovery.Of,
+      config: ConfigVersion,
+      request: OperatorRequest,
+      given: Option[WatermarkReset]
+  ): Outcome = {
+    import StateRecovery.Look
+    val source = of.source
+    val start = RunStart(
+      RunId.generate(),
+      source.id,
+      of.layer,
+      RunKind.Recover,
+      Application.instance,
+      Application.version,
+      config.hash,
+      Some(request),
+      backfill = of.backfill
+    )
+    // What the action said to the table of the sequence before the transaction that ends it,
+    // or may have: said however it then fails, since every run of the sequence is refused
+    // until the control plane has it too.
+    val told = new AtomicReference[Option[String]](None)
+    def changed: Option[Changed] = told.get.map { said =>
+      Changed(
+        notDone = s"$said, and the control plane does not have it: every run of the " +
+          "sequence is refused until the action is asked again, which ends in the control plane",
+        beforeItsEnd = s"$said: where the control plane does not have it, every run of the " +
+          "sequence is refused until the action is asked again"
+      )
+    }
+    val options = of.layer match {
+      case Layer.Bronze => "--watermark <time>, --forget-watermark or --keep-watermark"
+      case Layer.Silver => "--rebuild"
+    }
+    held(start, config, () => changed) { (leased, retried) =>
+      recovery.look(of) match {
+        case Look.Well(_, said) if given.isEmpty =>
+          if (leased.finish(RunEnd.Succeeded(retried.into(RunCounts.Nothing)))) {
+            val done = s"nothing of ${start.txnAppId} was recovered by the run ${start.id}: " +
+              s"$said. Nothing was changed"
+            log.info(done)
+            Outcome.Done(start.id, done)
+          } else lost(start, LeaseLoss.TakenOver, None)
+        case Look.Well(_, said) =>
+          refuse(
+            leased,
+            s"$said: there is nothing to recover, and no state to give ($options is for a " +
+              "state that is lost). To set the state of a source whose table and control " +
+              s"plane say the same, reset it (reset-state --source ${source.id}${of.option}). Nothing " +
+              "was changed",
+            retried
+          )
+        case Look.Refused(_, why) => refuse(leased, s"$why. Nothing was changed", retried)
+        case Look.Recoverable(_, todo) if given.nonEmpty =>
+          // What the table says may be what this action gave: at an attempt before of this
+          // run, or by a run of before that said it and did not end. It is then finished as
+          // it was asked, and written down as given.
+          val gaveIt = todo.saved.filter { there =>
+            there.from == SequenceState.From.RecoverState &&
+            there.state.controlPlane == controlPlane &&
+            todo.taken.exists(_._2 == there.state) &&
+            database
+              .run(Runs.find(_, there.run))
+              .exists(by =>
+                by.start.kind == RunKind.Recover && by.txnAppId == start.txnAppId &&
+                  by.status != RunStatus.Succeeded
+              )
+          }
+          val asGiven = gaveIt.flatMap { there =>
+            givenFor(of, todo.before, given.get, forgottenAlone = false).toOption
+              .filter(_ == there.state.watermark && there.state.backfill.isEmpty)
+          }
+          asGiven match {
+            case Some(_) =>
+              val state = todo.taken.map(_._2).get
+              acted(
+                leased,
+                retried,
+                of,
+                request,
+                todo.copy(taken = Some(Recoveries.TakenFrom.Given -> state)),
+                told
+              )
+            case None =>
+              refuse(
+                leased,
+                s"${todo.found}. The state of ${start.txnAppId} is said there, and is the one " +
+                  s"that is recovered: $options is for a state that is lost, and a state that " +
+                  "a table says is not given by hand" +
+                  gaveIt.fold("")(there =>
+                    s" (it is the one that the run ${there.run} of recover-state gave, and " +
+                      "did not end with: asked again without an option, or with the one " +
+                      "that it was asked with, the action ends it)"
+                  ) + ". Ask again without it; to go on from another state, reset it after " +
+                  s"(reset-state --source ${source.id}${of.option}). " +
+                  told.get.fold("Nothing was changed")(said => s"$said, by this run"),
+                retried
+              )
+          }
+        case Look.Recoverable(_, todo) => acted(leased, retried, of, request, todo, told)
+        case Look.Lost(_, why, todo, forgottenAlone) =>
+          val wayOn = (of.backfill, of.layer) match {
+            case (Some(id), _) =>
+              s"A backfill whose state is lost is not gone on with: its range is read again " +
+                s"from its start, as a backfill of its own under another id than $id"
+            case (None, Layer.Bronze) if forgottenAlone =>
+              s"To go on with ${source.id} from its beginning (load.watermark.start), ask " +
+                "again with --forget-watermark"
+            case (None, Layer.Bronze) =>
+              "An operator who knows where the source is to go on from says it: ask again " +
+                "with --watermark <time>, with --forget-watermark, which starts again at " +
+                "load.watermark.start, or with --keep-watermark, which keeps the one that " +
+                "this control plane has. What the table has of the source stays, and the " +
+                "files that its rows name are not read again"
+            case (None, Layer.Silver) =>
+              "Bronze has every row of the source, so its Silver is made again from it: ask " +
+                "again with --rebuild, and the next run into Silver (run --source " +
+                s"${source.id} --layer silver) makes the rows of the source again from all " +
+                "that Bronze has. A row of Bronze whose commit the log of its table no " +
+                "longer keeps, and whose batch this control plane does not have, is put " +
+                "before every other image of its key, and that run says how many there are: " +
+                "where a key has several such rows that the source itself does not order, " +
+                "which of them Silver keeps is not decided"
+          }
+          given match {
+            case None =>
+              refuse(
+                leased,
+                s"$why. The state of ${start.txnAppId} is lost, and nothing is deduced. " +
+                  s"$wayOn. Nothing was changed",
+                retried
+              )
+            case Some(to) =>
+              givenFor(of, todo.before, to, forgottenAlone) match {
+                case Left(not) => refuse(leased, s"$why. $not. Nothing was changed", retried)
+                case Right(watermark) =>
+                  watermark.foreach(Batches.readable("watermark", _))
+                  val state = CommitMetadata.State(controlPlane, watermark)
+                  acted(leased, retried, of, request, todo.given(state), told)
+              }
+          }
+      }
+    }
+  }
+
+  /** The state that an operator gives for a sequence whose state is lost, or why not. */
+  private def givenFor(
+      of: StateRecovery.Of,
+      before: Option[SourceState],
+      to: WatermarkReset,
+      forgottenAlone: Boolean
+  ): Either[String, Option[Json]] = (of.backfill, of.layer, to) match {
+    case (Some(id), _, _) =>
+      Left(
+        s"No state is given for a backfill: the range of $id is read again from its start, " +
+          "as a backfill of its own under another id"
+      )
+    case (None, _, WatermarkReset.Forget) => Right(None)
+    case (None, Layer.Silver, _) =>
+      Left(
+        "The state of a source in Silver is how far it has read Bronze, which no operator " +
+          "gives: --rebuild is the one state that is given for it"
+      )
+    case (None, Layer.Bronze, _) if forgottenAlone =>
+      Left("--forget-watermark is the one state that is given here")
+    case (None, Layer.Bronze, WatermarkReset.Keep) =>
+      before
+        .map(_.watermark)
+        .toRight(
+          s"This control plane has no state of ${of.source.id} to keep: give it one " +
+            "(--watermark <time>), or none (--forget-watermark)"
+        )
+    case (None, Layer.Bronze, at: WatermarkReset.At) => watermarkOf(of.source, None, at)
+  }
+
+  /** Those of `files` that the control plane has of a source, as taken or as failed. */
+  private def knownAmong(
+      of: StateRecovery.Of,
+      files: Vector[ProcessedFiles.Named]
+  ): Set[ProcessedFiles.Named] = database.run { connection =>
+    files
+      .groupBy(file => file.path.take(file.path.lastIndexOf('/').max(0)))
+      .flatMap { case (directory, in) =>
+        RelativePath.parse(directory).toOption.toVector.flatMap { at =>
+          ProcessedFiles
+            .among(connection, of.source.id, at, in.map(_.path.drop(directory.length + 1)))
+            .map(file =>
+              ProcessedFiles.Named(
+                s"$directory/${file.name.value}",
+                file.size,
+                file.modifiedAt.toEpochMilli
+              )
+            )
+        }
+      }
+      .toSet
+  }
+
+  /**
+   * The files that the rows of the table of a source name, and those among them that the
+   * control plane does not have: what a recovery records as taken.
+   */
+  private def namedBy(
+      of: StateRecovery.Of,
+      leaving: Option[BatchSeq]
+  ): (Vector[ProcessedFiles.Named], Vector[ProcessedFiles.Named]) = {
+    val named = recovery.filesNamed(of, spark, leaving)
+    (named, named.filterNot(knownAmong(of, named)))
+  }
+
+  /** The files that the rows of the table of a source name, and those of its landing zone. */
+  private def filesOf(of: StateRecovery.Of, leaving: Option[BatchSeq]): Option[FilesNamed] =
+    Option.when(of.layer == Layer.Bronze && of.backfill.isEmpty && of.landed.nonEmpty) {
+      val (named, unrecorded) = namedBy(of, leaving)
+      val landed = of.landed.fold(Vector.empty[ProcessedFiles.Named])(_.apply())
+      // What the next run reads is what neither a row names nor the control plane has.
+      FilesNamed(
+        named = named,
+        unrecorded = unrecorded,
+        readAgain = landed.filterNot(named.toSet ++ knownAmong(of, landed))
+      )
+    }
+
+  /**
+   * Does what a look under the lease found to do: the table first, and then the control plane.
+   */
+  private def acted(
+      leased: LeasedRun,
+      retried: RunRetries,
+      of: StateRecovery.Of,
+      request: OperatorRequest,
+      todo: StateRecovery.Todo,
+      told: AtomicReference[Option[String]]
+  ): Outcome = {
+    val start = leased.start
+    val regular = of.backfill.isEmpty
+    // What the rows of the table name, recorded as taken: a control plane that does not have
+    // the batches that read them would read them again. But for those of a batch that stays
+    // planned, which takes its own files when the run that finishes it commits it.
+    val files = if (regular) namedBy(of, todo.staysPlanned)._2 else Vector.empty
+    // The backfills that the table has and that are not as the control plane has them: said,
+    // and written down, and no reason to fail.
+    val backfills =
+      if (regular) recovery.backfillsIn(of).filterNot(_.isInstanceOf[StateRecovery.Look.Well])
+      else Vector.empty
+    val sets: Option[LeasedRun.Recovery.State] =
+      Option.when(todo.sets)(todo.taken).flatten.map { case (_, state) =>
+        state.backfill match {
+          case Some(its) =>
+            LeasedRun.Recovery.OfBackfill(
+              its.from,
+              its.to,
+              its.chunk,
+              progress = state.watermark.getOrElse {
+                throw new IllegalStateException(
+                  s"the state of ${start.txnAppId} says nothing of how far it has read"
+                )
+              },
+              batch = todo.last.getOrElse {
+                throw new IllegalStateException(s"the table has no chunk of ${start.txnAppId}")
+              },
+              complete = its.complete
+            )
+          case None =>
+            LeasedRun.Recovery.OfSource(
+              state.watermark,
+              todo.last.orElse(todo.before.map(_.lastCommitted)).getOrElse {
+                throw new IllegalStateException(
+                  s"${start.txnAppId} has no batch to keep its state under"
+                )
+              }
+            )
+        }
+      }
+    hooks.recovering(RecoverPoint.BeforeItsState, start)
+    val said = todo.say.flatMap(sayRecovered(leased, todo, _, told))
+    hooks.recovering(RecoverPoint.AfterItsState, start)
+    // What the table has saved of the sequence under its last batch, once it says it as this
+    // control plane's: written down as a look at the table (`SavedStates`).
+    val found = for {
+      batch <- todo.last
+      (_, state) <- todo.taken if todo.there
+      whose <- said
+        .map(_ => SavedStates.Whose(SequenceState.From.RecoverState.name, controlPlane, start.id))
+        .orElse(
+          // Said already, by this action at an attempt before, or by one that did not end.
+          todo.saved
+            .filter(there =>
+              todo.say.isEmpty && there.batch.contains(batch) && there.state == state
+            )
+            .map(there => SavedStates.Whose(there.from.name, there.state.controlPlane, there.run))
+        )
+      keepsLog <- tables.keepsLog(todo.table)
+    } yield SavedStates.Found(
+      todo.name,
+      start.txnAppId,
+      batch,
+      SavedStates.Outcome.Saved,
+      Some(whose),
+      saidAt = said,
+      commitAt = None,
+      keepsLog = keepsLog,
+      writtenAt = None
+    )
+    val done = Recoveries.Done(
+      todo.seen,
+      todo.taken.map { case (from, state) =>
+        from -> state.after.deepMerge(
+          state.ofItsBackfill.fold(Json.obj())(its => Json.obj("backfill" -> its))
+        )
+      },
+      todo.floor,
+      answered = todo.answered,
+      backfills = backfills.flatMap(_.sequence.backfill)
+    )
+    val written = LeasedRun.Recovery(
+      done,
+      state = sets,
+      before = todo.before,
+      abandoned = todo.abandoned,
+      planned = todo.planned,
+      files = files,
+      found = found
+    )
+    if (leased.recover(written, retried.into(RunCounts.Nothing))) {
+      val next = todo.floor.max(todo.before.fold(0L)(_.lastCommitted.value)) + 1
+      val ofTheState = todo.taken match {
+        case Some((Recoveries.TakenFrom.Plan, _)) =>
+          s"The batch ${BatchId(start.txnAppId, todo.answered.get)} stays planned, and the " +
+            "operator answers that what the table has under its number is the batch of that " +
+            "plan: the next run of the sequence commits it with nothing read"
+        case Some((from, state)) if todo.sets || todo.say.nonEmpty =>
+          s"Its state is the one that " + (from match {
+            case Recoveries.TakenFrom.SavedState => "the table has saved"
+            case Recoveries.TakenFrom.Commit => "the commit of that batch says"
+            case Recoveries.TakenFrom.Given => "was given"
+            case _ => "the table says"
+          }) + s": ${state.after.noSpaces}" +
+            state.backfill.fold("")(its =>
+              s", of a backfill from ${its.from} to ${its.to} in chunks of ${its.chunk}"
+            )
+        case _ if todo.answered.nonEmpty =>
+          s"The batch ${BatchId(start.txnAppId, todo.answered.get)} stays planned, and the " +
+            "operator answers for what the quarantine has under its number: the next run of " +
+            "the sequence takes it"
+        case _ => "Its state was not touched"
+      }
+      val message = s"the state of ${start.txnAppId} was recovered by the run ${start.id}, " +
+        s"asked by ${request.requestedBy}: ${request.reason}. ${todo.found.capitalize}. " +
+        s"$ofTheState. The next batch of the sequence is #$next" +
+        todo.abandoned.fold("")(given =>
+          s". The batch #${given._1}, which was planned, was given up"
+        ) +
+        (files.size match {
+          case 0 => ""
+          case 1 => ". 1 file that the rows of the table name is recorded as taken"
+          case many => s". $many files that the rows of the table name are recorded as taken"
+        }) +
+        (if (todo.sets && regular)
+           ". The configuration of this run is the one that later runs are compared with"
+         else "")
+      log.info(message)
+      val warnings = backfills.map { look =>
+        s"the table at ${todo.table.uri} has the backfill ${look.sequence}, which is not " +
+          "as this control plane has it: " + (look match {
+            case StateRecovery.Look.Refused(_, why) => why
+            case StateRecovery.Look.Lost(_, why, _, _) => s"$why. Its state is lost"
+            case StateRecovery.Look.Recoverable(_, its) => its.found
+            case StateRecovery.Look.Well(_, its) => its
+          }) + s". It is recovered on its own: ${of.copy(backfill = look.sequence.backfill).command}"
+      }
+      warnings.foreach(warning => log.warn(warning))
+      Outcome.Done(start.id, message, warnings)
+    } else
+      lost(
+        start,
+        LeaseLoss.TakenOver,
+        told.get.map(said => s"$said, and the control plane does not have it")
+      )
+  }
+
+  /**
+   * Says to the table of the sequence the state that a recovery takes, as that of this
+   * control plane and of the run of the action, in place of what the table has saved of the
+   * sequence, and in a commit of the run under the epoch of its lease (ADR-0037 §9).
+   *
+   * @return the version of the commit that said it
+   * @throws RunFailedException a transient failure, where the table has another state saved by
+   *   the time of the commit, or other writers took every version asked for: the action looks
+   *   again
+   */
+  private def sayRecovered(
+      leased: LeasedRun,
+      todo: StateRecovery.Todo,
+      say: StateRecovery.Say,
+      told: AtomicReference[Option[String]]
+  ): Option[Long] = {
+    val start = leased.start
+    val table = todo.table
+    val under = say.batch.fold("before the first batch of the sequence there")(last =>
+      s"under the batch #$last"
+    )
+    def tells(how: String): Unit = told.set(
+      Some(
+        s"The table at ${table.uri} $how the state that the action recovers for " +
+          s"${start.txnAppId}, $under, as that of this control plane"
+      )
+    )
+    val mine = SequenceState(say.batch, say.state, start.id, SequenceState.From.RecoverState)
+    // What would not be read back as it is said is not said: nothing reads it after.
+    if (!SequenceState.parse(SequenceState.render(mine)).contains(mine))
+      throw new IllegalStateException(
+        s"the state that the run ${start.id} recovers for ${start.txnAppId} is not read back " +
+          "as it is written, and is not said to its table"
+      )
+    val by = CommitContext.forRun(
+      start.id.uuid,
+      WriterEpoch(start.leaseKey.value, leased.epoch.value)
+    )
+    val answer =
+      try states.say(table, start.txnAppId, mine, todo.saved, by)
+      catch {
+        // A commit that failed may be in the table all the same, with its answer lost.
+        case NonFatal(failed) =>
+          tells("may say")
+          throw failed
+      }
+    answer match {
+      case Answer.Said(version, _) =>
+        tells("says")
+        log.info(
+          s"the run ${start.id} said the state that it recovers for ${start.txnAppId} to the " +
+            s"table at ${table.uri}, at its version $version, $under"
+        )
+        Some(version)
+      case Answer.Anothers(_) =>
+        throw RunFailedException.transient(
+          s"the table at ${table.uri} has another state saved for ${start.txnAppId} than " +
+            s"the run ${start.id} read there: it was said meanwhile, and the table is read again"
+        )
+      case Answer.VersionLost(times) =>
+        throw RunFailedException.transient(
+          s"the state of ${start.txnAppId} was not said to the table at ${table.uri}: other " +
+            s"writers took the version that was asked for, $times times over"
+        )
+      case Answer.OutOfTurn(refusal) => throw refusal
     }
   }
 
@@ -1156,6 +1681,44 @@ object OperatorActions {
         "it is right for a column that was renamed at the source; for another, reset with " +
         "--watermark or --forget-watermark"
     }
+
+  /**
+   * The files of a source that is read from files, for a recovery of its state.
+   *
+   * @param named those that the rows of its table name, each with its size and its time
+   * @param unrecorded of those, the ones that this control plane does not have as taken or
+   *   failed: what a recovery records, and what a run would read again without it
+   * @param readAgain those of the landing zone that neither a row names nor the control plane
+   *   has: files that left no row (empty, skipped as not readable, or with every record set
+   *   apart) under a control plane that is lost, and files that no batch took yet. The next
+   *   run reads them
+   */
+  final case class FilesNamed(
+      named: Vector[ProcessedFiles.Named],
+      unrecorded: Vector[ProcessedFiles.Named],
+      readAgain: Vector[ProcessedFiles.Named]
+  )
+
+  /** What `recover-state --dry-run` says of a sequence (`wouldRecover`). */
+  final case class WouldRecover(
+      look: StateRecovery.Look,
+      files: Option[FilesNamed],
+      backfills: Vector[StateRecovery.Look]
+  )
+
+  /** How a recovery of the state of a sequence ended. */
+  sealed trait Recovered {
+    def sequence: TxnAppId
+  }
+
+  object Recovered {
+
+    /** Nothing to recover: a run of the sequence goes on as it is. No run, nothing touched. */
+    final case class Well(sequence: TxnAppId, said: String) extends Recovered
+
+    /** A run of the kind `recover`, and how it ended. */
+    final case class By(sequence: TxnAppId, outcome: Outcome) extends Recovered
+  }
 
   /**
    * How the saving of the state of one sequence of a source ended (`save`).

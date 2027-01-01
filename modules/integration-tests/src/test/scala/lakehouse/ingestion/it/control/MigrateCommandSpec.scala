@@ -146,6 +146,7 @@ final class MigrateCommandSpec
       "source_lease",
       "source_state",
       "state_change_log",
+      "state_recovery",
       "vacuum_found"
     )
     // What the engine checks, and what the LogStore checks, each as its own role.

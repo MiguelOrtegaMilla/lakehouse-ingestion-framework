@@ -222,6 +222,101 @@ object Backfills {
     }
   }
 
+  /**
+   * Makes a backfill again in a control plane that does not have it, or moves the one that it
+   * has to where its table has it, as the state that a recovery took from the table says it
+   * (ADR-0037 §9): its range and its chunk as they were fixed when it was created, how far it
+   * has read, and whether it has read its range whole. The run of the recovery stands for
+   * the one that created it, and for the one that moved it.
+   *
+   * @param start the run of the recovery, of the sequence of the backfill
+   * @param progress where its next chunk starts, as its last chunk in the table says
+   * @param batch that chunk, by its number
+   * @param complete whether that chunk ended its range
+   * @return false if the control plane has the backfill otherwise than the table says it
+   *   and did not move: past that chunk, complete where the table is not, or with another
+   *   range or chunk. True where it has it exactly so already, with nothing changed: a
+   *   recovery that takes over what the table has saved of a backfill that it knows
+   */
+  @throws[SQLException]
+  def recover(
+      connection: Connection,
+      start: RunStart,
+      from: Instant,
+      to: Instant,
+      chunk: FiniteDuration,
+      progress: Json,
+      batch: BatchSeq,
+      complete: Boolean
+  ): Boolean = {
+    require(start.kind == RunKind.Recover, "a backfill is made again by a run of a recovery")
+    val id = start.backfill.getOrElse(
+      throw new IllegalArgumentException("a backfill is made again by a run of its own sequence")
+    )
+    require(
+      chunk.toNanos > 0 && chunk.toNanos % 1000000 == 0,
+      s"a chunk of $chunk is no stretch of whole milliseconds"
+    )
+    Batches.readable("progress of a backfill", progress)
+    Using.resource(
+      connection.prepareStatement(
+        """INSERT INTO control.backfill AS backfill
+          |  (source_id, layer, backfill_id, range_from, range_to, chunk, created_by_run,
+          |   progress, last_committed_batch_seq, updated_by_run, updated_at, completed_at)
+          |VALUES (?, ?, ?, ?::timestamptz, ?::timestamptz, ? * interval '1 millisecond', ?,
+          |        ?::jsonb, ?, ?, now(), CASE WHEN ? THEN now() END)
+          |ON CONFLICT (source_id, layer, backfill_id) DO UPDATE
+          |   SET progress = EXCLUDED.progress,
+          |       last_committed_batch_seq = EXCLUDED.last_committed_batch_seq,
+          |       updated_by_run = EXCLUDED.updated_by_run,
+          |       updated_at = now(), completed_at = EXCLUDED.completed_at
+          | WHERE backfill.completed_at IS NULL
+          |   AND backfill.range_from = EXCLUDED.range_from
+          |   AND backfill.range_to = EXCLUDED.range_to
+          |   AND backfill.chunk = EXCLUDED.chunk
+          |   AND (backfill.last_committed_batch_seq IS NULL
+          |        OR backfill.last_committed_batch_seq < EXCLUDED.last_committed_batch_seq)""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, start.source.value)
+      statement.setString(2, start.layer.name)
+      statement.setString(3, id.value)
+      statement.setString(4, from.toString)
+      statement.setString(5, to.toString)
+      statement.setLong(6, chunk.toMillis)
+      statement.setObject(7, start.id.uuid)
+      statement.setString(8, progress.noSpaces)
+      statement.setLong(9, batch.value)
+      statement.setObject(10, start.id.uuid)
+      statement.setBoolean(11, complete)
+      statement.executeUpdate() == 1
+    } || Using.resource(
+      connection.prepareStatement(
+        """SELECT EXISTS (
+          |  SELECT 1 FROM control.backfill
+          |   WHERE source_id = ? AND layer = ? AND backfill_id = ?
+          |     AND range_from = ?::timestamptz AND range_to = ?::timestamptz
+          |     AND chunk = ? * interval '1 millisecond'
+          |     AND progress = ?::jsonb AND last_committed_batch_seq = ?
+          |     AND (completed_at IS NOT NULL) = ?)""".stripMargin
+      )
+    ) { statement =>
+      statement.setString(1, start.source.value)
+      statement.setString(2, start.layer.name)
+      statement.setString(3, id.value)
+      statement.setString(4, from.toString)
+      statement.setString(5, to.toString)
+      statement.setLong(6, chunk.toMillis)
+      statement.setString(7, progress.noSpaces)
+      statement.setLong(8, batch.value)
+      statement.setBoolean(9, complete)
+      Using.resource(statement.executeQuery()) { row =>
+        row.next()
+        row.getBoolean(1)
+      }
+    }
+  }
+
   private def record(row: ResultSet): BackfillRecord = {
     def known[A](column: String, value: Either[String, A]): A =
       value.fold(

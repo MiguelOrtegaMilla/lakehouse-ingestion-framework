@@ -315,6 +315,11 @@ jobs:
       # of a quarantine and its command (97 and 21) go from the sixth to the fifth, which had
       # 697, and the source of twelve hundred columns (121) from the fourteenth to the tenth,
       # which had 715.
+      #
+      # What recovers the state of a sequence (E12) goes where the build of 05ad8c35 left most
+      # room, by the time of each job: the seventh (715 seconds), which takes its two suites
+      # of the engine, some 220 seconds on the machine that wrote them; its command from end
+      # to end, 170, is in the eighth (822), as every suite that no part names.
       PART_1: >-
         lakehouse.ingestion.it.cli.JdbcRunCommandSpec
         lakehouse.ingestion.it.ingestion.IngestionServiceSpec
@@ -386,6 +391,8 @@ jobs:
         lakehouse.ingestion.it.silver.GeneratedSilverCommandSpec
         lakehouse.ingestion.it.silver.GeneratedSilverFullLoadCommandSpec
         lakehouse.ingestion.it.delta.DeltaOptimizeContractSpec
+        lakehouse.ingestion.it.ingestion.RecoverStateSpec
+        lakehouse.ingestion.it.silver.SilverRecoverStateSpec
       PART_9: >-
         lakehouse.ingestion.it.demo.MultiInstanceDemoSpec
         lakehouse.ingestion.it.demo.MultiInstanceFactsSpec

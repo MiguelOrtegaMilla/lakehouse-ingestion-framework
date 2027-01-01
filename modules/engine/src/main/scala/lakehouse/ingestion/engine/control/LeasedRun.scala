@@ -716,6 +716,148 @@ final class LeasedRun private (
   }
 
   /**
+   * The batch of the sequence that is planned, if one is, read under the lease and not taken:
+   * for an action that looks at it and finishes none (`recover`). A `recover` run takes no
+   * batch.
+   *
+   * @throws LeaseLostException if the lease is another run's by now
+   */
+  @throws[SQLException]
+  @throws[LeaseLostException]
+  def leftPlanned(): Option[PlannedBatch] = holding(Batches.planned(_, start.txnAppId))
+
+  /**
+   * Writes down what a recovery took of the state of its sequence from the table (ADR-0037
+   * §9): the state, the floor of the numbers of its batches, the files that the rows of the
+   * table name, the planned batch that the table has of another as given up, and what the
+   * action did; then ends the run as succeeded, and gives the lease up. All of it in one
+   * transaction, on condition that the lease is still this run's under its epoch, or none of
+   * it.
+   *
+   * @param counts what the run counted: the retries that it made before, if any. Made anew for
+   *   each time the transaction is made, as those of `commit` are
+   * @return false if the lease is another run's: this process was a zombie, and nothing was
+   *   changed
+   * @throws java.lang.IllegalStateException if the lease is this run's and the control plane
+   *   is not as the action read it: the state of the sequence, its backfill, or the batch that
+   *   is planned. Nothing was changed, and the lease is no longer renewed
+   * @throws java.lang.IllegalArgumentException if the state could not be stored. Nothing was
+   *   changed, and the lease is still renewed
+   * @throws java.lang.Exception a failure that may pass, once the run could not learn within its
+   *   budget whether the transaction was committed
+   */
+  @throws[SQLException]
+  def recover(recovery: LeasedRun.Recovery, counts: => RunCounts = RunCounts.Nothing): Boolean = {
+    require(start.kind == RunKind.Recover, s"a ${start.kind} run recovers no state")
+    recovery.state.foreach {
+      case LeasedRun.Recovery.OfSource(watermark, _) =>
+        require(start.backfill.isEmpty, "the state of a source is not that of a backfill")
+        watermark.foreach(Batches.readable("watermark", _))
+      case of: LeasedRun.Recovery.OfBackfill =>
+        require(start.backfill.nonEmpty, "the state of a backfill is of its own sequence")
+        Batches.readable("progress of a backfill", of.progress)
+    }
+    recovery.done.taken.foreach { case (_, state) =>
+      Batches.readable("state that was recovered", state)
+    }
+    toEnd()
+    ending(RunStatus.Succeeded, LeasedRun.Learned.NotEnded)(
+      settled(RunStatus.Succeeded)(
+        database.transaction { connection =>
+          Leases.holds(connection, start.leaseKey, start.id, epoch) && {
+            def must(done: Boolean, what: String): Unit =
+              if (!done)
+                throw new IllegalStateException(
+                  s"the state of ${start.txnAppId} was not recovered: $what"
+                )
+
+            // The batch that is planned is the one that the action found so: the one that it
+            // gives up or answers for, if it does either.
+            val planned = Batches.planned(connection, start.txnAppId).map(_.id.seq)
+            must(
+              planned == recovery.planned,
+              s"the batch that is planned is ${planned.fold("none")(_.toString)}, and the " +
+                s"action found ${recovery.planned.fold("none")(_.toString)}"
+            )
+            recovery.abandoned.foreach { case (seq, why) =>
+              must(
+                Batches.abandon(connection, BatchId(start.txnAppId, seq), start.id, why, None),
+                s"the batch $seq is not planned"
+              )
+            }
+            recovery.state.foreach {
+              case LeasedRun.Recovery.OfSource(watermark, batch) =>
+                must(
+                  SourceStates.recover(
+                    connection,
+                    start.source,
+                    start.layer,
+                    recovery.before,
+                    watermark,
+                    batch,
+                    start.id
+                  ),
+                  "the state of the source is not the one that was read"
+                )
+                // A state that there was is changed, and the change is written down as that
+                // of a reset is. Where there was none, nothing is changed: the recovery is
+                // the first thing that the control plane has of the sequence, and its own
+                // row says what it saw of the table (`Recoveries.lastSeen`).
+                recovery.before.foreach { before =>
+                  val last = Some(before.lastCommitted).filter(_.value > batch.value)
+                  StateChanges.record(
+                    connection,
+                    start.id,
+                    before,
+                    StateChanges.document(watermark, last.getOrElse(batch), start.id),
+                    Some(recovery.done.table)
+                  )
+                }
+              case of: LeasedRun.Recovery.OfBackfill =>
+                must(
+                  Backfills.recover(
+                    connection,
+                    start,
+                    of.from,
+                    of.to,
+                    of.chunk,
+                    of.progress,
+                    of.batch,
+                    of.complete
+                  ),
+                  s"the backfill ${start.txnAppId} is not as it was read"
+                )
+            }
+            val files = ProcessedFiles
+              .recover(connection, start.source, start.txnAppId, start.id, recovery.files)
+            Recoveries.record(
+              connection,
+              start.id,
+              start.txnAppId,
+              recovery.done.copy(abandoned = recovery.abandoned.map(_._1), files = files)
+            )
+            recovery.found.foreach { found =>
+              must(
+                SavedStates.record(connection, start.id, found),
+                s"the run ${start.id} is not running"
+              )
+            }
+            must(
+              Runs.end(connection, start.id, RunEnd.Succeeded(counts)),
+              s"the run ${start.id} is not running"
+            )
+            must(
+              Leases.release(connection, start.leaseKey, start.id, epoch),
+              "its lease could not be given up"
+            )
+            true
+          }
+        }
+      )
+    )
+  }
+
+  /**
    * Runs `body` in a transaction that has the lease locked, and found it to be this run's. What
    * `body` writes is then written by the holder of the lease, whatever happens next.
    */
@@ -835,6 +977,60 @@ final class LeasedRun private (
 }
 
 object LeasedRun {
+
+  /**
+   * What a recovery writes down in the control plane (`LeasedRun.recover`).
+   *
+   * @param done what the action did, as its row says it. How many files were recorded, and
+   *   the batch that was given up, are filled in by the transaction
+   * @param state the state that the control plane has from here on; none, where the state of
+   *   the sequence is not touched: only the floor of its numbers, or a batch that is answered
+   *   for
+   * @param before the state of the source as the action read it under its lease, for a state
+   *   of a source that is set
+   * @param abandoned the planned batch that is given up, with why
+   * @param planned the batch of the sequence that the action found planned
+   * @param files the files that the rows of the table name, to be recorded as taken
+   * @param found what the action found saved in the table once it had said its own, to be
+   *   written down as a look at the table
+   */
+  final case class Recovery(
+      done: Recoveries.Done,
+      state: Option[Recovery.State] = None,
+      before: Option[SourceState] = None,
+      abandoned: Option[(BatchSeq, String)] = None,
+      planned: Option[BatchSeq] = None,
+      files: Seq[ProcessedFiles.Named] = Nil,
+      found: Option[SavedStates.Found] = None
+  ) {
+    require(
+      (abandoned.map(_._1) ++ done.answered).forall(planned.contains),
+      "a batch that is given up or answered for is the one that is planned"
+    )
+  }
+
+  object Recovery {
+
+    /** The state that a recovery sets. */
+    sealed trait State
+
+    /**
+     * That of the regular sequence of a source in a layer.
+     *
+     * @param batch the last batch of the sequence that the table has
+     */
+    final case class OfSource(watermark: Option[Json], batch: BatchSeq) extends State
+
+    /** That of a backfill: what it is, how far it has read, and whether it is complete. */
+    final case class OfBackfill(
+        from: Instant,
+        to: Instant,
+        chunk: FiniteDuration,
+        progress: Json,
+        batch: BatchSeq,
+        complete: Boolean
+    ) extends State
+  }
 
   /** What `backfill` found: the backfill that it created, or the one that was there. */
   sealed trait Backfill {
